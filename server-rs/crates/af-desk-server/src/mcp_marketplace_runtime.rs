@@ -5100,7 +5100,12 @@ fn is_protected_external_env_key(key: &str) -> bool {
 fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
     matches!(
         name,
-        "afdesk" | "afdesk_ro" | "afdesk_work_items" | "af_skills" | crate::qa_mcp::NAME
+        "afdesk"
+            | "afdesk_ro"
+            | "afdesk_work_items"
+            | crate::mcp_contract::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+            | "af_skills"
+            | crate::qa_mcp::NAME
     )
 }
 
@@ -9239,5 +9244,12 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         task.abort();
+    }
+
+    #[test]
+    fn side_chat_deliver_mcp_server_name_is_reserved() {
+        assert!(super::is_reserved_internal_mcp_server_name(
+            crate::mcp_contract::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+        ));
     }
 }

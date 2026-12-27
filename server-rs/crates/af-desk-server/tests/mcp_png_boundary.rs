@@ -465,6 +465,7 @@ async fn c05_end_to_end_http_mcp_redacts_forged_image_secret_in_tool_response() 
         realtime: &realtime,
         computer_use: &computer_use,
         batch3: &batch3,
+        data_dir: None,
         install_token,
         version: "0.2.0-test",
         csp_host: None,

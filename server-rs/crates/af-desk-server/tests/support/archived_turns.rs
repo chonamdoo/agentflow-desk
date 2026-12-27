@@ -357,11 +357,32 @@ async fn archiving_while_answering_ends_the_turn_for_every_provider() {
             json!({ "text": "carry on" }),
         )
         .await;
-        let settled = wait_settled(&srv, &sid).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let settled = loop {
+            let snap = snapshot(&srv, &sid).await;
+            if snap["session"]["status"] == "idle"
+                && srv.active_turn_count() == 0
+                && turn_statuses(&snap) == ["interrupted", "queued", "completed"]
+            {
+                break snap;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{id} never settled: {} {:?}",
+                snap["session"]["status"],
+                turn_statuses(&snap)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert_eq!(settled["session"]["status"], "idle", "{id}");
         assert_eq!(
             turn_statuses(&settled),
-            ["interrupted", "completed", "completed"],
+            ["interrupted", "queued", "completed"],
+            "{id}"
+        );
+        assert_eq!(
+            db.list_queued_messages(&sid).expect("queue").len(),
+            1,
             "{id}"
         );
         assert_eq!(event_count(&db, &sid, "agent.turn.cancelled"), 1, "{id}");

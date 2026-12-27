@@ -573,32 +573,41 @@ pub fn nara_note_with_actions(
     actions_slot: Option<AnyElement>,
     palette: &ThemePalette,
 ) -> Div {
+    nara_note_with_detail_and_actions(note, None, actions_slot, palette)
+}
+
+pub fn nara_note_with_detail_and_actions(
+    note: NaraNote,
+    detail_slot: Option<AnyElement>,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     let icon_color = match note.state {
         PartState::Failed => Hsla::from(rgb(palette.failed)),
         _ => Hsla::from(rgb(palette.fg3)),
     };
-    let mut row = div()
+    let mut top_row = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
-        .p(px(space::S3U))
-        .rounded(px(radius::MD))
-        .bg(rgba(palette.hov))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(space::S3U))
+        .gap(px(space::S2U))
         .child(
             div()
-                .flex_1()
-                .min_w(px(nara_layout::ZERO_PX))
+                .flex_grow()
+                .flex_basis(px(nara_layout::ZERO_PX))
+                .min_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+                .max_w_full()
                 .flex()
                 .items_start()
                 .gap(px(space::S2U))
-                .child(icon_svg(
+                .child(div().flex_shrink_0().child(icon_svg(
                     IconName::Alert,
                     component_size::ICON_MD,
                     icon_color,
-                ))
+                )))
                 .child(
                     div()
                         .flex_1()
@@ -624,7 +633,7 @@ pub fn nara_note_with_actions(
                 ),
         );
     if let Some(slot) = actions_slot {
-        row = row.child(
+        top_row = top_row.child(
             div()
                 .flex_shrink_0()
                 .flex()
@@ -633,5 +642,18 @@ pub fn nara_note_with_actions(
                 .child(slot),
         );
     }
-    row
+    let mut card = div()
+        .w_full()
+        .min_w(px(nara_layout::ZERO_PX))
+        .p(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(top_row);
+    if let Some(detail) = detail_slot {
+        card = card.child(detail);
+    }
+    card
 }

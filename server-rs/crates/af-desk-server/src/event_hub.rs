@@ -35,6 +35,7 @@ pub struct Batch4State {
     pub events_tx: broadcast::Sender<RealtimeEvent>,
     pub ephemeral_tx: broadcast::Sender<EphemeralEvent>,
     pub frame_tx: broadcast::Sender<Arc<str>>,
+    pub af_inbox_tx: broadcast::Sender<Vec<af_desk_db::InboxItemRecord>>,
     pub db_notify_tx: broadcast::Sender<()>,
     pub personal_capability_tx: broadcast::Sender<()>,
     pub last_broadcast_seq: AtomicI64,
@@ -57,12 +58,14 @@ impl Default for Batch4State {
         let (events_tx, _) = broadcast::channel(256);
         let (ephemeral_tx, _) = broadcast::channel(256);
         let (frame_tx, _) = broadcast::channel(64);
+        let (af_inbox_tx, _) = broadcast::channel(64);
         let (db_notify_tx, _) = broadcast::channel(256);
         let (personal_capability_tx, _) = broadcast::channel(64);
         Self {
             events_tx,
             ephemeral_tx,
             frame_tx,
+            af_inbox_tx,
             db_notify_tx,
             personal_capability_tx,
             last_broadcast_seq: AtomicI64::new(0),
@@ -182,6 +185,16 @@ impl Batch4State {
 
     pub fn subscribe_frames(&self) -> broadcast::Receiver<Arc<str>> {
         self.frame_tx.subscribe()
+    }
+
+    pub fn publish_computed_af_inbox(&self, items: Vec<af_desk_db::InboxItemRecord>) {
+        let _ = self.af_inbox_tx.send(items);
+    }
+
+    pub fn subscribe_computed_af_inbox(
+        &self,
+    ) -> broadcast::Receiver<Vec<af_desk_db::InboxItemRecord>> {
+        self.af_inbox_tx.subscribe()
     }
 
     pub fn publish_personal_capability_changed(&self) {

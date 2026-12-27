@@ -471,6 +471,7 @@ impl TailscaleServeManager {
         self.runtime.lock().ok().is_some_and(|g| g.active.is_some())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn active_ingress_port(&self) -> Option<u16> {
         self.runtime
             .lock()

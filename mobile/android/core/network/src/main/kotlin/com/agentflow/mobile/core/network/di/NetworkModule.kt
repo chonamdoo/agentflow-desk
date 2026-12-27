@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.api.LiveSurfaceApi
 import com.agentflow.mobile.core.network.api.OutboundSendApi
+import com.agentflow.mobile.core.network.api.WorktreeConflictApi
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
@@ -160,6 +161,11 @@ object NetworkModule {
     @Singleton
     fun provideAccountManagementApi(retrofit: Retrofit): AccountManagementApi =
         retrofit.create(AccountManagementApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideWorktreeConflictApi(retrofit: Retrofit): WorktreeConflictApi =
+        retrofit.create(WorktreeConflictApi::class.java)
 
     @Provides
     @Singleton

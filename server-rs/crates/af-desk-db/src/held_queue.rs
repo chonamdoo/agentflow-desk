@@ -5,13 +5,19 @@ use serde_json::{Value, json};
 
 use crate::completion_checks::COMPLETION_CHECK_TURN_KIND;
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{QueuedMessageRecord, serialize_session_record_value};
+use crate::models::{
+    QueuedMessageRecord, TURN_STOP_REASON_SYSTEM_INTERRUPTED, serialize_session_record_value,
+};
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::write::{append_event_on_conn, now_iso, set_policy_flag_on_tx, with_write_tx};
-use crate::write_sessions::queued_owner_message_id;
+use crate::write_sessions::{
+    clear_home_bound_turn_flag_on_tx, finalize_aborted_subagents_on_conn, queued_owner_message_id,
+};
 
 pub const HELD_STATE_HELD: &str = "held";
+pub const HELD_STATE_ARCHIVED_LEFTOVER: &str = "archived_leftover";
 pub const HELD_REASON_PHONE_ACCESS_CHANGED: &str = "phone_access_changed";
+pub const HELD_REASON_SESSION_ARCHIVED: &str = "session_archived";
 pub const HELD_MESSAGES_PENDING_CODE: &str = "held_messages_pending";
 pub const OWNER_REQUIRED_HELD_MESSAGE: &str = "멈춘 말은 소유자만 보내거나 지울 수 있어요.";
 pub const OWNER_REQUIRED_BEHIND_HELD_MESSAGE: &str =
@@ -791,12 +797,14 @@ fn collect_unheld_device_targets_on_tx(
          JOIN sessions s ON s.id = t.session_id AND s.deleted_at IS NULL
          WHERE ((?1 IS NULL AND t.sender_device_id IS NOT NULL) OR t.sender_device_id = ?1)
            AND t.status = 'queued'
-           AND t.held_state IS NULL
+           AND (t.held_state IS NULL OR t.held_state = ?2)
            AND COALESCE(t.kind, '') = 'messages'
          ORDER BY t.session_id ASC, t.started_at ASC, t.rowid ASC",
     )?;
     let turns = turn_stmt
-        .query_map([device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![device_id, HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(turn_stmt);
     let mut msg_stmt = tx.prepare(
@@ -804,13 +812,177 @@ fn collect_unheld_device_targets_on_tx(
          FROM queued_messages q
          JOIN sessions s ON s.id = q.session_id AND s.deleted_at IS NULL
          WHERE ((?1 IS NULL AND q.sender_device_id IS NOT NULL) OR q.sender_device_id = ?1)
-           AND q.held_state IS NULL
+           AND (q.held_state IS NULL OR q.held_state = ?2)
          ORDER BY q.session_id ASC, q.created_at ASC, q.rowid ASC",
     )?;
     let msgs = msg_stmt
-        .query_map([device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![device_id, HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok((turns, msgs))
+}
+
+const OWNER_QUEUED_TURN_PREDICATE_SQL: &str = "\
+    status = 'queued' \
+    AND COALESCE(kind, '') = 'messages' \
+    AND EXISTS ( \
+        SELECT 1 FROM items u \
+        WHERE u.rowid = ( \
+            SELECT i2.rowid FROM items i2 \
+            WHERE i2.session_id = turns.session_id \
+              AND i2.turn_id = turns.id \
+              AND i2.kind = 'user_message' \
+            ORDER BY i2.position, i2.rowid \
+            LIMIT 1 \
+        ) \
+        AND json_extract(u.data, '$.input.origin') = 'owner' \
+    )";
+
+fn interrupt_non_owner_queued_turns_in_scope_on_tx(
+    tx: &Connection,
+    scope_sql: &str,
+    scope_param: &str,
+    now: &str,
+) -> Result<BTreeSet<String>, DbError> {
+    let sql = format!(
+        "UPDATE turns \
+         SET status = 'interrupted', \
+             completed_at = COALESCE(completed_at, ?2), \
+             stop_reason = ?3, \
+             held_state = NULL, \
+             held_reason = NULL \
+         WHERE {scope_sql} \
+           AND status = 'queued' \
+           AND (held_state IS NULL OR held_state = ?4) \
+           AND COALESCE(kind, '') <> ?5 \
+           AND NOT ({OWNER_QUEUED_TURN_PREDICATE_SQL}) \
+         RETURNING session_id, id, thread_id"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let ended: Vec<(String, String, String)> = stmt
+        .query_map(
+            params![
+                scope_param,
+                now,
+                TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+                HELD_STATE_ARCHIVED_LEFTOVER,
+                COMPLETION_CHECK_TURN_KIND
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut touched_sessions = BTreeSet::new();
+    for (session_id, turn_id, thread_id) in ended {
+        clear_home_bound_turn_flag_on_tx(tx, &session_id, &turn_id)?;
+        append_event_on_conn(
+            tx,
+            Some(&session_id),
+            "agent.turn.cancelled",
+            &json!({
+                "type": "turn.cancelled",
+                "sessionId": session_id,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "stopReason": TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+                "turn": {
+                    "id": turn_id,
+                    "sessionId": session_id,
+                    "threadId": thread_id,
+                    "status": "interrupted",
+                    "stopReason": TURN_STOP_REASON_SYSTEM_INTERRUPTED,
+                    "completedAt": now
+                }
+            }),
+        )?;
+        touched_sessions.insert(session_id);
+    }
+    for session_id in &touched_sessions {
+        finalize_aborted_subagents_on_conn(tx, Some(session_id), now)?;
+    }
+    Ok(touched_sessions)
+}
+
+pub(crate) fn park_queued_for_archive_on_tx(
+    tx: &Connection,
+    session_id: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    let park_sql = format!(
+        "UPDATE turns SET held_state = ?2, held_reason = ?3 \
+         WHERE session_id = ?1 \
+           AND held_state IS NULL \
+           AND ({OWNER_QUEUED_TURN_PREDICATE_SQL})"
+    );
+    tx.execute(
+        &park_sql,
+        params![
+            session_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED
+        ],
+    )?;
+    let _ =
+        interrupt_non_owner_queued_turns_in_scope_on_tx(tx, "session_id = ?1", session_id, now)?;
+    tx.execute(
+        "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
+         WHERE session_id = ?1
+           AND held_state IS NULL",
+        params![
+            session_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn park_queued_for_archive_in_project_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    now: &str,
+) -> Result<(), DbError> {
+    let scope_sql =
+        "session_id IN (SELECT id FROM sessions WHERE project_id = ?1 AND deleted_at IS NULL)";
+    let park_sql = format!(
+        "UPDATE turns SET held_state = ?2, held_reason = ?3 \
+         WHERE {scope_sql} \
+           AND held_state IS NULL \
+           AND ({OWNER_QUEUED_TURN_PREDICATE_SQL}) \
+         RETURNING session_id"
+    );
+    let mut park_stmt = tx.prepare(&park_sql)?;
+    let mut touched: BTreeSet<String> = park_stmt
+        .query_map(
+            params![
+                project_id,
+                HELD_STATE_ARCHIVED_LEFTOVER,
+                HELD_REASON_SESSION_ARCHIVED
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    drop(park_stmt);
+    touched.extend(interrupt_non_owner_queued_turns_in_scope_on_tx(
+        tx, scope_sql, project_id, now,
+    )?);
+    tx.execute(
+        "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
+         WHERE session_id IN (
+             SELECT id FROM sessions WHERE project_id = ?1 AND deleted_at IS NULL
+         )
+           AND held_state IS NULL",
+        params![
+            project_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED
+        ],
+    )?;
+    for session_id in touched {
+        recompute_session_status_after_remove_on_tx(tx, &session_id, now)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn hold_turns_and_messages_on_tx(
@@ -823,12 +995,14 @@ pub(crate) fn hold_turns_and_messages_on_tx(
     for (session_id, turn_id) in turn_targets {
         let changed = tx.execute(
             "UPDATE turns SET held_state = ?3, held_reason = ?4
-             WHERE session_id = ?1 AND id = ?2 AND status = 'queued' AND held_state IS NULL",
+             WHERE session_id = ?1 AND id = ?2 AND status = 'queued'
+               AND (held_state IS NULL OR held_state = ?5)",
             params![
                 session_id,
                 turn_id,
                 HELD_STATE_HELD,
-                HELD_REASON_PHONE_ACCESS_CHANGED
+                HELD_REASON_PHONE_ACCESS_CHANGED,
+                HELD_STATE_ARCHIVED_LEFTOVER
             ],
         )?;
         if changed > 0 {
@@ -839,12 +1013,14 @@ pub(crate) fn hold_turns_and_messages_on_tx(
     for (session_id, message_id) in msg_targets {
         let changed = tx.execute(
             "UPDATE queued_messages SET held_state = ?3, held_reason = ?4
-             WHERE session_id = ?1 AND id = ?2 AND held_state IS NULL",
+             WHERE session_id = ?1 AND id = ?2
+               AND (held_state IS NULL OR held_state = ?5)",
             params![
                 session_id,
                 message_id,
                 HELD_STATE_HELD,
-                HELD_REASON_PHONE_ACCESS_CHANGED
+                HELD_REASON_PHONE_ACCESS_CHANGED,
+                HELD_STATE_ARCHIVED_LEFTOVER
             ],
         )?;
         if changed > 0 {
@@ -1114,10 +1290,29 @@ impl DeskDb {
 
     pub fn start_queued_session_turn_checked(
         &self,
+        target: (&str, &str, &str),
+        calls_bot: bool,
+        connected_standard_device_ids: &HashSet<String>,
+        allow_held: bool,
+        provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
+    ) -> Result<(PreStartTurnOutcome, bool), DbError> {
+        self.start_queued_session_turn_checked_with_leftover(
+            target,
+            calls_bot,
+            connected_standard_device_ids,
+            allow_held,
+            false,
+            provenance,
+        )
+    }
+
+    pub fn start_queued_session_turn_checked_with_leftover(
+        &self,
         (session_id, thread_id, turn_id): (&str, &str, &str),
         calls_bot: bool,
         connected_standard_device_ids: &HashSet<String>,
         allow_held: bool,
+        allow_archived_leftover: bool,
         provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
     ) -> Result<(PreStartTurnOutcome, bool), DbError> {
         let now = now_iso();
@@ -1155,11 +1350,16 @@ impl DeskDb {
                     return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                 }
                 if !allow_held {
-                    if session.status == "stopped" {
-                        return Ok((PreStartTurnOutcome::BlockedByHeld, false));
-                    }
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));
+                    }
+                    if held_state.as_deref() == Some(HELD_STATE_ARCHIVED_LEFTOVER)
+                        && !allow_archived_leftover
+                    {
+                        return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                    }
+                    if session.status == "stopped" && !allow_archived_leftover {
+                        return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                     }
                     if has_earlier_held_item_for_turn_on_conn(tx, session_id, &started_at, rowid)? {
                         return Ok((PreStartTurnOutcome::BlockedByHeld, false));
@@ -1183,7 +1383,17 @@ impl DeskDb {
                             return Ok((PreStartTurnOutcome::Held, changed));
                         }
                     }
-                } else if held_state.as_deref() == Some(HELD_STATE_HELD) {
+                    if held_state.as_deref() == Some(HELD_STATE_ARCHIVED_LEFTOVER) {
+                        tx.execute(
+                            "UPDATE turns SET held_state = NULL, held_reason = NULL
+                             WHERE session_id = ?1 AND id = ?2",
+                            params![session_id, turn_id],
+                        )?;
+                    }
+                } else if matches!(
+                    held_state.as_deref(),
+                    Some(HELD_STATE_HELD) | Some(HELD_STATE_ARCHIVED_LEFTOVER)
+                ) {
                     tx.execute(
                         "UPDATE turns SET held_state = NULL, held_reason = NULL
                          WHERE session_id = ?1 AND id = ?2",
@@ -1257,6 +1467,21 @@ impl DeskDb {
                 )
                 .optional()?;
             Ok(state.flatten().as_deref() == Some(HELD_STATE_HELD))
+        })
+    }
+
+    pub fn archived_leftover_turn_ids(&self, session_id: &str) -> Result<HashSet<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM turns
+                 WHERE session_id = ?1 AND status = 'queued' AND held_state = ?2",
+            )?;
+            let ids = stmt
+                .query_map(params![session_id, HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<Result<HashSet<_>, _>>()?;
+            Ok(ids)
         })
     }
 
