@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use af_protocol::live_surface::{
@@ -14,11 +14,85 @@ use crate::qa_tooling::idb_companion_present;
 use crate::qa_tooling::tool_path;
 
 use super::{
-    CAPTURE_TIMEOUT, CaptureMode, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT,
+    CAPTURE_TIMEOUT, CaptureMode, DUMP_TIMEOUT, ERROR_THRESHOLD, IDLE_POLL_INTERVAL, INPUT_TIMEOUT,
     MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
     clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
     run_bounded_stdout_command, run_status_command, sleep_or_cancel, validate,
 };
+
+struct CaptureTempDir(PathBuf);
+
+impl CaptureTempDir {
+    fn create() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("af-live-ios-{}", uuid::Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CaptureTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn remove_frame_file(path: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn read_bounded_frame_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    use tokio::io::AsyncReadExt;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .await
+        .map_err(|_| "frame file missing or unreadable")?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|_| "frame metadata unavailable")?;
+    if !meta.is_file() {
+        return Err("frame path is not a regular file");
+    }
+    if meta.len() == 0 {
+        return Err("empty frame");
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err("frame exceeds maximum size");
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| "frame read failed")?;
+    if buf.is_empty() {
+        return Err("empty frame");
+    }
+    if buf.len() > max_bytes {
+        return Err("frame exceeds maximum size");
+    }
+    Ok(buf)
+}
 
 fn format_point(value: f64) -> String {
     let rounded = if value.is_finite() {
@@ -217,13 +291,42 @@ pub(super) async fn run_capture_loop(
         Mutex<std::collections::BTreeMap<String, PathBuf>>,
     >,
 ) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    let temp_dir = match CaptureTempDir::create() {
+        Ok(dir) => dir,
+        Err(_) => {
+            let mut failures = ERROR_THRESHOLD;
+            record_capture_failure(
+                &slot,
+                &live_surfaces,
+                &mut failures,
+                "capture_failed",
+                "iOS simulator frame buffer unavailable.",
+            );
+            return;
+        }
+    };
+    let frame_path = temp_dir.path().join("frame.jpg");
+    let Some(frame_arg) = frame_path.to_str() else {
+        let mut failures = ERROR_THRESHOLD;
+        record_capture_failure(
+            &slot,
+            &live_surfaces,
+            &mut failures,
+            "capture_failed",
+            "iOS simulator frame path is invalid.",
+        );
+        return;
+    };
     let args = vec![
         "simctl".to_owned(),
         "io".to_owned(),
         udid,
         "screenshot".to_owned(),
         "--type=jpeg".to_owned(),
-        "-".to_owned(),
+        frame_arg.to_owned(),
     ];
     let mut consecutive_failures = 0u32;
     loop {
@@ -241,16 +344,26 @@ pub(super) async fn run_capture_loop(
             CaptureMode::ForcedPauseCheck => (RECONNECT_BACKOFF, true),
             CaptureMode::Capture(interval) => (interval, false),
         };
+        if remove_frame_file(&frame_path).await.is_err() {
+            if !forced_check_only {
+                record_capture_failure(
+                    &slot,
+                    &live_surfaces,
+                    &mut consecutive_failures,
+                    "capture_failed",
+                    "iOS simulator frame buffer reset failed.",
+                );
+            }
+            if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                break;
+            }
+            continue;
+        }
         #[cfg(any(test, feature = "test-support"))]
         let xcrun = super::LiveSurfaceBridgeManager::resolve_tool(&tool_overrides, "xcrun");
         #[cfg(not(any(test, feature = "test-support")))]
         let xcrun = tool_path("xcrun");
-        let capture = run_bounded_stdout_command(
-            &xcrun,
-            &args,
-            CAPTURE_TIMEOUT,
-            LIVE_SURFACE_MAX_FRAME_BYTES,
-        );
+        let capture = run_bounded_stdout_command(&xcrun, &args, CAPTURE_TIMEOUT, MAX_DUMPSYS_BYTES);
         let raw = tokio::select! {
             biased;
             changed = cancel_rx.changed() => {
@@ -262,8 +375,15 @@ pub(super) async fn run_capture_loop(
             res = capture => res,
         };
         match raw {
-            Ok(bytes) => {
-                if let Ok(decoded) = image::decode_frame(bytes, true) {
+            Ok(_) => {
+                let frame_res =
+                    read_bounded_frame_file(&frame_path, LIVE_SURFACE_MAX_FRAME_BYTES).await;
+                let _ = remove_frame_file(&frame_path).await;
+                let frame_valid = match frame_res {
+                    Ok(bytes) => image::decode_frame(bytes, true),
+                    Err(err) => Err(err),
+                };
+                if let Ok(decoded) = frame_valid {
                     consecutive_failures = 0;
                     if forced_check_only {
                         clear_forced_pause(&slot, &live_surfaces);
@@ -283,6 +403,7 @@ pub(super) async fn run_capture_loop(
                 }
             }
             Err(err) => {
+                let _ = remove_frame_file(&frame_path).await;
                 let combined = format!("{}\n{}", err.message, err.stderr);
                 if let Some((code, msg)) = validate::detect_ios_screen_restriction(&combined) {
                     apply_screen_restriction(&slot, &live_surfaces, code, msg);
@@ -457,5 +578,69 @@ fn build_idb_args(
             "unsupported_action".to_owned(),
             "Scroll wheel input is not supported on iOS simulator.".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_temp_dir_is_private_and_cleaned_up_on_drop() {
+        let dir = CaptureTempDir::create().expect("create capture temp dir");
+        let dir_path = dir.path().to_path_buf();
+        let frame_path = dir_path.join("frame.jpg");
+        assert!(dir_path.starts_with(std::env::temp_dir()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        tokio::fs::write(&frame_path, b"abc").await.expect("write");
+        remove_frame_file(&frame_path).await.expect("remove");
+        remove_frame_file(&frame_path)
+            .await
+            .expect("remove missing ok");
+        assert!(!frame_path.exists());
+        tokio::fs::write(&frame_path, b"def").await.expect("write");
+        drop(dir);
+        assert!(!dir_path.exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_frame_file_enforces_bounds_and_regular_file() {
+        let dir = CaptureTempDir::create().expect("create capture temp dir");
+        let frame_path = dir.path().join("frame.jpg");
+        assert!(read_bounded_frame_file(&frame_path, 16).await.is_err());
+
+        tokio::fs::write(&frame_path, b"").await.expect("empty");
+        assert!(read_bounded_frame_file(&frame_path, 16).await.is_err());
+
+        tokio::fs::write(&frame_path, vec![1u8; 17])
+            .await
+            .expect("oversized");
+        assert!(read_bounded_frame_file(&frame_path, 16).await.is_err());
+
+        tokio::fs::write(&frame_path, vec![2u8; 16])
+            .await
+            .expect("exact");
+        let data = read_bounded_frame_file(&frame_path, 16)
+            .await
+            .expect("exact size allowed");
+        assert_eq!(data, vec![2u8; 16]);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.jpg");
+            let link = dir.path().join("link.jpg");
+            tokio::fs::write(&target, b"ok").await.expect("target");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(read_bounded_frame_file(&link, 16).await.is_err());
+        }
     }
 }

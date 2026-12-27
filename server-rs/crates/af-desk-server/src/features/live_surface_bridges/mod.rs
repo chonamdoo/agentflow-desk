@@ -26,7 +26,7 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(2);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_FRAME_QUALITY: u8 = 75;
 const RECONNECTING_THRESHOLD: u32 = 2;
-const ERROR_THRESHOLD: u32 = 10;
+pub(super) const ERROR_THRESHOLD: u32 = 10;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_DUMPSYS_BYTES: usize = 1024 * 1024;
 
