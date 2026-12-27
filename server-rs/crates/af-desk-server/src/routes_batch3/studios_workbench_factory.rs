@@ -882,6 +882,7 @@ async fn reap_git_child_on_timeout(child: &mut tokio::process::Child, saved_pgid
 async fn run_git_with_timeout_and_stdin(
     workdir: &Path,
     args: &[&str],
+    envs: &[(&str, &str)],
     disable_optional_locks: bool,
     timeout: std::time::Duration,
     stdin_bytes: Option<Vec<u8>>,
@@ -892,6 +893,9 @@ async fn run_git_with_timeout_and_stdin(
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     if disable_optional_locks {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     cmd.args(args)
         .current_dir(workdir)
@@ -969,7 +973,7 @@ async fn run_git_with_timeout(
     disable_optional_locks: bool,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    run_git_with_timeout_and_stdin(workdir, args, disable_optional_locks, timeout, None).await
+    run_git_with_timeout_and_stdin(workdir, args, &[], disable_optional_locks, timeout, None).await
 }
 
 async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1112,14 +1116,18 @@ enum BoundedPipeErr {
 async fn run_git_readonly_bounded_stdout(
     workdir: &Path,
     args: &[&str],
+    envs: &[(&str, &str)],
     max_stdout_bytes: usize,
 ) -> Result<Option<std::process::Output>, String> {
     use tokio::io::AsyncReadExt;
 
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .args(args)
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.args(args)
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1224,6 +1232,7 @@ async fn git_show_blob_bytes(
     match run_git_readonly_bounded_stdout(
         workdir,
         &["cat-file", "blob", blob_oid],
+        &[],
         MAX_UNTRACKED_DIFF_FILE_BYTES,
     )
     .await
@@ -1665,6 +1674,7 @@ async fn fetch_cat_file_blobs(
             "cat-file",
             "--batch-check=%(objectname) %(objecttype) %(objectsize)",
         ],
+        &[],
         true,
         GIT_COMMAND_TIMEOUT,
         Some(check_stdin),
@@ -1922,6 +1932,7 @@ async fn find_unmerged_paths_with_unsafe_attrs(
             "binary",
             "conflict-marker-size",
         ],
+        &[],
         true,
         GIT_COMMAND_TIMEOUT,
         Some(stdin_bytes),
@@ -2363,6 +2374,7 @@ async fn run_git_status_porcelain_z(
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_COMMON_DIR", boundary.git_common_dir_env.as_str())
         .args([
             boundary.git_dir_arg.as_str(),
             boundary.work_tree_arg.as_str(),
@@ -3435,6 +3447,15 @@ enum DotGitEntry {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommonDirEntry {
+    Absent,
+    File {
+        id: af_skill_bundle::fs_no_follow::DirIdentity,
+        target: PathBuf,
+    },
+}
+
 #[derive(Debug)]
 enum PinnedGitError {
     Changed(String),
@@ -3469,6 +3490,7 @@ struct PinnedGitSnapshot {
     git_common_dir: PathBuf,
     git_common_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
     dot_git: DotGitEntry,
+    common_dir: CommonDirEntry,
     repo_prefix: String,
 }
 
@@ -3486,9 +3508,11 @@ struct PinnedGitBoundary {
     git_common_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
     _git_common_dir_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
     dot_git: DotGitEntry,
+    common_dir: CommonDirEntry,
     repo_prefix: String,
     git_dir_arg: String,
     work_tree_arg: String,
+    git_common_dir_env: String,
 }
 
 fn file_identity_from_metadata(meta: &fs::Metadata) -> af_skill_bundle::fs_no_follow::DirIdentity {
@@ -3558,6 +3582,57 @@ fn inspect_dot_git_entry(
     })
 }
 
+fn inspect_common_dir_entry(
+    git_dir: &Path,
+    git_dir_handle: &af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    expected_common_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+) -> Option<CommonDirEntry> {
+    let (mut file, meta) = match git_dir_handle.open_child_regular_file_no_follow("commondir") {
+        Ok(pair) => pair,
+        Err(af_skill_bundle::SkillBundleError::Io(err))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Some(CommonDirEntry::Absent);
+        }
+        Err(_) => return None,
+    };
+    const MAX_COMMONDIR_BYTES: u64 = 4096;
+    if meta.len() > MAX_COMMONDIR_BYTES {
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&mut file)
+        .take(MAX_COMMONDIR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_COMMONDIR_BYTES {
+        return None;
+    }
+    let raw_target = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return None;
+    }
+    let target_path = Path::new(raw_target);
+    let candidate = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        fs::canonicalize(git_dir.join(target_path)).ok()?
+    };
+    let (target_handle, resolved) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&candidate).ok()?;
+    let resolved_id = target_handle.identity().ok()?;
+    if resolved_id != expected_common_dir_id {
+        return None;
+    }
+    Some(CommonDirEntry::File {
+        id: file_identity_from_metadata(&meta),
+        target: resolved,
+    })
+}
+
 fn verify_pinned_git_snapshot(snapshot: &PinnedGitSnapshot) -> bool {
     if !verify_pinned_dir_identity(&snapshot.workdir, snapshot.workdir_id)
         || !verify_pinned_dir_identity(&snapshot.toplevel, snapshot.toplevel_id)
@@ -3573,6 +3648,21 @@ fn verify_pinned_git_snapshot(snapshot: &PinnedGitSnapshot) -> bool {
     };
     if inspect_dot_git_entry(&snapshot.toplevel, &toplevel_reopened, snapshot.git_dir_id).as_ref()
         != Some(&snapshot.dot_git)
+    {
+        return false;
+    }
+    let Ok((git_dir_reopened, _)) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&snapshot.git_dir)
+    else {
+        return false;
+    };
+    if inspect_common_dir_entry(
+        &snapshot.git_dir,
+        &git_dir_reopened,
+        snapshot.git_common_dir_id,
+    )
+    .as_ref()
+        != Some(&snapshot.common_dir)
     {
         return false;
     }
@@ -3599,6 +3689,7 @@ impl PinnedGitBoundary {
             git_common_dir: self.git_common_dir.clone(),
             git_common_dir_id: self.git_common_dir_id,
             dot_git: self.dot_git.clone(),
+            common_dir: self.common_dir.clone(),
             repo_prefix: self.repo_prefix.clone(),
         }
     }
@@ -3727,6 +3818,8 @@ impl PinnedGitBoundary {
                 .ok()?;
             let git_common_dir_id = git_common_dir_handle.identity().ok()?;
             let dot_git = inspect_dot_git_entry(&toplevel, &toplevel_handle, git_dir_id)?;
+            let common_dir =
+                inspect_common_dir_entry(&git_dir, &git_dir_handle, git_common_dir_id)?;
             if prefix_for_verify.is_empty() {
                 if toplevel_id != workdir_id {
                     return None;
@@ -3736,6 +3829,7 @@ impl PinnedGitBoundary {
             }
             let git_dir_str = git_dir.to_str()?.to_string();
             let toplevel_str = toplevel.to_str()?.to_string();
+            let git_common_dir_env = git_common_dir.to_str()?.to_string();
             Some((
                 toplevel,
                 toplevel_id,
@@ -3747,8 +3841,10 @@ impl PinnedGitBoundary {
                 git_common_dir_id,
                 git_common_dir_handle,
                 dot_git,
+                common_dir,
                 format!("--git-dir={git_dir_str}"),
                 format!("--work-tree={toplevel_str}"),
+                git_common_dir_env,
             ))
         })
         .await
@@ -3765,8 +3861,10 @@ impl PinnedGitBoundary {
             git_common_dir_id,
             git_common_dir_handle,
             dot_git,
+            common_dir,
             git_dir_arg,
             work_tree_arg,
+            git_common_dir_env,
         )) = pinned_handles
         else {
             return Err(PinnedGitInitError::Changed(
@@ -3787,9 +3885,11 @@ impl PinnedGitBoundary {
             git_common_dir_id,
             _git_common_dir_handle: git_common_dir_handle,
             dot_git,
+            common_dir,
             repo_prefix,
             git_dir_arg,
             work_tree_arg,
+            git_common_dir_env,
         })
     }
 
@@ -3805,6 +3905,13 @@ impl PinnedGitBoundary {
         full
     }
 
+    fn build_repo_envs<'a>(&'a self, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut full = Vec::with_capacity(extra.len() + 1);
+        full.extend_from_slice(extra);
+        full.push(("GIT_COMMON_DIR", self.git_common_dir_env.as_str()));
+        full
+    }
+
     async fn run_readonly(&self, args: &[&str]) -> Result<std::process::Output, PinnedGitError> {
         self.run_readonly_in(&self.workdir, args).await
     }
@@ -3816,9 +3923,17 @@ impl PinnedGitBoundary {
     ) -> Result<std::process::Output, PinnedGitError> {
         self.verify().await?;
         let full_args = self.build_repo_args(args);
-        let result = run_git_readonly(cwd, &full_args)
-            .await
-            .map_err(PinnedGitError::CommandFailed);
+        let full_envs = self.build_repo_envs(&[]);
+        let result = run_git_with_timeout_and_stdin(
+            cwd,
+            &full_args,
+            &full_envs,
+            true,
+            GIT_COMMAND_TIMEOUT,
+            None,
+        )
+        .await
+        .map_err(PinnedGitError::CommandFailed);
         self.verify().await?;
         result
     }
@@ -3831,9 +3946,11 @@ impl PinnedGitBoundary {
     ) -> Result<CappedGitOutput, PinnedGitError> {
         self.verify().await?;
         let full_args = self.build_repo_args(args);
-        let result = run_git_readonly_capped(&self.workdir, &full_args, envs, max_stdout_bytes)
-            .await
-            .map_err(PinnedGitError::CommandFailed);
+        let full_envs = self.build_repo_envs(envs);
+        let result =
+            run_git_readonly_capped(&self.workdir, &full_args, &full_envs, max_stdout_bytes)
+                .await
+                .map_err(PinnedGitError::CommandFailed);
         self.verify().await?;
         result
     }
@@ -3845,9 +3962,15 @@ impl PinnedGitBoundary {
     ) -> Result<Option<std::process::Output>, PinnedGitError> {
         self.verify().await?;
         let full_args = self.build_repo_args(args);
-        let result = run_git_readonly_bounded_stdout(&self.workdir, &full_args, max_stdout_bytes)
-            .await
-            .map_err(PinnedGitError::CommandFailed);
+        let full_envs = self.build_repo_envs(&[]);
+        let result = run_git_readonly_bounded_stdout(
+            &self.workdir,
+            &full_args,
+            &full_envs,
+            max_stdout_bytes,
+        )
+        .await
+        .map_err(PinnedGitError::CommandFailed);
         self.verify().await?;
         result
     }
@@ -3859,9 +3982,11 @@ impl PinnedGitBoundary {
     ) -> Result<std::process::Output, PinnedGitError> {
         self.verify().await?;
         let full_args = self.build_repo_args(args);
+        let full_envs = self.build_repo_envs(&[]);
         let result = run_git_with_timeout_and_stdin(
             &self.workdir,
             &full_args,
+            &full_envs,
             true,
             GIT_COMMAND_TIMEOUT,
             Some(stdin_bytes),
@@ -7750,6 +7875,18 @@ mod workbench_subpath_tests {
         fs::rename(&dot_git_moved, &dot_git).expect("restore .git");
         assert!(boundary.verify().await.is_ok());
 
+        let repo_commondir = boundary.git_dir.join("commondir");
+        let other_common = base.join("other-common");
+        fs::create_dir_all(&other_common).expect("mkdir other-common");
+        fs::write(&repo_commondir, format!("{}\n", other_common.display()))
+            .expect("plant commondir");
+        assert!(matches!(
+            boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        fs::remove_file(&repo_commondir).expect("remove planted commondir");
+        assert!(boundary.verify().await.is_ok());
+
         let (wt_handle, wt_resolved) =
             af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&wt)
                 .expect("open wt");
@@ -7757,6 +7894,52 @@ mod workbench_subpath_tests {
             .await
             .expect("open wt boundary");
         assert!(wt_boundary.verify().await.is_ok());
+        assert!(
+            wt_boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await
+                .is_ok()
+        );
+
+        let wt_commondir = wt_boundary.git_dir.join("commondir");
+        let wt_commondir_bytes = fs::read(&wt_commondir).expect("read wt commondir");
+        let wt_commondir_copy = base.join("wt-commondir-copy");
+        fs::write(&wt_commondir_copy, &wt_commondir_bytes).expect("write commondir copy");
+        fs::rename(&wt_commondir_copy, &wt_commondir).expect("replace commondir inode");
+        assert!(matches!(
+            wt_boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        assert!(matches!(
+            wt_boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await,
+            Err(PinnedGitError::Changed(_))
+        ));
+
+        let wt_commondir_target = base.join("wt-commondir-target");
+        fs::write(&wt_commondir_target, &wt_commondir_bytes).expect("write commondir target");
+        fs::remove_file(&wt_commondir).expect("remove wt commondir");
+        std::os::unix::fs::symlink(&wt_commondir_target, &wt_commondir)
+            .expect("symlink wt commondir");
+        assert!(matches!(
+            wt_boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        assert!(matches!(
+            wt_boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        fs::remove_file(&wt_commondir).expect("remove symlink wt commondir");
+        fs::write(&wt_commondir, format!("{}\n", other_common.display()))
+            .expect("tamper wt commondir target");
+        assert!(matches!(
+            wt_boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+
         let wt_dot_git = wt_boundary.toplevel.join(".git");
         let wt_gitfile_bytes = fs::read(&wt_dot_git).expect("read gitfile");
         let wt_gitfile_tmp = base.join("wt-gitfile-copy");
