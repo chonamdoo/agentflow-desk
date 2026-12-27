@@ -2500,4 +2500,20 @@ mod tests {
         assert_eq!(fake.stats().total_holds_released, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hold_for_active_turn_with_settings_holds_transition_lock_during_reader() {
+        let fake = FakePowerStateProvider::new(false, true, 1);
+        let gate = PowerGate::from_provider(Arc::clone(&fake) as Arc<dyn PowerStateProvider>);
+        let guard =
+            gate.hold_for_active_turn_with_settings_with_reader("single-thread-turn", || {
+                assert!(gate.turn_keep_awake.transition_lock.try_lock().is_err());
+                true
+            });
+        assert_eq!(gate.active_turn_keep_awake_count(), 1);
+        assert_eq!(fake.stats().active_holds, 1);
+        drop(guard);
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(fake.stats().active_holds, 0);
+    }
 }
