@@ -1,6 +1,7 @@
 const PK=['out','todo','diff','links','files','live','side','sent','cal','num','hist','info']
 const Z={v:{},al:null,VS:[]}
-const esq=x=>String(x).replace(/"/g,'&quot;')
+const esh=x=>String(x).replace(/"/g,'&quot;')
+const esq=x=>esh(String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;'))
 const reg=o=>Z.VS.push(o)-1
 const val=(k,d)=>k in Z.v?Z.v[k]:d
 const sh=(p,s,h,c='',t='div',x='')=>pt(p,h,c,t,`data-shape="${s}" ${x}`)
@@ -24,12 +25,12 @@ const pc=()=>ph()?sh('note','보기만',`${i('pc',16)}컴퓨터에서 바꿀 수
 const HR=(ic,t,b,L)=>ic?sh('head','얼굴 머리',`${ic}<div><b>${t}</b><p>${b}</p></div>`,'bd'):sh('head','큰 머리',`<h2>${t}</h2>${b?`<p>${b}</p>`:''}${(L||[]).join('')}`,'wel')
 const CK=(t,L,many)=>{if(L.some(x=>x[1].startsWith('zv:'))){const k='ck/'+t+L.map(x=>x[2]).join('/'),v=val(k,L.flatMap((x,n)=>x[0]?[n]:[]));L=L.map((x,n)=>[v.includes(n),'ck:'+reg({k,n,many,v}),...x.slice(2)])}return sh('pick',many?'여러 개 고르기':'하나 고르기',`${t?`<legend>${t}</legend>`:''}${L.map(([on,a,l,s,ic])=>`<button role="${many?'checkbox':'radio'}" aria-checked="${!!on}" data-a="${a}"><i class="${many?'sq':''}">${on?i('ok',16):''}</i>${ic||''}<span>${l}${s?`<small>${s}</small>`:''}</span></button>`).join('')}`,'a-c','fieldset')}
 const FI=(l,x)=>sh('form','적는 칸',`<span>${l}</span>${x}`,'a-f','label')
-const fld=(l,p,k,big)=>FI(l,big?`<textarea data-z="${k||l}" placeholder="${p}">${val(k||l,'')}</textarea>`:`<input data-z="${k||l}" placeholder="${p}" value="${esq(val(k||l,''))}">`)
+const fld=(l,p,k,big)=>FI(l,big?`<textarea data-z="${k||l}" placeholder="${p}">${esq(val(k||l,''))}</textarea>`:`<input data-z="${k||l}" placeholder="${p}" value="${esq(val(k||l,''))}">`)
 const seg=(k,L)=>{const c=val(k,L[0]);return sh('pick','나눠 보기',L.map(x=>`<button data-a="zv:${k}:${x}" aria-pressed="${c==x}">${x}</button>`).join(''),'sgm')}
 const PB=(l,x)=>sh('num','막대',`<span>${l}</span><div class="br"><i style="width:${x}%"></i></div>`,'a-p')
 const BX=(k,h)=>k=='row'?`<div class="a-row ${h.length>2?'gr':''}">${h.join('')}</div>`:k=='list'?`<ul class="a-list">${h.map(x=>`<li>${x}</li>`).join('')}</ul>`:`<div class="a-col">${h.join('')}</div>`
 const OL=(ic,t,a)=>sh('out','한 줄 결과',`<span>${i(ic,20)}</span><em>${t}</em>`,'a-m','button',`data-a="${a}"`)
-const FS=(h,L,o={})=>{const ro=o.pc&&ph();return sec(h,sh('form','설정 줄',L.map(([l,d,op,s])=>{const k=S.at+'/'+h+'/'+l,v=val(k,d),tx=`<span class="tx"><b>${l}</b>${s?`<small>${s}</small>`:''}</span>`;return typeof d=='boolean'?`<div class="rw fr2">${tx}<button class="sw" role="switch" aria-checked="${v}" aria-label="${esq(l)}" ${ro?'disabled':''} data-a="tg:${reg({k,v})}"><i></i></button></div>`:ro||!op?`<div class="rw fr2">${tx}<em class="num">${v}</em></div>`:typeof op=='string'?`<button class="rw fr2" data-a="${op}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`:`<button class="rw fr2" data-a="vs:${reg({k,l,op,v})}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`}).join(''),'fs0'))}
+const FS=(h,L,o={})=>{const ro=o.pc&&ph();return sec(h,sh('form','설정 줄',L.map(([l,d,op,s])=>{const k=(o.k||S.at)+'/'+h+'/'+l,v=val(k,d),tx=`<span class="tx"><b>${l}</b>${s?`<small>${s}</small>`:''}</span>`;return typeof d=='boolean'?`<div class="rw fr2">${tx}<button class="sw" role="switch" aria-checked="${v}" aria-label="${esq(l)}" ${ro?'disabled':''} data-a="tg:${reg({k,v})}"><i></i></button></div>`:ro||!op?`<div class="rw fr2">${tx}<em class="num">${v}</em></div>`:typeof op=='string'?`<button class="rw fr2" data-a="${op}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`:`<button class="rw fr2" data-a="vs:${reg({k,l,op,v})}">${tx}<em class="num">${v}</em>${i('r',16)}</button>`}).join(''),'fs0'))}
 const limS=k=>{const[w,n,s]=LIM[k];return`${w} · ${n?`${n}% 남음`:'<span class="wn">0% 남음</span>'} · ${untl(s)} 뒤 초기화`}
 const limN=(k,t)=>{const[w,n,s]=LIM[k];return[[t,w].filter(Boolean).join(' '),`${n}% 남음`,`${untl(s)} 뒤 초기화<br>${LIMT}에 잼`,n,n?'':'wn']}
 const cnv=v=>{const m=v=='lost'?'연결이 끊겼어요':`${hostR().hostName||'컴퓨터'}에 다시 연결하는 중`;return sh('note','끊김 한 줄',`${v=='lost'?i('cloud',16):SPN}<span title="${esq(m)}">${esc(m)}</span><time class="num">14:52까지 받음</time>${v=='lost'?lk('cnr','다시 연결'):''}`,'cnl','div','role="status"')}

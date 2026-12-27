@@ -744,6 +744,8 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
+    OpenLiveSurfaceRightPanel,
+    CloseLiveSurfaceRightPanel,
     SessionStarted(Result<StartSessionOutcome, String>),
     HostSessionStarted {
         host_id: HostId,
