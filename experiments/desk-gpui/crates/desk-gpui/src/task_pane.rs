@@ -264,6 +264,11 @@ pub fn sidebar_reveal_delta(viewport: Bounds<Pixels>, row: Bounds<Pixels>) -> Pi
     Pixels::ZERO
 }
 
+struct ShownSession {
+    id: String,
+    scrolled: bool,
+}
+
 type SidebarRevealKey = (SidebarSelection, Option<String>, Option<String>);
 
 struct SidebarReveal {
@@ -680,6 +685,7 @@ pub struct TaskListPane {
     sidebar_revealed_for: Option<SidebarRevealKey>,
     sidebar_fallback_revealed_for: Option<SidebarRevealKey>,
     sidebar_rendered_layout: Option<SidebarBodyLayout>,
+    shown_session: Option<ShownSession>,
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
@@ -731,6 +737,7 @@ impl TaskListPane {
             sidebar_revealed_for: None,
             sidebar_fallback_revealed_for: None,
             sidebar_rendered_layout: None,
+            shown_session: None,
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
@@ -834,6 +841,28 @@ impl TaskListPane {
         if ensure_project_expanded(&mut self.collapsed_projects, project_id) {
             cx.notify();
         }
+    }
+
+    pub(crate) fn show_session(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some((project_id, place)) = self.projects.iter().find_map(|project| {
+            let place = project
+                .tasks
+                .iter()
+                .position(|task| task.session_id.as_deref() == Some(session_id))?;
+            Some((project.id.clone(), place))
+        }) else {
+            return false;
+        };
+        ensure_project_expanded(&mut self.collapsed_projects, &project_id);
+        if place >= SIDEBAR_TASK_PREVIEW_LIMIT {
+            self.expanded_overflow_projects.insert(project_id);
+        }
+        self.shown_session = Some(ShownSession {
+            id: session_id.to_string(),
+            scrolled: false,
+        });
+        cx.notify();
+        true
     }
 
     pub fn toggle_project_overflow(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -2391,10 +2420,26 @@ impl TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
-                        child_stack = child_stack.child(reveal.wrap_if(
-                            task_active,
-                            render_sidebar_project_task_row(task, task_active, palette, cx),
-                        ));
+                        let row = render_sidebar_project_task_row(task, task_active, palette, cx);
+                        let shown = self
+                            .shown_session
+                            .as_mut()
+                            .filter(|shown| task.session_id.as_deref() == Some(shown.id.as_str()));
+                        child_stack = child_stack.child(match shown {
+                            Some(shown) => {
+                                let row = probe_single_child(
+                                    self.layout_probe.clone(),
+                                    "sidebar-shown-task",
+                                    row,
+                                );
+                                if std::mem::replace(&mut shown.scrolled, true) {
+                                    reveal.wrap_if(task_active, row)
+                                } else {
+                                    reveal.reveal_wrapper(row)
+                                }
+                            }
+                            None => reveal.wrap_if(task_active, row),
+                        });
                     }
 
                     if project.tasks.len() > SIDEBAR_TASK_PREVIEW_LIMIT {

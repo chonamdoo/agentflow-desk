@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use desk_protocol::bot_subagent_edit::BotSubagentEdit;
 use desk_protocol::bots::{BotMessagePhase, BotSubagentConfig, BotSubagentSpec, is_final_phase};
 use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
@@ -122,7 +123,7 @@ use crate::ui_components::{
     render_approval_reason_callout, render_bot_call_row, render_bot_mention_popup,
     render_bot_model_badge, render_mcp_preview_tray, render_skill_script_files_panel,
     render_user_message_bubble, render_user_message_with_mentions, render_wrap_chip_row,
-    truncate_utf8_chars,
+    stopped_run_cancel_label, stopped_run_notice, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -2871,6 +2872,7 @@ pub struct BotsPane {
     pub(crate) room_retry_focus: FocusHandle,
     pub(crate) room_discard_focus: FocusHandle,
     theme_mode: ThemeMode,
+    pub(crate) english: bool,
     bots: Vec<BotListItemView>,
     selection: bot_selection::BotSelection,
     active_conversation_id_by_bot: HashMap<String, String>,
@@ -3023,7 +3025,7 @@ pub struct BotsPane {
     pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentEdit) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
@@ -3109,6 +3111,7 @@ impl BotsPane {
             pause_focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
             room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
+            english: false,
             bots: Vec::new(),
             selection: bot_selection::BotSelection::default(),
             active_conversation_id_by_bot: HashMap::new(),
@@ -3402,6 +3405,11 @@ impl BotsPane {
             edit.field()
                 .update(cx, |field, cx| field.set_theme(mode, cx));
         }
+        cx.notify();
+    }
+
+    pub fn set_english(&mut self, english: bool, cx: &mut Context<Self>) {
+        self.english = english;
         cx.notify();
     }
 
@@ -6625,7 +6633,7 @@ impl BotsPane {
             .collect()
     }
 
-    fn mutate_bot_subagent_config(
+    pub(crate) fn mutate_bot_subagent_config(
         &mut self,
         bot_id: &str,
         cx: &mut Context<Self>,
@@ -6635,17 +6643,41 @@ impl BotsPane {
             return;
         }
         let providers = self.effective_subagent_providers();
-        let entry = self
+        let shown = self
             .subagent_configs_by_bot
-            .entry(bot_id.to_string())
-            .or_default();
-        f(entry, &providers);
-        let updated = normalize_subagent_config_for_mode(&self.registry, entry);
-        *entry = updated.clone();
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut edited = shown.clone();
+        f(&mut edited, &providers);
+        clear_unsupported_effort(&self.registry, &mut edited.sub_agents);
+        let seen = self.raw_subagent_configs_by_bot.get(bot_id);
+        let edit = match BotSubagentEdit::new(seen, &shown, edited.normalized()) {
+            Ok(edit) => edit,
+            Err(unshown) => {
+                let names: Vec<&str> = unshown
+                    .iter()
+                    .map(|slot| {
+                        self.registry
+                            .resolve(&slot.harness)
+                            .map_or(slot.harness.as_str(), |known| known.display_name.as_str())
+                    })
+                    .collect();
+                self.error_message = Some(format!(
+                    "자동 모드에서 쓰지 않는 슬롯({})이 저장되어 있어 더 넣을 수 없습니다. 직접 지정에서 그 슬롯을 지운 뒤 다시 추가해 주세요.",
+                    names.join(", ")
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let updated = edit.applied_to(&edit.seen);
+        self.subagent_configs_by_bot
+            .insert(bot_id.to_string(), self.effective_subagent_config(&updated));
         self.raw_subagent_configs_by_bot
-            .insert(bot_id.to_string(), updated.clone());
+            .insert(bot_id.to_string(), updated);
         if let Some(save) = &self.on_save_subagent_config {
-            save(bot_id.to_string(), updated);
+            save(bot_id.to_string(), edit);
         }
         cx.notify();
     }
@@ -12510,7 +12542,12 @@ impl BotsPane {
             let pane_defer = pane_entity.clone();
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let question = format_bot_approval_prompt(card, runs);
+            let stopped_run = card.is_stopped_run();
+            let question = if stopped_run {
+                stopped_run_notice(self.english).to_string()
+            } else {
+                format_bot_approval_prompt(card, runs)
+            };
             if card.is_skill_script() {
                 let pane_approve = pane_entity.clone();
                 let pane_deny = pane_entity.clone();
@@ -12717,10 +12754,12 @@ impl BotsPane {
                                     )),
                             ),
                     )
-                    .child(render_approval_reason_callout(
-                        palette,
-                        explain_bot_approval_reason_ko(card),
-                    ))
+                    .when(!stopped_run, |el| {
+                        el.child(render_approval_reason_callout(
+                            palette,
+                            explain_bot_approval_reason_ko(card),
+                        ))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -12729,44 +12768,46 @@ impl BotsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3U))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .hover(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_2())
-                                        }
-                                    })
-                                    .active(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_1())
-                                        }
-                                    })
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !gate_blocked {
-                                            on_decide_approve(approve_card.clone(), true);
-                                        }
-                                    })
-                                    .child("승인"),
-                            )
+                            .when(!stopped_run, |row| {
+                                row.child(
+                                    div()
+                                        .id(("bots-inline-confirm-approve", ix))
+                                        .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                        .flex_shrink_0()
+                                        .px(px(space::S3U))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .hover(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_2())
+                                            }
+                                        })
+                                        .active(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_1())
+                                            }
+                                        })
+                                        .shadow(palette.lift_1())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !gate_blocked {
+                                                on_decide_approve(approve_card.clone(), true);
+                                            }
+                                        })
+                                        .child("승인"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-deny", ix))
@@ -12798,7 +12839,11 @@ impl BotsPane {
                                             on_decide_deny(deny_card.clone(), false);
                                         }
                                     })
-                                    .child("거절"),
+                                    .child(if stopped_run {
+                                        stopped_run_cancel_label(self.english)
+                                    } else {
+                                        "거절"
+                                    }),
                             )
                             .child(
                                 div()
@@ -16633,10 +16678,14 @@ impl BotsPane {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let has_slots = this
+                            .raw_subagent_configs_by_bot
+                            .get(&bid)
+                            .is_some_and(|saved| !saved.sub_agents.is_empty());
                         this.mutate_bot_subagent_config(&bid, cx, |cfg, catalog| {
                             cfg.mode = wire.to_string();
                             if wire == "manual"
-                                && cfg.sub_agents.is_empty()
+                                && !has_slots
                                 && let Some(prov) = catalog.first()
                             {
                                 cfg.sub_agents.push(BotSubagentSpec {
@@ -19808,7 +19857,12 @@ fn normalize_subagent_config_for_mode(
             .sub_agents
             .retain(|spec| is_auto_poolable_subagent_harness(registry, &spec.harness));
     }
-    for spec in &mut normalized.sub_agents {
+    clear_unsupported_effort(registry, &mut normalized.sub_agents);
+    normalized
+}
+
+fn clear_unsupported_effort(registry: &ProviderRegistry, slots: &mut [BotSubagentSpec]) {
+    for spec in slots {
         if registry
             .resolve(&spec.harness)
             .is_some_and(|desc| !desc.capabilities.reasoning_effort)
@@ -19816,7 +19870,6 @@ fn normalize_subagent_config_for_mode(
             spec.effort = None;
         }
     }
-    normalized
 }
 
 fn find_subagent_provider<'a>(

@@ -13,7 +13,7 @@ use desk_protocol::{
     UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
     UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
     UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
-    UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    UsageSessionSummary, UsageSettingsResponse, usage_edit::UsageSettingsEdit,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -42,6 +42,8 @@ use crate::ui_components::{
 };
 
 actions!(desk_reports, [ReportsPaste]);
+
+const DEFAULT_RATE_WARN: i64 = 85;
 
 const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
@@ -182,7 +184,7 @@ pub struct ReportsPaneCallbacks {
     pub on_load_limits: Arc<dyn Fn() + Send + Sync>,
     pub on_load_budgets: Arc<dyn Fn(u64, i32) + Send + Sync>,
     pub on_load_settings: Arc<dyn Fn(u64) + Send + Sync>,
-    pub on_save_settings: Arc<dyn Fn(u64, UsageSettings) + Send + Sync>,
+    pub on_save_settings: Arc<dyn Fn(u64, Vec<UsageSettingsEdit>) + Send + Sync>,
     pub on_load_session: Arc<dyn Fn(u64, String, UsageReportQuery) + Send + Sync>,
     pub on_load_project: Arc<dyn Fn(u64, String) + Send + Sync>,
     pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
@@ -501,7 +503,7 @@ pub struct ReportsPane {
     budgets: Option<UsageBudgetsResponse>,
     budgets_error: Option<String>,
     budgets_gen: u64,
-    settings_resp: Option<UsageSettingsResponse>,
+    pub(crate) settings_resp: Option<UsageSettingsResponse>,
     settings_gen: u64,
     selected_session_id: Option<String>,
     session_gen: u64,
@@ -515,16 +517,16 @@ pub struct ReportsPane {
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
     draft_budget_period: String,
-    limit_input: ComposerBuffer,
+    pub(crate) limit_input: ComposerBuffer,
     warn_input: ComposerBuffer,
-    rate_warn_input: ComposerBuffer,
+    pub(crate) rate_warn_input: ComposerBuffer,
     active_input: BudgetInputField,
     input_bounds: [Option<Bounds<Pixels>>; 3],
     caret_xs: [Option<Pixels>; 3],
-    saving_settings: bool,
+    pub(crate) saving_settings: bool,
     show_prices_panel: bool,
     exporting_csv: bool,
-    notice: Option<(String, bool)>,
+    pub(crate) notice: Option<(String, bool)>,
     callbacks: ReportsPaneCallbacks,
 }
 
@@ -678,15 +680,9 @@ impl ReportsPane {
         (self.callbacks.on_load_budgets)(self.budgets_gen, self.tz_offset_minutes);
     }
 
-    fn request_settings(&mut self) {
+    pub(crate) fn request_settings(&mut self) {
         self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
         (self.callbacks.on_load_settings)(self.settings_gen);
-    }
-
-    fn save_settings(&mut self, next: UsageSettings) {
-        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
-        self.saving_settings = true;
-        (self.callbacks.on_save_settings)(self.settings_gen, next);
     }
 
     fn request_project(&mut self, pid: String) {
@@ -1032,7 +1028,7 @@ impl ReportsPane {
         if !should_apply_report_response(self.settings_gen, request_gen) {
             return;
         }
-        self.saving_settings = false;
+        let was_saving = std::mem::take(&mut self.saving_settings);
         match result {
             Ok(mut resp) => {
                 if resp.bundled_prices.is_empty()
@@ -1040,16 +1036,22 @@ impl ReportsPane {
                 {
                     resp.bundled_prices = prev.bundled_prices.clone();
                 }
-                self.rate_warn_input.clear();
-                self.rate_warn_input.replace_text_in_range(
-                    None,
-                    &resp.settings.rate_limit_warn_percent.to_string(),
-                );
+                let rate_warn = resp.settings.rate_limit_warn_percent;
+                if self
+                    .unsaved_rate_warn()
+                    .is_none_or(|typed| typed == rate_warn)
+                {
+                    self.rate_warn_input.clear();
+                    self.rate_warn_input
+                        .replace_text_in_range(None, &rate_warn.to_string());
+                }
                 self.settings_resp = Some(resp);
                 if saved {
                     self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
+                }
+                if saved || was_saving {
                     self.request_budgets();
                 } else {
                     self.mark_loaded_if_ready();
@@ -1164,7 +1166,7 @@ impl ReportsPane {
         }
     }
 
-    fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_new_budget(&mut self, cx: &mut Context<Self>) {
         let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
         if !limit.is_finite() || limit <= 0.0 {
             self.notice = Some((
@@ -1181,89 +1183,95 @@ impl ReportsPane {
             .parse::<i64>()
             .unwrap_or(80)
             .clamp(1, 100);
-        let rate_warn: i64 = self
-            .rate_warn_input
-            .text()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(85)
-            .clamp(1, 100);
-
-        let mut next = self
-            .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        next.budgets.push(UsageBudget {
+        let mut edits = vec![UsageSettingsEdit::AddBudget(UsageBudget {
             id: format!("budget-{now_ms:x}"),
             project_id: self.draft_budget_project_id.clone(),
             period: self.draft_budget_period.clone(),
             limit_usd: limit,
             warn_at_percent: warn,
             enabled: true,
-        });
-        next.rate_limit_warn_percent = rate_warn;
+        })];
+        edits.extend(self.unsaved_rate_warn().map(|percent| {
+            UsageSettingsEdit::SetRateLimitWarnPercent {
+                shown: self.shown_rate_warn(),
+                percent,
+            }
+        }));
         self.adding_budget = false;
         self.notice = None;
-        self.save_settings(next);
-        cx.notify();
+        self.send_edits(edits, cx);
     }
 
-    fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
-        let mut next = self
-            .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        next.budgets.retain(|b| b.id != budget_id);
-        self.save_settings(next);
-        cx.notify();
+    pub(crate) fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+        self.send_edits(
+            vec![UsageSettingsEdit::RemoveBudget {
+                id: budget_id.to_string(),
+            }],
+            cx,
+        );
     }
 
-    fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
-        let mut next = self
+    pub(crate) fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+        let shown = self
             .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        if let Some(target) = next.budgets.iter_mut().find(|b| b.id == budget_id) {
-            target.enabled = !target.enabled;
-        } else if let Some(entry) = self
-            .budgets
-            .as_ref()
-            .and_then(|resp| resp.budgets.iter().find(|e| e.budget.id == budget_id))
-        {
-            let mut cloned = entry.budget.clone();
-            cloned.enabled = !cloned.enabled;
-            next.budgets.push(cloned);
-        } else {
+            .iter()
+            .flat_map(|resp| &resp.settings.budgets)
+            .chain(
+                self.budgets
+                    .iter()
+                    .flat_map(|resp| resp.budgets.iter().map(|entry| &entry.budget)),
+            )
+            .find(|budget| budget.id == budget_id)
+            .map(|budget| budget.enabled);
+        let Some(shown) = shown else {
+            return;
+        };
+        self.notice = None;
+        self.send_edits(
+            vec![UsageSettingsEdit::SetBudgetEnabled {
+                id: budget_id.to_string(),
+                enabled: !shown,
+            }],
+            cx,
+        );
+    }
+
+    pub(crate) fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
+        let edit = UsageSettingsEdit::SetRateLimitWarnPercent {
+            shown: self.shown_rate_warn(),
+            percent: self.typed_rate_warn().unwrap_or(DEFAULT_RATE_WARN),
+        };
+        self.send_edits(vec![edit], cx);
+    }
+
+    fn send_edits(&mut self, edits: Vec<UsageSettingsEdit>, cx: &mut Context<Self>) {
+        if self.saving_settings {
             return;
         }
-        self.notice = None;
-        self.save_settings(next);
+        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
+        self.saving_settings = true;
+        (self.callbacks.on_save_settings)(self.settings_gen, edits);
         cx.notify();
     }
 
-    fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
-        let rate_warn: i64 = self
-            .rate_warn_input
-            .text()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(85)
-            .clamp(1, 100);
-        let mut next = self
-            .settings_resp
+    fn shown_rate_warn(&self) -> Option<i64> {
+        self.settings_resp
             .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        next.rate_limit_warn_percent = rate_warn;
-        self.save_settings(next);
-        cx.notify();
+            .map(|resp| resp.settings.rate_limit_warn_percent)
+    }
+
+    fn typed_rate_warn(&self) -> Option<i64> {
+        let typed = self.rate_warn_input.text().trim().parse::<i64>().ok()?;
+        Some(typed.clamp(1, 100))
+    }
+
+    fn unsaved_rate_warn(&self) -> Option<i64> {
+        let shown = self.shown_rate_warn().unwrap_or(DEFAULT_RATE_WARN);
+        self.typed_rate_warn().filter(|typed| *typed != shown)
     }
 
     fn active_buckets(&self) -> &[UsageBucket] {

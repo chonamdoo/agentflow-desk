@@ -1124,6 +1124,20 @@ impl DeskClient {
             .await
     }
 
+    pub async fn delete_agent_config_mcp_server(
+        &self,
+        project_id: Option<&str>,
+        server: &AgentMcpServerItem,
+    ) -> Result<AgentConfigMcpResponse, DeskError> {
+        let mut url = self.url_with_optional_project("api/agent-config/mcp", project_id)?;
+        url.query_pairs_mut()
+            .append_pair("provider", &server.provider)
+            .append_pair("scope", &server.scope)
+            .append_pair("name", &server.name);
+        self.send_agent_config_url(Method::DELETE, url, Option::<&()>::None)
+            .await
+    }
+
     /// Calls `GET /api/sessions/{id}/agent-config/loaded`.
     pub async fn get_session_loaded_agent_config(
         &self,

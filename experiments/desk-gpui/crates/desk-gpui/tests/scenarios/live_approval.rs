@@ -320,5 +320,131 @@ async fn exercise(
     wait_for_condition(cx, LIMIT, "cleanup Y", |_| {
         Ok(fetch_server_pending_approval_ids(&url, &token)?.is_empty())
     })
+    .await?;
+    card_language(cx, h, "en").await?;
+    card_language(cx, h, "ko").await?;
+    stopped_run(cx, h).await
+}
+
+async fn card_language(
+    cx: &mut AsyncApp,
+    h: &RealJourneyHarness,
+    language: &str,
+) -> Result<(), String> {
+    let (url, token) = h.base_url_and_token()?;
+    let patch = json!({ "appearance": { "language": language }, "locale": language });
+    let (status, raw) =
+        http_json_request(&url, Some(&token), "PATCH", "/api/settings", Some(&patch))?;
+    if status != 200 {
+        return Err(format!("set language {language}: {status} {raw}"));
+    }
+    h.primary_win.backend.refresh_settings_document();
+    wait_for_condition(cx, LIMIT, "card language", |cx| {
+        h.primary_win
+            .app
+            .read_with(cx, |app, cx| {
+                let english = language == "en";
+                app.inbox_pane.read(cx).english == english
+                    && app.bots_pane.read(cx).english == english
+            })
+            .map_err(|e| e.to_string())
+    })
     .await
+}
+
+fn isolated_db(h: &RealJourneyHarness, sql: &str) -> Result<String, String> {
+    let output = Command::new("sqlite3")
+        .args(["-cmd", ".timeout 5000"])
+        .arg(h.root_path()?.join("data/agentflow.db"))
+        .arg(sql)
+        .output()
+        .map_err(|e| format!("environment: sqlite3 {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+async fn stopped_run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(), String> {
+    let id = "needs_you:run-stopped";
+    isolated_db(
+        h,
+        &format!(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) VALUES ('run-stopped', '{APPROVAL_BOT_ID}', 'custom', 'chain-stopped', 'owner', 0, 2, 1, 'NEEDS_YOU', 1000, 1, 1)"
+        ),
+    )?;
+    hydrate_window_approval(cx, &h.primary_win, id, true).await?;
+    let recognised = h
+        .primary_win
+        .app
+        .read_with(cx, |app, cx| {
+            app.inbox_pane
+                .read(cx)
+                .visible_bot_approvals()
+                .iter()
+                .any(|card| card.approval_id == id && card.is_stopped_run())
+        })
+        .map_err(|e| e.to_string())?;
+    if !recognised {
+        return Err("the server card was not recognised as a stopped run".into());
+    }
+    decide(cx, &h.primary_win, id, false).await?;
+    wait_for_condition(cx, LIMIT, "stopped run cancelled", |_| {
+        Ok(
+            isolated_db(h, "SELECT state FROM bot_runs WHERE run_id = 'run-stopped'")?
+                == "CANCELLED",
+        )
+    })
+    .await?;
+    hydrate_window_approval(cx, &h.primary_win, id, false).await?;
+    println!("LIVE stopped run cancelled");
+    recorded_stopped_run(cx, h).await
+}
+
+async fn recorded_stopped_run(cx: &mut AsyncApp, h: &RealJourneyHarness) -> Result<(), String> {
+    let (url, token) = h.base_url_and_token()?;
+    isolated_db(
+        h,
+        "UPDATE bot_runs SET state = 'NEEDS_YOU', finished_at = NULL WHERE run_id = 'run-stopped'",
+    )?;
+    let (status, raw) = http_json_request(
+        &url,
+        Some(&token),
+        "POST",
+        &format!("/api/bots/{APPROVAL_BOT_ID}/approvals"),
+        Some(&json!({ "runId": "run-stopped", "stepId": "resume", "actionClass": "resume_run" })),
+    )?;
+    if status != 201 {
+        return Err(format!("create resume approval: {status} {raw}"));
+    }
+    let approval = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?["approvalId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "resume approval has no ID".to_owned())?;
+    hydrate_window_approval(cx, &h.primary_win, &approval, true).await?;
+    let recognised = h
+        .primary_win
+        .app
+        .read_with(cx, |app, cx| {
+            app.inbox_pane
+                .read(cx)
+                .visible_bot_approvals()
+                .iter()
+                .any(|card| card.approval_id == approval && card.is_stopped_run())
+        })
+        .map_err(|e| e.to_string())?;
+    if !recognised {
+        return Err("the recorded server card was not recognised as a stopped run".into());
+    }
+    decide(cx, &h.primary_win, &approval, false).await?;
+    wait_for_condition(cx, LIMIT, "recorded stopped run cancelled", |_| {
+        Ok(
+            isolated_db(h, "SELECT state FROM bot_runs WHERE run_id = 'run-stopped'")?
+                == "CANCELLED",
+        )
+    })
+    .await?;
+    hydrate_window_approval(cx, &h.primary_win, &approval, false).await?;
+    println!("LIVE recorded stopped run cancelled");
+    Ok(())
 }

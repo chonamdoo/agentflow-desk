@@ -6,6 +6,9 @@ pub mod af_start_nav_real_server_journey;
 #[path = "../agent_config_scroll_layout.rs"]
 pub mod agent_config_scroll_layout;
 #[cfg(unix)]
+#[path = "../archive_restore_real_server_journey.rs"]
+pub mod archive_restore_real_server_journey;
+#[cfg(unix)]
 #[path = "../auth_required_real_server_journey.rs"]
 pub mod auth_required_real_server_journey;
 #[cfg(unix)]
@@ -62,6 +65,9 @@ pub mod inline_report_real_server_journey;
 #[cfg(unix)]
 #[path = "../kept_folder_real_server_journey.rs"]
 pub mod kept_folder_real_server_journey;
+#[cfg(unix)]
+#[path = "../keep_saved_values_real_server_journey.rs"]
+pub mod keep_saved_values_real_server_journey;
 #[cfg(unix)]
 #[path = "../mac_app_update_real_server_journey.rs"]
 pub mod mac_app_update_real_server_journey;

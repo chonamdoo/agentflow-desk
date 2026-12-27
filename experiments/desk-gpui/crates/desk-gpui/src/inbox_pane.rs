@@ -33,7 +33,8 @@ use crate::ui_components::nara::{
 use crate::ui_components::{
     SKILL_SCRIPT_APPROVE_LABEL_KO, SKILL_SCRIPT_DENY_LABEL_KO, SKILL_SCRIPT_READONLY_NOTICE_KO,
     explain_bot_approval_reason_ko, explain_inbox_approval_reason_ko,
-    render_approval_reason_callout, render_skill_script_files_panel,
+    render_approval_reason_callout, render_skill_script_files_panel, stopped_run_cancel_label,
+    stopped_run_notice,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -346,6 +347,7 @@ impl AttachRetryState {
 pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub english: bool,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
     pub selected_bot_question_options: HashMap<String, String>,
@@ -391,6 +393,7 @@ impl InboxPane {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            english: false,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
             selected_bot_question_options: HashMap::new(),
@@ -2488,7 +2491,8 @@ fn render_bot_approval_inbox_card(
         pane.gate_blocked,
         pane.bot_action_busy,
     );
-    let has_question_options = !question_options.is_empty();
+    let stopped_run = card.is_stopped_run();
+    let has_question_options = !stopped_run && !question_options.is_empty();
     let (action_bg, action_fg) = primary_action_style(palette, can_primary_submit);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let bot_label = if card.bot_name.trim().is_empty() {
@@ -2496,7 +2500,11 @@ fn render_bot_approval_inbox_card(
     } else {
         card.bot_name.clone()
     };
-    let question_text = format_bot_approval_prompt(&card, &[]);
+    let question_text = if stopped_run {
+        stopped_run_notice(pane.english).to_string()
+    } else {
+        format_bot_approval_prompt(&card, &[])
+    };
     let context_rows = collect_bot_approval_context_rows(&card);
     let preview_body = card
         .send_preview
@@ -2602,10 +2610,12 @@ fn render_bot_approval_inbox_card(
                 .child(question_text),
         )
         .children(skill_script_panel)
-        .child(render_approval_reason_callout(
-            palette,
-            explain_bot_approval_reason_ko(&card),
-        ));
+        .when(!stopped_run, |el| {
+            el.child(render_approval_reason_callout(
+                palette,
+                explain_bot_approval_reason_ko(&card),
+            ))
+        });
 
     if has_context_panel {
         let mut context_panel = div()
@@ -2756,62 +2766,64 @@ fn render_bot_approval_inbox_card(
                             })
                         })
                     })
-                    .child(
-                        div()
-                            .id(("inbox-bot-approve", ix))
-                            .h(px(component_size::INLINE_ACTION_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .when(can_primary_submit, |s| {
-                                s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
-                            })
-                            .when(!can_primary_submit, |s| s.cursor_default())
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !can_primary_submit
-                                    || this.gate_blocked
-                                    || this.bot_action_busy
-                                    || (is_skill_script && this.read_only_connection)
-                                {
-                                    return;
-                                }
-                                if let Some(chosen) = selected_option.clone() {
-                                    if is_skill_script {
-                                        this.bot_action_busy = true;
-                                        this.bot_action_error = None;
-                                        cx.notify();
+                    .when(!stopped_run, |row| {
+                        row.child(
+                            div()
+                                .id(("inbox-bot-approve", ix))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .when(can_primary_submit, |s| {
+                                    s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                })
+                                .when(!can_primary_submit, |s| s.cursor_default())
+                                .shadow(palette.lift_1())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !can_primary_submit
+                                        || this.gate_blocked
+                                        || this.bot_action_busy
+                                        || (is_skill_script && this.read_only_connection)
+                                    {
+                                        return;
                                     }
-                                    let on_answer = this.on_answer_bot_question.clone();
-                                    on_answer(answer_card.clone(), chosen);
-                                } else if !has_question_options {
-                                    if is_skill_script {
-                                        this.bot_action_busy = true;
-                                        this.bot_action_error = None;
-                                        cx.notify();
+                                    if let Some(chosen) = selected_option.clone() {
+                                        if is_skill_script {
+                                            this.bot_action_busy = true;
+                                            this.bot_action_error = None;
+                                            cx.notify();
+                                        }
+                                        let on_answer = this.on_answer_bot_question.clone();
+                                        on_answer(answer_card.clone(), chosen);
+                                    } else if !has_question_options {
+                                        if is_skill_script {
+                                            this.bot_action_busy = true;
+                                            this.bot_action_error = None;
+                                            cx.notify();
+                                        }
+                                        let on_decide = this.on_decide_bot_approval.clone();
+                                        on_decide(approve_card.clone(), true);
                                     }
-                                    let on_decide = this.on_decide_bot_approval.clone();
-                                    on_decide(approve_card.clone(), true);
-                                }
-                            }))
-                            .child(if pane.bot_action_busy {
-                                "처리 중…"
-                            } else if is_skill_script {
-                                SKILL_SCRIPT_APPROVE_LABEL_KO
-                            } else if has_question_options {
-                                "답변 보내기"
-                            } else {
-                                "승인"
-                            }),
-                    )
+                                }))
+                                .child(if pane.bot_action_busy {
+                                    "처리 중…"
+                                } else if is_skill_script {
+                                    SKILL_SCRIPT_APPROVE_LABEL_KO
+                                } else if has_question_options {
+                                    "답변 보내기"
+                                } else {
+                                    "승인"
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id(("inbox-bot-deny", ix))
@@ -2856,6 +2868,8 @@ fn render_bot_approval_inbox_card(
                             }))
                             .child(if is_skill_script {
                                 SKILL_SCRIPT_DENY_LABEL_KO
+                            } else if stopped_run {
+                                stopped_run_cancel_label(pane.english)
                             } else {
                                 "거절"
                             }),
@@ -2873,6 +2887,8 @@ fn render_bot_approval_inbox_card(
                         "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
                     } else if is_skill_script {
                         "파일과 크기를 확인한 뒤 선택하세요."
+                    } else if stopped_run {
+                        ""
                     } else {
                         "질문과 맥락을 확인한 뒤 선택하세요."
                     }),
@@ -3158,6 +3174,25 @@ mod tests {
         assert!(!message.can_approve_deny());
         assert!(!run_failed.is_approval());
         assert!(!run_failed.can_approve_deny());
+    }
+
+    #[test]
+    fn every_run_the_server_will_not_continue_counts_as_stopped() {
+        let card = |source: &str, approval_id: &str, action_class: &str, options: &[&str]| {
+            serde_json::from_value::<BotApprovalCard>(serde_json::json!({
+                "cardId": approval_id,
+                "approvalId": approval_id,
+                "source": source,
+                "descriptor": { "actionClass": action_class },
+                "questionOptions": options,
+            }))
+            .expect("parse card")
+        };
+        assert!(card("needs_you_run", "needs_you:run-1", "resume_run", &[]).is_stopped_run());
+        assert!(card("needs_you_run", "resume-1", "resume_run", &[]).is_stopped_run());
+        assert!(card("needs_you_run", "resume-1", "resume_run", &["09:00"]).is_stopped_run());
+        assert!(!card("needs_you_run", "ask-1", "read", &["09:00"]).is_stopped_run());
+        assert!(!card("bot_approval", "approval-1", "write_external", &[]).is_stopped_run());
     }
 
     #[test]

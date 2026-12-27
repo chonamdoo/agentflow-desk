@@ -1754,6 +1754,12 @@ impl BotApprovalCard {
     }
 }
 
+impl BotApprovalCard {
+    pub fn is_stopped_run(&self) -> bool {
+        self.source == "needs_you_run" && self.descriptor.action_class == "resume_run"
+    }
+}
+
 #[derive(Deserialize)]
 struct BotsListEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]

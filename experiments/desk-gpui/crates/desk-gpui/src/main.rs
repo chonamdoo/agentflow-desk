@@ -18,6 +18,7 @@ pub use desk_pane_ops;
 pub use desk_ui_kit::{generated_spacing, generated_tokens};
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
+pub(crate) mod bot_subagent_save;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
@@ -103,6 +104,7 @@ mod test_server_bin;
 pub mod theme;
 pub(crate) mod thread_pane;
 mod ui_components;
+mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -188,13 +190,11 @@ use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
 use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
-use crate::features::workflows::workflow_modal::{
-    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
-};
+use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowModalPaste};
 use crate::features::workflows::workflow_progress;
 use crate::global_search_modal::{
     DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste,
-    SearchProjectOption, SearchSessionMeta,
+    SearchProjectOption, SearchSessionMeta, archived_entry,
 };
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
@@ -536,25 +536,7 @@ async fn project_archive_entries(
         if backend.connection_generation() != generation {
             return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
         }
-        entries.extend(sessions.into_iter().map(|session| {
-            let title = session
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(session.purpose);
-            DirectoryEntry {
-                id: session.id,
-                title: if title.trim().is_empty() {
-                    "대화 세션".into()
-                } else {
-                    normalize_session_title(&title)
-                },
-                detail: format!(
-                    "{} · {}",
-                    session.provider,
-                    session.archived_at.unwrap_or_default()
-                ),
-            }
-        }));
+        entries.extend(sessions.into_iter().map(archived_entry));
         let Some(next) = next else {
             return Ok(entries);
         };
@@ -4595,8 +4577,8 @@ impl DeskApp {
             pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
                 backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
-            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
-                backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, edit| {
+                backend_for_bot_subagents.patch_bot_settings(bot_id, edit);
             }));
             pane.on_computer_takeover = Some(Arc::new(move |bot_id, mode| {
                 backend_for_bot_computer_takeover.set_bot_computer_takeover(bot_id, mode);
@@ -5227,17 +5209,8 @@ impl DeskApp {
         let workflow_modal = cx.new(|cx| {
             WorkflowModal::new(
                 cx,
-                Arc::new(move |payload| match payload {
-                    WorkflowSavePayload::Create { bot_id, request } => {
-                        backend_for_workflow_save.create_bot_workflow(bot_id, request);
-                    }
-                    WorkflowSavePayload::Patch {
-                        bot_id,
-                        workflow_id,
-                        patch,
-                    } => {
-                        backend_for_workflow_save.patch_bot_workflow(bot_id, workflow_id, patch);
-                    }
+                Arc::new(move |payload| {
+                    backend_for_workflow_save.save_bot_workflow(payload);
                 }),
                 Arc::new(move || {
                     let _ = workflow_close_tx.try_send(BackendMsg::CloseWorkflowModal);
@@ -8747,6 +8720,16 @@ impl DeskApp {
         }
     }
 
+    fn sync_card_language(&mut self, cx: &mut Context<Self>) {
+        let english = self.settings_pane.read(cx).settings.effective_language() == "en";
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.english = english;
+            cx.notify();
+        });
+        self.bots_pane
+            .update(cx, |pane, cx| pane.set_english(english, cx));
+    }
+
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
         let inbox_changed = self.inbox_pane.update(cx, |pane, cx| {
             let before = pane.bot_approvals.len();
@@ -11827,6 +11810,7 @@ impl DeskApp {
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
+                                pane.own_archive = payload.archived;
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }
@@ -14733,6 +14717,10 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::WorkflowClashed { latest, labels } => {
+                self.workflow_modal
+                    .update(cx, |modal, cx| modal.show_clash(&latest, &labels, cx));
+            }
             BackendMsg::WorkflowDryRunResult(res) => {
                 self.bots_pane.update(cx, |pane, cx| match res {
                     Ok(dry) => {
@@ -16238,6 +16226,9 @@ impl DeskApp {
                     }
                 }
             }
+            BackendMsg::SessionUnarchived { session_id, result } => {
+                self.finish_archive_restore(&session_id, result, cx);
+            }
             BackendMsg::RequestRemoveProject(project_id) => {
                 self.open_project_delete_confirm(&project_id, cx);
             }
@@ -16400,6 +16391,7 @@ impl DeskApp {
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    self.sync_card_language(cx);
                     let mut notified = false;
                     if factory_request > 0
                         && self
@@ -16968,6 +16960,7 @@ impl DeskApp {
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
             });
+            self.sync_card_language(cx);
             let next_settings_providers = snap
                 .settings
                 .get("providers")
@@ -17114,9 +17107,11 @@ impl DeskApp {
                         return;
                     }
                     if pane.session_archived != effective_archived
+                        || pane.own_archive != session_archived
                         || (!effective_archived && pane.is_session_archived())
                     {
                         pane.session_archived = effective_archived;
+                        pane.own_archive = session_archived;
                         if !effective_archived {
                             pane.archive_project_id = None;
                             if pane.session_status.eq_ignore_ascii_case("archived") {
@@ -21176,11 +21171,12 @@ impl DeskApp {
             self.backend.connection_generation(),
         );
         if self.open_directory(
-            "보관함 · 읽기 전용 대화",
+            "보관함",
             Vec::new(),
             move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
         ) {
+            self.allow_archive_restore(cx);
             self.global_search_modal
                 .update(cx, |modal, cx| modal.load_directory(load, cx));
         }

@@ -1,10 +1,15 @@
+#[path = "agent_config_pane/mcp_edit.rs"]
+mod mcp_edit;
+#[path = "agent_config_pane/unsaved_files.rs"]
+mod unsaved_files;
+
 use crate::theme::{component_size, dim, opacity};
 use crate::ui_components::{
     render_fill_column_wide, render_fixed_section_column, render_row_between_tight,
     render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -762,58 +767,6 @@ fn format_file_header_label(
     }
 }
 
-/// Builds a `PUT /api/agent-config/mcp` JSON payload inserting or updating one server entry.
-pub fn build_mcp_upsert_payload(
-    existing: &BTreeMap<String, Value>,
-    name: &str,
-    transport: &str,
-    target: &str,
-    args_text: &str,
-    enabled: bool,
-) -> Result<Value, String> {
-    let clean_name = name.trim();
-    let clean_target = target.trim();
-    if clean_name.is_empty() {
-        return Err("MCP 서버 이름을 입력해 주세요.".to_string());
-    }
-    if clean_target.is_empty() {
-        return Err(if transport == "http" {
-            "MCP 서버 URL을 입력해 주세요.".to_string()
-        } else {
-            "MCP 실행 명령어를 입력해 주세요.".to_string()
-        });
-    }
-    let mut map = existing.clone();
-    let spec = if transport == "http" {
-        json!({
-            "type": "http",
-            "url": clean_target,
-            "enabled": enabled,
-        })
-    } else {
-        let args: Vec<String> = args_text
-            .split_whitespace()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        json!({
-            "type": "stdio",
-            "command": clean_target,
-            "args": args,
-            "enabled": enabled,
-        })
-    };
-    map.insert(clean_name.to_string(), spec);
-    Ok(json!({ "servers": map }))
-}
-
-/// Builds a `PUT /api/agent-config/mcp` payload with a server entry removed.
-pub fn build_mcp_remove_payload(existing: &BTreeMap<String, Value>, name: &str) -> Value {
-    let mut map = existing.clone();
-    map.remove(name);
-    json!({ "servers": map })
-}
-
 /// Computes `(row, col_bytes)` inside newline-delimited `text` for a byte cursor offset.
 pub fn line_col_for_offset(text: &str, offset: usize) -> (usize, usize) {
     let clamped = floor_char_boundary(text, offset);
@@ -855,32 +808,34 @@ pub struct AgentConfigPane {
     projects: Vec<AgentConfigProjectRef>,
     sessions: Vec<AgentConfigSessionRef>,
     selected_project_id: Option<String>,
-    files: Vec<AgentConfigFileDescriptor>,
+    pub(crate) files: Vec<AgentConfigFileDescriptor>,
     auto_memory_dir: Option<String>,
     pub(crate) selected_file: Option<(String, String)>,
-    loaded_file: Option<AgentConfigFileContent>,
-    file_draft: ComposerBuffer,
+    pub(crate) loaded_file: Option<AgentConfigFileContent>,
+    pub(crate) file_draft: ComposerBuffer,
+    unsaved_files: unsaved_files::UnsavedFiles,
     file_diff: Option<AgentConfigDiffResponse>,
     new_file_open: bool,
     new_file_root_idx: usize,
     new_file_path: ComposerBuffer,
     confirm_delete_file: bool,
-    mcp_servers: Vec<AgentMcpServerItem>,
-    mcp_map: BTreeMap<String, Value>,
-    mcp_form_open: bool,
+    pub(crate) mcp_servers: Vec<AgentMcpServerItem>,
+    pub(crate) mcp_form_open: bool,
+    mcp_editing: Option<mcp_edit::McpEditing>,
+    mcp_place: Option<mcp_edit::McpPlace>,
     mcp_transport_http: bool,
     mcp_enabled: bool,
-    mcp_name: ComposerBuffer,
-    mcp_target: ComposerBuffer,
-    mcp_args: ComposerBuffer,
+    pub(crate) mcp_name: ComposerBuffer,
+    pub(crate) mcp_target: ComposerBuffer,
+    pub(crate) mcp_args: ComposerBuffer,
     loaded_session_id: ComposerBuffer,
     loaded_session_config: Option<LoadedSessionAgentConfig>,
     hooks: Vec<AgentHookItem>,
     skills: Vec<AgentSkillItem>,
-    loading: bool,
-    busy: bool,
+    pub(crate) loading: bool,
+    pub(crate) busy: bool,
     pub(crate) pending_cli_sync_confirm: bool,
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
     status_banner: Option<String>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) editor_scroll: ScrollHandle,
@@ -932,14 +887,16 @@ impl AgentConfigPane {
             selected_file: None,
             loaded_file: None,
             file_draft: ComposerBuffer::new(),
+            unsaved_files: Default::default(),
             file_diff: None,
             new_file_open: false,
             new_file_root_idx: 0,
             new_file_path: seeded_buf("rules/coding.md"),
             confirm_delete_file: false,
             mcp_servers: Vec::new(),
-            mcp_map: BTreeMap::new(),
             mcp_form_open: false,
+            mcp_editing: None,
+            mcp_place: None,
             mcp_transport_http: false,
             mcp_enabled: true,
             mcp_name: ComposerBuffer::new(),
@@ -1051,6 +1008,13 @@ impl AgentConfigPane {
         if let Some(pid) = self.selected_project_id.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
+            if self
+                .selected_file
+                .as_ref()
+                .is_some_and(|(root, _)| unsaved_files::per_project(root))
+            {
+                self.close_file();
+            }
             self.selected_project_id = None;
             needs_reload = true;
         }
@@ -1163,7 +1127,6 @@ impl AgentConfigPane {
                 match result {
                     Ok((files_resp, mcp_resp, hooks_resp, skills_resp, loaded_session)) => {
                         let servers = mcp_resp.normalized_servers();
-                        let mcp_map = mcp_resp.as_server_map();
                         view.set_snapshot_data(
                             AgentConfigSnapshotData {
                                 files: files_resp.files,
@@ -1176,7 +1139,6 @@ impl AgentConfigPane {
                             cx,
                         );
                         view.auto_memory_dir = files_resp.auto_memory_dir;
-                        view.mcp_map = mcp_map;
                         if view.selected_file.is_none()
                             && let Some(first) = preferred_default_file(&view.files)
                         {
@@ -1200,6 +1162,10 @@ impl AgentConfigPane {
             .is_some_and(|(root, path)| is_legacy_file_selection(root, path, &self.files))
     }
 
+    pub(crate) fn choose_file(&mut self, root: String, path: String, cx: &mut Context<Self>) {
+        self.open_file(root, path, cx);
+    }
+
     pub fn open_file(&mut self, root: String, path: String, cx: &mut Context<Self>) {
         let client = match self.current_client() {
             Ok(c) => c,
@@ -1210,9 +1176,13 @@ impl AgentConfigPane {
             }
         };
         let next = (root.clone(), path.clone());
-        if self.selected_file.as_ref() != Some(&next) {
+        let kept = if self.selected_file.as_ref() == Some(&next) {
+            self.has_unsaved_text()
+        } else {
             self.reset_editor_scroll();
-        }
+            self.close_file();
+            self.bring_back_unsaved_text(&root, &path)
+        };
         let next_is_legacy = is_legacy_file_selection(&root, &path, &self.files);
         self.selected_file = Some(next);
         if next_is_legacy && self.active_field == Some(AgentFieldKey::FileEditor) {
@@ -1221,10 +1191,14 @@ impl AgentConfigPane {
         self.confirm_delete_file = false;
         self.file_diff = None;
         self.error_message = None;
+        cx.notify();
+        if kept {
+            return;
+        }
         let project_id = self.selected_project_id.clone();
+        let req_project = project_id.clone();
         let req_root = root.clone();
         let req_path = path.clone();
-        cx.notify();
 
         self.spawn_backend_task(
             cx,
@@ -1235,14 +1209,11 @@ impl AgentConfigPane {
                     .map_err(|e| e.to_string())
             },
             move |view, result, cx| {
-                if view.selected_file.as_ref() != Some(&(req_root, req_path)) {
+                if !view.is_open(req_project.as_deref(), &req_root, &req_path) {
                     return;
                 }
                 match result {
-                    Ok(content) => {
-                        view.file_draft = seeded_buf(&content.content);
-                        view.loaded_file = Some(content);
-                    }
+                    Ok(content) => view.file_was_read(content),
                     Err(err) => {
                         view.error_message = Some(err);
                     }
@@ -1252,13 +1223,22 @@ impl AgentConfigPane {
         );
     }
 
-    fn save_current_file(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_current_file(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.selected_file_is_legacy() {
             return;
         }
         let Some((root, path)) = self.selected_file.clone() else {
             return;
         };
+        let Some(expected_sha256) = self.loaded_file.as_ref().map(|f| f.sha256.clone()) else {
+            self.error_message = Some(unsaved_files::FILE_NOT_READ.to_string());
+            cx.notify();
+            return;
+        };
+        if !self.file_fits() {
+            cx.notify();
+            return;
+        }
         let client = match self.current_client() {
             Ok(c) => c,
             Err(err) => {
@@ -1272,8 +1252,9 @@ impl AgentConfigPane {
             path: path.clone(),
             content: self.file_draft.text().to_string(),
             project_id: self.selected_project_id.clone(),
-            expected_sha256: self.loaded_file.as_ref().map(|f| f.sha256.clone()),
+            expected_sha256: Some(expected_sha256),
         };
+        let sent = req.clone();
         self.busy = true;
         self.error_message = None;
         self.status_banner = None;
@@ -1291,12 +1272,14 @@ impl AgentConfigPane {
                 view.busy = false;
                 match result {
                     Ok(resp) => {
-                        view.file_diff = None;
+                        view.file_was_saved(&sent, &resp.sha256);
                         view.status_banner = Some(format!(
                             "{path} 저장 완료 (sha256: {})",
                             &resp.sha256.chars().take(8).collect::<String>()
                         ));
-                        view.open_file(root, path, cx);
+                        if view.is_open(sent.project_id.as_deref(), &root, &path) {
+                            view.open_file(root, path, cx);
+                        }
                         view.reload_all(cx);
                     }
                     Err(err) => {
@@ -1461,6 +1444,7 @@ impl AgentConfigPane {
             }
         };
         let project_id = self.selected_project_id.clone();
+        let deleted = (project_id.clone(), root.clone());
         let path_req = path.clone();
         self.busy = true;
         self.error_message = None;
@@ -1480,121 +1464,8 @@ impl AgentConfigPane {
                 match result {
                     Ok(_) => {
                         view.status_banner = Some(format!("{path} 파일을 삭제했습니다."));
-                        view.selected_file = None;
-                        view.loaded_file = None;
-                        view.file_diff = None;
-                        view.file_draft.clear();
-                        view.reset_editor_scroll();
+                        view.file_was_deleted(deleted.0.as_deref(), &deleted.1, &path);
                         view.reload_all(cx);
-                    }
-                    Err(err) => {
-                        view.error_message = Some(err);
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn save_mcp_server(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let transport = if self.mcp_transport_http {
-            "http"
-        } else {
-            "stdio"
-        };
-        let body = match build_mcp_upsert_payload(
-            &self.mcp_map,
-            self.mcp_name.text(),
-            transport,
-            self.mcp_target.text(),
-            self.mcp_args.text(),
-            self.mcp_enabled,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                self.error_message = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        let client = match self.current_client() {
-            Ok(c) => c,
-            Err(err) => {
-                self.error_message = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        let project_id = self.selected_project_id.clone();
-        self.busy = true;
-        self.error_message = None;
-        cx.notify();
-
-        self.spawn_backend_task(
-            cx,
-            async move {
-                client
-                    .put_agent_config_mcp(project_id.as_deref(), &body)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            |view, result, cx| {
-                view.busy = false;
-                match result {
-                    Ok(resp) => {
-                        view.mcp_servers = resp.normalized_servers();
-                        view.mcp_map = resp.as_server_map();
-                        view.mcp_form_open = false;
-                        view.mcp_name.clear();
-                        view.mcp_target.clear();
-                        view.mcp_args.clear();
-                        view.status_banner = Some("MCP 서버 구성을 저장했습니다.".to_string());
-                    }
-                    Err(err) => {
-                        view.error_message = Some(err);
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn delete_mcp_server(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let client = match self.current_client() {
-            Ok(c) => c,
-            Err(err) => {
-                self.error_message = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        let body = build_mcp_remove_payload(&self.mcp_map, &name);
-        let project_id = self.selected_project_id.clone();
-        self.busy = true;
-        self.error_message = None;
-        cx.notify();
-
-        self.spawn_backend_task(
-            cx,
-            async move {
-                client
-                    .put_agent_config_mcp(project_id.as_deref(), &body)
-                    .await
-                    .map_err(|e| e.to_string())
-            },
-            move |view, result, cx| {
-                view.busy = false;
-                match result {
-                    Ok(resp) => {
-                        view.mcp_servers = resp.normalized_servers();
-                        view.mcp_map = resp.as_server_map();
-                        view.status_banner = Some(format!("MCP 서버 {name}을(를) 제거했습니다."));
                     }
                     Err(err) => {
                         view.error_message = Some(err);
@@ -1635,7 +1506,6 @@ impl AgentConfigPane {
                 match result {
                     Ok(_) => {
                         view.mcp_servers.clear();
-                        view.mcp_map.clear();
                         view.status_banner = Some("MCP 구성 파일을 초기화했습니다.".to_string());
                     }
                     Err(err) => {
@@ -1827,7 +1697,10 @@ impl AgentConfigPane {
                 match result {
                     Ok((changed, _)) => {
                         view.file_diff = None;
-                        view.status_banner = Some(if changed {
+                        let kept_text = view.has_text_not_saved("agentflow", "INSTRUCTIONS.md");
+                        view.status_banner = Some(if changed && kept_text {
+                            format!("{legacy_path_display} 내용을 공통 지침(INSTRUCTIONS.md)으로 가져왔습니다. 저장하지 않은 글이 있어 그 글을 보여 줍니다. 되돌리기를 누르면 가져온 내용이 보입니다.")
+                        } else if changed {
                             format!("{legacy_path_display} 내용을 공통 지침(INSTRUCTIONS.md)으로 가져왔습니다.")
                         } else {
                             format!("{legacy_path_display} 내용이 이미 공통 지침에 포함되어 있습니다.")
@@ -1857,7 +1730,7 @@ impl AgentConfigPane {
 
     fn active_composer_mut(&mut self) -> Option<&mut ComposerBuffer> {
         match self.active_field? {
-            AgentFieldKey::FileEditor => Some(&mut self.file_draft),
+            AgentFieldKey::FileEditor => self.loaded_file.is_some().then_some(&mut self.file_draft),
             AgentFieldKey::NewFilePath => Some(&mut self.new_file_path),
             AgentFieldKey::McpName => Some(&mut self.mcp_name),
             AgentFieldKey::McpTarget => Some(&mut self.mcp_target),
@@ -2355,10 +2228,7 @@ impl AgentConfigPane {
     ) -> gpui::Div {
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let dirty = self
-            .loaded_file
-            .as_ref()
-            .is_some_and(|f| f.content != self.file_draft.text());
+        let dirty = self.has_unsaved_text();
         let exists = self.loaded_file.as_ref().is_some_and(|f| f.exists);
         let is_default = self.loaded_file.as_ref().is_some_and(|f| f.is_default);
         let new_file_roots = self.new_file_roots();
@@ -2723,6 +2593,9 @@ impl AgentConfigPane {
                                                 this.file_diff = None;
                                                 cx.notify();
                                             }
+                                            if let Some((root, path)) = this.selected_file.clone() {
+                                                this.open_file(root, path, cx);
+                                            }
                                         }),
                                     ))
                                     .child(render_action_chip(
@@ -2998,6 +2871,7 @@ impl AgentConfigPane {
                 .as_ref()
                 .is_some_and(|f| !f.content.trim().is_empty());
         let show_empty_primary = is_primary && !file.exists && !is_selected_with_content;
+        let kept_text = self.has_kept_text(&file.root, &file.path);
         let title_text = if is_primary {
             "공통 지침".to_string()
         } else {
@@ -3029,7 +2903,7 @@ impl AgentConfigPane {
                     .w_full()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(r.clone(), p.clone(), cx);
+                        this.choose_file(r.clone(), p.clone(), cx);
                     }))
                     .flex()
                     .flex_col()
@@ -3053,7 +2927,9 @@ impl AgentConfigPane {
                                 )
                                 .child(status_pill(
                                     palette,
-                                    if file.exists
+                                    if kept_text {
+                                        "●"
+                                    } else if file.exists
                                         || (!show_empty_primary && file.is_default == Some(true))
                                     {
                                         "✓"
@@ -3062,7 +2938,9 @@ impl AgentConfigPane {
                                     } else {
                                         "+"
                                     },
-                                    if file.exists {
+                                    if kept_text {
+                                        "수정됨"
+                                    } else if file.exists {
                                         "있음"
                                     } else if show_empty_primary {
                                         "비어 있음"
@@ -3071,7 +2949,9 @@ impl AgentConfigPane {
                                     } else {
                                         "미생성"
                                     },
-                                    if file.exists
+                                    if kept_text {
+                                        StatusTone::Needs
+                                    } else if file.exists
                                         || (!show_empty_primary && file.is_default == Some(true))
                                     {
                                         StatusTone::Done
@@ -3158,7 +3038,7 @@ impl AgentConfigPane {
                     .w_full()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(r_open.clone(), p_open.clone(), cx);
+                        this.choose_file(r_open.clone(), p_open.clone(), cx);
                     }))
                     .child(
                         self.probe_children(
@@ -3250,7 +3130,7 @@ impl AgentConfigPane {
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
-                                    .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다."),
+                                    .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다. 고치거나 지우면 그 줄의 '출처' 프로바이더만 바뀌어요."),
                             ),
                     )
                     .child(
@@ -3284,6 +3164,7 @@ impl AgentConfigPane {
                                         d.cursor_pointer().on_click(cx.listener(
                                             |this, _, _, cx| {
                                                 this.mcp_form_open = !this.mcp_form_open;
+                                                this.mcp_editing = None;
                                                 cx.notify();
                                             },
                                         ))
@@ -3355,6 +3236,9 @@ impl AgentConfigPane {
                                     )),
                             ),
                     )
+                    .when(self.mcp_editing.is_none(), |form| {
+                        form.child(self.render_mcp_place(palette, cx))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -3418,6 +3302,7 @@ impl AgentConfigPane {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     this.mcp_form_open = false;
+                                    this.mcp_editing = None;
                                     cx.notify();
                                 }),
                             ))
@@ -3465,7 +3350,7 @@ impl AgentConfigPane {
                     format!("{} {}", srv.command, srv.args.join(" "))
                 };
                 let srv_edit = srv.clone();
-                let srv_del_name = srv.name.clone();
+                let srv_del = srv.clone();
                 root = root.child(
                     self.probe_children(
                         "mcp-card",
@@ -3543,21 +3428,7 @@ impl AgentConfigPane {
                                                     !self.busy,
                                                     palette,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        this.mcp_form_open = true;
-                                                        this.mcp_name = seeded_buf(&srv_edit.name);
-                                                        this.mcp_transport_http =
-                                                            srv_edit.transport == "http";
-                                                        this.mcp_target = seeded_buf(
-                                                            if this.mcp_transport_http {
-                                                                &srv_edit.url
-                                                            } else {
-                                                                &srv_edit.command
-                                                            },
-                                                        );
-                                                        this.mcp_args =
-                                                            seeded_buf(&srv_edit.args.join(" "));
-                                                        this.mcp_enabled = srv_edit.enabled;
-                                                        cx.notify();
+                                                        this.edit_mcp_server(&srv_edit, cx);
                                                     }),
                                                 ))
                                                 .child(
@@ -3578,7 +3449,7 @@ impl AgentConfigPane {
                                                                 cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         this.delete_mcp_server(
-                                                                            srv_del_name.clone(),
+                                                                            srv_del.clone(),
                                                                             cx,
                                                                         );
                                                                     },
@@ -4312,6 +4183,7 @@ impl AgentConfigPane {
                             !self.busy,
                             palette,
                             cx.listener(|this, _, _, cx| {
+                                this.close_file();
                                 if this.projects.is_empty() {
                                     this.selected_project_id = None;
                                 } else {
@@ -4332,8 +4204,6 @@ impl AgentConfigPane {
                                             }
                                         };
                                 }
-                                this.selected_file = None;
-                                this.loaded_file = None;
                                 this.reset_editor_scroll();
                                 this.reload_all(cx);
                             }),
@@ -5377,23 +5247,6 @@ impl gpui::Element for AgentMultilineEditorHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mcp_payload_builders_upsert_and_remove_cleanly() {
-        let existing = BTreeMap::new();
-        assert!(build_mcp_upsert_payload(&existing, "", "stdio", "npx", "", true).is_err());
-        assert!(build_mcp_upsert_payload(&existing, "fs", "stdio", "", "", true).is_err());
-
-        let added =
-            build_mcp_upsert_payload(&existing, "fs", "stdio", "npx", "-y pkg", true).unwrap();
-        assert_eq!(added["servers"]["fs"]["type"], "stdio");
-        assert_eq!(added["servers"]["fs"]["command"], "npx");
-
-        let mut map = BTreeMap::new();
-        map.insert("fs".to_string(), added["servers"]["fs"].clone());
-        let removed = build_mcp_remove_payload(&map, "fs");
-        assert!(removed["servers"]["fs"].is_null());
-    }
 
     #[test]
     fn vertical_cursor_movement_respects_utf8_boundaries() {
