@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge, Button, type DsStatusTone, Well } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import type {
   SwarmBatchDetail,
+  SwarmBatchRevisedSlice,
   SwarmBatchSliceDetail,
   SwarmBatchSliceStatus,
   SwarmBatchState,
@@ -26,6 +27,7 @@ import {
   type ShownWorkflows,
   shownWorkflows,
 } from "./plan-workflow";
+import { SwarmReviseForm } from "./swarm-revise";
 
 const VISIBLE_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
@@ -253,8 +255,38 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
   });
 
   const refreshFailed = batchesQuery.isError;
+  const [revisingBatchId, setRevisingBatchId] = useState<string | null>(null);
+
+  const revise = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: ({
+      scopeProjectId,
+      batch,
+      slices,
+    }: {
+      scopeProjectId: string;
+      batch: SwarmBatchDetail;
+      slices: readonly SwarmBatchRevisedSlice[];
+    }) => {
+      if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
+      return orchestration.reviseBatch(scopeProjectId, batch, slices);
+    },
+    onSuccess: () => setRevisingBatchId(null),
+    onError: (error) => toast.error(...planRefusalToast(error, t)),
+    onSettled: (_data, _error, { scopeProjectId, batch }) =>
+      settleBatch(scopeProjectId, batch.batchId),
+  });
+
+  const handleRevise = (batch: SwarmBatchDetail, slices: readonly SwarmBatchRevisedSlice[]) => {
+    if (!canAct()) return;
+    inFlightBatchesRef.current.add(batch.batchId);
+    revise.mutate({ scopeProjectId: projectId, batch, slices });
+  };
+
   const isBusy =
     decide.isPending ||
+    revise.isPending ||
     retry.isPending ||
     batchesQuery.isFetching ||
     batchesQuery.isPlaceholderData ||
@@ -450,8 +482,27 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
               })}
             </ul>
 
-            {isProposed && (
+            {isProposed && revisingBatchId === batch.batchId && (
+              <SwarmReviseForm
+                key={batch.planSha}
+                batch={batch}
+                disabled={isBusy || actionLocked}
+                onSave={(slices) => handleRevise(batch, slices)}
+                onClose={() => setRevisingBatchId(null)}
+              />
+            )}
+
+            {isProposed && revisingBatchId !== batch.batchId && (
               <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-testid="swarm-batch-revise"
+                  disabled={isBusy || actionLocked}
+                  onClick={() => setRevisingBatchId(batch.batchId)}
+                >
+                  {t("role.swarmRevise")}
+                </Button>
                 {(["approve", "reject"] as const).map((action) => (
                   <Button
                     key={action}

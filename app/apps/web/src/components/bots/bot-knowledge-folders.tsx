@@ -217,9 +217,7 @@ export function BotKnowledgeFolders({
             </>
           }
         >
-          {asking.kind === "remove" && (
-            <p className="text-xs">{t("bots.folders.removeNote")}</p>
-          )}
+          {asking.kind === "remove" && <p className="text-xs">{t("bots.folders.removeNote")}</p>}
         </ActionSheetDialog>
       )}
     </div>

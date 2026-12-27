@@ -392,10 +392,13 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "thread.fromSideChat": "사이드 챗 “{title}”에서 전달",
   "thread.forking": "세션을 갈라내는 중…",
   "thread.forked": "새 세션으로 갈라냈어요",
-  "thread.forkedFromTurn": "그 턴 직후의 코드와 최근 대화(최대 12턴)를 넘겼어요. 원본은 그대로예요.",
+  "thread.forkedFromTurn":
+    "그 턴 직후의 코드와 최근 대화(최대 12턴)를 넘겼어요. 원본은 그대로예요.",
   "thread.forkedNow": "지금 코드와 최근 대화(최대 12턴)를 넘겼어요. 원본은 그대로예요.",
   "thread.forkFromHereHint": "이 턴 직후의 코드와 최근 대화(최대 12턴)로 새 세션을 만들어요",
-  "thread.forkError.identity": "원본 작업 폴더가 다른 폴더로 바뀌어 갈라낼 수 없어요. 작업 폴더를 확인해 주세요.",
-  "thread.forkError.setup": "새 작업 폴더(워크트리)를 만들지 못해 갈라내지 않았어요. 저장소 상태를 확인한 뒤 다시 시도해 주세요.",
+  "thread.forkError.identity":
+    "원본 작업 폴더가 다른 폴더로 바뀌어 갈라낼 수 없어요. 작업 폴더를 확인해 주세요.",
+  "thread.forkError.setup":
+    "새 작업 폴더(워크트리)를 만들지 못해 갈라내지 않았어요. 저장소 상태를 확인한 뒤 다시 시도해 주세요.",
   "thread.forkError.checkpoint": "이 턴의 코드 저장본이 없어 여기서는 갈라낼 수 없어요.",
 };

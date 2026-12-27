@@ -173,9 +173,8 @@ import {
   resolveBotChatPhaseMeta,
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
-import { BotDelegateAf } from "./bot-delegate-af";
-import { BotKnowledgeFolders } from "./bot-knowledge-folders";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
+import { BotDelegateAf } from "./bot-delegate-af";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -191,6 +190,7 @@ import {
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
 import { BotHelpersPanel } from "./bot-helpers-panel";
+import { BotKnowledgeFolders } from "./bot-knowledge-folders";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";

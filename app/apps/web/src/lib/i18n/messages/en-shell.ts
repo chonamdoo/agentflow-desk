@@ -388,10 +388,15 @@ export const enShell = {
   "thread.fromSideChat": "Delivered from side chat “{title}”",
   "thread.forking": "Forking the session…",
   "thread.forked": "Forked into a new session",
-  "thread.forkedFromTurn": "It has the code as it was after that turn and the recent conversation (up to 12 turns). The original is unchanged.",
-  "thread.forkedNow": "It has the code as it is now and the recent conversation (up to 12 turns). The original is unchanged.",
-  "thread.forkFromHereHint": "A new session with the code after this turn and the recent conversation (up to 12 turns)",
-  "thread.forkError.identity": "The original working folder was replaced by another one, so it can't be forked. Check the folder.",
-  "thread.forkError.setup": "Couldn't create the new worktree, so nothing was forked. Check the repository and try again.",
+  "thread.forkedFromTurn":
+    "It has the code as it was after that turn and the recent conversation (up to 12 turns). The original is unchanged.",
+  "thread.forkedNow":
+    "It has the code as it is now and the recent conversation (up to 12 turns). The original is unchanged.",
+  "thread.forkFromHereHint":
+    "A new session with the code after this turn and the recent conversation (up to 12 turns)",
+  "thread.forkError.identity":
+    "The original working folder was replaced by another one, so it can't be forked. Check the folder.",
+  "thread.forkError.setup":
+    "Couldn't create the new worktree, so nothing was forked. Check the repository and try again.",
   "thread.forkError.checkpoint": "This turn has no saved code, so you can't fork from here.",
 } as const;

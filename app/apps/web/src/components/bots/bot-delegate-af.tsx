@@ -1,6 +1,6 @@
 import type { Project } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { z } from "zod";
 import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
 import { Button } from "@/components/ui/button";
@@ -77,6 +77,7 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
   const { t } = useI18n();
   const client = useClient();
   const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
+  const taskId = useId();
   const [task, setTask] = useState("");
   const [chosenProjectId, setChosenProjectId] = useState("");
   const [composition, setComposition] = useState("");
@@ -137,9 +138,10 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
       }
     >
       <div className="flex min-w-0 flex-col gap-2 text-xs">
-        <label className="flex flex-col gap-1">
+        <label className="flex flex-col gap-1" htmlFor={taskId}>
           <span className="font-semibold">{t("bots.delegate.task")}</span>
           <Textarea
+            id={taskId}
             data-testid="bot-delegate-af-task"
             value={task}
             maxLength={8000}

@@ -376,8 +376,22 @@ export interface SwarmBatchRetryResponse {
   dispatchError?: { code: string; message: string };
 }
 
+export interface SwarmBatchRevisedSlice {
+  ref: string;
+  task: string;
+  ownedPaths: string[];
+  acceptanceCommand: string;
+  provider: string;
+  model: string;
+}
+
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
+  reviseBatch(
+    projectId: string,
+    batch: Pick<SwarmBatchDetail, "batchId" | "planSha" | "baseOid">,
+    slices: readonly SwarmBatchRevisedSlice[],
+  ): Promise<void>;
   listBatches(
     projectId: string,
     opts?: { state?: SwarmBatchListFilter; limit?: number },
