@@ -3490,7 +3490,22 @@ impl BackendController {
     pub(crate) fn shared_client_slot(&self) -> Arc<Mutex<Option<DeskClient>>> {
         self.client_slot.clone()
     }
+}
 
+pub(crate) fn lock_client_slot(
+    slot: Option<&Arc<Mutex<Option<DeskClient>>>>,
+) -> Result<DeskClient, String> {
+    let slot = slot.ok_or_else(|| "서버 연결이 아직 초기화되지 않았습니다.".to_string())?;
+    let guard = slot
+        .lock()
+        .map_err(|_| "클라이언트 잠금 오류".to_string())?;
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
+}
+
+impl BackendController {
     pub(crate) fn shared_realtime_slot(&self) -> Arc<Mutex<Option<RealtimeHandle>>> {
         self.realtime_slot.clone()
     }

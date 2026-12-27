@@ -3349,7 +3349,7 @@ fn check_sidebar_region_matrix(
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
-    for (height, expect_split) in [(900.0f32, true), (560.0f32, true), (360.0f32, false)] {
+    for (height, expect_split) in [(900.0f32, true), (600.0f32, true), (360.0f32, false)] {
         let case = format!("sidebar_scroll {SIDEBAR_W:.0}x{height:.0} ({theme:?})");
         sidebar_reset(task_pane, cx);
         let top = sidebar_draw(task_pane, probe, height, 3, window, cx);
@@ -3688,12 +3688,12 @@ fn check_sidebar_mode_switch(
     }
 
     sidebar_reset(task_pane, cx);
-    sidebar_draw(task_pane, probe, 560.0, 3, window, cx);
+    sidebar_draw(task_pane, probe, 600.0, 3, window, cx);
     task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
-    let mid_end = sidebar_draw(task_pane, probe, 560.0, 3, window, cx);
+    let mid_end = sidebar_draw(task_pane, probe, 600.0, 3, window, cx);
     let tall = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     println!(
-        "[sidebar_scroll] grow 560->900 ({theme:?}): offset {:.1} -> {:.1}, max_offset {:.1} -> {:.1}",
+        "[sidebar_scroll] grow 600->900 ({theme:?}): offset {:.1} -> {:.1}, max_offset {:.1} -> {:.1}",
         mid_end.offset_y, tall.offset_y, mid_end.max_offset, tall.max_offset
     );
     if (tall.offset_y + tall.max_offset).abs() > EPS {

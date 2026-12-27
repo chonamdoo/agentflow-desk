@@ -114,10 +114,6 @@ impl NaraStalledReason {
         Some((kind, detail))
     }
 
-    pub fn from_code_or_text(raw: &str) -> Option<Self> {
-        Self::parse_code_and_detail(raw).map(|(kind, _)| kind)
-    }
-
     pub const fn label(self, lang: NaraDisplayLang) -> &'static str {
         match (self, lang) {
             (Self::NoScope, NaraDisplayLang::Ko) => "격리 설정 없음",

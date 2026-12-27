@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::a2ui::{
@@ -208,20 +208,6 @@ fn node_child_ids(node: &A2UiComponentNode) -> impl Iterator<Item = &str> {
         node.children.iter().map(String::as_str).collect()
     };
     own.into_iter()
-}
-
-/// Deserializes a `genuiBlocks` array, dropping malformed entries instead of failing the parent.
-pub fn deserialize_lenient_blocks<'de, D>(
-    deserializer: D,
-) -> Result<Vec<InlineGenUiBlock>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Option::<Value>::deserialize(deserializer)?;
-    Ok(raw
-        .as_ref()
-        .map(InlineGenUiBlock::list_from_value)
-        .unwrap_or_default())
 }
 
 /// A `a2ui` or `genui` fenced block found in message text, counted from zero among target fences.

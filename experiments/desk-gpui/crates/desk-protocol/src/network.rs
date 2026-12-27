@@ -4,7 +4,7 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::client::{DeskClient, decode_json_response};
+use crate::client::DeskClient;
 use crate::error::DeskError;
 
 fn default_serve_port() -> u16 {
@@ -735,39 +735,17 @@ fn is_valid_device_id(device_id: &str) -> bool {
 }
 
 impl DeskClient {
-    async fn network_send_json<B, T>(
-        &self,
-        method: Method,
-        url: Url,
-        body: Option<&B>,
-    ) -> Result<T, DeskError>
-    where
-        B: Serialize + ?Sized,
-        T: serde::de::DeserializeOwned,
-    {
-        let mut req = self.authorized_request(method, url)?;
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(resp).await
-    }
-
     /// Fetches network access status and paired remote devices (`GET /api/network`).
     pub async fn get_network_status(&self) -> Result<NetworkStatus, DeskError> {
         let url = self.config().http_url("api/network")?;
-        self.network_send_json(Method::GET, url, Option::<&()>::None)
-            .await
+        self.send_json(Method::GET, url, Option::<&()>::None).await
     }
 
     /// Enables or disables network access (`PUT /api/network`).
     pub async fn set_network_enabled(&self, enabled: bool) -> Result<NetworkStatus, DeskError> {
         let url = self.config().http_url("api/network")?;
         let body = SetNetworkAccessRequest { enabled };
-        self.network_send_json(Method::PUT, url, Some(&body)).await
+        self.send_json(Method::PUT, url, Some(&body)).await
     }
 
     /// Sets or generates the network access password (`POST /api/network/password`).
@@ -776,7 +754,7 @@ impl DeskClient {
         req: &SetNetworkPasswordRequest,
     ) -> Result<SetNetworkPasswordResponse, DeskError> {
         let url = self.config().http_url("api/network/password")?;
-        self.network_send_json(Method::POST, url, Some(req)).await
+        self.send_json(Method::POST, url, Some(req)).await
     }
 
     /// Issues a single-use mobile pairing code and QR URI (`POST /api/network/mobile-pair`).
@@ -789,7 +767,7 @@ impl DeskClient {
             scope,
             allow_loopback: None,
         };
-        self.network_send_json(Method::POST, url, Some(&body)).await
+        self.send_json(Method::POST, url, Some(&body)).await
     }
 
     pub async fn issue_mobile_pair_with_loopback(
@@ -802,21 +780,19 @@ impl DeskClient {
             scope,
             allow_loopback: Some(allow_loopback),
         };
-        self.network_send_json(Method::POST, url, Some(&body)).await
+        self.send_json(Method::POST, url, Some(&body)).await
     }
 
     /// Fetches Tailscale mobile ingress status (`GET /api/network/tailscale`).
     pub async fn get_tailscale_status(&self) -> Result<TailscaleStatus, DeskError> {
         let url = self.config().http_url("api/network/tailscale")?;
-        self.network_send_json(Method::GET, url, Option::<&()>::None)
-            .await
+        self.send_json(Method::GET, url, Option::<&()>::None).await
     }
 
     /// Probes local Tailscale VPN status (`GET /api/network/tailscale/probe`).
     pub async fn probe_tailscale_vpn(&self) -> Result<TailscaleVpnProbe, DeskError> {
         let url = self.config().http_url("api/network/tailscale/probe")?;
-        self.network_send_json(Method::GET, url, Option::<&()>::None)
-            .await
+        self.send_json(Method::GET, url, Option::<&()>::None).await
     }
 
     /// Enables Tailscale mobile ingress (`POST /api/network/tailscale/enable`).
@@ -826,7 +802,7 @@ impl DeskClient {
     ) -> Result<TailscaleStatus, DeskError> {
         let url = self.config().http_url("api/network/tailscale/enable")?;
         let fallback = TailscaleEnableRequest::default();
-        self.network_send_json(Method::POST, url, Some(req.unwrap_or(&fallback)))
+        self.send_json(Method::POST, url, Some(req.unwrap_or(&fallback)))
             .await
     }
 
@@ -834,8 +810,7 @@ impl DeskClient {
     pub async fn disable_tailscale(&self) -> Result<TailscaleStatus, DeskError> {
         let url = self.config().http_url("api/network/tailscale/disable")?;
         let empty = serde_json::json!({});
-        self.network_send_json(Method::POST, url, Some(&empty))
-            .await
+        self.send_json(Method::POST, url, Some(&empty)).await
     }
 
     /// Issues a Tailscale mobile pairing QR payload (`POST /api/network/tailscale/pair`).
@@ -844,7 +819,7 @@ impl DeskClient {
         req: &TailscalePairRequest,
     ) -> Result<TailscalePairResponse, DeskError> {
         let url = self.config().http_url("api/network/tailscale/pair")?;
-        self.network_send_json(Method::POST, url, Some(req)).await
+        self.send_json(Method::POST, url, Some(req)).await
     }
 
     /// Revokes one paired remote device (`DELETE /api/network/devices/{id}`).
@@ -862,14 +837,14 @@ impl DeskClient {
         url.path_segments_mut()
             .map_err(|_| DeskError::InvalidConfig("invalid devices url".to_string()))?
             .push(trimmed);
-        self.network_send_json(Method::DELETE, url, Option::<&()>::None)
+        self.send_json(Method::DELETE, url, Option::<&()>::None)
             .await
     }
 
     /// Revokes all paired remote devices (`DELETE /api/network/devices`).
     pub async fn revoke_all_network_devices(&self) -> Result<DeviceRevokeResponse, DeskError> {
         let url = self.config().http_url("api/network/devices")?;
-        self.network_send_json(Method::DELETE, url, Option::<&()>::None)
+        self.send_json(Method::DELETE, url, Option::<&()>::None)
             .await
     }
 }

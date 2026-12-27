@@ -3124,6 +3124,7 @@ impl SettingsPane {
         apply_nara_row_style(
             div()
                 .w_full()
+                .max_w_full()
                 .min_w(px(crate::theme::nara_layout::ZERO_PX))
                 .py(px(space::S1U))
                 .rounded(px(radius::SM))
@@ -3134,8 +3135,11 @@ impl SettingsPane {
                 .gap(px(space::S3U))
                 .child(
                     render_fill_column_wide()
+                        .max_w_full()
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                 .text_size(px(type_scale::UI))
                                 .line_height(px(type_scale::LH_UI))
                                 .font_weight(FontWeight::MEDIUM)
@@ -3145,6 +3149,8 @@ impl SettingsPane {
                         .when_some(help, |d, h| {
                             d.child(
                                 div()
+                                    .w_full()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_XS2))
                                     .text_color(rgb(palette.fg3))
@@ -4288,8 +4294,15 @@ this.spawn_computer_action(cx, async move {
                 ),
             ))
             .when(pr_feedback_available, |d| {
-                d.child(div().id("settings-pr-feedback-row").w_full().child(
-                    Self::render_setting_row(
+                d.child(
+                    div()
+                        .id("settings-pr-feedback-row")
+                        .w_full()
+                        .max_w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(Self::render_setting_row(
                         palette,
                         ui_lang.text("PR 검사 실패 · 리뷰 자동 전달", "Auto-forward PR checks & reviews"),
                         Some(
@@ -5531,7 +5544,11 @@ this.spawn_computer_action(cx, async move {
                 "Maximum permission level allowed for runs nobody started directly, such as schedules, automations, and external bots.",
             )),
         );
-        let current_unattended = self.settings.autonomy.effective_unattended_cap().to_string();
+        let current_unattended = self
+            .settings
+            .autonomy
+            .effective_unattended_cap()
+            .to_string();
         let mut unattended_grid = div()
             .w_full()
             .min_w_0()

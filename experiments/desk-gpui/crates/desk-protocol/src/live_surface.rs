@@ -8,22 +8,20 @@ pub use af_protocol::live_surface::{
     ErrorEvent, FrameAck, FramePacer, LEGACY_BROWSER_WS_PATH, LIVE_SURFACE_CAPABILITY_KEYS,
     LIVE_SURFACE_CONTRACT_SCHEMA, LIVE_SURFACE_DEFAULT_TICKET_TTL_SECS,
     LIVE_SURFACE_ERROR_CONTROL_NOT_HELD, LIVE_SURFACE_ERROR_DEVICE_LOCKED,
-    LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
-    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN, LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH,
-    LIVE_SURFACE_ERROR_TICKET_INVALID, LIVE_SURFACE_ERROR_VIEWER_LIMIT,
-    LIVE_SURFACE_FRAME_HEADER_LEN, LIVE_SURFACE_FRAME_MAGIC, LIVE_SURFACE_FRAME_VERSION,
-    LIVE_SURFACE_IDLE_CAPTURE_STOP_MS, LIVE_SURFACE_MAX_FPS, LIVE_SURFACE_MAX_FRAME_BYTES,
-    LIVE_SURFACE_MAX_ID_LEN, LIVE_SURFACE_MAX_IN_FLIGHT_FRAMES_PER_VIEWER,
-    LIVE_SURFACE_MAX_TEXT_BYTES, LIVE_SURFACE_MAX_URL_LEN, LIVE_SURFACE_MIN_FPS,
-    LIVE_SURFACE_MOBILE_MAX_OPEN_DEVICES, LIVE_SURFACE_TICKET_SCOPE, LIVE_SURFACE_WS_PATH,
-    LiveSurfaceActionCapabilities, LiveSurfaceClientMessage, LiveSurfaceClose,
-    LiveSurfaceConfigure, LiveSurfaceControlOwnerKind, LiveSurfaceEndedEvent,
-    LiveSurfaceFrameCodec, LiveSurfaceFrameHeader, LiveSurfaceGeometry, LiveSurfaceGeometryEvent,
-    LiveSurfaceHello, LiveSurfaceInputAckEvent, LiveSurfaceInputAction, LiveSurfaceKey,
-    LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceNormalizedPoint, LiveSurfacePause,
-    LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume, LiveSurfaceServerMessage,
-    LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
-    LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
+    LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+    LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH, LIVE_SURFACE_FRAME_HEADER_LEN,
+    LIVE_SURFACE_FRAME_MAGIC, LIVE_SURFACE_FRAME_VERSION, LIVE_SURFACE_IDLE_CAPTURE_STOP_MS,
+    LIVE_SURFACE_MAX_FPS, LIVE_SURFACE_MAX_FRAME_BYTES, LIVE_SURFACE_MAX_ID_LEN,
+    LIVE_SURFACE_MAX_IN_FLIGHT_FRAMES_PER_VIEWER, LIVE_SURFACE_MAX_TEXT_BYTES,
+    LIVE_SURFACE_MAX_URL_LEN, LIVE_SURFACE_MIN_FPS, LIVE_SURFACE_MOBILE_MAX_OPEN_DEVICES,
+    LIVE_SURFACE_TICKET_SCOPE, LIVE_SURFACE_WS_PATH, LiveSurfaceActionCapabilities,
+    LiveSurfaceClientMessage, LiveSurfaceClose, LiveSurfaceConfigure, LiveSurfaceControlOwnerKind,
+    LiveSurfaceEndedEvent, LiveSurfaceFrameCodec, LiveSurfaceFrameHeader, LiveSurfaceGeometry,
+    LiveSurfaceGeometryEvent, LiveSurfaceHello, LiveSurfaceInputAckEvent, LiveSurfaceInputAction,
+    LiveSurfaceKey, LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceNormalizedPoint,
+    LiveSurfacePause, LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume,
+    LiveSurfaceServerMessage, LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse,
+    LiveSurfaceViewerMode, LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Method;
@@ -40,8 +38,6 @@ pub const LIVE_SURFACE_ERROR_IN_USE: &str = "in_use";
 pub const LIVE_SURFACE_ERROR_SESSION_ARCHIVED: &str = "session_archived";
 pub const LIVE_SURFACE_ERROR_PROJECT_ARCHIVED: &str = "project_archived";
 pub const LIVE_SURFACE_ERROR_CLOSED: &str = "live_surface_closed";
-pub const LIVE_SURFACE_ERROR_NOT_FOUND: &str = "live_surface_not_found";
-pub const LIVE_SURFACE_ERROR_LIMIT_EXCEEDED: &str = "live_surface_limit_exceeded";
 pub const LIVE_SURFACE_ERROR_SERVER_SHUTTING_DOWN: &str = "server_shutting_down";
 
 const LIVE_SURFACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

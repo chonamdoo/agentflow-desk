@@ -8,7 +8,8 @@ use url::Url;
 
 use crate::a2ui::{A2UiActionPayload, A2UiTextItem, validate_and_classify_a2ui_surface};
 use crate::a2ui_card::{A2UI_REFUSED_CODES, A2UiCardView};
-use crate::client::{DeskClient, decode_json_response};
+use crate::bots::percent_encode_path_segment;
+use crate::client::DeskClient;
 use crate::decision_evidence::{
     CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
     filter_stored_claims_only, normalize_genui_container_in_place_with_options,
@@ -1812,7 +1813,7 @@ impl DeskClient {
         let encoded_bot = encode_validated_segment(bot_id, "bot_id")?;
         let url = self.genui_url(&format!("api/bots/{encoded_bot}/genui"))?;
         let envelope: GenUiBlocksEnvelope = self
-            .genui_send_json(Method::GET, url, Option::<&()>::None)
+            .send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         let mut blocks = envelope.blocks;
         for block in &mut blocks {
@@ -1841,7 +1842,7 @@ impl DeskClient {
             "api/bots/{encoded_bot}/genui/{encoded_block}/submit"
         ))?;
         let body = GenUiSubmitBody { values };
-        self.genui_send_json(Method::POST, url, Some(&body)).await
+        self.send_json(Method::POST, url, Some(&body)).await
     }
 
     pub async fn triangulate_bot_genui(
@@ -1855,7 +1856,7 @@ impl DeskClient {
             "api/bots/{encoded_bot}/genui/{encoded_block}/triangulate"
         ))?;
         let body = serde_json::json!({});
-        self.genui_send_json(Method::POST, url, Some(&body)).await
+        self.send_json(Method::POST, url, Some(&body)).await
     }
 
     /// Calls `POST /api/bots/:botId/genui/:blockId/submit` using typed JSON values derived from `block`.
@@ -1901,7 +1902,7 @@ impl DeskClient {
             "api/bots/{encoded_bot}/genui/{encoded_block}/submit"
         ))?;
         let body = GenUiActionSubmitBody { action, values };
-        self.genui_send_json(Method::POST, url, Some(&body)).await
+        self.send_json(Method::POST, url, Some(&body)).await
     }
 
     fn genui_url(&self, relative_path: &str) -> Result<Url, DeskError> {
@@ -1912,27 +1913,6 @@ impl DeskClient {
             ));
         }
         Ok(url)
-    }
-
-    async fn genui_send_json<B, T>(
-        &self,
-        method: Method,
-        url: Url,
-        body: Option<&B>,
-    ) -> Result<T, DeskError>
-    where
-        B: Serialize + ?Sized,
-        T: DeserializeOwned,
-    {
-        let mut request = self.authorized_request(method, url)?;
-        if let Some(payload) = body {
-            request = request.json(payload);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
     }
 }
 
@@ -2165,24 +2145,7 @@ fn encode_validated_segment(segment: &str, name: &str) -> Result<String, DeskErr
             "{name} must not be a relative path segment"
         )));
     }
-    Ok(percent_encode_segment(segment))
-}
-
-fn percent_encode_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        let is_unreserved =
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if is_unreserved {
-            encoded.push(*byte as char);
-        } else {
-            encoded.push('%');
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0x0F) as usize] as char);
-        }
-    }
-    encoded
+    Ok(percent_encode_path_segment(segment))
 }
 #[cfg(test)]
 mod tests {
