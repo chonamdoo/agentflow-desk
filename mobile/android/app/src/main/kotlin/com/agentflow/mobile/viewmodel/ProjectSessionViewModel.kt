@@ -24,6 +24,9 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.SessionLimitState
+import com.agentflow.mobile.core.model.TurnTiming
+import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.ReportedTodoList
@@ -228,6 +231,10 @@ data class ProjectSessionUiState(
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val reloadCount: Int = 0,
     val composerNotice: String? = null,
+    val limitState: SessionLimitState? = null,
+    val limitCheckedAtEpochMs: Long? = null,
+    val turnTiming: TurnTiming? = null,
+    val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -284,6 +291,11 @@ class ProjectSessionViewModel internal constructor(
         clockMs = System::currentTimeMillis,
         compactRepository = compactRepository,
     )
+
+    private var requestedWorktreeConflictsKey: String? = null
+    private var loadedWorktreeConflictsKey: String? = null
+    private var worktreeConflictsLoadedAtMs = 0L
+    private var worktreeConflictsJob: Job? = null
 
     private enum class LoadOutcome {
         APPLIED,
@@ -821,6 +833,7 @@ class ProjectSessionViewModel internal constructor(
         } else {
             saveCurrentSessionDraft()
             activeSendId = null
+            cancelWorktreeConflicts()
             loadGeneration += 1L
             sideChatScopeGeneration += 1L
             sideChatRequestGeneration += 1L
@@ -907,6 +920,7 @@ class ProjectSessionViewModel internal constructor(
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
         screenSessionId = null
+        cancelWorktreeConflicts()
         if (mutableState.value.followSessionId != null || mutableState.value.isReconnecting) {
             mutableState.value = mutableState.value.copy(followSessionId = null, isReconnecting = false)
         }
@@ -1204,6 +1218,17 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
                         if (event.sessionId == sessionId && !mutableState.value.isDeleted) {
+                            if (event.autonomy != null || event.effectiveAutonomy != null) {
+                                val current = mutableState.value
+                                mutableState.value = current.copy(
+                                    session = current.session?.let {
+                                        it.copy(
+                                            autonomy = event.autonomy ?: it.autonomy,
+                                            effectiveAutonomy = event.effectiveAutonomy ?: it.effectiveAutonomy,
+                                        )
+                                    },
+                                )
+                            }
                             if (event.isTerminal && lastProgressTurnId == null) {
                                 expectActivePollsRemaining = 0
                                 mutableState.value = mutableState.value.copy(
@@ -3827,6 +3852,37 @@ class ProjectSessionViewModel internal constructor(
         return outcome
     }
 
+    private fun refreshWorktreeConflicts(sessionId: String, session: ProjectSessionSummary) {
+        val projectId = session.projectId.trim()
+        if (projectId.isEmpty() || session.isArchived) {
+            cancelWorktreeConflicts()
+            mutableState.value = mutableState.value.copy(worktreeConflicts = persistentListOf())
+            return
+        }
+        val key = "$sessionId|$projectId|${session.status}|$freshEpoch|${mutableState.value.reloadCount}"
+        if (key == requestedWorktreeConflictsKey && worktreeConflictsJob?.isActive == true) return
+        val age = clockMs() - worktreeConflictsLoadedAtMs
+        if (key == loadedWorktreeConflictsKey && age in 0 until WORKTREE_CONFLICTS_TTL_MS) return
+        requestedWorktreeConflictsKey = key
+        worktreeConflictsJob?.cancel()
+        worktreeConflictsJob = viewModelScope.launch {
+            repository.loadWorktreeConflicts(projectId, sessionId).onSuccess { conflicts ->
+                if (mutableState.value.sessionId == sessionId) {
+                    loadedWorktreeConflictsKey = key
+                    worktreeConflictsLoadedAtMs = clockMs()
+                    mutableState.value = mutableState.value.copy(worktreeConflicts = conflicts.toImmutableList())
+                }
+            }
+        }
+    }
+
+    private fun cancelWorktreeConflicts() {
+        worktreeConflictsJob?.cancel()
+        worktreeConflictsJob = null
+        requestedWorktreeConflictsKey = null
+        loadedWorktreeConflictsKey = null
+    }
+
     private fun resolveTurnStartMs(
         serverStartedAtEpochMs: Long?,
         currentStartedAtEpochMs: Long?,
@@ -3968,6 +4024,9 @@ class ProjectSessionViewModel internal constructor(
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
             activeTodoPlan = detail.activeTodoPlan,
             activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
+            limitState = detail.limitState,
+            limitCheckedAtEpochMs = detail.limitState?.let { clockMs() },
+            turnTiming = detail.turnTiming,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
             followups = when {
@@ -3995,6 +4054,7 @@ class ProjectSessionViewModel internal constructor(
                 loadNextSessionMemoriesInternal(activeSessionId, projectId)
             }
         }
+        refreshWorktreeConflicts(targetSessionId, mergedSession)
     }
 
     private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {
@@ -4164,6 +4224,7 @@ class ProjectSessionViewModel internal constructor(
     private companion object {
         const val ACTIVE_POLL_INTERVAL_MS = 2_000L
         const val IDLE_POLL_INTERVAL_MS = 5_000L
+        const val WORKTREE_CONFLICTS_TTL_MS = 20_000L
         const val MAX_POLL_BACKOFF_MS = 15_000L
         const val MAX_ACTIVE_POLLS = 310
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4

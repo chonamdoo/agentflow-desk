@@ -14,6 +14,7 @@ import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
 import com.agentflow.mobile.data.repository.BotParityRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskRealtimeRepositoryImpl
 import com.agentflow.mobile.data.repository.DeskSnapshotRepositoryImpl
+import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
@@ -73,7 +74,9 @@ abstract class WiringServerCase {
         private val retrofit = NetworkModule.provideRetrofit(http, json)
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
-        val sessions = ProjectSessionRepositoryImpl(hosts, api)
+        val sessions = ProjectSessionRepositoryImpl(hosts, api, NetworkModule.provideWorktreeConflictApi(retrofit))
+        val evidence = EvidenceRepositoryImpl(hosts, api)
+        val realtime = DeskRealtimeRepositoryImpl(hosts, DeskRealtimeClient(http), registry, expiry)
         val bots = BotParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
         val browser = BotBrowserRepositoryImpl(hosts, api)
         val parity = SessionParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)
