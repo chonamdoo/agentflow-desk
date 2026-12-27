@@ -412,6 +412,11 @@ fn handle_hill_climb(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     })
                     .map(|v| config.min_holdout_cases = Some(v))
             }
+            "--regrade-traces-dir" => {
+                i += 1;
+                require_arg(args, i, "--regrade-traces-dir")
+                    .map(|v| config.regrade_traces_dir = Some(PathBuf::from(v)))
+            }
             "--repo-root" => {
                 i += 1;
                 require_arg(args, i, "--repo-root")

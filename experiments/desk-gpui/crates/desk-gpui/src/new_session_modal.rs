@@ -618,7 +618,7 @@ pub enum StarterSubmitAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StarterPreSendOutcome {
     StaleIgnored,
-    Allowed(NewSessionSubmit),
+    Allowed(Box<NewSessionSubmit>),
     BlockedPreservingDraft(String),
 }
 
@@ -1198,18 +1198,14 @@ impl NewSessionState {
             return false;
         }
         let target_scope = (self.host_connection, project_id.clone());
-        if self.starter_loaded_scope.as_ref() == Some(&target_scope)
+        !(self.starter_loaded_scope.as_ref() == Some(&target_scope)
             && matches!(
                 self.starter_load_state,
                 StarterIssuesLoadState::Loading
                     | StarterIssuesLoadState::Loaded(_)
                     | StarterIssuesLoadState::Unsupported
                     | StarterIssuesLoadState::Failed(_)
-            )
-        {
-            return false;
-        }
-        true
+            ))
     }
 
     pub fn is_starter_issues_capability_available(&self) -> bool {
@@ -1796,7 +1792,7 @@ impl NewSessionState {
                         }
                     }
                     self.starter_send_block_notice = None;
-                    StarterPreSendOutcome::Allowed(submit)
+                    StarterPreSendOutcome::Allowed(Box::new(submit))
                 } else {
                     self.submitting = false;
                     let status = if resp.status == StarterIssueRevalidationStatus::Ok {
@@ -2256,7 +2252,7 @@ impl NewSessionModal {
                 StarterPreSendOutcome::StaleIgnored => false,
                 StarterPreSendOutcome::Allowed(submit) => {
                     self.model_picker_open = false;
-                    (self.on_submit)(submit);
+                    (self.on_submit)(*submit);
                     cx.notify();
                     true
                 }
@@ -5664,8 +5660,10 @@ mod tests {
 
     #[test]
     fn presend_revalidation_clears_existing_issue_link_when_verified_repo_is_invalid() {
-        let mut state = NewSessionState::default();
-        state.modal_open = true;
+        let mut state = NewSessionState {
+            modal_open: true,
+            ..Default::default()
+        };
         state.reset_for_connection(1);
         state.sync_runtime_status(false, HostMode::Normal, false, false, false);
         state.sync_project_meta(HashMap::from([(

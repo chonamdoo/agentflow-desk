@@ -9,6 +9,10 @@ import { useOptionalSnapshotData } from "@/lib/queries";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
+import {
+  isValidSlashCommandEntryShape,
+  normalizeSlashCommandProvider,
+} from "./slash-command-compat";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
 
@@ -60,6 +64,7 @@ export type SuggestionSource =
   | {
       kind: "session";
       sessionId: string;
+      provider?: string | null;
       homeMentions?: boolean;
       sideChatDisabledReason?: string | null;
     }
@@ -80,12 +85,18 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const providers = useOptionalSnapshotData((s) => s.providers ?? EMPTY_PROVIDERS, EMPTY_PROVIDERS);
   const trigger: Trigger | null = useMemo(() => detectTrigger(text, caret), [text, caret]);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-  const sourceKey =
+  const resolvedProvider = normalizeSlashCommandProvider(
+    source.kind === "role" && source.projectId
+      ? (source.provider ?? providers[0]?.id ?? null)
+      : source.provider,
+    providers,
+  );
+  const commandsSourceKey =
     source.kind === "session"
-      ? [source.sessionId]
+      ? [source.sessionId, resolvedProvider]
       : source.kind === "project"
-        ? ["project", source.projectId, source.provider]
-        : ["role", source.role, source.projectId, source.provider];
+        ? ["project", source.projectId, resolvedProvider]
+        : ["role", source.role, source.projectId, resolvedProvider];
   const mentionSourceKey =
     source.kind === "session"
       ? [source.sessionId]
@@ -108,41 +119,34 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     source.kind === "session"
       ? true
       : source.kind === "project"
-        ? Boolean(source.provider)
-        : Boolean(source.projectId || client.listGlobalSlashCommands);
+        ? Boolean(resolvedProvider)
+        : Boolean(source.projectId ? resolvedProvider : client.listGlobalSlashCommands);
 
-  const roleTargetProvider =
-    source.kind === "role" && source.projectId
-      ? (source.provider ?? providers[0]?.id ?? null)
-      : null;
   const mentionQuery = trigger?.kind === "mention" ? trigger.query : null;
   const botsQueryKey = ["composer-bots", authScope] as const;
   const commandsQueryKey =
     source.kind === "role" && source.projectId
-      ? ([
-          "commands",
-          "role",
-          source.role,
-          source.projectId,
-          roleTargetProvider,
-          authScope,
-        ] as const)
-      : (["commands", ...sourceKey, authScope] as const);
+      ? (["commands", "role", source.role, source.projectId, resolvedProvider, authScope] as const)
+      : (["commands", ...commandsSourceKey, authScope] as const);
 
   const fetchCommands = (signal?: AbortSignal) => {
-    if (source.kind === "session") return client.listSlashCommands(source.sessionId, signal);
+    if (source.kind === "session") {
+      return resolvedProvider
+        ? client.listSlashCommands(source.sessionId, signal, resolvedProvider)
+        : client.listSlashCommands(source.sessionId, signal);
+    }
     if (source.kind === "project") {
-      return source.provider
-        ? client.listProjectSlashCommands(source.projectId, source.provider, signal)
+      return resolvedProvider
+        ? client.listProjectSlashCommands(source.projectId, resolvedProvider, signal)
         : Promise.resolve([]);
     }
     if (source.projectId) {
-      return roleTargetProvider
-        ? client.listProjectSlashCommands(source.projectId, roleTargetProvider, signal)
+      return resolvedProvider
+        ? client.listProjectSlashCommands(source.projectId, resolvedProvider, signal)
         : Promise.resolve([]);
     }
     return client.listGlobalSlashCommands
-      ? client.listGlobalSlashCommands(source.provider ?? undefined, signal)
+      ? client.listGlobalSlashCommands(resolvedProvider ?? undefined, signal)
       : Promise.resolve([]);
   };
 
@@ -234,18 +238,18 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
       if (!allowBots) return files;
       return [...botSuggestions(bots.isError ? [] : (bots.data ?? []), trigger.query), ...files];
     }
+    const validCommands = (commands.data ?? []).filter(isValidSlashCommandEntryShape);
     const rawCommands: SideChatSlashCommand[] =
       sourceKind === "session" || sourceKind === "role"
-        ? withSideChatCommands(commands.data ?? [], sideChatDisabledReason, lang)
-        : (commands.data ?? []);
+        ? withSideChatCommands(validCommands, sideChatDisabledReason, lang)
+        : validCommands;
     const ranked = rankCommands(rawCommands, trigger.query);
     const toSuggestion = (c: SideChatSlashCommand): Suggestion => {
       const isSkill = c.kind === "skill";
-      const label = c.name.startsWith("skill:")
-        ? `/${c.name}`
-        : isSkill
-          ? `/skill:${c.name}`
-          : `/${c.name}`;
+      const hasSkillPrefix = c.name.toLowerCase().startsWith("skill:");
+      const label = isSkill
+        ? `/skill:${hasSkillPrefix ? c.name.slice("skill:".length) : c.name}`
+        : `/${c.name}`;
       return {
         id: c.name,
         label,
@@ -253,7 +257,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         argumentHint: c.argumentHint ?? (isSkill ? "arguments" : undefined),
         group: isSkill ? "skill" : "command",
         icon: isSkill ? ("skill" as const) : ("command" as const),
-        insert: isSkill ? label : `/${c.name}`,
+        insert: label,
         ...(c.disabledReason ? { disabledReason: c.disabledReason } : {}),
       };
     };
@@ -274,7 +278,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     lang,
   ]);
 
-  const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : sourceKey;
+  const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : commandsSourceKey;
   const open = Boolean(trigger) && dismissedAt !== trigger?.start;
   const triggerKey = trigger && open ? `${trigger.kind}:${trigger.start}:${trigger.query}` : "";
   const resetKey = `${triggerKey}\0${activeSourceKey.join("\0")}\0${authScope}`;

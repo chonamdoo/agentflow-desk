@@ -1253,11 +1253,12 @@ impl PersonalConnectionsView {
             } else if key == "right" {
                 buf.move_right();
                 cx.notify();
-            } else if let Some(ch) = event.keystroke.key_char.as_deref() {
-                if !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control {
-                    buf.replace_text_in_range(None, ch);
-                    cx.notify();
-                }
+            } else if let Some(ch) = event.keystroke.key_char.as_deref()
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+            {
+                buf.replace_text_in_range(None, ch);
+                cx.notify();
             }
         }
     }
@@ -1266,13 +1267,12 @@ impl PersonalConnectionsView {
         &self,
         id: SharedString,
         label: String,
-        enabled: bool,
-        danger: bool,
-        primary: bool,
+        flags: (bool, bool, bool),
         palette: &'static ThemePalette,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let (enabled, danger, primary) = flags;
         let (bg, fg, border_col) = if danger {
             let (dfg, dbg, dborder) = danger_pill_colors(palette);
             (dbg, dfg, dborder)
@@ -1280,11 +1280,7 @@ impl PersonalConnectionsView {
             let (pbg, pfg) = primary_action_style(palette, enabled);
             (pbg, pfg, pbg)
         } else {
-            (
-                rgb(palette.s2).into(),
-                rgb(palette.fg2).into(),
-                rgba(palette.line2),
-            )
+            (rgb(palette.s2), rgb(palette.fg2), rgba(palette.line2))
         };
         div()
             .id(id)
@@ -1313,13 +1309,12 @@ impl PersonalConnectionsView {
         &self,
         id: SharedString,
         key: PersonalFieldKey,
-        label: &'static str,
-        placeholder: &'static str,
-        value: &str,
+        copy: (&'static str, &'static str, &str),
         palette: &'static ThemePalette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let (label, placeholder, value) = copy;
         let is_active =
             self.active_field.as_ref() == Some(&key) && self.focus_handle.is_focused(window);
         let display = if value.is_empty() { placeholder } else { value };
@@ -1426,9 +1421,7 @@ impl Render for PersonalConnectionsView {
             .child(self.render_pill_button(
                 "personal-refresh".into(),
                 "새로고침".to_string(),
-                !self.busy,
-                false,
-                false,
+                (!self.busy, false, false),
                 palette,
                 |this, _, cx| {
                     this.invalidate_transient_state();
@@ -1479,9 +1472,7 @@ impl Render for PersonalConnectionsView {
                 service_row = service_row.child(self.render_pill_button(
                     format!("personal-connect-{}", svc.kind).into(),
                     label,
-                    !self.busy,
-                    false,
-                    false,
+                    (!self.busy, false, false),
                     palette,
                     move |this, _, cx| this.start_service_connect(svc_clone.clone(), cx),
                     cx,
@@ -1522,9 +1513,7 @@ impl Render for PersonalConnectionsView {
                     oauth_card = oauth_card.child(self.render_text_field(
                         "personal-oauth-client-id".into(),
                         PersonalFieldKey::ClientId,
-                        "OAuth 클라이언트 ID",
-                        "클라이언트 ID 입력",
-                        &cid_text,
+                        ("OAuth 클라이언트 ID", "클라이언트 ID 입력", &cid_text),
                         palette,
                         window,
                         cx,
@@ -1538,9 +1527,7 @@ impl Render for PersonalConnectionsView {
                 oauth_card = oauth_card.child(self.render_pill_button(
                     "personal-remember-toggle".into(),
                     remember_label.to_string(),
-                    !self.busy,
-                    false,
-                    false,
+                    (!self.busy, false, false),
                     palette,
                     |this, _, cx| {
                         this.remember_secrets = !this.remember_secrets;
@@ -1554,9 +1541,7 @@ impl Render for PersonalConnectionsView {
                     oauth_actions = oauth_actions.child(self.render_pill_button(
                         "personal-open-google".into(),
                         "Google에서 계정 선택 및 인증".to_string(),
-                        true,
-                        false,
-                        true,
+                        (true, false, true),
                         palette,
                         move |_, _, cx| cx.open_url(&url_open),
                         cx,
@@ -1565,9 +1550,7 @@ impl Render for PersonalConnectionsView {
                     oauth_actions = oauth_actions.child(self.render_pill_button(
                         "personal-prepare-login".into(),
                         "로그인 준비".to_string(),
-                        !self.busy,
-                        false,
-                        true,
+                        (!self.busy, false, true),
                         palette,
                         |this, _, cx| this.begin_oauth(cx),
                         cx,
@@ -1576,9 +1559,7 @@ impl Render for PersonalConnectionsView {
                 oauth_actions = oauth_actions.child(self.render_pill_button(
                     "personal-cancel-login".into(),
                     "취소".to_string(),
-                    true,
-                    false,
-                    false,
+                    (true, false, false),
                     palette,
                     |this, _, cx| {
                         this.invalidate_transient_state();
@@ -1615,9 +1596,7 @@ impl Render for PersonalConnectionsView {
                                         format!("personal-retry-cleanup-{}", pending.connection_id)
                                             .into(),
                                         "정리 재시도".to_string(),
-                                        !self.busy,
-                                        false,
-                                        false,
+                                        (!self.busy, false, false),
                                         palette,
                                         move |this, _, cx| {
                                             this.unlink_connection(cid.clone(), None, cx);
@@ -1719,9 +1698,7 @@ impl Render for PersonalConnectionsView {
                         .child(self.render_text_field(
                             "personal-alias-input".into(),
                             PersonalFieldKey::Alias,
-                            "이 기기의 별칭",
-                            "별칭 입력 (최대 40자)",
-                            &alias_text,
+                            ("이 기기의 별칭", "별칭 입력 (최대 40자)", &alias_text),
                             palette,
                             window,
                             cx,
@@ -1729,9 +1706,7 @@ impl Render for PersonalConnectionsView {
                         .child(self.render_pill_button(
                             "personal-alias-save".into(),
                             "별칭 저장".to_string(),
-                            !self.busy,
-                            false,
-                            false,
+                            (!self.busy, false, false),
                             palette,
                             |this, _, cx| this.save_alias(cx),
                             cx,
@@ -1744,9 +1719,7 @@ impl Render for PersonalConnectionsView {
                     detail = detail.child(self.render_pill_button(
                         "personal-refresh-oauth".into(),
                         "인증 갱신".to_string(),
-                        !self.busy,
-                        false,
-                        true,
+                        (!self.busy, false, true),
                         palette,
                         |this, _, cx| this.refresh_connection(cx),
                         cx,
@@ -1815,9 +1788,7 @@ impl Render for PersonalConnectionsView {
                                         )
                                         .into(),
                                         "허용 해제".to_string(),
-                                        !self.busy,
-                                        false,
-                                        false,
+                                        (!self.busy, false, false),
                                         palette,
                                         move |this, _, cx| {
                                             this.toggle_grant(g_key.clone(), false, cx);
@@ -1829,266 +1800,191 @@ impl Render for PersonalConnectionsView {
                     }
                 }
 
-                if ready {
-                    if let Some(svc) = svc {
-                        detail = detail.child(self.render_pill_button(
-                            "personal-load-bots".into(),
-                            "봇 목록 불러오기".to_string(),
-                            !self.busy,
-                            false,
-                            false,
-                            palette,
-                            |this, _, cx| this.load_bots(cx),
-                            cx,
-                        ));
-                        if !self.bots.is_empty() {
-                            let mut bot_row =
-                                div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
-                            for b in self.bots.clone() {
-                                let bid = b.bot_id.clone();
-                                let selected_bot =
-                                    self.scope.as_ref().is_some_and(|s| s.bot_id == bid);
-                                bot_row = bot_row.child(self.render_pill_button(
-                                    format!("personal-bot-{bid}").into(),
-                                    format!("{} · {}", b.display_name, b.bot_id),
-                                    !self.busy,
-                                    false,
-                                    selected_bot,
+                if ready && let Some(svc) = svc {
+                    detail = detail.child(self.render_pill_button(
+                        "personal-load-bots".into(),
+                        "봇 목록 불러오기".to_string(),
+                        (!self.busy, false, false),
+                        palette,
+                        |this, _, cx| this.load_bots(cx),
+                        cx,
+                    ));
+                    if !self.bots.is_empty() {
+                        let mut bot_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
+                        for b in self.bots.clone() {
+                            let bid = b.bot_id.clone();
+                            let selected_bot = self.scope.as_ref().is_some_and(|s| s.bot_id == bid);
+                            bot_row = bot_row.child(self.render_pill_button(
+                                format!("personal-bot-{bid}").into(),
+                                format!("{} · {}", b.display_name, b.bot_id),
+                                (!self.busy, false, selected_bot),
+                                palette,
+                                move |this, _, cx| this.select_bot(bid.clone(), cx),
+                                cx,
+                            ));
+                        }
+                        detail = detail.child(bot_row);
+                    }
+
+                    if let Some(scope) = self.scope.clone() {
+                        detail = detail.child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child(format!("비공개 대화 {}", scope.conversation_id)),
+                        );
+                        let mut op_row = div().flex().flex_wrap().gap(px(space::S2U));
+                        let mail_list_key = PersonalGrantKey {
+                            bot_id: scope.bot_id.clone(),
+                            context_kind: "direct".to_string(),
+                            context_id: scope.conversation_id.clone(),
+                            operation: "mail.list".to_string(),
+                        };
+                        let has_mail_list = grant_allowed(&conn, &mail_list_key);
+                        for op in &svc.operations {
+                            let op_key = PersonalGrantKey {
+                                bot_id: scope.bot_id.clone(),
+                                context_kind: "direct".to_string(),
+                                context_id: scope.conversation_id.clone(),
+                                operation: op.clone(),
+                            };
+                            if !grant_allowed(&conn, &op_key) {
+                                let enabled = !self.busy && (op != "mail.read" || has_mail_list);
+                                op_row = op_row.child(self.render_pill_button(
+                                    format!("personal-grant-op-{op}").into(),
+                                    format!("{} 허용", operation_name_ko(op)),
+                                    (enabled, false, true),
                                     palette,
-                                    move |this, _, cx| this.select_bot(bid.clone(), cx),
+                                    move |this, _, cx| {
+                                        this.toggle_grant(op_key.clone(), true, cx);
+                                    },
                                     cx,
                                 ));
                             }
-                            detail = detail.child(bot_row);
                         }
+                        detail = detail.child(op_row);
 
-                        if let Some(scope) = self.scope.clone() {
-                            detail = detail.child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(format!("비공개 대화 {}", scope.conversation_id)),
-                            );
-                            let mut op_row = div().flex().flex_wrap().gap(px(space::S2U));
-                            let mail_list_key = PersonalGrantKey {
+                        for wf in &scope.workflows {
+                            let wf_key = PersonalGrantKey {
                                 bot_id: scope.bot_id.clone(),
-                                context_kind: "direct".to_string(),
-                                context_id: scope.conversation_id.clone(),
+                                context_kind: "workflow".to_string(),
+                                context_id: wf.workflow_id.clone(),
                                 operation: "mail.list".to_string(),
                             };
-                            let has_mail_list = grant_allowed(&conn, &mail_list_key);
-                            for op in &svc.operations {
-                                let op_key = PersonalGrantKey {
-                                    bot_id: scope.bot_id.clone(),
-                                    context_kind: "direct".to_string(),
-                                    context_id: scope.conversation_id.clone(),
-                                    operation: op.clone(),
-                                };
-                                if !grant_allowed(&conn, &op_key) {
-                                    let enabled =
-                                        !self.busy && (op != "mail.read" || has_mail_list);
-                                    op_row = op_row.child(self.render_pill_button(
-                                        format!("personal-grant-op-{op}").into(),
-                                        format!("{} 허용", operation_name_ko(op)),
-                                        enabled,
-                                        false,
-                                        true,
-                                        palette,
-                                        move |this, _, cx| {
-                                            this.toggle_grant(op_key.clone(), true, cx);
-                                        },
-                                        cx,
-                                    ));
-                                }
-                            }
-                            detail = detail.child(op_row);
-
-                            for wf in &scope.workflows {
-                                let wf_key = PersonalGrantKey {
-                                    bot_id: scope.bot_id.clone(),
-                                    context_kind: "workflow".to_string(),
-                                    context_id: wf.workflow_id.clone(),
-                                    operation: "mail.list".to_string(),
-                                };
-                                let wf_clone = wf.clone();
-                                let wf_allowed = grant_allowed(&conn, &wf_key);
-                                detail = detail.child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(space::S2U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .text_color(rgb(palette.fg2))
-                                                .child(format!("워크플로 · {}", wf.name)),
-                                        )
-                                        .child(if wf_allowed {
-                                            self.render_pill_button(
-                                                format!("personal-wf-run-{}", wf.workflow_id)
-                                                    .into(),
-                                                "새로 조회".to_string(),
-                                                !self.busy,
-                                                false,
-                                                true,
-                                                palette,
-                                                move |this, _, cx| {
-                                                    this.run_workflow(wf_clone.clone(), cx);
-                                                },
-                                                cx,
-                                            )
-                                        } else {
-                                            self.render_pill_button(
-                                                format!("personal-wf-grant-{}", wf.workflow_id)
-                                                    .into(),
-                                                "워크플로 허용".to_string(),
-                                                !self.busy,
-                                                false,
-                                                false,
-                                                palette,
-                                                move |this, _, cx| {
-                                                    this.toggle_grant(wf_key.clone(), true, cx);
-                                                },
-                                                cx,
-                                            )
-                                        }),
-                                );
-                            }
-
-                            let primary_op = if conn.kind == "gmail" {
-                                "mail.list"
-                            } else {
-                                "calendar.availability"
-                            };
-                            let primary_key = PersonalGrantKey {
-                                bot_id: scope.bot_id.clone(),
-                                context_kind: "direct".to_string(),
-                                context_id: scope.conversation_id.clone(),
-                                operation: primary_op.to_string(),
-                            };
-                            if grant_allowed(&conn, &primary_key) {
-                                let date_val = self.query_date_buf.text().to_string();
-                                let mut q_row = div()
+                            let wf_clone = wf.clone();
+                            let wf_allowed = grant_allowed(&conn, &wf_key);
+                            detail = detail.child(
+                                div()
                                     .w_full()
                                     .flex()
                                     .flex_wrap()
-                                    .items_end()
+                                    .items_center()
                                     .gap(px(space::S2U))
-                                    .child(self.render_text_field(
-                                        "personal-query-date".into(),
-                                        PersonalFieldKey::QueryDate,
-                                        "조회 날짜 · 서울",
-                                        "YYYY-MM-DD",
-                                        &date_val,
-                                        palette,
-                                        window,
-                                        cx,
-                                    ));
-                                if conn.kind == "google_calendar" {
-                                    let min_val = self.query_minutes_buf.text().to_string();
-                                    q_row = q_row.child(self.render_text_field(
-                                        "personal-query-minutes".into(),
-                                        PersonalFieldKey::QueryMinutes,
-                                        "최소 빈 시간(분)",
-                                        "60",
-                                        &min_val,
-                                        palette,
-                                        window,
-                                        cx,
-                                    ));
-                                } else {
-                                    let search_val = self.query_search_buf.text().to_string();
-                                    q_row = q_row.child(self.render_text_field(
-                                        "personal-query-search".into(),
-                                        PersonalFieldKey::QuerySearch,
-                                        "받은편지함 검색어",
-                                        "검색어 입력",
-                                        &search_val,
-                                        palette,
-                                        window,
-                                        cx,
-                                    ));
-                                }
-                                q_row = q_row.child(self.render_pill_button(
-                                    "personal-run-query".into(),
-                                    if conn.kind == "google_calendar" {
-                                        "기본 달력 빈 시간 조회".to_string()
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T12))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(format!("워크플로 · {}", wf.name)),
+                                    )
+                                    .child(if wf_allowed {
+                                        self.render_pill_button(
+                                            format!("personal-wf-run-{}", wf.workflow_id).into(),
+                                            "새로 조회".to_string(),
+                                            (!self.busy, false, true),
+                                            palette,
+                                            move |this, _, cx| {
+                                                this.run_workflow(wf_clone.clone(), cx);
+                                            },
+                                            cx,
+                                        )
                                     } else {
-                                        "메일 목록 조회".to_string()
-                                    },
-                                    !self.busy,
-                                    false,
-                                    true,
+                                        self.render_pill_button(
+                                            format!("personal-wf-grant-{}", wf.workflow_id).into(),
+                                            "워크플로 허용".to_string(),
+                                            (!self.busy, false, false),
+                                            palette,
+                                            move |this, _, cx| {
+                                                this.toggle_grant(wf_key.clone(), true, cx);
+                                            },
+                                            cx,
+                                        )
+                                    }),
+                            );
+                        }
+
+                        let primary_op = if conn.kind == "gmail" {
+                            "mail.list"
+                        } else {
+                            "calendar.availability"
+                        };
+                        let primary_key = PersonalGrantKey {
+                            bot_id: scope.bot_id.clone(),
+                            context_kind: "direct".to_string(),
+                            context_id: scope.conversation_id.clone(),
+                            operation: primary_op.to_string(),
+                        };
+                        if grant_allowed(&conn, &primary_key) {
+                            let date_val = self.query_date_buf.text().to_string();
+                            let mut q_row = div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_end()
+                                .gap(px(space::S2U))
+                                .child(self.render_text_field(
+                                    "personal-query-date".into(),
+                                    PersonalFieldKey::QueryDate,
+                                    ("조회 날짜 · 서울", "YYYY-MM-DD", &date_val),
                                     palette,
-                                    |this, _, cx| this.execute_read(None, cx),
+                                    window,
                                     cx,
                                 ));
-                                detail = detail.child(q_row);
+                            if conn.kind == "google_calendar" {
+                                let min_val = self.query_minutes_buf.text().to_string();
+                                q_row = q_row.child(self.render_text_field(
+                                    "personal-query-minutes".into(),
+                                    PersonalFieldKey::QueryMinutes,
+                                    ("최소 빈 시간(분)", "60", &min_val),
+                                    palette,
+                                    window,
+                                    cx,
+                                ));
+                            } else {
+                                let search_val = self.query_search_buf.text().to_string();
+                                q_row = q_row.child(self.render_text_field(
+                                    "personal-query-search".into(),
+                                    PersonalFieldKey::QuerySearch,
+                                    ("받은편지함 검색어", "검색어 입력", &search_val),
+                                    palette,
+                                    window,
+                                    cx,
+                                ));
                             }
+                            q_row = q_row.child(self.render_pill_button(
+                                "personal-run-query".into(),
+                                if conn.kind == "google_calendar" {
+                                    "기본 달력 빈 시간 조회".to_string()
+                                } else {
+                                    "메일 목록 조회".to_string()
+                                },
+                                (!self.busy, false, true),
+                                palette,
+                                |this, _, cx| this.execute_read(None, cx),
+                                cx,
+                            ));
+                            detail = detail.child(q_row);
                         }
                     }
                 }
 
-                if let Some(wf_out) = self.workflow_outcome.clone() {
-                    if wf_out.connection_id == conn.connection_id
-                        && wf_out.connection_version == conn.version
-                        && ready
-                        && grant_allowed(&conn, &wf_out.grant)
-                    {
-                        detail = detail.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S2U))
-                                .p(px(space::S3U))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T12))
-                                        .text_color(rgb(palette.fg))
-                                        .child(wf_out.summary),
-                                )
-                                .child(self.render_pill_button(
-                                    "personal-wf-close".into(),
-                                    "결과 닫기".to_string(),
-                                    !self.busy,
-                                    false,
-                                    false,
-                                    palette,
-                                    |this, _, cx| {
-                                        this.workflow_outcome = None;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
-                        );
-                    }
-                }
-
-                if let Some(verified) = self.answer.clone() {
-                    if verified.connection_id == conn.connection_id
-                        && verified.connection_version == conn.version
-                        && ready
-                        && grant_allowed(&conn, &verified.grant)
-                    {
-                        let mail_read_allowed = self.scope.as_ref().is_some_and(|s| {
-                            grant_allowed(
-                                &conn,
-                                &PersonalGrantKey {
-                                    bot_id: s.bot_id.clone(),
-                                    context_kind: "direct".to_string(),
-                                    context_id: s.conversation_id.clone(),
-                                    operation: "mail.read".to_string(),
-                                },
-                            )
-                        });
-                        let mut result_box = div()
+                if let Some(wf_out) = self.workflow_outcome.clone()
+                    && wf_out.connection_id == conn.connection_id
+                    && wf_out.connection_version == conn.version
+                    && ready
+                    && grant_allowed(&conn, &wf_out.grant)
+                {
+                    detail = detail.child(
+                        div()
                             .w_full()
                             .flex()
                             .flex_col()
@@ -2102,133 +1998,170 @@ impl Render for PersonalConnectionsView {
                                 div()
                                     .text_size(px(type_scale::legacy::T12))
                                     .text_color(rgb(palette.fg))
-                                    .child(verified.answer.summary.clone()),
+                                    .child(wf_out.summary),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!(
-                                        "{} #{} · {} · {}",
-                                        service_name_ko(&conn.kind),
-                                        conn.number,
-                                        verified.answer.result.time_zone,
-                                        verified.answer.result.observed_at
-                                    )),
-                            );
-                        if verified.answer.result.status == "partial" {
-                            result_box = result_box.child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(format!(
-                                        "일부 누락 · {}건",
-                                        verified.answer.result.missing
-                                    )),
-                            );
-                        }
-                        if verified.answer.result.next_cursor.is_some() {
-                            result_box = result_box.child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg2))
-                                    .child("다음 페이지가 있습니다. 조건을 좁혀 주세요."),
-                            );
-                        }
-                        for (idx, item) in verified.answer.result.items.iter().enumerate() {
-                            match item {
-                                PersonalChatItem::Text { text } => {
-                                    result_box = result_box.child(
-                                        div()
-                                            .overflow_hidden()
-                                            .text_size(px(type_scale::legacy::T12))
-                                            .text_color(rgb(palette.fg))
-                                            .child(text.clone()),
-                                    );
-                                }
-                                PersonalChatItem::Slot { start, end } => {
-                                    result_box = result_box.child(
-                                        div()
-                                            .text_size(px(type_scale::legacy::T12))
-                                            .text_color(rgb(palette.fg))
-                                            .child(format!("{start} ~ {end}")),
-                                    );
-                                }
-                                PersonalChatItem::Mail(mail) => {
-                                    let mail_clone = mail.clone();
-                                    let can_open = mail_read_allowed
-                                        && verified.answer.result.status == "ok"
-                                        && verified.answer.result.next_cursor.is_none();
-                                    result_box = result_box.child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(space::S2U))
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .text_size(px(type_scale::legacy::T12))
-                                                    .text_color(rgb(palette.fg))
-                                                    .child(format!(
-                                                        "{} · {} · {}",
-                                                        mail.subject, mail.sender, mail.received_at
-                                                    )),
-                                            )
-                                            .when(can_open, |d| {
-                                                d.child(self.render_pill_button(
-                                                    format!("personal-mail-select-{idx}").into(),
-                                                    "상세 선택".to_string(),
-                                                    !self.busy,
-                                                    false,
-                                                    false,
-                                                    palette,
-                                                    move |this, _, cx| {
-                                                        this.selected_mail_target =
-                                                            Some(mail_clone.clone());
-                                                        cx.notify();
-                                                    },
-                                                    cx,
-                                                ))
-                                            }),
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(target) = self.selected_mail_target.clone() {
-                            let verified_query = verified.query.clone();
-                            result_box = result_box.child(self.render_pill_button(
-                                "personal-mail-open-confirmed".into(),
-                                "선택한 메일 다시 확인 후 열기".to_string(),
-                                !self.busy,
-                                false,
-                                true,
+                            .child(self.render_pill_button(
+                                "personal-wf-close".into(),
+                                "결과 닫기".to_string(),
+                                (!self.busy, false, false),
                                 palette,
-                                move |this, _, cx| {
-                                    this.execute_read(
-                                        Some((verified_query.clone(), target.clone())),
-                                        cx,
-                                    );
+                                |this, _, cx| {
+                                    this.workflow_outcome = None;
+                                    cx.notify();
                                 },
                                 cx,
-                            ));
+                            )),
+                    );
+                }
+
+                if let Some(verified) = self.answer.clone()
+                    && verified.connection_id == conn.connection_id
+                    && verified.connection_version == conn.version
+                    && ready
+                    && grant_allowed(&conn, &verified.grant)
+                {
+                    let mail_read_allowed = self.scope.as_ref().is_some_and(|s| {
+                        grant_allowed(
+                            &conn,
+                            &PersonalGrantKey {
+                                bot_id: s.bot_id.clone(),
+                                context_kind: "direct".to_string(),
+                                context_id: s.conversation_id.clone(),
+                                operation: "mail.read".to_string(),
+                            },
+                        )
+                    });
+                    let mut result_box = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
+                        .p(px(space::S3U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg))
+                                .child(verified.answer.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!(
+                                    "{} #{} · {} · {}",
+                                    service_name_ko(&conn.kind),
+                                    conn.number,
+                                    verified.answer.result.time_zone,
+                                    verified.answer.result.observed_at
+                                )),
+                        );
+                    if verified.answer.result.status == "partial" {
+                        result_box = result_box.child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child(format!("일부 누락 · {}건", verified.answer.result.missing)),
+                        );
+                    }
+                    if verified.answer.result.next_cursor.is_some() {
+                        result_box = result_box.child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg2))
+                                .child("다음 페이지가 있습니다. 조건을 좁혀 주세요."),
+                        );
+                    }
+                    for (idx, item) in verified.answer.result.items.iter().enumerate() {
+                        match item {
+                            PersonalChatItem::Text { text } => {
+                                result_box = result_box.child(
+                                    div()
+                                        .overflow_hidden()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .text_color(rgb(palette.fg))
+                                        .child(text.clone()),
+                                );
+                            }
+                            PersonalChatItem::Slot { start, end } => {
+                                result_box = result_box.child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!("{start} ~ {end}")),
+                                );
+                            }
+                            PersonalChatItem::Mail(mail) => {
+                                let mail_clone = mail.clone();
+                                let can_open = mail_read_allowed
+                                    && verified.answer.result.status == "ok"
+                                    && verified.answer.result.next_cursor.is_none();
+                                result_box = result_box.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S2U))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .text_size(px(type_scale::legacy::T12))
+                                                .text_color(rgb(palette.fg))
+                                                .child(format!(
+                                                    "{} · {} · {}",
+                                                    mail.subject, mail.sender, mail.received_at
+                                                )),
+                                        )
+                                        .when(can_open, |d| {
+                                            d.child(self.render_pill_button(
+                                                format!("personal-mail-select-{idx}").into(),
+                                                "상세 선택".to_string(),
+                                                (!self.busy, false, false),
+                                                palette,
+                                                move |this, _, cx| {
+                                                    this.selected_mail_target =
+                                                        Some(mail_clone.clone());
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                        }),
+                                );
+                            }
                         }
+                    }
+                    if let Some(target) = self.selected_mail_target.clone() {
+                        let verified_query = verified.query.clone();
                         result_box = result_box.child(self.render_pill_button(
-                            "personal-result-close".into(),
-                            "결과 닫기".to_string(),
-                            !self.busy,
-                            false,
-                            false,
+                            "personal-mail-open-confirmed".into(),
+                            "선택한 메일 다시 확인 후 열기".to_string(),
+                            (!self.busy, false, true),
                             palette,
-                            |this, _, cx| {
-                                this.clear_results();
-                                cx.notify();
+                            move |this, _, cx| {
+                                this.execute_read(
+                                    Some((verified_query.clone(), target.clone())),
+                                    cx,
+                                );
                             },
                             cx,
                         ));
-                        detail = detail.child(result_box);
                     }
+                    result_box = result_box.child(self.render_pill_button(
+                        "personal-result-close".into(),
+                        "결과 닫기".to_string(),
+                        (!self.busy, false, false),
+                        palette,
+                        |this, _, cx| {
+                            this.clear_results();
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                    detail = detail.child(result_box);
                 }
 
                 let mut actions_card = div()
@@ -2256,9 +2189,7 @@ impl Render for PersonalConnectionsView {
                             .child(self.render_pill_button(
                                 "personal-actions-refresh".into(),
                                 "목록 새로고침".to_string(),
-                                !self.busy && self.personal_action_cap_allowed,
-                                false,
-                                false,
+                                (!self.busy && self.personal_action_cap_allowed, false, false),
                                 palette,
                                 |this, _, cx| this.reload_personal_actions(cx),
                                 cx,
@@ -2294,9 +2225,7 @@ impl Render for PersonalConnectionsView {
                         action_btns = action_btns.child(self.render_pill_button(
                             format!("pa-exec-{}", action.action_id).into(),
                             "실행".to_string(),
-                            true,
-                            false,
-                            true,
+                            (true, false, true),
                             palette,
                             move |this, _, cx| this.execute_personal_action(aid_exec.clone(), cx),
                             cx,
@@ -2307,9 +2236,7 @@ impl Render for PersonalConnectionsView {
                         action_btns = action_btns.child(self.render_pill_button(
                             format!("pa-reconcile-{}", action.action_id).into(),
                             "실행 결과 확인".to_string(),
-                            true,
-                            false,
-                            false,
+                            (true, false, false),
                             palette,
                             move |this, _, cx| this.reconcile_personal_action(aid_rec.clone(), cx),
                             cx,
@@ -2320,9 +2247,7 @@ impl Render for PersonalConnectionsView {
                         action_btns = action_btns.child(self.render_pill_button(
                             format!("pa-audit-{}", action.action_id).into(),
                             "변경 기록".to_string(),
-                            true,
-                            false,
-                            false,
+                            (true, false, false),
                             palette,
                             move |this, _, cx| this.load_personal_action_audit(aid_aud.clone(), cx),
                             cx,
@@ -2366,9 +2291,7 @@ impl Render for PersonalConnectionsView {
                 detail = detail.child(self.render_pill_button(
                     "personal-disconnect-toggle".into(),
                     "연결 해제 및 재인증".to_string(),
-                    !self.busy,
-                    false,
-                    false,
+                    (!self.busy, false, false),
                     palette,
                     |this, _, cx| {
                         this.clear_results();
@@ -2428,22 +2351,15 @@ impl Render for PersonalConnectionsView {
                                 .gap(px(space::S2U))
                                 .child(self.render_pill_button(
                                     "personal-local-unlink".into(),
-                                    "로컬 연결 해제".to_string(),
-                                    !self.busy,
-                                    true,
-                                    false,
+                                    "로컬 연결 해제".to_string(), (!self.busy, true, false),
                                     palette,
                                     move |this, _, cx| {
                                         this.unlink_connection(cid_local.clone(), None, cx);
                                     },
-                                    cx,
-                                ))
+                                    cx))
                                 .child(self.render_pill_button(
                                     "personal-unlink-reauth".into(),
-                                    "해제 후 재인증".to_string(),
-                                    !self.busy,
-                                    true,
-                                    false,
+                                    "해제 후 재인증".to_string(), (!self.busy, true, false),
                                     palette,
                                     move |this, _, cx| {
                                         this.unlink_connection(
@@ -2452,8 +2368,7 @@ impl Render for PersonalConnectionsView {
                                             cx,
                                         );
                                     },
-                                    cx,
-                                )),
+                                    cx)),
                         );
 
                     if let Some(preview) = self.revoke_preview.clone() {
@@ -2469,9 +2384,7 @@ impl Render for PersonalConnectionsView {
                         disconnect_box = disconnect_box.child(self.render_pill_button(
                             "personal-provider-revoke-confirm".into(),
                             "제공자 권한 취소 확인".to_string(),
-                            !self.busy,
-                            true,
-                            false,
+                            (!self.busy, true, false),
                             palette,
                             |this, _, cx| this.confirm_provider_revoke(cx),
                             cx,
@@ -2480,9 +2393,7 @@ impl Render for PersonalConnectionsView {
                         disconnect_box = disconnect_box.child(self.render_pill_button(
                             "personal-provider-revoke-preview".into(),
                             "제공자 취소 영향 확인".to_string(),
-                            !self.busy,
-                            false,
-                            false,
+                            (!self.busy, false, false),
                             palette,
                             |this, _, cx| this.load_revoke_preview(cx),
                             cx,

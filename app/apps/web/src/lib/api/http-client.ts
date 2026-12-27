@@ -351,8 +351,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         StopSubagentResponse.parse(v),
       );
     },
-    compactSession: (id) =>
-      post(`/sessions/${enc(id)}/compact`, {}, (v) => CompactSessionResponse.parse(v)),
+    compactSession: (id, body) =>
+      post(`/sessions/${enc(id)}/compact`, body?.focus ? { focus: body.focus } : {}, (v) =>
+        CompactSessionResponse.parse(v),
+      ),
     async respond(id, requestId, response) {
       await post(`/sessions/${enc(id)}/respond`, { requestId, response });
     },
@@ -625,9 +627,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       ),
     searchMentions: (id, query, signal) =>
       mentionsFrom(`/sessions/${enc(id)}/files`, query, signal),
-    listSlashCommands: (id, signal) =>
+    listSlashCommands: (id, signal, provider) =>
       get(
-        `/sessions/${enc(id)}/commands`,
+        `/sessions/${enc(id)}/commands${provider ? `?provider=${enc(provider)}` : ""}`,
         (v) => SlashCommandList.parse(v),
         signal ? { signal } : {},
       ),

@@ -37,26 +37,26 @@ use desk_protocol::{
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
     QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
-    RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
-    SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
-    SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionToolApprovalRecord, SessionTranscriptExport,
-    SessionWorkItem, SessionWorkItemHistoryEntry, SetNetworkPasswordRequest,
-    SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
-    SetupStatusResponse, SlashCommand, StartSessionOutcome, StartSessionRequest,
-    StartSideChatRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
-    TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettingsResponse, VoiceInventoryResponse,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    WorktreeCleanupOutcome, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    RealtimeNotice, RefreshProviderModelsResponse, RestoreFilesRequest, RestoreFilesResponse,
+    ResumableSessionEntry, ResumeRecoveryResponse, RoomCardCommitResult, RoomDetail, RoomMemberRef,
+    RoomMessage, RoomMessagesPage, RoomProgressEvent, RoomSummary, RuntimeResponse,
+    ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
+    SelfImprovementProposalExport, SelfImprovementSettings, SendExecuteRequest,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
+    SessionToolApprovalRecord, SessionTranscriptExport, SessionWorkItem,
+    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -68,7 +68,7 @@ use crate::add_bot_modal::{
 use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
-use crate::features::qa::browser_backend::BrowserUpdate;
+use crate::completion_check;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
@@ -487,8 +487,6 @@ pub enum BackendMsg {
         request_gen: u64,
         snapshot: desk_protocol::HealthStudioSnapshot,
     },
-    OncallReproPlanCreated(Result<desk_protocol::OncallReproPlanDto, String>),
-    OncallReproPlanDecided(Result<desk_protocol::OncallReproPlanDto, String>),
     HillClimbRunStarted(Result<desk_protocol::StartHillClimbResponse, String>),
     ScheduleCalendarLoaded {
         request_gen: u64,
@@ -603,7 +601,6 @@ pub enum BackendMsg {
         result: Result<Vec<desk_protocol::InboxItem>, String>,
     },
     SessionQuestionRespondResult {
-        inbox_id: String,
         session_id: String,
         request_id: String,
         result: Result<
@@ -728,12 +725,24 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
-    QaBrowserUpdated(u64, Box<Result<BrowserUpdate, String>>),
     SessionStarted(Result<StartSessionOutcome, String>),
     DiffLoaded {
         session_id: String,
         generation: u64,
         result: Result<DiffResult, String>,
+    },
+    DiffReviewSent {
+        session_id: String,
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    SessionFilesRestored {
+        session_id: String,
+        connection_generation: u64,
+        result: Result<RestoreFilesResponse, String>,
+    },
+    OpenRestoreConfirm {
+        session_id: String,
     },
     SessionFilesLoaded {
         session_id: String,
@@ -1307,7 +1316,6 @@ pub enum BackendMsg {
     },
     AfStateLoaded(Result<AfState, String>),
     ComputerStatusLoaded(Result<ComputerStatusDto, String>),
-    ComputerPermissionsActionDone(Result<String, String>),
     BotComputerActionDone(Result<String, String>),
     BotComputerStreamUpdate(ActiveComputerSessionDto),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
@@ -1317,7 +1325,6 @@ pub enum BackendMsg {
         result: Result<UpdateStatusResponse, String>,
     },
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
-    UpdateActionDone(Result<String, String>),
     ImageEnginesLoaded(Result<ImageEnginesResponse, String>),
     ImageTestDone(Result<ImageTestResponse, String>),
     VoiceLocalLoaded(Result<VoiceInventoryResponse, String>),
@@ -1737,9 +1744,9 @@ impl ScopedTx {
     pub(crate) async fn send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::SendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::SendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.send(msg).await,
+            Some(msg) => self.tx.send(msg).await.map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -1747,9 +1754,9 @@ impl ScopedTx {
     pub(crate) fn try_send(
         &self,
         msg: BackendMsg,
-    ) -> std::result::Result<(), async_channel::TrySendError<BackendMsg>> {
+    ) -> std::result::Result<(), Box<async_channel::TrySendError<BackendMsg>>> {
         match self.scope(msg) {
-            Some(msg) => self.tx.try_send(msg),
+            Some(msg) => self.tx.try_send(msg).map_err(Box::new),
             None => Ok(()),
         }
     }
@@ -3387,6 +3394,81 @@ impl BackendController {
         });
     }
 
+    pub fn send_diff_review(
+        &self,
+        session_id: String,
+        request_id: u64,
+        client_message_id: String,
+        text: String,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::DiffReviewSent {
+                session_id,
+                request_id,
+                result: Err("server_disconnected".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .send_session_message_with_client_id(
+                    &session_id,
+                    &text,
+                    desk_protocol::WhenBusy::Queue,
+                    &client_message_id,
+                )
+                .await
+            {
+                Ok(resp) => {
+                    if resp.is_accepted_delivery() {
+                        Ok(())
+                    } else {
+                        Err("unknown_delivery".to_string())
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::DiffReviewSent {
+                    session_id,
+                    request_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn restore_session_files(
+        &self,
+        session_id: String,
+        connection_generation: u64,
+        req: RestoreFilesRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection_generation) else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionFilesRestored {
+                session_id,
+                connection_generation,
+                result: Err("server_disconnected".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .post_session_restore(&session_id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionFilesRestored {
+                    session_id,
+                    connection_generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub fn load_session_files(&self, session_id: String, generation: u64) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -4344,7 +4426,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4362,7 +4443,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4380,7 +4460,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4395,7 +4474,6 @@ impl BackendController {
             let _ = self
                 .ui_tx
                 .try_send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: Err(
@@ -4420,7 +4498,6 @@ impl BackendController {
             }
             let _ = tx
                 .send(BackendMsg::SessionQuestionRespondResult {
-                    inbox_id,
                     session_id,
                     request_id,
                     result: res,
@@ -6381,6 +6458,7 @@ impl BackendController {
         });
     }
 
+    #[cfg(test)]
     pub fn refresh_factory_settings(&self) {
         let connection = self.connection_generation();
         let Some((client, request, mut turn)) =
@@ -6432,30 +6510,6 @@ impl BackendController {
                 .await;
         });
         true
-    }
-
-    pub fn refresh_self_improvement_settings(&self) {
-        let connection = self.connection_generation();
-        let Some((client, request, mut turn)) =
-            self.ordered_settings_client(connection, Some(&self.self_improvement_settings_gen))
-        else {
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            turn.wait().await;
-            let res = client
-                .get_self_improvement_settings()
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx
-                .send(BackendMsg::SelfImprovementSettingsLoaded {
-                    connection,
-                    request,
-                    result: res,
-                })
-                .await;
-        });
     }
 
     pub fn update_self_improvement_settings(
@@ -14556,7 +14610,19 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         .collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
-    out
+    let mut deduped: Vec<ThreadItemView> = Vec::with_capacity(out.len());
+    let mut check_row_by_chain: HashMap<String, usize> = HashMap::new();
+    for item in out {
+        if let ThreadRoleKind::CompletionCheck(ref check) = item.role_kind {
+            if let Some(&idx) = check_row_by_chain.get(&check.chain_id) {
+                deduped[idx] = item;
+                continue;
+            }
+            check_row_by_chain.insert(check.chain_id.clone(), deduped.len());
+        }
+        deduped.push(item);
+    }
+    deduped
 }
 
 fn is_hidden_queued_owner_message(
@@ -15267,6 +15333,20 @@ fn format_other_item(
             badge: list.title(),
             body: list.plain_text(),
             role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        });
+    }
+    if lower_kind == "completion_check" {
+        let check = completion_check::from_item(v)?;
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        return Some(ThreadItemView {
+            id,
+            badge: completion_check::title(&check, lang).to_string(),
+            body: completion_check::plain_text(&check, lang),
+            role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -21584,6 +21664,123 @@ Idle: 2
             assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
             assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
         }
+    }
+
+    #[test]
+    fn a_completion_check_shows_the_same_for_every_provider_and_deduplicates_by_chain_id() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let running = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "completion_check",
+                    "id": "cc-1",
+                    "chainId": "cc-1",
+                    "state": "check_running",
+                    "status": null,
+                    "returnedCount": 0,
+                    "maxReturns": 3,
+                    "failures": [],
+                    "autoTurnIds": []
+                }))
+                .expect("running check"),
+            )
+        };
+        let failed = || {
+            make_record(
+                "t1",
+                3,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "completion_check",
+                    "id": "cc-1",
+                    "chainId": "cc-1",
+                    "state": "reported",
+                    "status": "failed",
+                    "reason": "limit_reached",
+                    "returnedCount": 3,
+                    "maxReturns": 3,
+                    "failures": [{ "index": 0, "command": "cargo test", "exitCode": 101 }],
+                    "autoTurnIds": ["t-2", "t-3", "t-4"]
+                }))
+                .expect("failed check"),
+            )
+        };
+        let checks_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::CompletionCheck(check) => Some((view.badge, check)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = checks_for(provider, vec![reply(), running(), failed()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "검사 실패", "{provider}");
+            assert_eq!(shown[0].1.chain_id, "cc-1", "{provider}");
+            assert_eq!(shown[0].1.returned_count, 3, "{provider}");
+            assert_eq!(shown[0].1.failures.len(), 1, "{provider}");
+            assert!(checks_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
+    fn malformed_completion_check_never_falls_through_to_other_item() {
+        let malformed = make_record(
+            "t1",
+            2,
+            serde_json::from_value(serde_json::json!({
+                "kind": "completion_check",
+                "summary": "should stay gated",
+                "message": "should not leak",
+                "text": "should return none"
+            }))
+            .expect("malformed completion_check"),
+        );
+        let mut dated_user_days = HashSet::new();
+        assert!(item_to_view(&malformed, None, &mut dated_user_days).is_none());
+
+        let shown = build_thread_items(&SessionSnapshot {
+            seq: 1,
+            session: sample_session(),
+            project_archived: false,
+            threads: vec![],
+            turns: vec![],
+            items: vec![malformed],
+            work_items: vec![],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        });
+        assert!(shown.is_empty());
     }
 
     #[test]

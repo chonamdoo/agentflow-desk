@@ -21,6 +21,8 @@ struct MobileSubscriptionServices: View {
 }
 
 extension MobileSubscription.Amount {
+    var isAtLimit: Bool { self == .remaining(0) }
+
     var label: String {
         switch self {
         case .remaining(let percent): "\(percent)% 남음"
@@ -128,7 +130,7 @@ private struct SubscriptionRail: View {
                 content { services, now in
                     if let service = services.first(where: { $0.id == item.id }) {
                         List {
-                            accountSection(service, now: now)
+                            accountSection(service, now: now, palette: palette)
                             if onReport != nil {
                                 Button("전체 사용량 리포트") {
                                     reportPending = true
@@ -198,9 +200,12 @@ private struct SubscriptionRail: View {
         }
     }
 
-    private func accountSection(_ service: MobileSubscription, now: Date) -> some View {
+    private func accountSection(_ service: MobileSubscription, now: Date, palette: AgentFlowPalette) -> some View {
         Section(service.label) {
-            LabeledContent("잔량", value: service.amount(at: now).label)
+            LabeledContent("남은 한도") {
+                Text(service.amount(at: now).label)
+                    .foregroundStyle(service.amount(at: now).isAtLimit ? palette.failed : palette.fg2)
+            }
             if let period = service.windowId {
                 let periodLabel = switch period.lowercased() {
                 case "5h", "5hour", "five_hour": "5시간"
@@ -210,10 +215,13 @@ private struct SubscriptionRail: View {
                 LabeledContent("한도 기준", value: periodLabel)
             }
             if let reset = service.reset, reset > now {
-                LabeledContent("초기화", value: UserFacingCopy.formatDateTimeKo(reset, dateStyle: .abbreviated))
+                ResetCountdown(reset) { label, _ in
+                    Text(label ?? "").foregroundStyle(palette.fg2)
+                }
             }
-            if let observed = service.observed {
-                LabeledContent("확인 시각", value: UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))
+            if let observed = service.observed,
+               let label = UsageView.limitMeasuredLabel(observed, isStale: false, now: now) {
+                LabeledContent("잰 시각", value: label)
             }
         }
     }
@@ -229,16 +237,17 @@ private struct SubscriptionRail: View {
                 HStack(spacing: AgentFlowSpace.u1) {
                     if case .remaining(let percent) = amount {
                         ZStack {
-                            Circle().stroke(palette.line2, lineWidth: AgentFlowBorder.thick)
+                            Circle().stroke(amount.isAtLimit ? palette.failed : palette.line2, lineWidth: AgentFlowBorder.thick)
                             Circle()
                                 .trim(from: 0, to: CGFloat(percent) / 100)
-                                .stroke(palette.ring, lineWidth: AgentFlowBorder.thick)
+                                .stroke(palette.fg2, lineWidth: AgentFlowBorder.thick)
                                 .rotationEffect(.degrees(-90))
                         }
                         .frame(width: AgentFlowComponentSize.iconSm, height: AgentFlowComponentSize.iconSm)
                         .accessibilityHidden(true)
                     }
                     Text(amount.label).font(AgentFlowFont.xxs.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(amount.isAtLimit ? palette.failed : palette.fg)
                 }
             }
             .frame(maxWidth: AgentFlowComponentSize.controlMd * 3, alignment: .leading)

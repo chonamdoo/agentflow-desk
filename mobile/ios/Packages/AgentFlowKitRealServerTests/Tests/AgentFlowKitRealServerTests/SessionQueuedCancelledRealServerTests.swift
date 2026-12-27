@@ -199,6 +199,12 @@ final class SessionQueuedCancelledRealServerTests: XCTestCase {
                 signer: RealServerStubSigner()
             )
             let queuedDetail = try await freshRepo.fetchSessionDetail(sessionId: sessionId1)
+            let runningStart = try Self.sql(dbURL, "SELECT started_at FROM turns WHERE session_id = '\(sessionId1)' AND status = 'running';")
+            XCTAssertEqual(
+                try XCTUnwrap(queuedDetail.activeTurnStartedAt).timeIntervalSince1970,
+                try XCTUnwrap(HostResourcesFormatter.parseSampledAt(runningStart)).timeIntervalSince1970,
+                accuracy: 1
+            )
             let queuedMsg = try XCTUnwrap(queuedDetail.messages.first(where: { $0.rawText == "순서 기다리는 질문" }))
             XCTAssertEqual(queuedMsg.turnState, .queued)
             XCTAssertEqual(queuedDetail.messages.last?.id, queuedMsg.id)

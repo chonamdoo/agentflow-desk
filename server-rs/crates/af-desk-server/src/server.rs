@@ -834,6 +834,9 @@ impl ServerState {
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        if let Some(dir) = &data_dir {
+            power_gate.sync_keep_awake_from_settings(dir);
+        }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
@@ -4056,6 +4059,12 @@ async fn handle_http_request(
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
     };
+    let mobile_account_mgmt_check = || -> bool {
+        state
+            .data_dir
+            .as_deref()
+            .is_some_and(af_desk_db::read_mobile_allow_account_management_from_dir)
+    };
     let attach_check = |token: &str| state.ssh_attach.verify_cookie_token(token);
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
@@ -4063,6 +4072,7 @@ async fn handle_http_request(
             live_surface_ticket: Some(&live_surface_ticket_check),
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
+            mobile_account_management: Some(&mobile_account_mgmt_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
@@ -4070,6 +4080,7 @@ async fn handle_http_request(
             live_surface_ticket: None,
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
+            mobile_account_management: None,
         }
     } else {
         AuthVerifiers::default()

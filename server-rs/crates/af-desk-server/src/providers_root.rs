@@ -102,4 +102,5 @@ pub mod turn_wake;
 pub use af_desk_core::vault;
 pub use af_desk_core::visual_choice;
 pub use af_desk_core::workspace_isolation;
+pub mod worktree_conflict;
 pub use af_desk_core::worktree_identity;

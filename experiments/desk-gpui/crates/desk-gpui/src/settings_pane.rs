@@ -125,13 +125,14 @@ struct SettingsInputSpec {
     masked: bool,
 }
 
+pub type PatchSettingsWithLangSeqCallback = Arc<dyn Fn(Value, Option<u64>) -> bool + Send + Sync>;
+
 /// Callbacks bridging `SettingsPane` user actions to `BackendController`.
 #[derive(Clone)]
 pub struct SettingsPaneCallbacks {
     pub on_toggle_theme: Arc<dyn Fn() + Send + Sync>,
     pub on_patch_settings: Arc<dyn Fn(Value) -> bool + Send + Sync>,
-    pub on_patch_settings_with_lang_seq:
-        Option<Arc<dyn Fn(Value, Option<u64>) -> bool + Send + Sync>>,
+    pub on_patch_settings_with_lang_seq: Option<PatchSettingsWithLangSeqCallback>,
     pub on_patch_project: Arc<dyn Fn(String, ProjectSettingsPatch) + Send + Sync>,
     pub on_refresh_provider_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_refresh_secrets: Arc<dyn Fn() + Send + Sync>,
@@ -855,6 +856,7 @@ impl LanguagePatchTracker {
         self.language_patch_seq.saturating_add(1)
     }
 
+    #[cfg(test)]
     fn record_dispatch(&mut self, requested_lang: Option<NaraDisplayLang>) -> Option<u64> {
         let seq = requested_lang.map(|_| self.next_seq());
         self.commit_dispatch(requested_lang, seq)
@@ -905,10 +907,9 @@ impl LanguagePatchTracker {
         current: &mut SettingsDocument,
         display_lang: &mut NaraDisplayLang,
         incoming_lang: NaraDisplayLang,
-        from_patch: bool,
-        settled: bool,
-        explicit_seq: Option<u64>,
+        meta: (bool, bool, Option<u64>),
     ) {
+        let (from_patch, settled, explicit_seq) = meta;
         let optimistic_lang = *display_lang;
         let had_pending_lang_before = !self.pending_language_patches.is_empty();
         let popped_lang_seq = if from_patch {
@@ -1519,9 +1520,7 @@ impl SettingsPane {
             &mut self.settings,
             &mut self.display_lang,
             incoming_lang,
-            from_patch,
-            settled,
-            lang_seq,
+            (from_patch, settled, lang_seq),
         );
         let saved_style = if from_patch || settled {
             self.response_style_ui.apply_settings_document(
@@ -5845,12 +5844,12 @@ impl SettingsPane {
             self.app_update_layout_probe.clone(),
             crate::app_updates::MacUpdateCardCallbacks {
                 on_check: Arc::new(move |app| {
-                    let _ = pane_for_check.update(app, |this, cx| {
+                    pane_for_check.update(app, |this, cx| {
                         let _ = this.trigger_app_update_check(true, cx);
                     });
                 }),
                 on_toggle_notes: Arc::new(move |app| {
-                    let _ = pane_for_notes.update(app, |this, cx| {
+                    pane_for_notes.update(app, |this, cx| {
                         if this.app_update.toggle_notes_expanded() {
                             this.ensure_notes_fetched_for_available();
                         }
@@ -5858,7 +5857,7 @@ impl SettingsPane {
                     });
                 }),
                 on_open_guide: Arc::new(move |app| {
-                    let _ = pane_for_guide.update(app, |this, cx| {
+                    pane_for_guide.update(app, |this, cx| {
                         if this.app_update.open_install_guide() {
                             this.ensure_notes_fetched_for_available();
                             cx.notify();
@@ -5866,7 +5865,7 @@ impl SettingsPane {
                     });
                 }),
                 on_toggle_defer: Arc::new(move |app| {
-                    let _ = pane_for_defer.update(app, |this, cx| {
+                    pane_for_defer.update(app, |this, cx| {
                         let _ = this.app_update.toggle_defer_notice();
                         this.notify_sidebar_update_notice();
                         cx.notify();
@@ -6720,7 +6719,7 @@ impl SettingsPane {
                     palette,
                     self.app_update_layout_probe.clone(),
                     Arc::new(move |app| {
-                        let _ = pane_for_close.update(app, |this, cx| {
+                        pane_for_close.update(app, |this, cx| {
                             this.close_app_update_guide(cx);
                         });
                     }),
@@ -7935,7 +7934,7 @@ mod tests {
         assert!(validate_network_password("long-enough-pw").is_ok());
 
         let prod_src = include_str!("settings_pane.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nmod tests")
             .next()
             .unwrap_or("");
         let forbidden_noun = concat!("공급", "자");
@@ -8580,9 +8579,7 @@ mod tests {
             &mut current,
             &mut display_lang,
             NaraDisplayLang::Ko,
-            true,
-            false,
-            seq3_ko,
+            (true, false, seq3_ko),
         );
         assert_eq!(display_lang, NaraDisplayLang::Ko);
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
@@ -8593,9 +8590,7 @@ mod tests {
             &mut current,
             &mut display_lang,
             NaraDisplayLang::En,
-            true,
-            false,
-            seq2_en,
+            (true, false, seq2_en),
         );
         assert_eq!(display_lang, NaraDisplayLang::Ko);
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
@@ -8607,9 +8602,7 @@ mod tests {
             &mut current,
             &mut display_lang,
             NaraDisplayLang::Ko,
-            true,
-            true,
-            seq1_ko,
+            (true, true, seq1_ko),
         );
         assert_eq!(display_lang, NaraDisplayLang::Ko);
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
@@ -8641,9 +8634,7 @@ mod tests {
             &mut current,
             &mut display_lang,
             NaraDisplayLang::En,
-            true,
-            true,
-            seq2_en,
+            (true, true, seq2_en),
         );
         assert_eq!(display_lang, NaraDisplayLang::En);
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
@@ -8674,9 +8665,7 @@ mod tests {
             &mut current,
             &mut display_lang,
             NaraDisplayLang::En,
-            true,
-            true,
-            seq1_en,
+            (true, true, seq1_en),
         );
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
         assert_eq!(display_lang, NaraDisplayLang::En);

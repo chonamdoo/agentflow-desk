@@ -534,10 +534,7 @@ pub(crate) fn render_self_improvement_project_section(
 
 #[cfg(test)]
 mod tests {
-    use desk_protocol::{SelfImprovementLesson, SelfImprovementProjectState};
-
     use super::*;
-    use crate::theme::ThemeMode;
 
     #[test]
     fn self_improvement_setting_badge_uses_green_done_tone_only_when_enabled() {

@@ -279,11 +279,23 @@ pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::
     }
 }
 
-pub fn agy_read_only_capability_error(data_dir: Option<&Path>) -> ProviderError {
-    ProviderError::CapabilityUnavailable {
-        capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
-        reason: agy_read_only_lock_reason(data_dir),
-        message: agy_read_only_unavailable_message(),
+pub fn read_only_capability_error(
+    provider: SupportedProvider,
+    data_dir: Option<&Path>,
+) -> ProviderError {
+    if let Some((spec, state)) = read_only_lock_state(provider, data_dir) {
+        let reason = match state {
+            crate::capability::State::Unavailable(reason) => reason,
+            crate::capability::State::Available => crate::capability::Reason::Disabled,
+        };
+        return ProviderError::CapabilityUnavailable {
+            capability: spec.capability,
+            reason,
+            message: feature_flags::read_only_refusal(spec.unavailable_message),
+        };
+    }
+    ProviderError::Unsupported {
+        raw: provider.id().to_string(),
     }
 }
 
@@ -539,8 +551,10 @@ pub fn is_agy_read_only_session_input(
     autonomy: Option<&str>,
     plan_mode: bool,
 ) -> bool {
-    if !is_agy_provider_str(provider) || read_only_supported(Some(data_dir), SupportedProvider::Agy)
-    {
+    let Ok(resolved) = SupportedProvider::from_id(provider) else {
+        return false;
+    };
+    if read_only_supported(Some(data_dir), resolved) {
         return false;
     }
     if is_read_only_or_pm_session_role(role) || plan_mode {
@@ -1003,6 +1017,12 @@ impl ProviderDescriptor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthOriginSpec {
+    pub host: &'static str,
+    pub path_prefix: &'static str,
+}
+
 /// Setup probe and login command metadata for a provider.
 #[derive(Debug, Clone, Copy)]
 pub struct SetupSpec {
@@ -1013,6 +1033,7 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub oauth_origins: &'static [OAuthOriginSpec],
     pub sdk_required: bool,
 }
 
@@ -3526,6 +3547,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -3599,6 +3621,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
@@ -4164,6 +4187,35 @@ pub(crate) mod tests {
         assert!(
             ensure_provider_supports_permission(None, SupportedProvider::Codex, read_only).is_ok()
         );
+
+        let dir = std::env::temp_dir();
+        for provider in SupportedProvider::ALL {
+            let expected_available = !matches!(
+                read_only_lock_state(provider, Some(&dir)),
+                Some((_, State::Unavailable(_)))
+            );
+            let flagged = is_agy_read_only_session_input(
+                &dir,
+                provider.id(),
+                "agent",
+                Some("read_only"),
+                false,
+            );
+            assert_eq!(flagged, !expected_available, "{}", provider.id());
+            if expected_available {
+                assert!(
+                    ensure_provider_supports_permission(Some(&dir), provider, read_only).is_ok(),
+                    "{}",
+                    provider.id()
+                );
+            } else {
+                let err = read_only_capability_error(provider, Some(&dir));
+                assert_eq!(err.code(), CAPABILITY_UNAVAILABLE_CODE, "{}", provider.id());
+                let perm_err = ensure_provider_supports_permission(Some(&dir), provider, read_only)
+                    .expect_err("locked provider must fail closed");
+                assert_eq!(perm_err, err, "{}", provider.id());
+            }
+        }
     }
 
     #[test]

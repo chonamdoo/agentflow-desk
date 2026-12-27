@@ -1128,6 +1128,9 @@ data class SessionUsageDto(
 data class ComposerSlashCommandDto(
     val name: String,
     val kind: String,
+    val description: String = "",
+    val provider: String? = null,
+    val argumentHint: String? = null,
 )
 
 @Serializable

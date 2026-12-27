@@ -37,8 +37,9 @@ use crate::transcript::{
 };
 use crate::types::{
     ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
-    Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
-    SlashCommand, Snapshot, StartSideChatRequest, StartSideChatResponse,
+    RestoreFilesRequest, RestoreFilesResponse, Session, SessionFileContentResponse,
+    SessionFileListResponse, SessionGitStatusResponse, SlashCommand, Snapshot,
+    StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -52,6 +53,8 @@ struct SendMessageInput<'a> {
 struct SendMessageBody<'a> {
     input: SendMessageInput<'a>,
     when_busy: WhenBusy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_message_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_selection: Option<&'a SendMessageModelSelection>,
     #[serde(flatten)]
@@ -994,6 +997,25 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn post_session_restore(
+        &self,
+        session_id: &str,
+        req: &RestoreFilesRequest,
+    ) -> Result<RestoreFilesResponse, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        if !req.is_valid() {
+            return Err(DeskError::InvalidConfig(
+                "restore request must specify exactly one of turn_id or index".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "restore")?;
+        self.post_url_json(url, req).await
+    }
+
     pub async fn list_session_files(
         &self,
         session_id: &str,
@@ -1220,6 +1242,33 @@ impl DeskClient {
         .await
     }
 
+    pub async fn send_session_message_with_client_id(
+        &self,
+        session_id: &str,
+        text: &str,
+        when_busy: WhenBusy,
+        client_message_id: &str,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let trimmed = client_message_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "client_message_id must not be empty".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "messages")?;
+        let body = SendMessageBody {
+            input: SendMessageInput {
+                text,
+                attachments: &[],
+            },
+            when_busy,
+            client_message_id: Some(trimmed),
+            model_selection: None,
+            recall: None,
+        };
+        self.post_url_json(url, &body).await
+    }
+
     pub async fn send_session_message_with_recall(
         &self,
         session_id: &str,
@@ -1233,6 +1282,7 @@ impl DeskClient {
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
+            client_message_id: None,
             model_selection,
             recall,
         };
@@ -2962,11 +3012,24 @@ mod tests {
             serde_json::to_string(&retro_payload).expect("retro json"),
         )
         .expect("write retro fixture");
+        let state_root_dir = af_setup_root.join("state-root");
+        fs::create_dir_all(&state_root_dir).expect("create state-root");
+        let state_root_json_path = af_setup_root.join("state-root.json");
+        fs::write(
+            &state_root_json_path,
+            serde_json::to_string(&json!({
+                "resolved": state_root_dir.display().to_string(),
+                "source": "env",
+            }))
+            .expect("state root json"),
+        )
+        .expect("write state root fixture");
         let fake_af = af_setup_root.join("fake-af.sh");
         fs::write(
             &fake_af,
             format!(
-                "#!/bin/sh\nset -eu\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+                state_root_json_path.display(),
                 calls_log.display(),
                 retro_json_path.display()
             ),

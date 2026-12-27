@@ -63,6 +63,7 @@ extension ProjectSessionReducer {
         next.isAwaitingReply = false
         next.awaitingReplyBaselineCount = nil
         next.turnStartedAt = nil
+        next.activeTurnId = nil
         if stayed {
             next.movedSession = MovedSession(from: sessionId, to: destination, sendToken: sendToken)
         }

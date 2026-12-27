@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use desk_protocol::orchestration::swarm_batches::{SwarmDecision, validate_swarm_action_key};
 use desk_protocol::orchestration::{
-    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail,
-    SwarmBatchListResponse, SwarmBatchRealtimeEvent, SwarmBatchRetryResponse,
-    SwarmBatchSliceDetail, SwarmBatchSliceStatus, SwarmBatchState,
+    SwarmBatchDecisionAction, SwarmBatchDecisionResponse, SwarmBatchDetail, SwarmBatchListResponse,
+    SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchSliceDetail, SwarmBatchSliceStatus,
+    SwarmBatchState,
 };
 use desk_protocol::{
     DeskError, HostMode, InboxItem, InboxItemKind, InboxItemStatus, validate_question_schema,
@@ -316,7 +316,9 @@ pub fn format_swarm_error_ko(err: &DeskError) -> String {
             }
         }
         DeskError::InvalidConfig(msg) => format!("잘못된 요청이에요: {msg}"),
-        DeskError::Transport(_) => "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 연결할 수 없어요. 연결 상태를 확인해 주세요.".to_string()
+        }
         DeskError::Protocol(_) | DeskError::Decode(_) => {
             "서버 응답 형식을 확인할 수 없어요.".to_string()
         }
@@ -536,10 +538,7 @@ impl SwarmBatchesState {
         Some((pid, self.project_generation, epoch))
     }
 
-    pub fn take_pending_question_refresh(
-        &mut self,
-        connected: bool,
-    ) -> Option<(String, u64, u64)> {
+    pub fn take_pending_question_refresh(&mut self, connected: bool) -> Option<(String, u64, u64)> {
         if !self.pending_question_refresh {
             return None;
         }
@@ -663,7 +662,9 @@ impl SwarmBatchesState {
                     .or_default();
                 let mut reconciled = Vec::with_capacity(response.batches.len());
                 for batch in response.batches {
-                    let existing = observed.iter().find(|entry| entry.batch_id == batch.batch_id);
+                    let existing = observed
+                        .iter()
+                        .find(|entry| entry.batch_id == batch.batch_id);
                     let next_batch =
                         reconcile_batch_with_observation(batch, existing, Some(read_epoch));
                     if next_batch.state != SwarmBatchState::Proposed {
@@ -725,7 +726,9 @@ impl SwarmBatchesState {
                     .observed_by_project
                     .entry(project_id.to_string())
                     .or_default();
-                let existing = observed.iter().find(|entry| entry.batch_id == detail.batch_id);
+                let existing = observed
+                    .iter()
+                    .find(|entry| entry.batch_id == detail.batch_id);
                 let next_detail =
                     reconcile_batch_with_observation(detail, existing, Some(read_epoch));
                 if let Some(slot) = self
@@ -742,7 +745,8 @@ impl SwarmBatchesState {
             }
             Err(err) => {
                 if is_detail_not_found_error(&err) {
-                    self.batches.retain(|existing| existing.batch_id != batch_id);
+                    self.batches
+                        .retain(|existing| existing.batch_id != batch_id);
                     let key = batch_selection_key(project_id, batch_id);
                     self.selected_retry_refs_by_key.remove(&key);
                     self.ensure_valid_selected_batch();
@@ -901,7 +905,11 @@ impl SwarmBatchesState {
                 let started_count = resp
                     .slices
                     .iter()
-                    .filter(|s| s.af_run_id.as_deref().is_some_and(|id| !id.trim().is_empty()))
+                    .filter(|s| {
+                        s.af_run_id
+                            .as_deref()
+                            .is_some_and(|id| !id.trim().is_empty())
+                    })
                     .count();
                 if let Some(dispatch_err) = resp.dispatch_error {
                     self.action_notice = Some(SwarmActionNotice {
@@ -1521,10 +1529,7 @@ fn resolve_visible_batches_decisions(
                     .get(entry.decision.run_id.as_str())
                     .copied()
                     == Some(1)
-                    && claim_counts_inbox
-                        .get(&entry.decision.inbox_id)
-                        .copied()
-                        == Some(1)
+                    && claim_counts_inbox.get(&entry.decision.inbox_id).copied() == Some(1)
                     && claim_counts_action_key
                         .get(&entry.decision.action_key)
                         .copied()
@@ -1540,7 +1545,8 @@ fn resolve_visible_batches_decisions(
                 .values()
                 .flat_map(|entries| entries.iter().map(|entry| entry.decision.inbox_id.clone()))
                 .collect();
-            *unlinked = count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
+            *unlinked =
+                count_unlinked_open_project_questions(validated_project_id, inbox, &matched);
         }
     }
 
@@ -1871,8 +1877,11 @@ fn build_batch_presentation_with_resolved(
         ("개별 작업 진행 중 · 통합 대기", StatusTone::Running)
     };
 
-    let all_tasks_present =
-        !batch.slices.is_empty() && batch.slices.iter().all(SwarmBatchSliceDetail::has_non_empty_task);
+    let all_tasks_present = !batch.slices.is_empty()
+        && batch
+            .slices
+            .iter()
+            .all(SwarmBatchSliceDetail::has_non_empty_task);
     let bulk_retry_refs = if allows_retry {
         batch.known_failed_retry_refs()
     } else {
@@ -1909,9 +1918,7 @@ fn build_batch_presentation_with_resolved(
 mod tests {
     use super::*;
     use desk_protocol::orchestration::{SwarmBatchIntegration, SwarmBatchScope};
-    use desk_protocol::{
-        InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt,
-    };
+    use desk_protocol::{InboxNotify, InboxPriority, UserQuestionOption, UserQuestionPrompt};
     use serde_json::json;
 
     fn normal_guard() -> SwarmActionGuardInput {
@@ -2084,10 +2091,10 @@ mod tests {
         idx: usize,
         run_id: &str,
         decision_id: &str,
-        title: &str,
-        question: &str,
+        prompt: (&str, &str),
         choices: &[&str],
     ) -> InboxItem {
+        let (title, question) = prompt;
         let action_key = af_choice_action_key(decision_id);
         let choices_json: Vec<serde_json::Value> = choices
             .iter()
@@ -2274,8 +2281,12 @@ mod tests {
     #[test]
     fn discards_stale_project_response_and_prevents_cross_project_leak() {
         let mut state = SwarmBatchesState::default();
-        let (p1, g1, e1) = state.select_project(Some("proj-a".into())).expect("select a");
-        let (p2, g2, e2) = state.select_project(Some("proj-b".into())).expect("select b");
+        let (p1, g1, e1) = state
+            .select_project(Some("proj-a".into()))
+            .expect("select a");
+        let (p2, g2, e2) = state
+            .select_project(Some("proj-b".into()))
+            .expect("select b");
         assert_ne!(g1, g2);
 
         let stale_batch = SwarmBatchDetail {
@@ -2328,8 +2339,7 @@ mod tests {
             0,
             "run-cfg",
             "dec-config",
-            "설정 변경",
-            "기존 설정을 유지할까요?",
+            ("설정 변경", "기존 설정을 유지할까요?"),
             &["유지", "변경"],
         );
         let af_text = make_af_text_decision(
@@ -2341,8 +2351,13 @@ mod tests {
             "직접 답변",
             "기존 설정을 유지할까요?",
         );
-        let ordinary_unlinked =
-            make_ordinary_question("inb-unlinked", "proj-1", Some("sess-cfg"), Some("req-1"), "일반 질문");
+        let ordinary_unlinked = make_ordinary_question(
+            "inb-unlinked",
+            "proj-1",
+            Some("sess-cfg"),
+            Some("req-1"),
+            "일반 질문",
+        );
         let choice_decision = SwarmDecision::from_inbox(&af_choice).expect("valid choice decision");
         let text_decision = SwarmDecision::from_inbox(&af_text).expect("valid text decision");
         assert_ne!(choice_decision.action_key, text_decision.action_key);
@@ -2437,8 +2452,7 @@ mod tests {
             0,
             "run-cfg",
             "dec-other-proj",
-            "다른 프로젝트 질문",
-            "유지할까요?",
+            ("다른 프로젝트 질문", "유지할까요?"),
             &["유지"],
         );
         let mut mismatched_body_proj = make_af_choice_decision(
@@ -2447,8 +2461,7 @@ mod tests {
             1,
             "run-cfg",
             "dec-mismatch-proj",
-            "프로젝트 불일치",
-            "유지할까요?",
+            ("프로젝트 불일치", "유지할까요?"),
             &["유지"],
         );
         mismatched_body_proj.project_id = Some("proj-1".to_string());
@@ -2458,8 +2471,7 @@ mod tests {
             2,
             "run-cfg",
             "dec-no-proj",
-            "프로젝트 누락",
-            "유지할까요?",
+            ("프로젝트 누락", "유지할까요?"),
             &["유지"],
         );
         missing_item_proj.project_id = None;
@@ -2469,8 +2481,7 @@ mod tests {
             3,
             "run-unrelated",
             "dec-unrelated-run",
-            "다른 실행",
-            "유지할까요?",
+            ("다른 실행", "유지할까요?"),
             &["유지"],
         );
         let superseded_run = make_af_choice_decision(
@@ -2479,8 +2490,7 @@ mod tests {
             4,
             "run-old-attempt",
             "dec-superseded",
-            "이전 시도 실행",
-            "유지할까요?",
+            ("이전 시도 실행", "유지할까요?"),
             &["유지"],
         );
         let done_slice_run = make_af_choice_decision(
@@ -2489,8 +2499,7 @@ mod tests {
             0,
             "run-auth",
             "dec-done-slice",
-            "완료된 조각 질문",
-            "유지할까요?",
+            ("완료된 조각 질문", "유지할까요?"),
             &["유지"],
         );
         let mut missing_resolution = make_af_choice_decision(
@@ -2499,8 +2508,7 @@ mod tests {
             5,
             "run-cfg",
             "dec-no-res",
-            "해결 메타 누락",
-            "유지할까요?",
+            ("해결 메타 누락", "유지할까요?"),
             &["유지"],
         );
         missing_resolution.resolution = None;
@@ -2510,8 +2518,7 @@ mod tests {
             6,
             "run-cfg",
             "dec-empty-choices",
-            "빈 선택지",
-            "유지할까요?",
+            ("빈 선택지", "유지할까요?"),
             &[],
         );
         let mut padded_action_key = make_af_choice_decision(
@@ -2520,8 +2527,7 @@ mod tests {
             7,
             "run-cfg",
             "dec-padded",
-            "공백 포함 키",
-            "유지할까요?",
+            ("공백 포함 키", "유지할까요?"),
             &["유지"],
         );
         padded_action_key.resolution.as_mut().unwrap()["af"]["body"]["action_key"] =
@@ -2532,8 +2538,7 @@ mod tests {
             8,
             "run-cfg",
             "dec-dup-key",
-            "중복 액션 키 A",
-            "유지할까요?",
+            ("중복 액션 키 A", "유지할까요?"),
             &["유지"],
         );
         let dup_key_b = make_af_choice_decision(
@@ -2542,8 +2547,7 @@ mod tests {
             8,
             "run-api",
             "dec-dup-key",
-            "중복 액션 키 B",
-            "유지할까요?",
+            ("중복 액션 키 B", "유지할까요?"),
             &["유지"],
         );
         let dup_inbox_a = make_af_choice_decision(
@@ -2552,8 +2556,7 @@ mod tests {
             9,
             "run-cfg",
             "dec-dup-id-a",
-            "중복 ID A",
-            "유지할까요?",
+            ("중복 ID A", "유지할까요?"),
             &["유지"],
         );
         let mut dup_inbox_b = make_af_choice_decision(
@@ -2562,8 +2565,7 @@ mod tests {
             10,
             "run-cfg",
             "dec-dup-id-b",
-            "중복 ID B",
-            "유지할까요?",
+            ("중복 ID B", "유지할까요?"),
             &["유지"],
         );
         dup_inbox_b.id = dup_inbox_a.id.clone();
@@ -2573,8 +2575,7 @@ mod tests {
             11,
             "run-cfg",
             "dec-resolved",
-            "완료된 AF 질문",
-            "유지할까요?",
+            ("완료된 AF 질문", "유지할까요?"),
             &["유지"],
         );
         resolved_af.status = InboxItemStatus::Resolved;
@@ -2584,8 +2585,7 @@ mod tests {
             12,
             "run-cfg",
             "dec-shadowed",
-            "정산된 키의 열린 사본",
-            "유지할까요?",
+            ("정산된 키의 열린 사본", "유지할까요?"),
             &["유지"],
         );
         let mut settled_shadow = open_shadowed.clone();
@@ -2597,8 +2597,7 @@ mod tests {
             13,
             "run-cfg",
             "dec-approval",
-            "승인 요청",
-            "승인할까요?",
+            ("승인 요청", "승인할까요?"),
             &["승인"],
         );
         approval_af.kind = InboxItemKind::Approval;
@@ -2636,15 +2635,17 @@ mod tests {
             0,
             "run-cfg",
             "dec-valid",
-            "유효 AF 질문",
-            "기존 설정을 유지할까요?",
+            ("유효 AF 질문", "기존 설정을 유지할까요?"),
             &["유지", "변경"],
         );
 
         let mut dup_slice_run_batch = sample_three_slice_active_batch();
         dup_slice_run_batch.slices[1].af_run_id = Some("run-cfg".to_string());
-        let dup_slice_pres =
-            present_single_batch("proj-1", dup_slice_run_batch, std::slice::from_ref(&valid_af));
+        let dup_slice_pres = present_single_batch(
+            "proj-1",
+            dup_slice_run_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(
             dup_slice_pres
                 .slices
@@ -2665,15 +2666,21 @@ mod tests {
 
         let mut dup_slice_id_batch = sample_three_slice_active_batch();
         dup_slice_id_batch.slices[1].slice_id = dup_slice_id_batch.slices[2].slice_id.clone();
-        let pres =
-            present_single_batch("proj-1", dup_slice_id_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            dup_slice_id_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
         let mut completed_at_batch = sample_three_slice_active_batch();
         completed_at_batch.slices[2].completed_at = Some("2026-12-21T01:00:00Z".to_string());
-        let pres =
-            present_single_batch("proj-1", completed_at_batch, std::slice::from_ref(&valid_af));
+        let pres = present_single_batch(
+            "proj-1",
+            completed_at_batch,
+            std::slice::from_ref(&valid_af),
+        );
         assert!(pres.slices.iter().all(|s| s.linked_questions.is_empty()));
         assert_eq!(pres.unlinked_open_project_questions, 1);
 
@@ -2727,8 +2734,7 @@ mod tests {
             0,
             "run-a",
             "dec-a",
-            "배치 A 설정",
-            "유지할까요?",
+            ("배치 A 설정", "유지할까요?"),
             &["유지", "변경"],
         );
         let af_b = make_af_text_decision(
@@ -2979,8 +2985,7 @@ mod tests {
             0,
             "run-cfg",
             "dec-1",
-            "설정 변경",
-            "기존 설정을 유지할까요?",
+            ("설정 변경", "기존 설정을 유지할까요?"),
             &["유지", "변경"],
         );
         let d1 = SwarmDecision::from_inbox(&q1).expect("d1");
@@ -3206,10 +3211,17 @@ mod tests {
         assert!(!done_pres.can_reject);
         assert!(done_pres.bulk_retry_refs.is_empty());
         assert!(done_pres.selected_retry_refs.is_empty());
-        assert!(done_pres.slices.iter().all(|s| !s.retryable && !s.selected_for_retry));
+        assert!(
+            done_pres
+                .slices
+                .iter()
+                .all(|s| !s.retryable && !s.selected_for_retry)
+        );
 
         let mut completed_only = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = completed_only.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = completed_only
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(completed_only.apply_list_result(
             &pid2,
             gen2,
@@ -3278,8 +3290,7 @@ mod tests {
             0,
             "run-1",
             "dec-done",
-            "완료 조각 질문",
-            "유지할까요?",
+            ("완료 조각 질문", "유지할까요?"),
             &["유지", "변경"],
         );
         let mut ready_state = SwarmBatchesState::default();
@@ -3387,8 +3398,7 @@ mod tests {
             0,
             "run-cfg",
             "dec-b",
-            "설정 변경",
-            "유지할까요?",
+            ("설정 변경", "유지할까요?"),
             &["유지", "변경"],
         );
         let dec_b = SwarmDecision::from_inbox(&af_b).expect("dec_b");
@@ -3516,7 +3526,9 @@ mod tests {
         assert!(state.can_mutate(normal_guard()).is_err());
 
         let mut list_404_state = SwarmBatchesState::default();
-        let (pid2, gen2, ep2) = list_404_state.select_project(Some("proj-1".into())).unwrap();
+        let (pid2, gen2, ep2) = list_404_state
+            .select_project(Some("proj-1".into()))
+            .unwrap();
         assert!(list_404_state.apply_list_result(
             &pid2,
             gen2,

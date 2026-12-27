@@ -119,9 +119,11 @@ fn check_request_heads() {
     eprintln!("C58_USAGE_COUNTER_SELF_CHECK_VERIFIED");
 }
 
+type UsageLog = Arc<Mutex<Vec<(Instant, String)>>>;
+
 struct UsageRequestCounter {
     url: String,
-    seen: Arc<Mutex<Vec<(Instant, String)>>>,
+    seen: UsageLog,
 }
 
 impl UsageRequestCounter {
@@ -129,7 +131,7 @@ impl UsageRequestCounter {
         let target = target.trim_start_matches("http://").to_string();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage counter");
         let url = format!("http://{}", listener.local_addr().expect("counter addr"));
-        let seen: Arc<Mutex<Vec<(Instant, String)>>> = Arc::default();
+        let seen: UsageLog = Arc::default();
         let log = Arc::clone(&seen);
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
@@ -147,11 +149,7 @@ impl UsageRequestCounter {
         Self { url, seen }
     }
 
-    fn pump(
-        mut from: TcpStream,
-        mut to: TcpStream,
-        log: Option<Arc<Mutex<Vec<(Instant, String)>>>>,
-    ) {
+    fn pump(mut from: TcpStream, mut to: TcpStream, log: Option<UsageLog>) {
         std::thread::spawn(move || {
             let mut heads = RequestHeads::default();
             let mut buf = vec![0u8; 65536];

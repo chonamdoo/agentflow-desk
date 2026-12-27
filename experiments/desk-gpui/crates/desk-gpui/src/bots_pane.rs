@@ -2900,6 +2900,16 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
     None,
 }
 
+type BotIdSerialHandler = Arc<dyn Fn(String, u64) + Send + Sync>;
+type BotDashboardActionHandler = Arc<dyn Fn(String, String, Option<String>, u64) + Send + Sync>;
+type BotMemoryDraftSaveHandler =
+    Arc<dyn Fn(String, Option<String>, serde_json::Value, u64) + Send + Sync>;
+type BotMemoryActionHandler =
+    Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>;
+type ProjectMaterialDetailHandler = Arc<dyn Fn(String, String, bool) + Send + Sync>;
+type OptionalProjectSerialHandler = Arc<dyn Fn(Option<String>, u64) + Send + Sync>;
+type HarnessProgressDetailHandler = Arc<dyn Fn(String, u64) + Send + Sync>;
+
 pub struct BotsPane {
     profile: Option<bot_profile::Profile>,
     pub(crate) pause_target: Option<String>,
@@ -3089,19 +3099,15 @@ pub struct BotsPane {
     page_serial: u64,
     pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub(crate) on_pages_revoke: Option<bot_pages_view::PageRevokeHandler>,
-    pub(crate) on_load_bot_dashboard: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_dashboard_action:
-        Option<Arc<dyn Fn(String, String, Option<String>, u64) + Send + Sync>>,
-    pub(crate) on_load_bot_memory: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_save_bot_memory_draft:
-        Option<Arc<dyn Fn(String, Option<String>, serde_json::Value, u64) + Send + Sync>>,
-    pub(crate) on_memory_action:
-        Option<Arc<dyn Fn(String, String, Option<String>, i64, Option<String>, u64) + Send + Sync>>,
-    pub(crate) on_load_project_materials: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
-    pub(crate) on_load_project_material_detail:
-        Option<Arc<dyn Fn(String, String, bool) + Send + Sync>>,
-    pub(crate) on_load_harness_progress: Option<Arc<dyn Fn(Option<String>, u64) + Send + Sync>>,
-    pub(crate) on_load_harness_progress_detail: Option<Arc<dyn Fn(String, u64) + Send + Sync>>,
+    pub(crate) on_load_bot_dashboard: Option<BotIdSerialHandler>,
+    pub(crate) on_dashboard_action: Option<BotDashboardActionHandler>,
+    pub(crate) on_load_bot_memory: Option<BotIdSerialHandler>,
+    pub(crate) on_save_bot_memory_draft: Option<BotMemoryDraftSaveHandler>,
+    pub(crate) on_memory_action: Option<BotMemoryActionHandler>,
+    pub(crate) on_load_project_materials: Option<BotIdSerialHandler>,
+    pub(crate) on_load_project_material_detail: Option<ProjectMaterialDetailHandler>,
+    pub(crate) on_load_harness_progress: Option<OptionalProjectSerialHandler>,
+    pub(crate) on_load_harness_progress_detail: Option<HarnessProgressDetailHandler>,
     pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
     pub(crate) active_project_id: Option<String>,
     pub(crate) dashboard_panel: crate::parity_panels::BotDashboardPanelState,
@@ -28374,7 +28380,7 @@ mod tests {
             retry.get(&bot_retry_key(&account_a, "bot-1")),
             Some(&vec![file])
         );
-        assert!(retry.get(&bot_retry_key(&account_b, "bot-1")).is_none());
+        assert!(!retry.contains_key(&bot_retry_key(&account_b, "bot-1")));
         assert_eq!(
             bot_in_scope(Some(bot_retry_key(&account_a, "bot-1")), &account_a),
             Some("bot-1".to_string())

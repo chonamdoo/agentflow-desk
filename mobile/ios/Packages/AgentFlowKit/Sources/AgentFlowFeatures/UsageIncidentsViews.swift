@@ -114,15 +114,23 @@ public struct UsageView: View {
                                     tone: Self.limitStatusTone(for: window)
                                 )
                             }
-                            NaraNum(
-                                label: "사용률",
-                                value: window.usedPercent.map(String.init),
-                                unit: window.usedPercent == nil ? nil : "%",
-                                comparison: window.resetsAt.map { "재개 \(BoardCard.clock($0))" },
-                                ratio: presentation.fraction,
-                                sampledAt: windowLoadState == .offline ? "이전 값 표시 중" : nil,
-                                failed: windowLoadState.isFailed
-                            )
+                            ResetCountdown(window.resetsAt) { resetLabel, now in
+                                NaraNum(
+                                    label: "남은 한도",
+                                    value: presentation.trailing,
+                                    comparison: resetLabel,
+                                    ratio: presentation.fraction,
+                                    sampledAt: Self.limitMeasuredLabel(
+                                        window.measuredAt,
+                                        isStale: windowLoadState == .offline,
+                                        now: now
+                                    ),
+                                    failed: windowLoadState.isFailed,
+                                    isAtLimit: Self.isWindowAtLimit(window)
+                                )
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("usage-limit-\(window.id)")
                         }
                     }
 
@@ -136,6 +144,7 @@ public struct UsageView: View {
                             isStale: overviewState == .offline,
                             hasLoadError: false
                         )
+                        let budgetPresentation = Self.budgetPresentation(for: budget)
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             HStack(spacing: AgentFlowSpace.u2) {
                                 Text(verbatim: budget.scopeName)
@@ -151,10 +160,11 @@ public struct UsageView: View {
                                 label: budget.periodLabelKo,
                                 value: UsageFormat.usd(budget.spentUsd),
                                 unit: "/ \(UsageFormat.usd(budget.limitUsd))",
-                                comparison: budget.state.labelKo,
-                                ratio: budget.fraction,
+                                comparison: budgetPresentation.comparison,
+                                ratio: budgetPresentation.remainingFraction,
                                 sampledAt: budgetLoadState == .offline ? "이전 값 표시 중" : nil,
-                                failed: budgetLoadState.isFailed
+                                failed: budgetLoadState.isFailed,
+                                isAtLimit: budgetPresentation.isAtLimit
                             )
                         }
                     }
@@ -215,9 +225,12 @@ public struct UsageView: View {
         return limitStatusLabel(window.status)
     }
 
+    public static func isWindowAtLimit(_ window: UsageLimitWindow) -> Bool {
+        window.remainingPercent == 0
+    }
+
     public static func limitStatusTone(for window: UsageLimitWindow) -> StatusTone {
-        guard window.usedPercent != nil else { return .idle }
-        return limitStatusTone(window.status)
+        isWindowAtLimit(window) ? .failed : .idle
     }
 
     public static func limitStatusLabel(_ status: UsageLimitWindow.Status) -> String {
@@ -229,19 +242,28 @@ public struct UsageView: View {
     }
 
     public static func limitStatusTone(_ status: UsageLimitWindow.Status) -> StatusTone {
-        switch status {
-        case .ok: return .done
-        case .warning: return .needs
-        case .limited: return .failed
-        }
+        status == .limited ? .failed : .idle
     }
 
     public static func budgetStatusTone(_ state: UsageBudgetRow.State) -> StatusTone {
-        switch state {
-        case .ok: return .done
-        case .warning: return .needs
-        case .exceeded: return .failed
-        }
+        state == .exceeded ? .failed : .idle
+    }
+
+    nonisolated struct BudgetPresentation: Equatable, Sendable {
+        let comparison: String
+        let remainingFraction: Double
+        let isAtLimit: Bool
+    }
+
+    nonisolated static func budgetPresentation(for budget: UsageBudgetRow) -> BudgetPresentation {
+        let remainingFraction = max(0, 1 - budget.fraction)
+        let remainingUsd = max(0, budget.limitUsd - budget.spentUsd)
+        let isAtLimit = budget.state == .exceeded || (budget.limitUsd > 0 && remainingFraction <= 0)
+        return BudgetPresentation(
+            comparison: "\(UsageFormat.usd(remainingUsd)) 남음 · \(budget.state.labelKo)",
+            remainingFraction: remainingFraction,
+            isAtLimit: isAtLimit
+        )
     }
 
     nonisolated struct LimitPresentation: Equatable, Sendable {
@@ -251,14 +273,29 @@ public struct UsageView: View {
     }
 
     nonisolated static func limitPresentation(for window: UsageLimitWindow) -> LimitPresentation {
-        guard let usedPercent = window.usedPercent else {
+        guard let remaining = window.remainingPercent else {
             return LimitPresentation(trailing: "미확인", fraction: nil, isNeutral: true)
         }
         return LimitPresentation(
-            trailing: "\(usedPercent)%",
-            fraction: Double(usedPercent) / 100,
+            trailing: "\(remaining)% 남음",
+            fraction: Double(remaining) / 100,
             isNeutral: false
         )
+    }
+
+    nonisolated private static func measuredClock(_ measuredAt: Date, now: Date) -> String {
+        let clock = BoardCard.clock(measuredAt)
+        guard !Calendar.current.isDate(measuredAt, inSameDayAs: now) else { return clock }
+        let day = Calendar.current.dateComponents([.month, .day], from: measuredAt)
+        return "\(day.month ?? 0)월 \(day.day ?? 0)일 \(clock)"
+    }
+
+    nonisolated static func limitMeasuredLabel(_ measuredAt: Date?, isStale: Bool, now: Date) -> String? {
+        let parts = [
+            isStale ? "이전 값 표시 중" : nil,
+            measuredAt.map { "\(measuredClock($0, now: now))에 잼" }
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

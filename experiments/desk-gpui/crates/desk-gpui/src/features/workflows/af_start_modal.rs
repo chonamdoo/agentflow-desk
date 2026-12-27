@@ -1015,6 +1015,8 @@ impl AfStartModalState {
     }
 }
 
+pub type LoadCompositionDetailCallback = Arc<dyn Fn(u64, String, String) + Send + Sync>;
+
 pub struct AfStartTaskModal {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -1026,7 +1028,7 @@ pub struct AfStartTaskModal {
     task_caret_x: Option<Pixels>,
     pub(crate) body_scroll: ScrollHandle,
     callbacks: AfStartModalCallbacks,
-    pub on_load_composition_detail: Option<Arc<dyn Fn(u64, String, String) + Send + Sync>>,
+    pub on_load_composition_detail: Option<LoadCompositionDetailCallback>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub click_probe: Option<AfStartClickProbe>,
 }
@@ -3706,11 +3708,13 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut state = AfStartModalState::default();
-        state.project_id = "proj-1".to_string();
-        state.builtins = vec![make_item("core-stage1"), make_item("core-stage2")];
-        state.selected_selector = "core-stage1".to_string();
-        state.detail_request_gen = 5;
+        let mut state = AfStartModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![make_item("core-stage1"), make_item("core-stage2")],
+            selected_selector: "core-stage1".to_string(),
+            detail_request_gen: 5,
+            ..Default::default()
+        };
 
         let make_detail = |project: &str, id: &str| desk_protocol::AfCompositionDetailResponse {
             project: project.to_string(),

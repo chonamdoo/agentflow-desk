@@ -336,25 +336,27 @@ private struct ConnectedAccountDetailSheet: View {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text("\(win.label): \(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: win.remainingPercent, isLimited: win.isLimited))")
                                 .font(AgentFlowFont.body)
-                                .foregroundStyle(win.isLimited ? palette.failed : palette.fg2)
+                                .foregroundStyle((win.isLimited || win.remainingPercent == 0) ? palette.failed : palette.fg2)
                             if let reset = win.resetsAt, !reset.isEmpty {
-                                Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                                resetLine(reset, palette: palette)
                             }
                         }
                     }
                 } else {
                     Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
                         .font(AgentFlowFont.body)
-                        .foregroundStyle(account.isLimited ? palette.failed : palette.fg2)
+                        .foregroundStyle((account.isLimited || account.remainingPercent == 0) ? palette.failed : palette.fg2)
                     if let reset = account.resetsAt, !reset.isEmpty {
-                        Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                        resetLine(reset, palette: palette)
                     }
                 }
                 if let usageChecked = account.usageCheckedAt, !usageChecked.isEmpty {
-                    Text("사용량 마지막 확인: \(usageChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    let label = HostResourcesFormatter.parseSampledAt(usageChecked).map { "\(BoardCard.clock($0))에 잼" } ?? usageChecked
+                    Text(label).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
                 if let authChecked = account.lastCheckedAt, !authChecked.isEmpty {
-                    Text("인증 상태 확인: \(authChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    let label = HostResourcesFormatter.parseSampledAt(authChecked).map { "인증 확인 · \(BoardCard.clock($0))에 잼" } ?? "인증 확인 · \(authChecked)"
+                    Text(label).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
                 if let recovery {
                     NaraNote(message: recovery.title, reason: recovery.detail, tone: .failed)
@@ -366,6 +368,15 @@ private struct ConnectedAccountDetailSheet: View {
             }
         }
         .accessibilityIdentifier(canSwitch ? "mobile-pick-conversation-account" : "connected-account-detail-sheet")
+    }
+
+    @ViewBuilder
+    private func resetLine(_ raw: String, palette: AgentFlowPalette) -> some View {
+        if let reset = HostResourcesFormatter.parseSampledAt(raw) {
+            ResetCountdown(reset) { label, _ in
+                Text(label ?? "").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+        }
     }
 }
 

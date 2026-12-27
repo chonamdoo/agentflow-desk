@@ -5373,9 +5373,10 @@ async fn load_side_chat_parent_handoff_context(
             return Ok(None);
         }
         let mut turns_raw = d.list_turns(&parent_id)?;
-        if let Some(cutoff) = cutoff_turn.as_deref()
-            && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
-        {
+        if let Some(cutoff) = cutoff_turn.as_deref() {
+            let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff) else {
+                return Ok(None);
+            };
             turns_raw.truncate(idx + 1);
         }
         let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
@@ -9241,6 +9242,11 @@ pub fn spawn_session_turn_with_provenance(
             return;
         }
 
+        let _awake_guard = state
+            .bot
+            .power_gate()
+            .map(|pg| pg.hold_for_active_turn_with_settings("session-turn", &data_dir));
+
         if !is_queued_recovery
             && !crate::session_cli_process::ensure_session_cli_clear_before_turn(
                 &db,
@@ -9484,16 +9490,15 @@ pub fn spawn_session_turn_with_provenance(
             permission,
         )
         .and_then(|()| {
-            if provider == SupportedProvider::Agy
-                && crate::providers::is_agy_read_only_session_record(
-                    &data_dir,
-                    &session,
-                    &effective_autonomy,
-                )
-            {
-                Err(crate::providers::agy_read_only_capability_error(Some(
-                    &data_dir,
-                )))
+            if crate::providers::is_agy_read_only_session_record(
+                &data_dir,
+                &session,
+                &effective_autonomy,
+            ) {
+                Err(crate::providers::read_only_capability_error(
+                    provider,
+                    Some(&data_dir),
+                ))
             } else {
                 Ok(())
             }
@@ -22032,6 +22037,86 @@ sys.stdout.flush()
         assert_eq!(after, None);
     }
 
+    #[tokio::test]
+    async fn side_chat_parent_handoff_fails_closed_on_missing_or_cross_session_turn_id() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let make_session = || {
+            db.create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp",
+                    "autonomy": "supervised",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session")
+            .0
+        };
+        let parent = make_session();
+        let other = make_session();
+        let t1 = db
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "PARENT-TURN-ONE" }),
+                TurnOrigin::Host,
+            )
+            .expect("parent t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE turns SET status = 'completed' WHERE session_id = '{0}';
+                 UPDATE sessions SET status = 'idle' WHERE id = '{0}';",
+                parent.id
+            ))?;
+            Ok(())
+        })
+        .expect("complete t1");
+        let _t2 = db
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "PARENT-TURN-TWO" }),
+                TurnOrigin::Host,
+            )
+            .expect("parent t2");
+        let other_turn = db
+            .append_session_turn_message(
+                &other.id,
+                "messages",
+                &json!({ "text": "OTHER-SECRET" }),
+                TurnOrigin::Host,
+            )
+            .expect("other turn");
+        let other_turn_id = other_turn["turnId"]
+            .as_str()
+            .expect("other turn id")
+            .to_string();
+
+        assert_eq!(
+            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some("missing-turn"))
+                .await
+                .expect("missing cutoff"),
+            None
+        );
+        assert_eq!(
+            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&other_turn_id))
+                .await
+                .expect("cross-session cutoff"),
+            None
+        );
+        let valid = super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&t1_id))
+            .await
+            .expect("valid cutoff")
+            .expect("valid context");
+        assert!(valid.contains("PARENT-TURN-ONE"), "{valid}");
+        assert!(!valid.contains("PARENT-TURN-TWO"), "{valid}");
+        assert!(!valid.contains("OTHER-SECRET"), "{valid}");
+    }
+
     struct BehaviorQaTestFixture {
         root: std::path::PathBuf,
         data_dir: std::path::PathBuf,
@@ -23720,5 +23805,275 @@ sys.stdout.flush()
             .map(|h| h.turn_id.clone());
         assert_eq!(still_live_after_spawn.as_deref(), Some(t1_id.as_str()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_keep_awake_session_runner_acquires_refcounts_and_releases_across_outcomes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-d28-p2-keep-awake-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let work_a = dir.join("proj-a");
+        let work_b = dir.join("proj-b");
+        std::fs::create_dir_all(&work_a).expect("mkdir a");
+        std::fs::create_dir_all(&work_b).expect("mkdir b");
+
+        let shim = dir.join("fake-provider.sh");
+        let fail_flag = dir.join("fail-once");
+        let script = format!(
+            "#!/bin/sh\n\
+args=\"$*\"\n\
+stdin_data=\"$(cat 2>/dev/null || true)\"\n\
+blob=\"$args\n$stdin_data\"\n\
+started=$(printf '%s\\n' \"$blob\" | tr ' \\t\\r\\n\"' '\\n' | sed -n 's/^STARTED=//p' | tail -n 1)\n\
+gate=$(printf '%s\\n' \"$blob\" | tr ' \\t\\r\\n\"' '\\n' | sed -n 's/^GATE=//p' | tail -n 1)\n\
+if [ -n \"$started\" ]; then echo ok > \"$started\"; fi\n\
+trap 'exit 0' TERM INT\n\
+if [ -n \"$gate\" ]; then\n\
+  while [ ! -f \"$gate\" ]; do\n\
+    sleep 0.01\n\
+  done\n\
+fi\n\
+if [ -f \"{fail_flag}\" ]; then\n\
+  rm -f \"{fail_flag}\"\n\
+  echo \"forced failure\" >&2\n\
+  exit 1\n\
+fi\n\
+case \"$args\" in\n\
+  *exec*) printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"th-ka\"}}' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"ok\"}}}}' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}' ;;\n\
+  *) printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cl-ka\"}}' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"cl-ka\",\"result\":\"ok\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}' ;;\n\
+esac\n",
+            fail_flag = fail_flag.display(),
+        );
+        std::fs::write(&shim, script).expect("write shim");
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod shim");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let bot = std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+        ));
+        let fake_power = crate::power_gate::FakePowerStateProvider::new(false, true, 1);
+        let power_gate = std::sync::Arc::new(crate::power_gate::PowerGate::from_provider(
+            std::sync::Arc::clone(&fake_power)
+                as std::sync::Arc<dyn crate::power_gate::PowerStateProvider>,
+        ));
+        bot.set_power_gate(Some(std::sync::Arc::clone(&power_gate)));
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(bot));
+        *state.env.test_provider_bin.lock().expect("lock") = Some(shim);
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "KA-A", "path": work_a.display().to_string() }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "KA-B", "path": work_b.display().to_string() }))
+            .expect("proj b");
+        let (sess_a, _) = db
+            .create_session(
+                &json!({ "projectId": proj_a.id, "provider": "claude", "role": "worker", "cwd": work_a.display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("sess a");
+        let (sess_b, _) = db
+            .create_session(
+                &json!({ "projectId": proj_b.id, "provider": "codex", "role": "worker", "cwd": work_b.display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("sess b");
+
+        let start_turn = |session_id: &str, text: &str| -> String {
+            let current = db.get_session(session_id).expect("session");
+            let turn_val = db
+                .append_session_turn_message(
+                    session_id,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Host,
+                )
+                .expect("append");
+            let turn_id = turn_val["turnId"].as_str().expect("tid").to_string();
+            super::spawn_session_turn(super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&db),
+                state: std::sync::Arc::clone(&state),
+                realtime: std::sync::Arc::clone(&realtime),
+                data_dir: dir.clone(),
+                session: current,
+                thread_id: turn_val["threadId"].as_str().expect("thid").to_string(),
+                turn_id: turn_id.clone(),
+                prompt: text.to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake: None,
+            });
+            turn_id
+        };
+        let wait_file = |path: &std::path::Path| {
+            let path = path.to_path_buf();
+            let db = std::sync::Arc::clone(&db);
+            let sa = sess_a.id.clone();
+            let sb = sess_b.id.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !path.exists() {
+                    if tokio::time::Instant::now() >= deadline {
+                        let ta = db.list_turns(&sa).ok();
+                        let tb = db.list_turns(&sb).ok();
+                        panic!("timeout waiting for {path:?}; sess_a={ta:?}; sess_b={tb:?}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
+        };
+        let wait_turn_done = |session_id: &str, turn_id: &str| {
+            let sid = session_id.to_string();
+            let tid = turn_id.to_string();
+            let db = std::sync::Arc::clone(&db);
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let done = db
+                        .list_turns(&sid)
+                        .expect("list")
+                        .into_iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| t.completed_at.is_some());
+                    if done {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "turn {tid} did not complete"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
+        };
+        let wait_turn_idle = |session_id: &str| {
+            let sid = session_id.to_string();
+            let state = std::sync::Arc::clone(&state);
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while state
+                    .active_turns
+                    .lock()
+                    .expect("active")
+                    .contains_key(&sid)
+                {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "session {sid} remained active"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
+        };
+        let wait_holds = |expected: usize| {
+            let fake = std::sync::Arc::clone(&fake_power);
+            async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while fake.stats().active_holds != expected {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "expected active_holds={expected}, got {:?}",
+                        fake.stats()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
+        };
+
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":true},"sessions":{"autoRetry":false}}"#,
+        )
+        .expect("write settings on");
+        let s1 = dir.join("s1");
+        let g1 = dir.join("g1");
+        let s2 = dir.join("s2");
+        let g2 = dir.join("g2");
+        let t1 = start_turn(
+            &sess_a.id,
+            &format!("STARTED={} GATE={}", s1.display(), g1.display()),
+        );
+        wait_file(&s1).await;
+        assert_eq!(fake_power.stats().active_holds, 1);
+        assert_eq!(fake_power.stats().total_holds_acquired, 1);
+
+        let t2 = start_turn(
+            &sess_b.id,
+            &format!("STARTED={} GATE={}", s2.display(), g2.display()),
+        );
+        wait_file(&s2).await;
+        assert_eq!(power_gate.active_turn_keep_awake_count(), 2);
+        assert_eq!(fake_power.stats().active_holds, 1);
+        assert_eq!(fake_power.stats().total_holds_acquired, 1);
+
+        std::fs::write(&g1, "go").expect("release g1");
+        wait_turn_done(&sess_a.id, &t1).await;
+        wait_turn_idle(&sess_a.id).await;
+        assert_eq!(fake_power.stats().active_holds, 1);
+        assert_eq!(fake_power.stats().total_holds_released, 0);
+
+        std::fs::write(&g2, "go").expect("release g2");
+        wait_turn_done(&sess_b.id, &t2).await;
+        wait_turn_idle(&sess_b.id).await;
+        wait_holds(0).await;
+        assert_eq!(fake_power.stats().total_holds_released, 1);
+
+        std::fs::write(&fail_flag, "1").expect("write fail flag");
+        let s_err = dir.join("s_err");
+        let t_err = start_turn(&sess_a.id, &format!("STARTED={}", s_err.display()));
+        wait_file(&s_err).await;
+        wait_turn_done(&sess_a.id, &t_err).await;
+        wait_turn_idle(&sess_a.id).await;
+        wait_holds(0).await;
+        assert_eq!(fake_power.stats().total_holds_acquired, 2);
+        assert_eq!(fake_power.stats().total_holds_released, 2);
+
+        let s_cancel = dir.join("s_cancel");
+        let g_cancel = dir.join("g_cancel");
+        let _t_cancel = start_turn(
+            &sess_b.id,
+            &format!("STARTED={} GATE={}", s_cancel.display(), g_cancel.display()),
+        );
+        wait_file(&s_cancel).await;
+        assert_eq!(fake_power.stats().active_holds, 1);
+        let cancel_tx = state
+            .active_turns
+            .lock()
+            .expect("active")
+            .remove(&sess_b.id)
+            .expect("handle")
+            .cancel_tx;
+        let _ = cancel_tx.send(());
+        wait_holds(0).await;
+        assert_eq!(fake_power.stats().total_holds_acquired, 3);
+        assert_eq!(fake_power.stats().total_holds_released, 3);
+
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":false},"sessions":{"autoRetry":false}}"#,
+        )
+        .expect("write settings off");
+        let s_off = dir.join("s_off");
+        let t_off = start_turn(&sess_a.id, &format!("STARTED={}", s_off.display()));
+        wait_file(&s_off).await;
+        assert_eq!(fake_power.stats().active_holds, 0);
+        assert_eq!(fake_power.stats().total_holds_acquired, 3);
+        wait_turn_done(&sess_a.id, &t_off).await;
+        wait_turn_idle(&sess_a.id).await;
+        assert_eq!(fake_power.stats().active_holds, 0);
+        assert_eq!(fake_power.stats().total_holds_acquired, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

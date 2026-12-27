@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn pre_send_actions_share_one_keyboard_tab_stop_and_unique_ids() {
-        assert!(PRE_SEND_ACTION_TAB_INDEX >= 0);
+        const { assert!(PRE_SEND_ACTION_TAB_INDEX >= 0) };
         for (index, id) in PRE_SEND_ACTION_IDS.iter().enumerate() {
             assert!(!id.is_empty());
             assert!(

@@ -278,7 +278,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/provider-accounts/*/impact",
         "/api/provider-accounts/acc-1/impact",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::OwnerOnlyInHandler,
     ),
     route_policy(
         "/api/webhooks",

@@ -534,6 +534,7 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     public let stats: SessionSubagentStats?
     public let controllable: Bool
     public let controlId: String?
+    public private(set) var startedAt: Date?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -556,11 +557,13 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         summary: String? = nil,
         stats: SessionSubagentStats? = nil,
         controllable: Bool = false,
-        controlId: String? = nil
+        controlId: String? = nil,
+        startedAt: Date? = nil
     ) {
         self.id = id
         self.turnId = turnId
         self.childThreadId = childThreadId
+        self.startedAt = startedAt
         self.status = status
         self.agentType = agentType
         self.description = description
@@ -628,8 +631,21 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
             summary: summary,
             stats: stats,
             controllable: false,
-            controlId: nil
+            controlId: nil,
+            startedAt: startedAt
         )
+    }
+
+    public func keepingStart(of earlier: SessionObservedSubagent) -> SessionObservedSubagent {
+        guard startedAt == nil else { return self }
+        var kept = self
+        kept.startedAt = earlier.startedAt
+        return kept
+    }
+
+    public func elapsedSeconds(at now: Date) -> TimeInterval? {
+        if let durationMs = stats?.durationMs { return TimeInterval(durationMs) / 1000 }
+        return status == .running ? startedAt.map { now.timeIntervalSince($0) } : nil
     }
 
     public static func sanitizedControls(
@@ -771,6 +787,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let queuedMessages: [QueuedSessionMessage]
     public let completionChecks: [CompletionCheck]
     public let automaticReturns: [AutomaticReturn]
+    public let activeTurnStartedAt: Date?
+    public let activeTurnId: String?
 
     public init(
         session: ProjectSessionSummary,
@@ -783,7 +801,9 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         followups: SessionFollowups? = nil,
         queuedMessages: [QueuedSessionMessage] = [],
         completionChecks: [CompletionCheck] = [],
-        automaticReturns: [AutomaticReturn] = []
+        automaticReturns: [AutomaticReturn] = [],
+        activeTurnStartedAt: Date? = nil,
+        activeTurnId: String? = nil
     ) {
         self.session = session
         self.messages = messages
@@ -796,6 +816,26 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.queuedMessages = queuedMessages
         self.completionChecks = completionChecks
         self.automaticReturns = automaticReturns
+        self.activeTurnStartedAt = activeTurnStartedAt
+        self.activeTurnId = activeTurnId
+    }
+
+    public func resolvingCardState(session: ProjectSessionSummary, isResolved: Bool) -> ProjectSessionDetail {
+        ProjectSessionDetail(
+            session: session,
+            messages: messages,
+            hasResolvedCardState: isResolved,
+            reportedTodoLists: reportedTodoLists,
+            activeTodoPlan: activeTodoPlan,
+            observedSubagents: observedSubagents,
+            userQuestions: userQuestions,
+            followups: followups,
+            queuedMessages: queuedMessages,
+            completionChecks: completionChecks,
+            automaticReturns: automaticReturns,
+            activeTurnStartedAt: activeTurnStartedAt,
+            activeTurnId: activeTurnId
+        )
     }
 }
 
