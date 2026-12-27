@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -75,16 +75,13 @@ impl LicenseTexts {
             ));
         }
         let mut files = Vec::new();
-        find_text_files(root, root, &mut files)
+        let canon_root = fs::canonicalize(root)
+            .map_err(|err| format!("{part} (unreadable source root: {err})"))?;
+        find_text_files(&canon_root, &canon_root, &mut files)
             .map_err(|err| format!("{part} (unreadable source: {err})"))?;
         if let Some(declared) = declared {
-            let path = root.join(declared);
-            if !path.is_file() {
-                return Err(format!(
-                    "{part} (declared license file {} not found)",
-                    declared.display()
-                ));
-            }
+            let path = resolve_contained_file(&canon_root, declared, "declared license file")
+                .map_err(|err| format!("{part} ({err})"))?;
             files.retain(|file| file.path != path);
             files.push(TextFile {
                 label: declared.display().to_string(),
@@ -141,10 +138,14 @@ impl LicenseTexts {
             .and_then(Value::as_array)
             .filter(|files| !files.is_empty())
             .ok_or_else(incomplete)?;
+        let canon_base = fs::canonicalize(&self.supplement.base)
+            .map_err(|err| format!("{part} (unreadable license supplement base: {err})"))?;
         for file in files {
             let path = field(file, "path").ok_or_else(incomplete)?;
             let stored = field(file, "text").ok_or_else(incomplete)?;
-            let text = read_normalized(&self.supplement.base.join(&stored))
+            let resolved = resolve_contained_file(&canon_base, Path::new(&stored), &stored)
+                .map_err(|err| format!("{part} ({err})"))?;
+            let text = read_normalized(&resolved)
                 .map_err(|err| format!("{part} (unreadable {stored}: {err})"))?;
             if text.is_empty() {
                 return Err(format!("{part} (empty {stored})"));
@@ -227,13 +228,60 @@ fn find_text_files(root: &Path, dir: &Path, found: &mut Vec<TextFile>) -> std::i
             continue;
         }
         let at_top = dir == root || (in_license_dir && dir.parent() == Some(root));
+        let resolved = resolve_contained_file(root, relative, &relative.display().to_string())
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         found.push(TextFile {
             label: relative.display().to_string(),
             of_the_part_itself: at_top && !name.starts_with(NOTICE_NAME_PREFIX),
-            path,
+            path: resolved,
         });
     }
     Ok(())
+}
+
+fn has_only_relative_normal_components(candidate: &Path) -> bool {
+    if candidate.is_absolute() || candidate.as_os_str().is_empty() {
+        return false;
+    }
+    candidate
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+fn resolve_contained_file(
+    canon_root: &Path,
+    candidate: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    if !has_only_relative_normal_components(candidate) {
+        return Err(format!(
+            "{label} escapes allowed root: {}",
+            candidate.display()
+        ));
+    }
+    let joined = canon_root.join(candidate);
+    let canon_path = fs::canonicalize(&joined).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} {} not found", candidate.display())
+        } else {
+            format!("{label} {} unreadable: {err}", candidate.display())
+        }
+    })?;
+    if !canon_path.starts_with(canon_root) {
+        return Err(format!(
+            "{label} resolves outside allowed root: {}",
+            candidate.display()
+        ));
+    }
+    let meta = fs::metadata(&canon_path)
+        .map_err(|err| format!("{label} {} unreadable: {err}", candidate.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} {} is not a regular file",
+            candidate.display()
+        ));
+    }
+    Ok(canon_path)
 }
 
 fn is_license_dir(dir: &Path) -> bool {
@@ -257,4 +305,111 @@ fn read_normalized(path: &Path) -> std::io::Result<String> {
         .map(str::trim_end)
         .collect();
     Ok(lines.join("\n").trim_matches('\n').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "af-license-texts-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn declared_and_supplement_reject_absolute_and_parent_traversal() {
+        let root = temp_dir("traversal");
+        let pkg = root.join("pkg");
+        let supp_dir = root.join("supp");
+        let outside = root.join("outside.txt");
+        fs::create_dir_all(&pkg).expect("mkdir pkg");
+        fs::create_dir_all(&supp_dir).expect("mkdir supp");
+        fs::write(&outside, "secret").expect("write outside");
+
+        for bad in [PathBuf::from("../outside.txt"), outside.clone()] {
+            let mut texts = LicenseTexts::default();
+            let err = texts
+                .add("cargo:demo@1.0.0", "MIT", &pkg, Some(&bad))
+                .expect_err("traversal must fail");
+            assert!(err.contains("escapes allowed root"), "{err}");
+
+            let mut entries = serde_json::Map::new();
+            entries.insert(
+                "cargo:demo@1.0.0".to_string(),
+                json!({
+                    "repository": "https://example.invalid/repo",
+                    "commit": "0123456789abcdef",
+                    "files": [{ "path": "LICENSE", "text": bad.display().to_string() }]
+                }),
+            );
+            let mut texts = LicenseTexts::with_supplement(Supplement {
+                base: supp_dir.clone(),
+                entries,
+            });
+            let err = texts
+                .add("cargo:demo@1.0.0", "MIT", &pkg, None)
+                .expect_err("supplement traversal must fail");
+            assert!(err.contains("escapes allowed root"), "{err}");
+        }
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_symlink_is_rejected_for_scan_declared_and_supplement() {
+        let root = temp_dir("symlink");
+        let pkg = root.join("pkg");
+        let supp_dir = root.join("supp");
+        let outside = root.join("outside-license.txt");
+        fs::create_dir_all(&pkg).expect("mkdir pkg");
+        fs::create_dir_all(&supp_dir).expect("mkdir supp");
+        fs::write(&outside, "outside text").expect("write outside");
+
+        let pkg_link = pkg.join("LICENSE");
+        std::os::unix::fs::symlink(&outside, &pkg_link).expect("link pkg license");
+        let mut texts = LicenseTexts::default();
+        let err = texts
+            .add("cargo:demo@1.0.0", "MIT", &pkg, None)
+            .expect_err("escaping symlink scan must fail");
+        assert!(err.contains("outside allowed root"), "{err}");
+        let err = texts
+            .add("cargo:demo@1.0.0", "MIT", &pkg, Some(Path::new("LICENSE")))
+            .expect_err("escaping declared symlink must fail");
+        assert!(err.contains("outside allowed root"), "{err}");
+        fs::remove_file(&pkg_link).expect("remove pkg link");
+
+        std::os::unix::fs::symlink(&outside, supp_dir.join("LINK-LICENSE"))
+            .expect("link supp license");
+        let mut entries = serde_json::Map::new();
+        entries.insert(
+            "cargo:demo@1.0.0".to_string(),
+            json!({
+                "repository": "https://example.invalid/repo",
+                "commit": "0123456789abcdef",
+                "files": [{ "path": "LICENSE", "text": "LINK-LICENSE" }]
+            }),
+        );
+        let mut texts = LicenseTexts::with_supplement(Supplement {
+            base: supp_dir,
+            entries,
+        });
+        let err = texts
+            .add("cargo:demo@1.0.0", "MIT", &pkg, None)
+            .expect_err("escaping supplement symlink must fail");
+        assert!(err.contains("outside allowed root"), "{err}");
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
 }

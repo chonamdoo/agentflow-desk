@@ -1,14 +1,17 @@
+use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::fs;
-use std::io::{Read, Write};
+use std::hash::BuildHasher;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Action, App, AsyncApp};
 use serde_json::{Value, json};
@@ -196,9 +199,12 @@ fn with_app<R: Default>(cx: &mut App, read: impl FnOnce(&DeskApp) -> R) -> R {
 
 struct World {
     root: PathBuf,
+    created_id: (u64, u64),
     apps_started: usize,
     app: Option<Child>,
     remote: Option<Child>,
+    owned_servers: RefCell<Vec<(u32, String)>>,
+    owned_workers: RefCell<Vec<(u32, String)>>,
 }
 
 struct Server {
@@ -209,20 +215,48 @@ struct Server {
 
 impl World {
     fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "af-keep-work-{label}-{}-{}",
-            std::process::id(),
-            WORLD_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        for dir in ["desk", "bin", "user", "work", "state", "apps"] {
-            fs::create_dir_all(root.join(dir)).expect("create world dir");
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+        let mut created = None;
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let nonce = RandomState::new().hash_one((
+                std::process::id(),
+                WORLD_SEQ.fetch_add(1, Ordering::Relaxed),
+                nanos,
+            ));
+            let candidate = base.join(format!(
+                "af-keep-work-{label}-{}-{nanos:x}-{nonce:x}",
+                std::process::id()
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create world dir {}: {err}", candidate.display()),
+            }
         }
-        let root = fs::canonicalize(root).expect("canonical world");
+        let root = created.expect("unique world dir");
+        let meta = fs::symlink_metadata(&root).expect("stat world dir");
+        assert!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "world dir must be a real directory"
+        );
+        for dir in ["desk", "bin", "user", "work", "state", "apps"] {
+            fs::create_dir(root.join(dir)).expect("create world subdir");
+        }
         let world = Self {
             root,
+            created_id: (meta.dev(), meta.ino()),
             apps_started: 0,
             app: None,
             remote: None,
+            owned_servers: RefCell::new(Vec::new()),
+            owned_workers: RefCell::new(Vec::new()),
         };
         world.write_fake_providers();
         world
@@ -410,6 +444,33 @@ impl World {
             }
             ready.exists()
         });
+        self.record_server_if_present();
+    }
+
+    fn record_server_if_present(&self) {
+        let Ok(raw) = fs::read_to_string(self.home().join("server.json")) else {
+            return;
+        };
+        let Ok(lock) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let Some(pid) = lock["pid"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return;
+        };
+        self.record_owned_process(&self.owned_servers, pid);
+    }
+
+    fn record_owned_process(&self, slot: &RefCell<Vec<(u32, String)>>, pid: u32) {
+        let home = self.root.display().to_string();
+        if let Some(proc_info) = processes()
+            .into_iter()
+            .find(|p| p.pid == pid && !p.zombie && p.command.contains(&home))
+        {
+            let mut list = slot.borrow_mut();
+            if !list.iter().any(|(existing, _)| *existing == pid) {
+                list.push((pid, proc_info.start_time));
+            }
+        }
     }
 
     fn command_file(&self) -> PathBuf {
@@ -499,8 +560,10 @@ impl World {
     fn server(&self) -> Server {
         let raw = fs::read_to_string(self.home().join("server.json")).expect("server.json");
         let lock: Value = serde_json::from_str(&raw).expect("server.json body");
+        let pid = u32::try_from(lock["pid"].as_u64().expect("server pid")).expect("pid range");
+        self.record_owned_process(&self.owned_servers, pid);
         Server {
-            pid: u32::try_from(lock["pid"].as_u64().expect("server pid")).expect("pid range"),
+            pid,
             port: u16::try_from(lock["port"].as_u64().expect("server port")).expect("port range"),
             token: fs::read_to_string(self.home().join("install-token"))
                 .expect("install token")
@@ -532,7 +595,11 @@ impl World {
         wait_until(&format!("{worker} to start"), TURN_LIMIT, || {
             !self.worker_pids(worker).is_empty()
         });
-        self.worker_pids(worker)[0]
+        let pids = self.worker_pids(worker);
+        for &pid in &pids {
+            self.record_owned_process(&self.owned_workers, pid);
+        }
+        pids[0]
     }
 
     fn finished(&self, worker: &str) -> usize {
@@ -627,22 +694,43 @@ impl Drop for World {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let tracked: Vec<(u32, String)> = self
+            .owned_workers
+            .borrow()
+            .iter()
+            .chain(self.owned_servers.borrow().iter())
+            .cloned()
+            .collect();
         let root = self.root.display().to_string();
         for _ in 0..20 {
-            let mine: Vec<_> = processes()
-                .into_iter()
-                .filter(|process| process.pid != std::process::id())
-                .filter(|process| process.command.contains(&root))
+            let live = processes();
+            let mine: Vec<u32> = tracked
+                .iter()
+                .filter(|(pid, start_time)| {
+                    live.iter().any(|process| {
+                        process.pid == *pid
+                            && !process.zombie
+                            && process.start_time == *start_time
+                            && process.command.contains(&root)
+                    })
+                })
+                .map(|(pid, _)| *pid)
                 .collect();
             if mine.is_empty() {
                 break;
             }
-            for process in mine {
-                signal("-KILL", process.pid);
+            for pid in mine {
+                signal("-KILL", pid);
             }
             thread::sleep(Duration::from_millis(100));
         }
-        let _ = fs::remove_dir_all(&self.root);
+        if let Ok(meta) = fs::symlink_metadata(&self.root)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && (meta.dev(), meta.ino()) == self.created_id
+        {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -1167,21 +1255,29 @@ fn closing_or_quitting_leaves_a_remote_server_running() {
 struct Process {
     pid: u32,
     zombie: bool,
+    start_time: String,
     command: String,
 }
 
 fn processes() -> Vec<Process> {
     let listing = Command::new("ps")
-        .args(["-axww", "-o", "pid=,stat=,command="])
+        .args(["-axww", "-o", "pid=,stat=,lstart=,command="])
         .output()
         .expect("list processes");
     String::from_utf8_lossy(&listing.stdout)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let zombie = fields.next()?.starts_with('Z');
+            let start_time = (0..5)
+                .map(|_| fields.next())
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
             Some(Process {
-                pid: fields.next()?.parse().ok()?,
-                zombie: fields.next()?.starts_with('Z'),
+                pid,
+                zombie,
+                start_time,
                 command: fields.collect::<Vec<_>>().join(" "),
             })
         })
@@ -1194,7 +1290,21 @@ fn is_alive(pid: u32) -> bool {
         .any(|process| process.pid == pid && !process.zombie)
 }
 
+fn own_parent_pid() -> Option<u32> {
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 fn signal(name: &str, pid: u32) {
+    if pid <= 1 || pid == std::process::id() || own_parent_pid() == Some(pid) {
+        return;
+    }
     let _ = Command::new("/bin/kill")
         .args([name, &pid.to_string()])
         .stderr(Stdio::null())

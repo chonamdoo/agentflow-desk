@@ -652,7 +652,7 @@ fn app_fixture(label: &str) -> AppFixture {
     );
     write_dep_info(
         &repo,
-        "server-rs/target/release/af-desk-server",
+        "server-rs/target/dist/af-desk-server",
         &["server-rs/crates/af-desk-server/src/main.rs"],
     );
 
@@ -912,6 +912,11 @@ fn mac_app_notices_fail_and_name_every_part_without_a_known_license() {
         "export const c = <svg data-provider-logo=\"stranger-mark\" />;\n",
     );
     write_file(&fixture.app.join("Contents/Resources/bin/mystery-tool"), "");
+    write_dep_info(
+        &fixture.repo,
+        "server-rs/target/dist/mystery-tool",
+        &["server-rs/crates/mystery-tool/src/main.rs"],
+    );
 
     assert_refused(
         &fixture,
@@ -1202,4 +1207,20 @@ fn mac_bundle_script_writes_notices_before_it_signs() {
             .expect("run sh -n");
         assert!(status.success(), "{script} failed sh -n");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_when_required_server_dep_info_is_missing() {
+    let fixture = app_fixture("missing-dep-info");
+    let dep_info = fixture.repo.join("server-rs/target/dist/af-desk-server.d");
+    fs::remove_file(&dep_info).expect("remove server dep-info");
+
+    let run = run_add_notices(&fixture);
+    assert!(!run.status.success(), "missing dep-info must fail");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("af-desk-server") && stderr.contains("target/dist/af-desk-server.d"),
+        "stderr: {stderr}"
+    );
 }

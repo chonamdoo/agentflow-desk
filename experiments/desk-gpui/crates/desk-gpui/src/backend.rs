@@ -3263,7 +3263,14 @@ impl BackendController {
                 Ok(ResolvedConnection::Connected(mut conn)) => {
                     if *shutdown_rx.borrow() || shutdown_rx.has_changed().unwrap_or(false) {
                         if let Some(mut managed) = conn.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            if managed.is_adopted() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.leave_running())
+                                        .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            }
                         }
                         return;
                     }

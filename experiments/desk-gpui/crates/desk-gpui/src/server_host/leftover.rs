@@ -15,8 +15,8 @@ use desk_protocol::{
 use super::send_signal_to_child;
 use super::{
     DesktopBackendRecord, ManagedDeskServer, RECOVERY_POLL_INTERVAL, SHUTDOWN_GRACE_PERIOD,
-    SIGKILL_REAP_TIMEOUT, cleanup_recovered_locks, inspect_process, read_desktop_backend_record,
-    verify_backend_identity,
+    SIGKILL_REAP_TIMEOUT, cleanup_recovered_locks, read_desktop_backend_record,
+    try_inspect_process, verify_backend_identity,
 };
 
 const WATCH_FLAG: &str = "--watch-leftover-server";
@@ -31,6 +31,18 @@ const STARTUP_LOCK: &str = "startup.lock";
 const STARTUP_LOCK_WAIT: Duration = Duration::from_secs(30);
 const AF_BOARD_WATCH: [&str; 3] = ["status", "--all", "--watch"];
 
+pub(super) enum RecordedServer {
+    Matched(DesktopBackendRecord),
+    MissingOrMismatch,
+    LookupFailed(anyhow::Error),
+}
+
+enum ProcessLiveness {
+    Running,
+    Exited,
+    Unknown,
+}
+
 pub(super) struct AdoptedServer {
     record: DesktopBackendRecord,
     checked_at: Instant,
@@ -42,7 +54,7 @@ impl AdoptedServer {
             return false;
         }
         self.checked_at = Instant::now();
-        !is_running(&self.record)
+        matches!(process_liveness(&self.record), ProcessLiveness::Exited)
     }
 
     pub(super) fn stop(&self, grace_period: Duration) {
@@ -69,7 +81,12 @@ pub(super) fn claim_ownership(home: &Path) -> Option<File> {
 }
 
 pub(super) fn adopt(home: &Path, discovered: &DiscoveredDesk) -> Option<ManagedDeskServer> {
-    let record = recorded_server(home).filter(|record| record.pid == discovered.server_pid)?;
+    let RecordedServer::Matched(record) = recorded_server(home) else {
+        return None;
+    };
+    if record.pid != discovered.server_pid {
+        return None;
+    }
     let owner_lock = claim_ownership(home)?;
     Some(ManagedDeskServer {
         child: None,
@@ -107,10 +124,19 @@ pub(crate) fn keep_or_replace(
     None
 }
 
-pub(super) fn recorded_server(home: &Path) -> Option<DesktopBackendRecord> {
-    let record = read_desktop_backend_record(home)?;
-    let live = inspect_process(record.pid);
-    verify_backend_identity(&record, home, live.as_ref()).then_some(record)
+pub(super) fn recorded_server(home: &Path) -> RecordedServer {
+    let Some(record) = read_desktop_backend_record(home) else {
+        return RecordedServer::MissingOrMismatch;
+    };
+    let live = match try_inspect_process(record.pid) {
+        Ok(live) => live,
+        Err(err) => return RecordedServer::LookupFailed(err),
+    };
+    if verify_backend_identity(&record, home, live.as_ref()) {
+        RecordedServer::Matched(record)
+    } else {
+        RecordedServer::MissingOrMismatch
+    }
 }
 
 pub(super) fn spawn_watcher(home: &Path) -> Result<()> {
@@ -143,8 +169,10 @@ pub(crate) fn watched_home(mut args: impl Iterator<Item = OsString>) -> Option<P
 }
 
 pub(crate) fn watch(home: &Path) -> Result<()> {
-    let Some(record) = recorded_server(home) else {
-        return Ok(());
+    let record = match recorded_server(home) {
+        RecordedServer::Matched(record) => record,
+        RecordedServer::MissingOrMismatch => return Ok(()),
+        RecordedServer::LookupFailed(err) => return Err(err),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -152,8 +180,13 @@ pub(crate) fn watch(home: &Path) -> Result<()> {
     let mut idle_checks = 0;
     loop {
         thread::sleep(WATCH_INTERVAL);
-        if !is_running(&record) {
-            return Ok(());
+        match process_liveness(&record) {
+            ProcessLiveness::Exited => return Ok(()),
+            ProcessLiveness::Unknown => {
+                idle_checks = 0;
+                continue;
+            }
+            ProcessLiveness::Running => {}
         }
         let Some(_startup_turn) = try_lock(home, STARTUP_LOCK) else {
             idle_checks = 0;
@@ -191,14 +224,19 @@ fn try_lock(home: &Path, name: &str) -> Option<File> {
     Some(lock)
 }
 
-fn is_running(record: &DesktopBackendRecord) -> bool {
-    let live = inspect_process(record.pid);
-    verify_backend_identity(record, &record.home, live.as_ref())
+fn process_liveness(record: &DesktopBackendRecord) -> ProcessLiveness {
+    match try_inspect_process(record.pid) {
+        Ok(live) if verify_backend_identity(record, &record.home, live.as_ref()) => {
+            ProcessLiveness::Running
+        }
+        Ok(_) => ProcessLiveness::Exited,
+        Err(_) => ProcessLiveness::Unknown,
+    }
 }
 
 fn stop_server(record: &DesktopBackendRecord, grace_period: Duration) {
     for (signal, limit) in [("-TERM", grace_period), ("-KILL", SIGKILL_REAP_TIMEOUT)] {
-        if is_running(record) {
+        if matches!(process_liveness(record), ProcessLiveness::Running) {
             #[cfg(unix)]
             send_signal_to_child(record.pid, signal, true);
             #[cfg(not(unix))]
@@ -215,13 +253,17 @@ fn stop_server(record: &DesktopBackendRecord, grace_period: Duration) {
 
 fn wait_until_gone(record: &DesktopBackendRecord, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
-    while is_running(record) {
+    loop {
+        match process_liveness(record) {
+            ProcessLiveness::Exited => return true,
+            ProcessLiveness::Unknown => return false,
+            ProcessLiveness::Running => {}
+        }
         if Instant::now() >= deadline {
             return false;
         }
         thread::sleep(RECOVERY_POLL_INTERVAL);
     }
-    true
 }
 
 async fn has_work_or_is_unknown(home: &Path, server_pid: u32) -> bool {
@@ -231,11 +273,20 @@ async fn has_work_or_is_unknown(home: &Path, server_pid: u32) -> bool {
     }
 }
 
+fn ensure_same_server_pid(discovered_pid: u32, watched_pid: u32) -> Result<()> {
+    if discovered_pid != watched_pid {
+        bail!("discovered server pid {discovered_pid} does not match watched pid {watched_pid}");
+    }
+    Ok(())
+}
+
 async fn has_work(home: &Path, server_pid: u32) -> Result<bool> {
     if lists_worker(&process_listing()?, server_pid) {
         return Ok(true);
     }
-    let client = DeskClient::new(discover_local_desk(Some(home)).await?.config)?;
+    let discovered = discover_local_desk(Some(home)).await?;
+    ensure_same_server_pid(discovered.server_pid, server_pid)?;
+    let client = DeskClient::new(discovered.config)?;
     if snapshot_has_work(&client.get_snapshot().await?) {
         return Ok(true);
     }
@@ -482,15 +533,27 @@ mod tests {
             .expect("record the stand-in server")
             .expect("inspect the stand-in server");
 
-        assert!(is_running(&record));
+        assert!(matches!(
+            process_liveness(&record),
+            ProcessLiveness::Running
+        ));
         for spelling in [&home, &real] {
-            assert!(recorded_server(spelling).is_some(), "{spelling:?}");
+            assert!(
+                matches!(recorded_server(spelling), RecordedServer::Matched(_)),
+                "{spelling:?}"
+            );
         }
 
         child.kill().expect("stop the stand-in server");
         child.wait().expect("reap the stand-in server");
-        assert!(!is_running(&record));
+        assert!(matches!(process_liveness(&record), ProcessLiveness::Exited));
         fs::remove_dir_all(&root).expect("remove test root");
+    }
+
+    #[test]
+    fn rediscovered_server_pid_mismatch_is_rejected() {
+        assert!(ensure_same_server_pid(42, 42).is_ok());
+        assert!(ensure_same_server_pid(99, 42).is_err());
     }
 
     #[test]

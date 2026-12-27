@@ -228,19 +228,42 @@ impl ManagedDeskServer {
         self.child.is_some() || self.adopted.is_some()
     }
 
+    pub(crate) fn is_adopted(&self) -> bool {
+        self.adopted.is_some()
+    }
+
     pub(crate) fn leave_running(mut self) {
-        let recorded = self
-            .home_dir
-            .clone()
-            .filter(|home| leftover::recorded_server(home).is_some_and(|r| r.pid == self.pid));
-        let Some(home) = recorded else {
+        let Some(home) = self.home_dir.clone() else {
             return;
         };
+        let recorded = leftover::recorded_server(&home);
         self.child = None;
         self.adopted = None;
         self.owner_lock = None;
-        if let Err(err) = leftover::spawn_watcher(&home) {
-            eprintln!("Nara server {} keeps running unwatched: {err:#}", self.pid);
+        match recorded {
+            leftover::RecordedServer::Matched(record) if record.pid == self.pid => {
+                if let Err(err) = leftover::spawn_watcher(&home) {
+                    eprintln!("Nara server {} keeps running unwatched: {err:#}", self.pid);
+                }
+            }
+            leftover::RecordedServer::Matched(record) => {
+                eprintln!(
+                    "Nara server {} kept running without watcher: backend.json points to pid {}",
+                    self.pid, record.pid
+                );
+            }
+            leftover::RecordedServer::MissingOrMismatch => {
+                eprintln!(
+                    "Nara server {} kept running unwatched: backend record missing or mismatched",
+                    self.pid
+                );
+            }
+            leftover::RecordedServer::LookupFailed(err) => {
+                eprintln!(
+                    "Nara server {} kept running unwatched: failed to verify backend record: {err:#}",
+                    self.pid
+                );
+            }
         }
     }
 }
@@ -380,7 +403,11 @@ pub fn desktop_backend_path(home_dir: &Path) -> PathBuf {
 
 /// Inspects a running OS process (`uid`, `state`, `start_time`, `command_line`).
 pub fn inspect_process(pid: u32) -> Option<ProcessIdentity> {
-    inspect_os_process(pid).ok().flatten()
+    try_inspect_process(pid).ok().flatten()
+}
+
+pub(crate) fn try_inspect_process(pid: u32) -> Result<Option<ProcessIdentity>> {
+    inspect_os_process(pid).map_err(anyhow::Error::new)
 }
 
 /// Reads and parses `<home>/desktop/backend.json` if present and valid.
@@ -844,7 +871,14 @@ async fn spawn_and_wait_for_server_with_ports(
                     return Ok((discovered, None));
                 }
                 let actual_port = discovered.config.base_url().port().unwrap_or(port);
-                let _ = record_desktop_backend(home_dir, managed.pid(), actual_port, backend_entry);
+                if let Err(err) =
+                    record_desktop_backend(home_dir, managed.pid(), actual_port, backend_entry)
+                {
+                    eprintln!(
+                        "failed to record desktop backend for pid {}: {err:#}",
+                        managed.pid()
+                    );
+                }
                 return Ok((discovered, Some(managed)));
             }
 

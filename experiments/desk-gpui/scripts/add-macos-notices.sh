@@ -52,9 +52,15 @@ for program in "$APP_DIR/Contents/MacOS/"* "$RESOURCES_DIR/bin/"*; do
   if [ "$NAME" != af-dictation ]; then
     set -- "$@" --binary "$NAME"
   fi
-  DEP_INFO="$REPO_ROOT/server-rs/target/release/$NAME.d"
+  if [ "$program" = "$APP_DIR/Contents/MacOS/desk-gpui" ]; then
+    continue
+  fi
+  DEP_INFO="$REPO_ROOT/server-rs/target/dist/$NAME.d"
   if [ -f "$DEP_INFO" ]; then
     set -- "$@" --dep-info "$DEP_INFO"
+  elif [ "$NAME" != af ] && [ "$NAME" != af-dictation ]; then
+    echo "ERROR: missing dep-info for bundled binary $NAME ($DEP_INFO)" >&2
+    exit 1
   fi
 done
 
