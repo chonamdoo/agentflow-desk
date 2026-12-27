@@ -21,6 +21,13 @@ export const UserMessageItem = z.object({
   ...itemBase,
   kind: z.literal("user_message"),
   input: UserInput,
+  sideChatDelivery: z
+    .object({
+      sessionId: Id,
+      title: z.string().nullable().optional(),
+      turnId: Id.nullable().optional(),
+    })
+    .optional(),
 });
 
 export const TurnFileEvidence = z.object({

@@ -13,9 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use desk_protocol::{
     AutomationEventFilter, AutomationGuardsConfig, AutomationQuietHours, AutomationTriagePolicy,
     CapabilityId, CapabilityState, CapabilityUnavailableReason, CreateAutomationRequest,
-    DeskClient, DeskConfig, DeskError, PostMergeResult, PostMergeRevertCheck,
-    PostMergeSignalSource, UpdateAutomationRequest, canonical_automation_event_name,
-    is_capability_available, resolve_capability_state,
+    DeskClient, DeskConfig, DeskError, FactoryAutonomyMode, FactoryTuningSettings, PostMergeResult,
+    PostMergeRevertCheck, PostMergeSignalSource, UpdateAutomationRequest,
+    build_factory_autonomy_patch, canonical_automation_event_name, is_capability_available,
+    resolve_capability_state,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -1041,4 +1042,231 @@ async fn real_server_automation_event_triggers_filters_actions_and_guards_round_
 
     let _ = client.delete_automation(&created.id).await;
     let _ = client.delete_automation(&canonical.id).await;
+}
+
+#[tokio::test]
+async fn real_server_persists_factory_tuning_rejects_invalid_keys_and_round_trips_fix_attempts() {
+    let root_guard = temp_dir("factory-tuning-2562-3254");
+    let root = &root_guard.0;
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("user-home");
+    let repo_dir = root.join("sample-repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::write(
+        repo_dir.join("VISION.md"),
+        "# Vision\nShip reliable factory tuning.\n",
+    )
+    .expect("write vision");
+
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let http = reqwest::Client::new();
+
+    let enable_resp = http
+        .patch(format!("{}/api/settings", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({ "factory": { "enabled": true } }))
+        .send()
+        .await
+        .expect("enable factory settings");
+    assert!(enable_resp.status().is_success());
+
+    let project_id = "tuning-2562-proj".to_string();
+    let create_resp = http
+        .post(format!("{}/api/projects", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({
+            "id": project_id,
+            "name": "tuning-2562-test",
+            "path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .expect("create project");
+    assert!(create_resp.status().is_success());
+
+    let patch = build_factory_autonomy_patch(
+        FactoryAutonomyMode::SoftwareFactory,
+        Some(&json!({
+            "dailyBudgetUsd": 30.0,
+            "maxConcurrentBuilds": 3,
+            "maxFixAttempts": 1,
+            "specApproval": true,
+            "autoMerge": false,
+            "allowDeploy": true
+        })),
+        Some(&FactoryTuningSettings {
+            spot_check_percent: Some(25),
+            learn_from_reviews: Some(false),
+        }),
+    )
+    .expect("valid factory autonomy patch");
+    assert!(patch["limits"].get("autoMerge").is_none());
+    assert!(patch["limits"].get("allowDeploy").is_none());
+
+    client
+        .set_project_autonomy(&project_id, &patch)
+        .await
+        .expect("persist factory tuning");
+
+    let state = client
+        .get_factory_state(&project_id)
+        .await
+        .expect("read factory state");
+    let loop_rec = state.loop_state.as_ref().expect("loop record");
+    let limits = loop_rec.limits().expect("limits object");
+    assert_eq!(limits["maxConcurrentBuilds"], 3);
+    assert_eq!(limits["maxFixAttempts"], 1);
+    assert_eq!(limits["dailyBudgetUsd"], 30.0);
+    assert_eq!(limits["specApproval"], true);
+    let tuning = loop_rec.tuning();
+    assert_eq!(tuning.spot_check_percent, Some(25));
+    assert_eq!(tuning.learn_from_reviews, Some(false));
+    assert!(!tuning.effective_learn_from_reviews());
+
+    let toggle_only = build_factory_autonomy_patch(
+        FactoryAutonomyMode::SoftwareFactory,
+        None,
+        Some(&FactoryTuningSettings {
+            spot_check_percent: None,
+            learn_from_reviews: Some(true),
+        }),
+    )
+    .expect("toggle learnFromReviews patch");
+    client
+        .set_project_autonomy(&project_id, &toggle_only)
+        .await
+        .expect("toggle learnFromReviews back on");
+
+    let state_after_toggle = client
+        .get_factory_state(&project_id)
+        .await
+        .expect("read factory state after toggle");
+    let loop_after = state_after_toggle.loop_state.as_ref().expect("loop record");
+    assert_eq!(loop_after.limits().unwrap()["maxConcurrentBuilds"], 3);
+    assert_eq!(loop_after.limits().unwrap()["maxFixAttempts"], 1);
+    assert_eq!(loop_after.tuning().spot_check_percent, Some(25));
+    assert_eq!(loop_after.tuning().learn_from_reviews, Some(true));
+
+    let bad_fix = client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "software_factory",
+                "limits": { "dailyBudgetUsd": 30.0, "maxFixAttempts": 99 }
+            }),
+        )
+        .await
+        .expect_err("server must reject maxFixAttempts=99");
+    match bad_fix {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 400, "unexpected status {status}: {message}");
+            assert!(message.contains("invalid_request"), "{message}");
+        }
+        other => panic!("expected HttpStatus 400, got {other:?}"),
+    }
+
+    let bad_limit_key = client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "software_factory",
+                "limits": { "dailyBudgetUsd": 30.0, "allowDeploy": true }
+            }),
+        )
+        .await
+        .expect_err("server must reject unknown limit key");
+    match bad_limit_key {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 400, "unexpected status {status}: {message}");
+            assert!(message.contains("invalid_request"), "{message}");
+        }
+        other => panic!("expected HttpStatus 400, got {other:?}"),
+    }
+
+    let bad_tuning_key = client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "software_factory",
+                "tuning": { "unknownTuning": true }
+            }),
+        )
+        .await
+        .expect_err("server must reject unknown tuning key");
+    match bad_tuning_key {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 400, "unexpected status {status}: {message}");
+            assert!(message.contains("invalid_request"), "{message}");
+        }
+        other => panic!("expected HttpStatus 400, got {other:?}"),
+    }
+
+    let bad_auto_merge = client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "software_factory",
+                "limits": { "dailyBudgetUsd": 30.0, "autoMerge": true }
+            }),
+        )
+        .await
+        .expect_err("server must reject autoMerge=true");
+    match bad_auto_merge {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 409, "unexpected status {status}: {message}");
+            assert!(message.contains("auto_merge_unavailable"), "{message}");
+        }
+        other => panic!("expected HttpStatus 409, got {other:?}"),
+    }
+
+    let item_json = json!({
+        "id": "item-3254",
+        "issue": {
+            "repo": "acme/demo",
+            "number": 3254,
+            "title": "Fix attempts round trip",
+            "author": "owner",
+            "labels": [],
+            "created_at": 1_764_892_800
+        },
+        "work_type": "bug",
+        "trust": "trusted",
+        "last_request_id": "req-3254",
+        "protected_touched": false,
+        "retry_count": 3,
+        "fixAttempts": 1,
+        "data": { "stage": "building", "request_id": "req-3254", "run": null }
+    });
+    let sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-3254', '{project_id}', 'building', 'issue:acme/demo#3254', '{}', \
+         '2026-12-27T12:00:00Z', '2026-12-27T12:00:00Z');",
+        item_json.to_string().replace('\'', "''"),
+    );
+    let sqlite_status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(&sql)
+        .status()
+        .expect("seed sqlite item-3254");
+    assert!(sqlite_status.success());
+
+    let state_with_item = client
+        .get_factory_state(&project_id)
+        .await
+        .expect("read factory state with item");
+    let item = state_with_item
+        .items
+        .iter()
+        .find(|row| row.id == "item-3254")
+        .expect("seeded item-3254");
+    assert_eq!(item.fix_attempts(), 1);
+    assert_eq!(item.max_fix_attempts(), Some(1));
+    assert_eq!(item.item["retry_count"], 3);
 }

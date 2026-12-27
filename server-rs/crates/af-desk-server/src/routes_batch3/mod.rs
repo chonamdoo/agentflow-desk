@@ -97,6 +97,7 @@ pub struct Batch3State {
     pub imap_test_ca_files: Mutex<HashMap<String, std::path::PathBuf>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub live_surfaces: Arc<crate::live_surface_sessions::LiveSurfaceSessionManager>,
+    pub live_surface_bridges: Arc<crate::features::live_surface_bridges::LiveSurfaceBridgeManager>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
@@ -142,6 +143,13 @@ impl Batch3State {
         let limit_resume_notify = Arc::clone(&session.limit_resume_notify);
         let completion_checks = Arc::clone(&session.completion_checks);
         let disk_guard = Arc::clone(&session.disk_guard);
+        let live_surfaces: Arc<crate::live_surface_sessions::LiveSurfaceSessionManager> =
+            Default::default();
+        let live_surface_bridges: Arc<
+            crate::features::live_surface_bridges::LiveSurfaceBridgeManager,
+        > = Default::default();
+        live_surfaces.set_input_sink(Some(Arc::clone(&live_surface_bridges)
+            as Arc<dyn crate::live_surface_sessions::LiveSurfaceInputSink>));
         Self {
             env: Arc::clone(&session.env),
             bot: Arc::clone(&session.bot),
@@ -174,7 +182,8 @@ impl Batch3State {
             #[cfg(any(test, feature = "test-support"))]
             imap_test_ca_files: Default::default(),
             live_browser: Default::default(),
-            live_surfaces: Default::default(),
+            live_surfaces,
+            live_surface_bridges,
             storage_gate: Default::default(),
             disk_guard,
             voice_state: Default::default(),

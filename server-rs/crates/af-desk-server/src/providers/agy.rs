@@ -489,6 +489,12 @@ impl TurnLauncher for AgyAdapter {
                     .allows_fallback_todo_mcp(request.isolation))
             .then(|| request.fallback_todo_mcp.clone().map(Box::new))
             .flatten(),
+            secret_request_mcp: (matches!(request.isolation, IsolationScope::Session)
+                && request
+                    .permission
+                    .allows_secret_request_mcp(request.isolation))
+            .then(|| request.secret_request_mcp.clone().map(Box::new))
+            .flatten(),
             skill_mcp: (matches!(
                 request.isolation,
                 IsolationScope::Session | IsolationScope::Bot

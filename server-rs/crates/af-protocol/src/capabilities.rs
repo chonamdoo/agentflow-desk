@@ -119,6 +119,11 @@ define_capability_ids!(
     SessionsHumanChecks => "sessions.human_checks",
     HostManagedCodingWorker => "host.managed_coding_worker",
     HostMobileQa => "host.mobile_qa",
+    LiveSurface => "live.surface",
+    LiveAndroid => "live.android",
+    LiveIos => "live.ios",
+    LiveChrome => "live.chrome",
+    LiveRemoteControl => "live.remote_control",
 );
 
 impl CapabilityId {

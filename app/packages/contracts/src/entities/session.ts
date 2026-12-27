@@ -185,6 +185,7 @@ export const Session = z.object({
   model: z.string().nullable(),
   effort: ReasoningEffort.nullable(),
   autonomy: AutonomyLevel,
+  effectiveAutonomy: AutonomyLevel.optional(),
   /**
    * True while the session is planning (where the provider reports `capabilities.planMode`):
    * the agent explores and proposes a plan, and implements only once the plan is approved.

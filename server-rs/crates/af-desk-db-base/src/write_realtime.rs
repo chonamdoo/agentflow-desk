@@ -572,6 +572,7 @@ impl BaseDb<'_> {
                         | "session_work_items_and_report"
                         | "session_side_chat_deliver"
                         | "session_todo_fallback"
+                        | "session_secret_request"
                 ) {
                     let session_project: Option<Option<String>> = conn
                         .query_row(
@@ -611,7 +612,7 @@ impl BaseDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let deleted = tx.execute(
-                    "DELETE FROM mcp_tokens WHERE role IN ('session_work_items','session_harness_report','session_work_items_and_report','session_side_chat_deliver','session_todo_fallback')",
+                    "DELETE FROM mcp_tokens WHERE role IN ('session_work_items','session_harness_report','session_work_items_and_report','session_side_chat_deliver','session_todo_fallback','session_secret_request')",
                     [],
                 )?;
                 Ok(deleted)

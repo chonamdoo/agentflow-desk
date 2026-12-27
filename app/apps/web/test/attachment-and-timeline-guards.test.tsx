@@ -299,3 +299,22 @@ describe("image attachment recovery", () => {
     expect(screen.getByTestId("attachment-load-failed")).toBeTruthy();
   });
 });
+
+describe("side chat delivery (#3296)", () => {
+  it("names the side chat instead of the raw header the server writes", () => {
+    renderWithClient(
+      <UserMessage
+        item={{
+          id: "u-side",
+          kind: "user_message",
+          status: "completed",
+          input: { text: "[From side chat 1a2b3c4d]\n\nShip the second plan.", attachments: [] },
+          sideChatDelivery: { sessionId: "1a2b3c4d-side", title: "Plan talk", turnId: null },
+        }}
+      />,
+    );
+    expect(screen.getByTestId("side-chat-delivery").textContent).toContain("Plan talk");
+    expect(screen.getByText("Ship the second plan.")).toBeTruthy();
+    expect(screen.queryByText(/From side chat/)).toBeNull();
+  });
+});

@@ -1239,6 +1239,13 @@ async fn dispatch_session_turn_action_locked_inner(
     };
     let mut stopped_a_turn =
         is_control && !compact_already_pending && cancel_active_turn(env.state, &sid);
+    if matches!(action.as_str(), "stop" | "interrupt") {
+        let _ = env
+            .state
+            .secret_requests
+            .cancel_pending_for_session(env.db, env.realtime, &sid, "agent_stopped")
+            .await;
+    }
     if !is_control {
         crate::session_cli_process::refresh_unverified_for_session(env.db, &sid).await;
     }
@@ -4480,6 +4487,23 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            let vault_for_sr = ctx.state.vault();
+            if let Some(resp) = crate::secret_requests::handle_session_secret_requests_route(
+                method,
+                sid.clone(),
+                action,
+                &ctx.route_request(),
+                crate::secret_requests::SecretRequestsRouteDeps {
+                    broker: &ctx.state.session.secret_requests,
+                    vault: vault_for_sr.as_ref(),
+                    env: &ctx.state.env,
+                    recall_scope: crate::mobile_project_guard::read_scope(&b1.recall_scope),
+                },
+            )
+            .await
+            {
+                return Some(resp);
+            }
             if action == "switch-account" && *method == Method::POST {
                 return Some(handle_session_switch_account(ctx, sid, None).await);
             }
@@ -5428,6 +5452,23 @@ pub async fn handle(
                     if archive {
                         cancel_active_turn(&state_task.session, &sid_task);
                         realtime_task.pty_sessions.kill_for_session(&sid_task).await;
+                        let db_sr = Arc::clone(&db_task);
+                        let sid_sr = sid_task.clone();
+                        let vault_sr = state_task.vault();
+                        let broker_sr = Arc::clone(&state_task.session.secret_requests);
+                        let rt_sr = Arc::clone(&realtime_task);
+                        let _ = broker_sr
+                            .cancel_pending_for_session(&db_sr, &rt_sr, &sid_sr, "session_archived")
+                            .await;
+                        let _ = run_db(&db_sr, move |db| {
+                            let _ = crate::secret_requests::cleanup_session_secret_requests(
+                                db,
+                                vault_sr.as_deref(),
+                                &sid_sr,
+                            );
+                            Ok(())
+                        })
+                        .await;
                         super::live_surface::cleanup_session_detached(
                             &state_task,
                             &sid_task,

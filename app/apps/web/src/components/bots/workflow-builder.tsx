@@ -70,8 +70,6 @@ const STEP_KIND_OPTIONS: ReadonlyArray<{
   { kind: "delegate_af", label: "코드 작업 맡기기 (delegate_af)" },
 ];
 
-const UNSUPPORTED_STEP_KINDS: ReadonlySet<WorkflowStepWeb["kind"]> = new Set(["ai", "review"]);
-
 const EMPTY_PROJECTS: readonly Project[] = [];
 
 interface WorkflowRunDisplay {
@@ -85,11 +83,7 @@ function hasUnsupportedWorkflowStep(
   def: WorkflowDefinitionRecordWeb,
   handoffStepsAvailable: boolean,
 ): boolean {
-  return def.definition.steps.some((step) => {
-    if (UNSUPPORTED_STEP_KINDS.has(step.kind as WorkflowStepWeb["kind"])) return true;
-    if (step.kind === "delegate_af" && !handoffStepsAvailable) return true;
-    return false;
-  });
+  return !handoffStepsAvailable && hasDelegateAfStep(def);
 }
 
 function resolveWorkflowRunDisplay(
@@ -784,11 +778,9 @@ function SingleBotWorkflowBuilder({
     capabilities,
     "bots.workflow_triggers_skills",
   );
-  const visibleStepKindOptions = STEP_KIND_OPTIONS.filter((opt) => {
-    if (UNSUPPORTED_STEP_KINDS.has(opt.kind)) return false;
-    if (opt.kind === "delegate_af") return handoffStepsAvailable;
-    return true;
-  });
+  const visibleStepKindOptions = STEP_KIND_OPTIONS.filter(
+    (opt) => opt.kind !== "delegate_af" || handoffStepsAvailable,
+  );
   const [definitions, setDefinitions] = useState<WorkflowDefinitionRecordWeb[]>([]);
   const [runs, setRuns] = useState<WorkflowRunRecordWeb[]>([]);
   const [creating, setCreating] = useState(false);

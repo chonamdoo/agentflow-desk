@@ -14,12 +14,14 @@ use desk_protocol::ops_studios::{
     SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note,
 };
 use desk_protocol::{
-    Capabilities, CapabilityId, DeskClient, FactoryAdmitRequest, FactoryAutonomyMode,
-    FactoryItemRecord, FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState,
-    FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
-    PostMergeHumanReason, PostMergeResult, PostMergeRevertCheck, PostMergeSignalSource,
-    PostMergeState, PostMergeWatchSettings, ProjectVisionResponse, ProjectVisionSave,
-    is_capability_available, parse_vision_conflict,
+    Capabilities, CapabilityId, DEFAULT_MAX_CONCURRENT_BUILDS, DEFAULT_MAX_FIX_ATTEMPTS,
+    DeskClient, DeskError, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
+    FactoryTuningSettings, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
+    MAX_FACTORY_FIX_ATTEMPTS, PostMergeHumanReason, PostMergeResult, PostMergeRevertCheck,
+    PostMergeSignalSource, PostMergeState, PostMergeWatchSettings, ProjectVisionResponse,
+    ProjectVisionSave, build_factory_autonomy_patch, is_capability_available,
+    parse_vision_conflict, sanitize_factory_limits_payload,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -273,10 +275,22 @@ fn resolve_factory_item_title(item: &Value, work_key: &str) -> String {
 
 fn outgoing_limits_map(current_limits: Option<&Value>) -> serde_json::Map<String, Value> {
     let mut map = current_limits
-        .and_then(Value::as_object)
-        .cloned()
+        .map(sanitize_factory_limits_payload)
+        .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     map.remove("postMergeWatch");
+    if let Some(value) = map.get_mut("maxFixAttempts")
+        && let Some(n) = value.as_u64()
+        && n > u64::from(MAX_FACTORY_FIX_ATTEMPTS)
+    {
+        *value = Value::from(MAX_FACTORY_FIX_ATTEMPTS);
+    }
+    if let Some(value) = map.get_mut("maxConcurrentBuilds")
+        && let Some(n) = value.as_u64()
+        && n < 1
+    {
+        *value = Value::from(DEFAULT_MAX_CONCURRENT_BUILDS);
+    }
     map
 }
 
@@ -375,6 +389,134 @@ pub fn build_autonomy_payload_with_spec_approval(
         "mode": mode.as_str(),
         "limits": Value::Object(map),
     })
+}
+
+pub fn saved_max_concurrent_builds(limits: Option<&Value>) -> u32 {
+    limits
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("maxConcurrentBuilds"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_BUILDS)
+}
+
+pub fn saved_max_fix_attempts(limits: Option<&Value>) -> u32 {
+    limits
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("maxFixAttempts"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .map(|v| v.min(MAX_FACTORY_FIX_ATTEMPTS))
+        .unwrap_or(DEFAULT_MAX_FIX_ATTEMPTS)
+}
+
+pub fn saved_learn_from_reviews(loop_record: Option<&FactoryLoopRecord>) -> bool {
+    loop_record
+        .map(FactoryLoopRecord::tuning)
+        .unwrap_or_default()
+        .effective_learn_from_reviews()
+}
+
+fn apply_saved_tuning_to_factory_state(
+    state: &mut FactoryProjectState,
+    saved_loop: FactoryLoopRecord,
+    enabled: bool,
+) {
+    if let Some(loop_rec) = state.loop_state.as_mut() {
+        if let Some(saved_tuning) = saved_loop.loop_data.get("tuning") {
+            if let Some(obj) = loop_rec.loop_data.as_object_mut() {
+                obj.insert("tuning".to_string(), saved_tuning.clone());
+            }
+        } else if let Some(obj) = loop_rec.loop_data.as_object_mut() {
+            let tuning = obj.entry("tuning".to_string()).or_insert_with(|| json!({}));
+            if let Some(tuning_obj) = tuning.as_object_mut() {
+                tuning_obj.insert("learnFromReviews".to_string(), Value::Bool(enabled));
+            }
+        }
+    } else {
+        state.loop_state = Some(saved_loop);
+    }
+}
+
+fn can_edit_factory_tuning_flags(
+    busy: bool,
+    loading: bool,
+    has_client: bool,
+    has_project: bool,
+    has_mode: bool,
+    has_loaded_limits: bool,
+) -> bool {
+    !busy && !loading && has_client && has_project && has_mode && has_loaded_limits
+}
+
+pub fn build_autonomy_payload_with_max_concurrent_builds(
+    mode: FactoryAutonomyMode,
+    current_limits: Option<&Value>,
+    value: u32,
+) -> Result<Value, DeskError> {
+    if value < 1 {
+        return Err(DeskError::InvalidConfig(
+            "maxConcurrentBuilds must be a positive integer".to_string(),
+        ));
+    }
+    let mut map = outgoing_limits_map(current_limits);
+    map.insert("maxConcurrentBuilds".to_string(), Value::from(value));
+    if mode == FactoryAutonomyMode::DarkFactory {
+        map.insert("specApproval".to_string(), Value::Bool(false));
+    }
+    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None)
+}
+
+pub fn build_autonomy_payload_with_max_fix_attempts(
+    mode: FactoryAutonomyMode,
+    current_limits: Option<&Value>,
+    value: u32,
+) -> Result<Value, DeskError> {
+    if value > MAX_FACTORY_FIX_ATTEMPTS {
+        return Err(DeskError::InvalidConfig(format!(
+            "maxFixAttempts must be an integer between 0 and {MAX_FACTORY_FIX_ATTEMPTS}"
+        )));
+    }
+    let mut map = outgoing_limits_map(current_limits);
+    map.insert("maxFixAttempts".to_string(), Value::from(value));
+    if mode == FactoryAutonomyMode::DarkFactory {
+        map.insert("specApproval".to_string(), Value::Bool(false));
+    }
+    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None)
+}
+
+pub fn build_autonomy_payload_with_learn_from_reviews(
+    mode: FactoryAutonomyMode,
+    enabled: bool,
+) -> Result<Value, DeskError> {
+    build_factory_autonomy_patch(
+        mode,
+        None,
+        Some(&FactoryTuningSettings {
+            spot_check_percent: None,
+            learn_from_reviews: Some(enabled),
+        }),
+    )
+}
+
+pub fn factory_fix_attempts_badge(item: &FactoryItemRecord) -> Option<(String, StatusTone)> {
+    let attempts = item.fix_attempts();
+    if attempts == 0 {
+        return None;
+    }
+    let max = item.max_fix_attempts();
+    let label = match max {
+        Some(limit) if attempts > limit => format!("수정 {attempts}회 (상한 {limit}회)"),
+        Some(limit) => format!("수정 {attempts}/{limit}회"),
+        None => format!("수정 {attempts}회"),
+    };
+    let tone = match item.stage.as_str() {
+        "held" => StatusTone::Needs,
+        "merged" | "watching" | "rejected" | "reverted" | "failed" => StatusTone::Idle,
+        _ => StatusTone::Running,
+    };
+    Some((label, tone))
 }
 
 pub fn factory_spec_approval_badge(item: &FactoryItemRecord) -> Option<(&'static str, StatusTone)> {
@@ -3362,6 +3504,175 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    fn can_edit_factory_tuning(&self) -> bool {
+        can_edit_factory_tuning_flags(
+            self.busy,
+            self.loading,
+            self.client.is_some(),
+            self.active_project_id.is_some(),
+            self.resolved_autonomy_mode().is_some(),
+            self.has_loaded_limits_context(),
+        )
+    }
+
+    fn can_edit_learn_from_reviews(&self) -> bool {
+        self.can_edit_factory_tuning() && self.factory_state.is_some()
+    }
+
+    fn apply_factory_tuning_mutation(
+        &mut self,
+        payload: Value,
+        next_limits: Option<Value>,
+        update_learn_from_reviews: Option<bool>,
+        success_message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            return;
+        };
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        let mutation_gen = self.autonomy_mutation_generation;
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .set_project_autonomy(&pid, &payload)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send((pid, res)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((pid, res)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
+                        return;
+                    }
+                    pane.busy = false;
+                    match res {
+                        Ok(saved_loop) => {
+                            pane.error_message = None;
+                            if let Some(limits) = next_limits {
+                                pane.factory_limits = Some(limits);
+                                pane.has_snapshot_limits = true;
+                            }
+                            if let Some(enabled) = update_learn_from_reviews
+                                && let Some(state) = pane.factory_state.as_mut()
+                            {
+                                apply_saved_tuning_to_factory_state(state, saved_loop, enabled);
+                            }
+                            pane.status_message = Some(success_message);
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_max_concurrent_builds(&mut self, value: u32, cx: &mut Context<Self>) {
+        if !self.can_edit_factory_tuning() {
+            return;
+        }
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
+        let payload = match build_autonomy_payload_with_max_concurrent_builds(
+            mode,
+            self.effective_factory_limits(),
+            value,
+        ) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
+        };
+        let Some(next_limits) = payload.get("limits").cloned().map(|next| {
+            merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
+        }) else {
+            self.record_error("동시 빌드 수 설정을 만들지 못했습니다.", cx);
+            return;
+        };
+        self.apply_factory_tuning_mutation(
+            payload,
+            Some(next_limits),
+            None,
+            format!("동시 빌드 수를 {value}개로 저장했습니다."),
+            cx,
+        );
+    }
+
+    pub(crate) fn set_max_fix_attempts(&mut self, value: u32, cx: &mut Context<Self>) {
+        if !self.can_edit_factory_tuning() {
+            return;
+        }
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
+        let payload = match build_autonomy_payload_with_max_fix_attempts(
+            mode,
+            self.effective_factory_limits(),
+            value,
+        ) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
+        };
+        let Some(next_limits) = payload.get("limits").cloned().map(|next| {
+            merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
+        }) else {
+            self.record_error("리뷰 수정 횟수 설정을 만들지 못했습니다.", cx);
+            return;
+        };
+        self.apply_factory_tuning_mutation(
+            payload,
+            Some(next_limits),
+            None,
+            format!("리뷰 수정 횟수를 {value}회로 저장했습니다."),
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_learn_from_reviews(&mut self, cx: &mut Context<Self>) {
+        if !self.can_edit_learn_from_reviews() {
+            return;
+        }
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
+        let next_enabled = !saved_learn_from_reviews(self.active_loop_record());
+        let payload = match build_autonomy_payload_with_learn_from_reviews(mode, next_enabled) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
+        };
+        let message = if next_enabled {
+            "리뷰 학습을 켰습니다."
+        } else {
+            "리뷰 학습을 껐습니다."
+        }
+        .to_string();
+        self.apply_factory_tuning_mutation(payload, None, Some(next_enabled), message, cx);
+    }
+
     pub(crate) fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
@@ -5064,6 +5375,255 @@ impl FactoryIncidentsPane {
         Some(self.probe_children("fi-spec-approval-section", row))
     }
 
+    pub(crate) fn render_factory_tuning_section(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let can_edit = self.can_edit_factory_tuning();
+        let learn_loaded = self.factory_state.is_some();
+        let can_edit_learn = self.can_edit_learn_from_reviews();
+        let concurrent = saved_max_concurrent_builds(self.effective_factory_limits());
+        let max_fixes = saved_max_fix_attempts(self.effective_factory_limits());
+        let learn_enabled = learn_loaded && saved_learn_from_reviews(self.active_loop_record());
+        let can_dec = can_edit && concurrent > 1;
+        let dec_value = concurrent.saturating_sub(1).max(1);
+        let inc_value = concurrent.saturating_add(1);
+
+        let mut dec_btn = render_secondary_button("fi-max-concurrent-dec", "-", palette)
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U));
+        if can_dec {
+            dec_btn =
+                dec_btn
+                    .text_color(rgb(palette.fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_max_concurrent_builds(dec_value, cx);
+                    }));
+        } else {
+            dec_btn = dec_btn
+                .text_color(rgb(palette.text_disabled))
+                .cursor_default();
+        }
+
+        let mut inc_btn = render_secondary_button("fi-max-concurrent-inc", "+", palette)
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U));
+        if can_edit {
+            inc_btn =
+                inc_btn
+                    .text_color(rgb(palette.fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_max_concurrent_builds(inc_value, cx);
+                    }));
+        } else {
+            inc_btn = inc_btn
+                .text_color(rgb(palette.text_disabled))
+                .cursor_default();
+        }
+
+        let concurrent_row = div()
+            .id("fi-max-concurrent-row")
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .min_w(px(space::S9U + space::S9U + space::S8U))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("동시 빌드 수"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("한 번에 동시에 구현하는 작업 개수예요."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .flex_shrink_0()
+                    .child(dec_btn)
+                    .child(
+                        div()
+                            .id("fi-max-concurrent-value")
+                            .min_w(px(space::S7U))
+                            .flex()
+                            .justify_center()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(concurrent.to_string()),
+                    )
+                    .child(inc_btn),
+            );
+
+        let mut fix_group = render_segmented_toggle_group(palette);
+        for option in 0..=MAX_FACTORY_FIX_ATTEMPTS {
+            let active = max_fixes == option;
+            let mut chip = render_segmented_toggle_item(
+                ("fi-max-fix-opt", option as usize),
+                format!("{option}회"),
+                active,
+                palette,
+            );
+            if can_edit {
+                chip = chip
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_max_fix_attempts(option, cx);
+                    }));
+            } else {
+                chip = chip.text_color(rgb(palette.text_disabled)).cursor_default();
+            }
+            fix_group = fix_group.child(chip);
+        }
+
+        let fix_row = div()
+            .id("fi-max-fix-row")
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .min_w(px(space::S9U + space::S9U + space::S8U))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("리뷰 수정 횟수"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("리뷰에서 수정을 요청했을 때 자동으로 고치는 최대 횟수예요. 0회면 바로 사람에게 확인을 요청해요."),
+                    ),
+            )
+            .child(fix_group);
+
+        let (learn_badge, learn_tone, learn_btn_label) = if !learn_loaded {
+            ("불러오는 중", StatusTone::Idle, "학습 설정")
+        } else if learn_enabled {
+            ("켜짐", StatusTone::Done, "학습 끄기")
+        } else {
+            ("꺼짐", StatusTone::Idle, "학습 켜기")
+        };
+        let mut learn_btn =
+            render_secondary_button("fi-learn-from-reviews-toggle", learn_btn_label, palette)
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U));
+        if can_edit_learn {
+            learn_btn =
+                learn_btn
+                    .text_color(rgb(palette.fg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_learn_from_reviews(cx);
+                    }));
+        } else {
+            learn_btn = learn_btn
+                .text_color(rgb(palette.text_disabled))
+                .cursor_default();
+        }
+
+        let learn_row = div()
+            .id("fi-learn-from-reviews-row")
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .min_w(px(space::S9U + space::S9U + space::S8U))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("리뷰 학습"),
+                            )
+                            .child(
+                                status_pill(palette, "•", learn_badge, learn_tone).flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("켜면 리뷰 교훈을 저장해 다음 구현·리뷰 브리핑에 반영합니다."),
+                    ),
+            )
+            .child(learn_btn);
+
+        let section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(concurrent_row)
+            .child(fix_row)
+            .child(learn_row);
+        self.probe_children("fi-factory-tuning-section", section)
+    }
+
     pub(crate) fn render_post_merge_watch_settings_row(
         &self,
         palette: &'static ThemePalette,
@@ -5606,6 +6166,7 @@ impl FactoryIncidentsPane {
                 .when_some(self.render_spec_approval_toggle_row(palette, cx), |d, row| {
                     d.child(row)
                 })
+                .child(self.render_factory_tuning_section(palette, cx))
                 .when_some(self.render_post_merge_watch_settings_row(palette), |d, row| {
                     d.child(row)
                 })
@@ -5819,6 +6380,7 @@ impl FactoryIncidentsPane {
                         .and_then(Value::as_str)
                         == Some("pending");
                 let spec_badge = factory_spec_approval_badge(item);
+                let fix_attempts_badge = factory_fix_attempts_badge(item);
                 let spec_feedback = item
                     .item
                     .get("specApproval")
@@ -6001,7 +6563,18 @@ impl FactoryIncidentsPane {
                                                     status_pill(palette, "•", label, badge_tone)
                                                         .flex_shrink_0(),
                                                 )
-                                            }),
+                                            })
+                                            .when_some(
+                                                fix_attempts_badge,
+                                                |d, (label, badge_tone)| {
+                                                    d.child(
+                                                        status_pill(
+                                                            palette, "•", label, badge_tone,
+                                                        )
+                                                        .flex_shrink_0(),
+                                                    )
+                                                },
+                                            ),
                                     )
                                     .when_some(spec_feedback, |d, fb| {
                                         d.child(
@@ -8679,7 +9252,11 @@ mod tests {
             "maxReviewableFiles": 30,
             "ciGraceSeconds": 900,
             "mainCiWatchSeconds": 3600,
-            "autoMerge": false
+            "maxFixAttempts": 1,
+            "specApproval": true,
+            "autoMerge": false,
+            "allowDeploy": true,
+            "unknownLegacyKey": "strip-me"
         });
 
         let saved_payload = super::build_autonomy_payload_with_budget(
@@ -8711,7 +9288,11 @@ mod tests {
         assert_eq!(saved_limits["maxReviewableFiles"], serde_json::json!(30));
         assert_eq!(saved_limits["ciGraceSeconds"], serde_json::json!(900));
         assert_eq!(saved_limits["mainCiWatchSeconds"], serde_json::json!(3600));
-        assert_eq!(saved_limits["autoMerge"], serde_json::json!(false));
+        assert_eq!(saved_limits["maxFixAttempts"], serde_json::json!(1));
+        assert_eq!(saved_limits["specApproval"], serde_json::json!(true));
+        assert!(saved_limits.get("autoMerge").is_none());
+        assert!(saved_limits.get("allowDeploy").is_none());
+        assert!(saved_limits.get("unknownLegacyKey").is_none());
 
         let cleared_payload = super::build_autonomy_payload_with_budget(
             super::FactoryAutonomyMode::Assisted,
@@ -9760,6 +10341,246 @@ mod tests {
         assert_eq!(
             super::tab_for_field(super::FiField::SpecChangesFeedback),
             super::FactoryIncidentsTab::Factory
+        );
+    }
+
+    #[test]
+    fn factory_tuning_helpers_and_fix_attempts_badge_enforce_contract() {
+        let existing = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "maxConcurrentBuilds": 2,
+            "maxFixAttempts": 1,
+            "specApproval": true,
+            "autoMerge": false,
+            "allowDeploy": true,
+            "postMergeWatch": { "enabled": true }
+        });
+
+        assert_eq!(super::saved_max_concurrent_builds(Some(&existing)), 2);
+        assert_eq!(super::saved_max_concurrent_builds(None), 1);
+        assert_eq!(
+            super::saved_max_concurrent_builds(Some(&serde_json::json!({
+                "maxConcurrentBuilds": 0
+            }))),
+            1
+        );
+        assert_eq!(super::saved_max_fix_attempts(Some(&existing)), 1);
+        assert_eq!(super::saved_max_fix_attempts(None), 2);
+        assert_eq!(
+            super::saved_max_fix_attempts(Some(&serde_json::json!({ "maxFixAttempts": 99 }))),
+            2
+        );
+
+        let conc_payload = super::build_autonomy_payload_with_max_concurrent_builds(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&existing),
+            4,
+        )
+        .expect("valid concurrent payload");
+        assert_eq!(conc_payload["limits"]["maxConcurrentBuilds"], 4);
+        assert_eq!(conc_payload["limits"]["maxFixAttempts"], 1);
+        assert_eq!(conc_payload["limits"]["dailyBudgetUsd"], 20.0);
+        assert_eq!(conc_payload["limits"]["specApproval"], true);
+        assert!(conc_payload["limits"].get("autoMerge").is_none());
+        assert!(conc_payload["limits"].get("allowDeploy").is_none());
+        assert!(conc_payload["limits"].get("postMergeWatch").is_none());
+        assert!(
+            super::build_autonomy_payload_with_max_concurrent_builds(
+                super::FactoryAutonomyMode::SoftwareFactory,
+                Some(&existing),
+                0,
+            )
+            .is_err()
+        );
+
+        let legacy_high_fix = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "specApproval": true,
+            "maxConcurrentBuilds": 1,
+            "maxFixAttempts": 9
+        });
+        let conc_clamped = super::build_autonomy_payload_with_max_concurrent_builds(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&legacy_high_fix),
+            3,
+        )
+        .expect("clamps legacy maxFixAttempts=9");
+        assert_eq!(conc_clamped["limits"]["maxConcurrentBuilds"], 3);
+        assert_eq!(conc_clamped["limits"]["maxFixAttempts"], 2);
+        assert_eq!(conc_clamped["limits"]["specApproval"], true);
+        assert_eq!(conc_clamped["limits"]["dailyBudgetUsd"], 20.0);
+
+        let legacy_zero_conc = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "specApproval": true,
+            "maxConcurrentBuilds": 0,
+            "maxFixAttempts": 1
+        });
+        let fix_normalized = super::build_autonomy_payload_with_max_fix_attempts(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&legacy_zero_conc),
+            2,
+        )
+        .expect("normalizes legacy maxConcurrentBuilds=0");
+        assert_eq!(fix_normalized["limits"]["maxConcurrentBuilds"], 1);
+        assert_eq!(fix_normalized["limits"]["maxFixAttempts"], 2);
+        assert_eq!(fix_normalized["limits"]["specApproval"], true);
+        assert_eq!(fix_normalized["limits"]["dailyBudgetUsd"], 20.0);
+
+        let corrupted_limits = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "maxFixAttempts": "invalid"
+        });
+        assert!(
+            super::build_autonomy_payload_with_max_concurrent_builds(
+                super::FactoryAutonomyMode::SoftwareFactory,
+                Some(&corrupted_limits),
+                2,
+            )
+            .is_err()
+        );
+
+        let fix_payload = super::build_autonomy_payload_with_max_fix_attempts(
+            super::FactoryAutonomyMode::DarkFactory,
+            Some(&existing),
+            0,
+        )
+        .expect("valid maxFixAttempts payload");
+        assert_eq!(fix_payload["limits"]["maxFixAttempts"], 0);
+        assert_eq!(fix_payload["limits"]["specApproval"], false);
+        assert_eq!(fix_payload["limits"]["maxConcurrentBuilds"], 2);
+        assert_eq!(fix_payload["limits"]["dailyBudgetUsd"], 20.0);
+        assert!(fix_payload["limits"].get("autoMerge").is_none());
+        assert!(fix_payload["limits"].get("postMergeWatch").is_none());
+        assert!(
+            super::build_autonomy_payload_with_max_fix_attempts(
+                super::FactoryAutonomyMode::SoftwareFactory,
+                Some(&existing),
+                3,
+            )
+            .is_err()
+        );
+
+        let learn_payload = super::build_autonomy_payload_with_learn_from_reviews(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            false,
+        )
+        .expect("learnFromReviews patch");
+        assert_eq!(learn_payload["mode"], "software_factory");
+        assert_eq!(learn_payload["tuning"]["learnFromReviews"], false);
+        assert!(learn_payload.get("limits").is_none());
+
+        assert!(super::saved_learn_from_reviews(None));
+        let loop_off = super::FactoryLoopRecord {
+            project_id: "p1".to_string(),
+            state: "idle".to_string(),
+            loop_data: serde_json::json!({ "tuning": { "learnFromReviews": false } }),
+            updated_at: String::new(),
+        };
+        assert!(!super::saved_learn_from_reviews(Some(&loop_off)));
+
+        let mut empty_state = super::FactoryProjectState {
+            project_id: "p1".to_string(),
+            ..Default::default()
+        };
+        super::apply_saved_tuning_to_factory_state(&mut empty_state, loop_off.clone(), false);
+        assert_eq!(empty_state.loop_state, Some(loop_off));
+
+        assert!(super::can_edit_factory_tuning_flags(
+            false, false, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            true, false, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, true, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, false, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, false, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, true, false, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, true, true, false
+        ));
+
+        let zero_fix = super::FactoryItemRecord {
+            id: "i-0".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:1".to_string(),
+            item: serde_json::json!({ "retry_count": 3, "fixAttempts": 0, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(super::factory_fix_attempts_badge(&zero_fix), None);
+
+        let mid_fix = super::FactoryItemRecord {
+            id: "i-1".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:2".to_string(),
+            item: serde_json::json!({ "retry_count": 4, "fixAttempts": 1, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&mid_fix),
+            Some(("수정 1/2회".to_string(), super::StatusTone::Running))
+        );
+
+        let last_building = super::FactoryItemRecord {
+            id: "i-2b".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:2b".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&last_building),
+            Some(("수정 2/2회".to_string(), super::StatusTone::Running))
+        );
+
+        let merged_done = super::FactoryItemRecord {
+            id: "i-2m".to_string(),
+            stage: "merged".to_string(),
+            work_key: "issue:2m".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&merged_done),
+            Some(("수정 2/2회".to_string(), super::StatusTone::Idle))
+        );
+
+        let cap_fix = super::FactoryItemRecord {
+            id: "i-2".to_string(),
+            stage: "held".to_string(),
+            work_key: "issue:3".to_string(),
+            item: serde_json::json!({ "fix_attempts": 2, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&cap_fix),
+            Some(("수정 2/2회".to_string(), super::StatusTone::Needs))
+        );
+
+        let over_cap_held = super::FactoryItemRecord {
+            id: "i-3".to_string(),
+            stage: "held".to_string(),
+            work_key: "issue:4".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 1 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&over_cap_held),
+            Some(("수정 2회 (상한 1회)".to_string(), super::StatusTone::Needs))
         );
     }
 }

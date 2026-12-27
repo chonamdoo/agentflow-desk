@@ -54,6 +54,7 @@ pub use af_desk_bots::fair_limits;
 pub mod features {
     pub use af_desk_bots::features::*;
     pub mod browser_live;
+    pub mod live_surface_bridges;
 }
 pub use af_desk_bots::file_line_check;
 pub use af_desk_bots::fleet_projector;
@@ -116,6 +117,7 @@ pub use af_desk_bots::pty_registry;
 pub use af_desk_bots::publish_credential;
 pub use af_desk_bots::qa_browser;
 pub use af_desk_bots::qa_mcp;
+pub use af_desk_bots::qa_tooling;
 pub use af_desk_bots::quota_summary;
 pub use af_desk_bots::readonly_brief_mcp;
 pub use af_desk_bots::recall_scope;
@@ -132,6 +134,7 @@ pub use af_desk_bots::schedule;
 pub mod self_improvement;
 pub use af_desk_bots::self_improvement_learnings;
 pub mod send_execute;
+pub use af_desk_bots::secret_requests;
 pub use af_desk_bots::server_deployment;
 pub use af_desk_bots::session_cli_process;
 pub use af_desk_bots::session_extensions;

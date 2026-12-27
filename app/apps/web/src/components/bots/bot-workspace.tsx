@@ -174,6 +174,7 @@ import {
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
+import { BotDelegateAf } from "./bot-delegate-af";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -189,6 +190,7 @@ import {
 } from "./bot-design-tokens";
 import { BotForgottenMemory } from "./bot-forgotten-memory";
 import { BotHelpersPanel } from "./bot-helpers-panel";
+import { BotKnowledgeFolders } from "./bot-knowledge-folders";
 import { BotMemoryPanel } from "./bot-memory-panel";
 import { BotMessageMenu, type BotMessageMenuTarget, messageMenuPlace } from "./bot-message-menu";
 import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-search";
@@ -1538,6 +1540,7 @@ export function BotWorkspace({
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
+  const [knowledgeOpenBotId, setKnowledgeOpenBotId] = useState<string | null>(null);
   const onboardingScrollCleanupRef = useRef<(() => void) | null>(null);
   const scrollInspectorTarget = useCallback((selector: string) => {
     onboardingScrollCleanupRef.current?.();
@@ -2502,22 +2505,27 @@ export function BotWorkspace({
 
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
-    if (stopConversationId && onStopBotConversation) {
+    if (onStopBotConversation && (stopConversationId || runBusy)) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
         useBotConversationStopStore
           .getState()
-          .requestStop(activeBotIdForStop, stopConversationId, activeBotStopMessageId, async () => {
-            try {
-              return (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true;
-            } catch {
-              toast.error("답변을 멈추지 못했습니다.");
-              return false;
-            }
-          });
+          .requestStop(
+            activeBotIdForStop,
+            stopConversationId ?? "",
+            activeBotStopMessageId,
+            async (conversationId) => {
+              try {
+                return (await onStopBotConversation(activeBotIdForStop, conversationId)) === true;
+              } catch {
+                toast.error("답변을 멈추지 못했습니다.");
+                return false;
+              }
+            },
+          );
       };
     }
-    if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
+    if (!onStopBotConversation && onToggleBotState) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
         onToggleBotState(activeBotIdForStop, "paused");
@@ -5280,6 +5288,12 @@ export function BotWorkspace({
                     block={block}
                     locale={lang}
                     readOnly={viewOnly}
+                    onCardReply={({ blockId, values }) => {
+                      const targetId = blockId ?? block.id;
+                      if (targetId) {
+                        void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                      }
+                    }}
                     onSubmitReview={({ blockId, values }) => {
                       const targetId = blockId ?? block.id;
                       if (targetId) {
@@ -7456,6 +7470,37 @@ export function BotWorkspace({
                   />
                 </div>
               </details>
+
+              <details
+                key={`knowledge-${activeBot.botId}`}
+                open={knowledgeOpenBotId === activeBot.botId}
+                onToggle={(event) =>
+                  setKnowledgeOpenBotId(event.currentTarget.open ? activeBot.botId : null)
+                }
+                data-testid="inspector-disclosure-knowledge"
+                className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+              >
+                <summary className="cursor-pointer list-none text-[length:var(--t-2xs)] font-semibold text-foreground">
+                  {t("bots.folders.title")}
+                </summary>
+                {knowledgeOpenBotId === activeBot.botId && (
+                  <div className="mt-2.5">
+                    <BotKnowledgeFolders
+                      botId={activeBot.botId}
+                      disabled={changesLocked || bootHold}
+                    />
+                  </div>
+                )}
+              </details>
+
+              {activeBot.autonomyLevel === 3 && activeBot.status !== "paused" && (
+                <BotDelegateAf
+                  key={`delegate-af-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  conversationId={activeBotConversationId ?? undefined}
+                  disabled={changesLocked || bootHold}
+                />
+              )}
 
               <BotPinnedSkillsSection
                 key={`pinned-skills-${activeBot.botId}`}

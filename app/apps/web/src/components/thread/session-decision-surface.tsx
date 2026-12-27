@@ -163,7 +163,10 @@ export function SessionDecisionSurfaces({
         const blockKey = `${entry.blockId}:${entry.fenceIndex}:${position}`;
         if (generic) {
           const isToggleOnly = generic.kind === "toggle_group";
-          const isInteractiveSubmitKind = generic.kind === "choice_list" || generic.kind === "form";
+          const isInteractiveSubmitKind =
+            generic.kind === "choice_list" ||
+            generic.kind === "form" ||
+            generic.kind === "composable_card";
           const surfaceReadOnly = isToggleOnly || !selectable;
           const blockSubmitted = submitted.has(entry.blockId);
           const blockFailed = failedBlock === entry.blockId;
@@ -184,6 +187,7 @@ export function SessionDecisionSurfaces({
                   : undefined
               }
               onWriteOwn={generic.kind === "choice_list" ? writeOwn : undefined}
+              onCardReply={({ text }) => submitReply(entry.blockId, text)}
               onSubmitReview={
                 generic.kind === "form" && "fields" in generic
                   ? ({ values }) => {

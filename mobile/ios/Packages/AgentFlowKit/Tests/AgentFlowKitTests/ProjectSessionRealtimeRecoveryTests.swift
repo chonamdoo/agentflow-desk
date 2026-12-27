@@ -440,6 +440,10 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeProgress(turnId: tid, label: label)).state
             case .resync:
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
+            case .changed:
+                state = reducer.reduce(state: state, intent: .realtimeChanged).state
+            case .failover(let sid, let event):
+                state = reducer.reduce(state: state, intent: .realtimeFailover(sessionId: sid, event: event)).state
             case .deleted(let sid):
                 state = reducer.reduce(state: state, intent: .realtimeDeleted(sessionId: sid)).state
             case .subagentUpdated(let sid, let subagent):
@@ -549,7 +553,7 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             .resync(sessionId: sessionId),
             .terminal(sessionId: sessionId, turnId: turnId),
             .terminal(sessionId: sessionId, turnId: nil),
-            .resync(sessionId: sessionId)
+            .changed(sessionId: sessionId)
         ])
     }
 

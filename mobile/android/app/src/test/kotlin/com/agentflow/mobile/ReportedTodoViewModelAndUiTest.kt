@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -45,6 +46,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.SessionFailoverNotice
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import com.agentflow.mobile.viewmodel.SessionWorkItemsUiState
 import kotlinx.collections.immutable.persistentListOf
@@ -63,6 +65,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -381,5 +384,96 @@ class ReportedTodoViewModelAndUiTest {
         composeRule.onNodeWithTag("session_todo_row_wi-1").performScrollTo().performClick()
         composeRule.onAllNodesWithTag("session_todo_done_wi-1").assertCountEquals(0)
         composeRule.onAllNodesWithTag("session_todo_evidence_wi-1").assertCountEquals(0)
+    }
+
+    private fun failover(scope: String, targetId: String) = DeskRealtimeEvent.ProviderFailover(
+        scope = scope,
+        reason = "usage_limit_reached",
+        fromProvider = "claude",
+        fromAccountLabel = "집 계정",
+        toProvider = "claude",
+        toAccountLabel = "회사 계정",
+        resetsAt = null,
+        targetId = targetId,
+        projectId = null,
+        title = null,
+        body = null,
+        timestampEpochMs = 1L,
+    )
+
+    @Test
+    fun failoverNoticeStaysInItsOwnSessionAndClearsOnReconnectSwitchAndDelete() = runTest(testDispatcher) {
+        val realtime = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(repository = FakeSessionRepo(), realtimeRepository = realtime, idlePollIntervalMs = 60_000L)
+        vm.openSession("s1", "Project")
+        runCurrent()
+
+        realtime.events.emit(failover("bot", "s1"))
+        realtime.events.emit(failover("session", "s2"))
+        realtime.events.emit(failover("session", ""))
+        runCurrent()
+        assertNull(vm.state.value.failoverNotice)
+
+        val own = failover("session", "s1")
+        realtime.events.emit(own)
+        runCurrent()
+        assertEquals(own, vm.state.value.failoverNotice?.event)
+        vm.refresh()
+        runCurrent()
+        assertEquals(own, vm.state.value.failoverNotice?.event)
+
+        realtime.events.emit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 2L))
+        runCurrent()
+        assertNull(vm.state.value.failoverNotice)
+
+        realtime.events.emit(own)
+        runCurrent()
+        vm.openSession("s2", "Project")
+        runCurrent()
+        assertNull(vm.state.value.failoverNotice)
+
+        val second = failover("session", "s2")
+        realtime.events.emit(second)
+        runCurrent()
+        assertEquals(second, vm.state.value.failoverNotice?.event)
+        realtime.events.emit(DeskRealtimeEvent.SessionDeleted(sessionId = "s2", projectId = null, timestampEpochMs = 3L))
+        runCurrent()
+        assertTrue(vm.state.value.isDeleted)
+        assertNull(vm.state.value.failoverNotice)
+        vm.closeSession("s2")
+    }
+
+    @Test
+    fun failoverLineRendersRightAfterTheMessageItFollowed() {
+        val state = ProjectSessionUiState(
+            sessionId = "s1",
+            session = ProjectSessionSummary(sessionId = "s1", projectId = "proj-1", title = "계정 전환", status = "idle"),
+            messages = persistentListOf(
+                ProjectSessionMessage("m1", BotChatRole.USER, "저장을 확인해 줘"),
+                ProjectSessionMessage("m2", BotChatRole.ASSISTANT, "저장을 확인했어요"),
+            ),
+            failoverNotice = SessionFailoverNotice(failover("session", "s1"), "m1"),
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("session-failover-line"))
+        val line = composeRule.onNodeWithText("집 계정 한도 도달 → 회사 계정으로 이어서 실행").assertIsDisplayed()
+        val lineTop = line.getUnclippedBoundsInRoot().top
+        assertTrue(composeRule.onNodeWithText("저장을 확인해 줘").getUnclippedBoundsInRoot().top < lineTop)
+        assertTrue(lineTop < composeRule.onNodeWithText("저장을 확인했어요").getUnclippedBoundsInRoot().top)
     }
 }

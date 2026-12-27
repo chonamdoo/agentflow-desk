@@ -573,6 +573,10 @@ impl ServerState {
                     )?;
                     let _ = opened
                         .expire_orphaned_live_session_questions_on_boot("server_restarted")?;
+                    let _ = opened.cancel_all_pending_secret_requests_on_boot(
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
@@ -581,6 +585,8 @@ impl ServerState {
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::session_todos_fallback::cleanup_stale_fallback_todo_mcp_files(dir);
                     crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
+                    crate::work_items::cleanup_stale_secret_request_mcp_files(dir);
+                    crate::secret_requests::cleanup_stale_secret_request_files_on_boot(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
@@ -1179,20 +1185,6 @@ impl ServerState {
                     shutdown_tx.subscribe(),
                 );
             }
-            if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
-                && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
-                && let Some(maint_db) = &db
-            {
-                executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
-                crate::storage_maintenance_task::spawn_storage_maintenance(
-                    Arc::clone(maint_db),
-                    Arc::clone(&batch4_state),
-                    Arc::clone(&batch3_state.storage_gate),
-                    Arc::clone(&batch3_state.disk_guard),
-                    dir.clone(),
-                    shutdown_tx.subscribe(),
-                );
-            }
         }
         #[cfg(feature = "skills-sync")]
         let skills_sync = match (&data_dir, config.legacy_upstream.is_none()) {
@@ -1215,7 +1207,33 @@ impl ServerState {
         let _ = trust_anchors;
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
+        let boot_now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let _ = vault.load_secret_requests(boot_now_ms);
+        if let Some(ref opened_db) = db {
+            let _ = crate::secret_requests::sweep_expired_secret_requests(
+                opened_db,
+                Some(&vault),
+                boot_now_ms,
+            );
+        }
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        if let Some(dir) = &data_dir
+            && config.legacy_upstream.is_none()
+            && startup_plan.allows(StartupStep::SpawnStorageMaintenance)
+            && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
+            && let Some(maint_db) = &db
+        {
+            executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
+            crate::storage_maintenance_task::spawn_storage_maintenance(
+                Arc::clone(maint_db),
+                Arc::clone(&batch4_state),
+                Arc::clone(&batch3_state.storage_gate),
+                Arc::clone(&batch3_state.disk_guard),
+                dir.clone(),
+                Some(Arc::clone(&vault)),
+                shutdown_tx.subscribe(),
+            );
+        }
         if config.legacy_upstream.is_none() {
             let startup_boundaries = crate::personal_host::inspect_host_boundaries(
                 &config.host,
@@ -1669,6 +1687,21 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn batch3_state(&self) -> &Arc<crate::routes_batch3::Batch3State> {
         &self.state.batch3_state
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_secret_request_deps(
+        &self,
+    ) -> (
+        Option<Arc<DeskDb>>,
+        Arc<Batch4State>,
+        Option<Arc<crate::vault::ServerVault>>,
+    ) {
+        (
+            self.state.db.clone(),
+            Arc::clone(&self.state.batch4_state),
+            self.state.batch3_state.vault(),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -4838,6 +4871,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 .as_deref()
                 .is_some_and(LiveBrowserManager::has_browser_binary),
         )
+        .with_live_ios_available(af_desk_routes::qa_tooling::ios_simctl_tooling_present_cached())
+        .with_live_android_available(af_desk_routes::qa_tooling::android_adb_tooling_present())
+        .with_live_idb_available(af_desk_routes::qa_tooling::idb_companion_present())
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )

@@ -174,6 +174,9 @@ pub struct ProbeCtx<'a> {
     computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a (dyn QaBrowserProbe + Sync)>,
     live_browser_available: bool,
+    live_ios_available: Option<bool>,
+    live_android_available: Option<bool>,
+    live_idb_available: Option<bool>,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
@@ -198,6 +201,9 @@ impl<'a> ProbeCtx<'a> {
             computer_use,
             qa_browser: None,
             live_browser_available: false,
+            live_ios_available: None,
+            live_android_available: None,
+            live_idb_available: None,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
             personal_connector_read: None,
@@ -269,6 +275,27 @@ impl<'a> ProbeCtx<'a> {
     pub fn with_live_browser_available(self, available: bool) -> Self {
         Self {
             live_browser_available: available,
+            ..self
+        }
+    }
+
+    pub fn with_live_ios_available(self, available: bool) -> Self {
+        Self {
+            live_ios_available: Some(available),
+            ..self
+        }
+    }
+
+    pub fn with_live_android_available(self, available: bool) -> Self {
+        Self {
+            live_android_available: Some(available),
+            ..self
+        }
+    }
+
+    pub fn with_live_idb_available(self, available: bool) -> Self {
+        Self {
+            live_idb_available: Some(available),
             ..self
         }
     }
@@ -536,6 +563,7 @@ pub fn prewarm_host_capability_probes() {
         }
     }
     crate::qa_tooling::prewarm_host_mobile_qa_tooling();
+    crate::qa_tooling::prewarm_live_surface_tooling();
 }
 
 fn host_managed_coding_worker_for(
@@ -578,6 +606,71 @@ fn host_mobile_qa(_: &ProbeCtx<'_>) -> State {
         cfg!(target_os = "macos"),
         crate::qa_tooling::host_mobile_qa_tooling_present(),
     )
+}
+
+fn live_chrome_state(probe: &ProbeCtx<'_>) -> State {
+    if probe.live_browser_available {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn live_ios_state_for(is_macos: bool, simctl_present: bool) -> State {
+    if !is_macos {
+        return State::Unavailable(Reason::UnsupportedPlatform);
+    }
+    if simctl_present {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn live_ios_state(probe: &ProbeCtx<'_>) -> State {
+    live_ios_state_for(
+        cfg!(target_os = "macos"),
+        probe
+            .live_ios_available
+            .unwrap_or_else(crate::qa_tooling::ios_simctl_tooling_present_cached),
+    )
+}
+
+fn live_android_state(probe: &ProbeCtx<'_>) -> State {
+    let available = probe
+        .live_android_available
+        .unwrap_or_else(crate::qa_tooling::android_adb_tooling_present);
+    if available {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn live_surface_state(probe: &ProbeCtx<'_>) -> State {
+    if live_chrome_state(probe) == State::Available
+        || live_ios_state(probe) == State::Available
+        || live_android_state(probe) == State::Available
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn live_remote_control_state(probe: &ProbeCtx<'_>) -> State {
+    let ios_input = live_ios_state(probe) == State::Available
+        && probe
+            .live_idb_available
+            .unwrap_or_else(crate::qa_tooling::idb_companion_present);
+    if live_chrome_state(probe) == State::Available
+        || live_android_state(probe) == State::Available
+        || ios_input
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
 }
 
 fn computer_control(probe: &ProbeCtx<'_>) -> State {
@@ -1064,6 +1157,102 @@ mod tests {
             Some(expected_worker)
         );
         assert!(ssh_caps.items.contains_key(Capability::HostMobileQa.id()));
+    }
+
+    #[test]
+    fn live_surface_capabilities_reflect_real_dependencies_and_platform() {
+        assert_eq!(
+            live_ios_state_for(false, true),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            live_ios_state_for(true, false),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(live_ios_state_for(true, true), State::Available);
+
+        let none_ctx = ProbeCtx::new(None)
+            .with_live_browser_available(false)
+            .with_live_ios_available(false)
+            .with_live_android_available(false);
+        assert_eq!(
+            capability_state(Capability::LiveChrome, &none_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            capability_state(Capability::LiveAndroid, &none_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            capability_state(Capability::LiveSurface, &none_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &none_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+
+        let chrome_ctx = none_ctx.with_live_browser_available(true);
+        assert_eq!(
+            capability_state(Capability::LiveChrome, &chrome_ctx),
+            State::Available
+        );
+        assert_eq!(
+            capability_state(Capability::LiveSurface, &chrome_ctx),
+            State::Available
+        );
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &chrome_ctx),
+            State::Available
+        );
+
+        let android_ctx = none_ctx.with_live_android_available(true);
+        assert_eq!(
+            capability_state(Capability::LiveAndroid, &android_ctx),
+            State::Available
+        );
+        assert_eq!(
+            capability_state(Capability::LiveSurface, &android_ctx),
+            State::Available
+        );
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &android_ctx),
+            State::Available
+        );
+
+        let ios_ctx = none_ctx
+            .with_live_ios_available(true)
+            .with_live_idb_available(false);
+        let expected_ios = if cfg!(target_os = "macos") {
+            State::Available
+        } else {
+            State::Unavailable(Reason::UnsupportedPlatform)
+        };
+        assert_eq!(
+            capability_state(Capability::LiveIos, &ios_ctx),
+            expected_ios
+        );
+        assert_eq!(
+            capability_state(Capability::LiveSurface, &ios_ctx),
+            if cfg!(target_os = "macos") {
+                State::Available
+            } else {
+                State::Unavailable(Reason::MissingDependency)
+            }
+        );
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &ios_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        let ios_with_idb = ios_ctx.with_live_idb_available(true);
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &ios_with_idb),
+            if cfg!(target_os = "macos") {
+                State::Available
+            } else {
+                State::Unavailable(Reason::MissingDependency)
+            }
+        );
     }
 
     #[test]

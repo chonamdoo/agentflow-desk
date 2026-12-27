@@ -68,8 +68,14 @@ export const isSideChat = (origin: ForkOrigin | null | undefined) => origin?.kin
 export const isReadOnlyChat = (session: Pick<Session, "forkedFrom">) =>
   isReview(session.forkedFrom) || isSideChat(session.forkedFrom);
 
-export const shownAutonomy = (session: Pick<Session, "autonomy" | "forkedFrom">): AutonomyLevel =>
-  isReadOnlyChat(session) ? "read_only" : session.autonomy;
+export const requestedAutonomy = (
+  session: Pick<Session, "autonomy" | "forkedFrom">,
+): AutonomyLevel => (isReadOnlyChat(session) ? "read_only" : session.autonomy);
+
+export const shownAutonomy = (
+  session: Pick<Session, "autonomy" | "effectiveAutonomy" | "forkedFrom">,
+): AutonomyLevel =>
+  isReadOnlyChat(session) ? "read_only" : (session.effectiveAutonomy ?? session.autonomy);
 
 export const isReadOnlyRefusal = (error: unknown) =>
   error instanceof ApiRequestError && error.code === "session_read_only";

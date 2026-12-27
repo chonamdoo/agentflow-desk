@@ -161,6 +161,7 @@ pub struct AcpTurnPlan {
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub fallback_todo_mcp: Option<Box<crate::providers::FallbackTodoMcpAttachment>>,
+    pub secret_request_mcp: Option<Box<crate::providers::SessionWorkItemsMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
@@ -2033,6 +2034,7 @@ struct TurnState<F> {
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
+    secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
     skill_mcp: Option<SkillMcpAttachment>,
@@ -2098,6 +2100,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
             skill_mcp: None,
@@ -2364,6 +2367,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_secret_request_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.secret_request_mcp.as_ref().is_some_and(|sr| {
+            self.matches_allowed_mcp_tool(params, &sr.server_name, &sr.allowed_tool_names)
+        })
+    }
+
     fn is_skill_mcp_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2553,6 +2567,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(fb.acp_server_entry());
             eager.push(Value::String(fb.server_name.clone()));
         }
+        if let Some(sr) = &self.secret_request_mcp
+            && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(sr.acp_server_entry());
+            eager.push(Value::String(sr.server_name.clone()));
+        }
         if let Some(sm) = &self.skill_mcp
             && self.tool_profile != ToolProfile::NoTools
             && self.permission_policy != TurnPermissionPolicy::UnattendedReject
@@ -2674,6 +2696,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_lsp_bridge_mcp_permission(params)
             && !self.is_inline_report_mcp_permission(params)
             && !self.is_fallback_todo_mcp_permission(params)
+            && !self.is_secret_request_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
@@ -2757,6 +2780,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     || self.is_lsp_bridge_mcp_permission(params)
                     || self.is_inline_report_mcp_permission(params)
                     || self.is_fallback_todo_mcp_permission(params)
+                    || self.is_secret_request_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
@@ -4959,6 +4983,24 @@ fn filter_sandbox_fallback_todo_mcp(
     }
 }
 
+fn filter_sandbox_secret_request_mcp(
+    secret_req: Option<&crate::providers::SessionWorkItemsMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<crate::providers::SessionWorkItemsMcpAttachment> {
+    let attachment = secret_req?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
@@ -5214,6 +5256,14 @@ where
         {
             allowed_loopback_ports.push(port);
         }
+        if let Some(sr) = request.plan.secret_request_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&sr.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
         let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
             attachment_paths: request
                 .plan
@@ -5402,6 +5452,10 @@ where
     );
     state.fallback_todo_mcp = filter_sandbox_fallback_todo_mcp(
         request.plan.fallback_todo_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
+    state.secret_request_mcp = filter_sandbox_secret_request_mcp(
+        request.plan.secret_request_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
     state.tool_approval = request.tool_approval.clone();
@@ -5604,6 +5658,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments,
@@ -5636,6 +5691,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -6335,6 +6391,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -12550,6 +12607,7 @@ for line in sys.stdin:
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),

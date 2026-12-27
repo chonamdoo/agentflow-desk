@@ -1361,7 +1361,7 @@ pub fn is_cds_denied_path_with_flags(
         return true;
     }
     if scope == "mobile:readonly" {
-        if is_session_todos_path_denied(path) {
+        if is_session_todos_path_denied(path) || is_session_secret_requests_path(path) {
             return true;
         }
         let readonly_action = is_read
@@ -1423,6 +1423,14 @@ fn is_todos_route_segment(seg: &str) -> bool {
         || lower.starts_with("todos%23")
         || lower.starts_with("todos?")
         || lower.starts_with("todos#")
+}
+
+fn is_session_secret_requests_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    lower.contains("secret-requests")
 }
 
 fn is_session_todos_path_denied(path: &str) -> bool {

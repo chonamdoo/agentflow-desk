@@ -43,8 +43,8 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     const emitted = onA2UiAction.mock.calls[0]?.[0] as {
       action: { name?: string; event?: { name?: string }; context?: Record<string, unknown> };
     };
-    expect(emitted.action.name).toBe("genui.submit");
-    expect(emitted.action.event?.name).toBe("genui.submit");
+    expect(emitted.action.name).toBe("form.submit");
+    expect(emitted.action.event?.name).toBe("form.submit");
     expect(
       (emitted.action.context?.dataModel as { fields?: { shop?: string } })?.fields?.shop,
     ).toBe("써니 베이커리");
@@ -93,7 +93,7 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
               },
             ],
           },
-          { id: "btn", component: "Button", label: "보내기", action: { name: "genui.submit" } },
+          { id: "btn", component: "Button", label: "보내기", action: { name: "form.submit" } },
         ],
         dataModel: { email: "invalid" },
       },
@@ -173,7 +173,7 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
             },
             value: { "@path": "/note" },
           },
-          { id: "btn", component: "Button", label: "보내기", action: { name: "genui.submit" } },
+          { id: "btn", component: "Button", label: "보내기", action: { name: "form.submit" } },
         ],
         dataModel: { note: "safe" },
       },

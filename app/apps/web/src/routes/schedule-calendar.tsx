@@ -30,6 +30,8 @@ function botStatusLabel(status: string, t: ReturnType<typeof useI18n>["t"]): str
       return t("schedules.status.upcoming");
     case "running":
       return t("schedules.status.running");
+    case "needs_you":
+      return t("schedules.status.needsYou");
     case "paused":
       return t("schedules.status.paused");
     case "completed":

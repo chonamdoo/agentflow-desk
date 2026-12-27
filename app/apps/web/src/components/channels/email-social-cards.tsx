@@ -14,6 +14,7 @@ import {
   testUnifiedConnector,
 } from "./channels-api";
 import { DisconnectButton } from "./disconnect-button";
+import { linkImapAccount, PersonalFailure } from "./personal-api";
 
 export interface EmailSocialCardsProps {
   readonly disconnectLocked?: boolean;
@@ -100,6 +101,24 @@ export function EmailSocialCards({
       await onReload();
     } catch (err) {
       setBanner(err instanceof Error ? err.message : "동기화 실패");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLink = async (id: string) => {
+    setBanner(null);
+    setBusyId(id);
+    try {
+      await linkImapAccount(new AbortController().signal, id);
+      setBanner(t("channels.imapLink.done"));
+    } catch (err) {
+      const reason = err instanceof PersonalFailure ? err.message : "unavailable";
+      setBanner(
+        reason === "already_linked"
+          ? t("channels.imapLink.already")
+          : t("channels.imapLink.failed", { reason }),
+      );
     } finally {
       setBusyId(null);
     }
@@ -216,6 +235,18 @@ export function EmailSocialCards({
                       >
                         연결 확인
                       </Button>
+                      {item.kind === "imap_smtp" && existing.state === "connected" ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid="imap-personal-link"
+                          disabled={Boolean(gate?.blocked) || isBusy}
+                          onClick={() => void handleLink(existing.id)}
+                        >
+                          {t("channels.imapLink.action")}
+                        </Button>
+                      ) : null}
                       {item.category === "email" ? (
                         <Button
                           type="button"

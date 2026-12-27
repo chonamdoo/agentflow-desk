@@ -211,6 +211,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/sessions/*/secret-requests",
+        "/api/sessions/s1/secret-requests",
+        MobileReadScopePolicy::OwnerOnlyInHandler,
+    ),
+    route_policy(
         "/api/skills/sync/trust-key",
         "/api/skills/sync/trust-key",
         MobileReadScopePolicy::DeniedForMobile,
@@ -1154,6 +1159,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "session.pr_feedback",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
+        "session.secret_request.updated",
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(

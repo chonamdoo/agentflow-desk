@@ -609,8 +609,9 @@ data class RoleSessionsDto(
 
 @Serializable
 data class ProviderAccountFailoverPolicyDto(
-    val autoSwitchOnLimit: Boolean = false,
     val backupAccountIds: List<String> = emptyList(),
+    val ownerAutoRotate: JsonElement? = null,
+    val proactiveSwitchRemainingPct: JsonElement? = null,
 )
 
 @Serializable
@@ -702,6 +703,7 @@ data class ProviderAccountEnvelopeDto(
 data class ProviderAccountsResponseDto(
     val accounts: List<ProviderAccountEnvelopeDto> = emptyList(),
     val mobileAllowAccountManagement: Boolean = false,
+    val accountCapabilitiesByProvider: Map<String, ProviderAccountCapabilitiesDto> = emptyMap(),
 )
 
 @Serializable

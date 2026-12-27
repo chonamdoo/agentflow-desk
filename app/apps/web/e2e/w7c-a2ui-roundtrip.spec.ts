@@ -144,7 +144,7 @@ test("legacy bot form wire rejects regex without persisting and accepts a requir
                 id: "submit_btn",
                 component: "Button",
                 label: "검토 요청 보내기",
-                action: { name: "deploy.request" },
+                action: { event: { name: "form.submit" } },
               },
               {
                 id: "form_col",
@@ -229,7 +229,7 @@ targetEnv = TextField("대상 환경", $/targetEnv, required=true)
 root = Card(Column([
   Text("배포 대상 설정"),
   targetEnv,
-  Button(Text("검토 요청 보내기"), action=Event("deploy.request"))
+  Button(Text("검토 요청 보내기"), action=Event("form.submit"))
 ]))
 </a2ui>`,
     },

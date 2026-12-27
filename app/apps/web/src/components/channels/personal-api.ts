@@ -67,6 +67,8 @@ async function call<T>(
   }
   return schema.parse(data);
 }
+export const linkImapAccount = (signal: AbortSignal, connectorId: string) =>
+  call(signal, `${root}imap-link`, z.unknown(), "POST", { connectorId });
 export const loadAccounts = (signal: AbortSignal) =>
   call(signal, `${root}management`, PersonalManagementSchema);
 export const loadBots = async (signal: AbortSignal) =>

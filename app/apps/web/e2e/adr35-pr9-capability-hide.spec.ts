@@ -275,8 +275,8 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
         .getByTestId("workflow-add-step-kind")
         .locator("option")
         .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
-      expect(stepKinds).not.toContain("ai");
-      expect(stepKinds).not.toContain("review");
+      expect(stepKinds).toContain("ai");
+      expect(stepKinds).toContain("review");
       expect(stepKinds).toContain("delegate_af");
       await expect(inspector.getByTestId("workflow-trigger-section")).toBeVisible();
       await expect(inspector.getByTestId("workflow-skills-section")).toBeVisible();

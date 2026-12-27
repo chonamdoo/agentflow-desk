@@ -14,6 +14,8 @@ import {
 } from "@codeden/contracts";
 import { cn } from "cn";
 import * as React from "react";
+import { type A2UiCardView, resolveA2UiCardView } from "@/components/a2ui/card-view";
+import { type A2UiCardReply, A2UiComposableCard } from "@/components/a2ui/composable-card";
 import { BotProse } from "@/components/ui/authority";
 import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
@@ -203,7 +205,14 @@ export interface GenUiUnknownBlock {
   fallbackText?: string;
 }
 
+export type GenUiCardViewBlock = A2UiCardView & {
+  readonly id?: string;
+  readonly blockId?: string;
+  readonly title?: string;
+};
+
 type GenUiAllowedBlock =
+  | GenUiCardViewBlock
   | GenUiFormBlock
   | GenUiChoiceListBlock
   | GenUiProgressGroupBlock
@@ -450,11 +459,18 @@ function normalizeFormField(raw: unknown, index: number): GenUiFormField {
   };
 }
 
+function cardViewBlock(source: unknown, id: string | undefined): GenUiCardViewBlock | null {
+  const view = resolveA2UiCardView(source);
+  return view ? { ...view, id } : null;
+}
+
 export function normalizeServerGenUiBlock(
   raw: Record<string, unknown> | readonly unknown[],
   fallbackBlockId?: string,
 ): GenUiBlock {
   if (Array.isArray(raw)) {
+    const view = cardViewBlock(raw, fallbackBlockId);
+    if (view) return view;
     const validated = validateAndClassifyA2UiSurface(raw);
     if (!validated.ok) {
       return {
@@ -480,8 +496,16 @@ export function normalizeServerGenUiBlock(
           ? record.surfaceId
           : fallbackBlockId;
 
+  if (record.kind === "fallback" && typeof record.fallbackText === "string") {
+    return record.allowComposerReply === false
+      ? { kind: "refused_card", id }
+      : { kind: "text_only_card", id, text: record.fallbackText };
+  }
+
   const hasDirectA2Ui = Array.isArray(record.components) || Array.isArray(record.messages);
   if (hasDirectA2Ui) {
+    const view = cardViewBlock(record, id);
+    if (view) return view;
     const validated = validateAndClassifyA2UiSurface(record);
     if (!validated.ok) {
       return {
@@ -498,6 +522,10 @@ export function normalizeServerGenUiBlock(
   }
 
   if (record.a2ui !== undefined) {
+    if (typeof record.kind !== "string" && typeof record.componentType !== "string") {
+      const view = cardViewBlock(record.a2ui, id);
+      if (view) return view;
+    }
     const validated = validateAndClassifyA2UiSurface(record.a2ui);
     if (!validated.ok) {
       return {
@@ -671,6 +699,12 @@ export function normalizeServerGenUiBlock(
 
 export function isRenderableGenUiBlock(block: GenUiBlock): block is GenUiAllowedBlock {
   switch (block.kind) {
+    case "composable_card":
+      return "surface" in block;
+    case "refused_card":
+      return true;
+    case "text_only_card":
+      return "text" in block;
     case "form":
       return "fields" in block && Array.isArray(block.fields);
     case "choice_list":
@@ -866,7 +900,7 @@ function GenUiFormRenderer({
     if (onA2UiAction) {
       onA2UiAction(
         buildA2UiActionEvent({
-          name: block.actionName ?? "genui.submit",
+          name: block.actionName ?? "form.submit",
           surfaceId: resolvedBlockId ?? "default",
           sourceComponentId: "submit_btn",
           context: { values: snapshotValues, dataModel },
@@ -1514,6 +1548,7 @@ export interface GenUiSurfaceProps
   onWriteOwn?: () => void;
   onToggle?: (toggleId: string, enabled: boolean, blockId?: string) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
+  onCardReply?: (reply: A2UiCardReply & { readonly blockId?: string }) => void;
   toggleStates?: Readonly<Record<string, boolean>>;
   toggleDisabled?: boolean;
   togglePendingItemId?: string | null;
@@ -1539,6 +1574,7 @@ export function GenUiSurface({
   onWriteOwn,
   onToggle,
   onA2UiAction,
+  onCardReply,
   toggleStates,
   toggleDisabled,
   togglePendingItemId,
@@ -1580,6 +1616,29 @@ export function GenUiSurface({
       data-readonly={readOnly ? "true" : undefined}
       {...props}
     >
+      {block.kind === "composable_card" && (
+        <A2UiComposableCard
+          surface={block.surface}
+          locale={locale}
+          readOnly={readOnly}
+          pending={pending}
+          submitted={submitted}
+          submitError={submitError}
+          onReply={
+            onCardReply ? (reply) => onCardReply({ ...reply, blockId: block.id }) : undefined
+          }
+        />
+      )}
+      {block.kind === "refused_card" && (
+        <p data-slot="a2ui-refused" className="t-ui text-fg2">
+          {locale === "en" ? "This card cannot be shown" : "보여 줄 수 없는 카드예요"}
+        </p>
+      )}
+      {block.kind === "text_only_card" && (
+        <p data-slot="a2ui-text-only" className="whitespace-pre-wrap break-words t-ui text-fg2">
+          {block.text}
+        </p>
+      )}
       {block.kind === "form" && (
         <GenUiFormRenderer
           block={block}

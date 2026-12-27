@@ -23,6 +23,7 @@ pub mod memory_scope;
 pub mod pm_swarm;
 pub mod restart_cut;
 pub mod role_sessions;
+pub mod secret_requests;
 pub mod session_cli_processes;
 pub mod session_lifecycle;
 pub mod session_purge;

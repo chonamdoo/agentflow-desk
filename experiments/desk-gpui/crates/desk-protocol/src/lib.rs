@@ -302,19 +302,20 @@ pub use network::{
 };
 pub use ops_studios::{
     AutomationExportFile, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
-    FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
-    FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    FactoryScorecardStageDuration, FactorySpecApproval, FactorySpecDecisionRequest,
-    FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal, FactoryWorkerStatus,
-    GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse, GithubConnectionStatus,
-    GithubIssueRecord, GithubIssuesResponse, GithubPrRecord, GithubPrsResponse,
-    GithubSyncStatusRecord, IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse,
+    DEFAULT_MAX_CONCURRENT_BUILDS, DEFAULT_MAX_FIX_ATTEMPTS, FactoryAdmitRequest,
+    FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord, FactoryLessonRecord,
+    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryScorecardStageDuration,
+    FactorySpecApproval, FactorySpecDecisionRequest, FactoryStartThrottle, FactoryThrottleReason,
+    FactoryTuningSettings, FactoryWorkerRefusal, FactoryWorkerStatus, GitCommitRequest,
+    GitCommitResponse, GitPushRequest, GitPushResponse, GithubConnectionStatus, GithubIssueRecord,
+    GithubIssuesResponse, GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord,
+    IncidentActionResponse, IncidentRecordEntry, IncidentsStoreResponse, MAX_FACTORY_FIX_ATTEMPTS,
     MergeGithubPrResponse, PostMergeHumanReason, PostMergeResult, PostMergeRevert,
     PostMergeRevertCheck, PostMergeSignalSource, PostMergeState, PostMergeWatchSettings,
     ProjectAutomationSettings, ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome,
     ScorecardParticipantRow, SkippedAutomation, StartThinkSessionRequest, StudioDeliverableRecord,
     StudioRecipeRecord, StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
-    parse_vision_conflict,
+    build_factory_autonomy_patch, parse_vision_conflict, sanitize_factory_limits_payload,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,

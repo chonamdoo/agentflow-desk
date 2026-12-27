@@ -489,11 +489,21 @@ export function AfStartDialog({
     setModelSource(next.source);
   };
 
+  const activeCompositionItem = useMemo(() => {
+    const chosen = allCompositions.find(
+      (item) => item.selector === selectedComposition || item.id === selectedComposition,
+    );
+    if (chosen?.selectable !== false) return chosen;
+    return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
+  }, [allCompositions, selectedComposition]);
+
+  const effectiveCompositionSelector = activeCompositionItem?.selector ?? selectedComposition;
+
   useEffect(() => {
     if (modelSource === "manual") return;
     const next = stageModelsAvailable
       ? resolveWorkflowDefaultSelection(
-          lookupWorkflowDefault(workflowDefaults, selectedComposition),
+          lookupWorkflowDefault(workflowDefaults, effectiveCompositionSelector),
           initialProvider,
           presets,
           runnerProviders,
@@ -510,21 +520,15 @@ export function AfStartDialog({
     unverifiedStartModelsAvailable,
     modelSource,
     workflowDefaults,
-    selectedComposition,
+    effectiveCompositionSelector,
     presets,
     runnerProviders,
     providerDescriptors,
     initialProvider,
   ]);
 
-  const activeCompositionItem = useMemo(
-    () =>
-      allCompositions.find(
-        (item) => item.selector === selectedComposition || item.id === selectedComposition,
-      ),
-    [allCompositions, selectedComposition],
-  );
-
+  const pin = list?.pinnedComposition;
+  const pinBlocked = activeCompositionItem?.selectable === false;
   const resolvedProviderId = useMemo(
     () => resolveAfStartProviderId(startProvider, presets, providerDescriptors),
     [startProvider, presets, providerDescriptors],
@@ -631,6 +635,7 @@ export function AfStartDialog({
       snapshotPending ||
       compositionsUnavailable ||
       !activeCompositionItem ||
+      pinBlocked ||
       providerBlock
     ) {
       return;
@@ -867,7 +872,11 @@ export function AfStartDialog({
               {!activeCompositionItem && <option value="">작업 흐름을 다시 선택하세요</option>}
               <optgroup label="내장 흐름">
                 {builtins.map((item) => (
-                  <option key={item.selector} value={item.selector}>
+                  <option
+                    key={item.selector}
+                    value={item.selector}
+                    disabled={item.selectable === false}
+                  >
                     {item.label} ({formatDispositionLabel(item.disposition)})
                   </option>
                 ))}
@@ -875,7 +884,11 @@ export function AfStartDialog({
               {customs.length > 0 && (
                 <optgroup label="이 저장소의 흐름">
                   {customs.map((item) => (
-                    <option key={item.selector} value={item.selector}>
+                    <option
+                      key={item.selector}
+                      value={item.selector}
+                      disabled={item.selectable === false}
+                    >
                       {item.label}
                       {item.valid ? "" : " (오류 확인 필요)"}
                     </option>
@@ -883,6 +896,19 @@ export function AfStartDialog({
                 </optgroup>
               )}
             </select>
+            {pin && (
+              <p
+                role="status"
+                data-testid="af-start-team-pin"
+                className="mt-[var(--s1u)] break-words text-2xs text-[var(--fg2)]"
+              >
+                팀 설정(.agent-flow/team.yaml)이 작업 흐름을 '{pin.label}'(으)로 고정했어요.
+                {pin.reason ? ` ${pin.reason}` : ""}
+                {pinBlocked && activeCompositionItem?.blockedReason
+                  ? ` ${activeCompositionItem.blockedReason}`
+                  : ""}
+              </p>
+            )}
             {compositionsPaused && (
               <p
                 role="alert"
@@ -974,6 +1000,8 @@ export function AfStartDialog({
                     key={item.selector}
                     type="button"
                     data-testid={`af-start-flow-chip-${item.id}`}
+                    disabled={item.selectable === false}
+                    title={item.blockedReason ?? undefined}
                     onClick={() => {
                       setSelectedComposition(item.selector);
                       applyWorkflowDefaultForSelector(item.selector);
@@ -983,6 +1011,7 @@ export function AfStartDialog({
                       active
                         ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
                         : "border-[var(--line)] bg-[var(--sunk)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
+                      "disabled:cursor-not-allowed disabled:opacity-50",
                     )}
                   >
                     <span>{item.label}</span>
@@ -1251,6 +1280,7 @@ export function AfStartDialog({
               snapshotPending ||
               compositionsUnavailable ||
               !activeCompositionItem ||
+              pinBlocked ||
               Boolean(providerBlock)
             }
           >

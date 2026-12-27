@@ -363,6 +363,7 @@ fn handler_checks_write_scope(path: &str) -> bool {
     matches!(
         parts.as_slice(),
         ["", "api", "sessions", _, "switch-account"]
+            | ["", "api", "sessions", _, "secret-requests", _, "answer"]
             | ["", "api", "bots", _, "result-checklists", ..]
     )
 }
