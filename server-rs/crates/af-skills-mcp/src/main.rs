@@ -98,7 +98,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(target) = opts.print_config {
+    if let Some(ref target) = opts.print_config {
         let bin_path = env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(ToString::to_string))

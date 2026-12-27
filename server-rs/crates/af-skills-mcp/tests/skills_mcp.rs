@@ -1009,7 +1009,10 @@ fn s9_startup_refuses_revoked_tampered_empty_and_bad_cli_flags() {
     .expect("valid cli");
     assert_eq!(parsed.only_id.as_deref(), Some("qa-summary"));
     assert_eq!(parsed.mode, ProtocolMode::StandardOnly);
-    assert_eq!(parsed.print_config, Some(ClientConfigTarget::Codex));
+    assert_eq!(
+        parsed.print_config,
+        Some(ClientConfigTarget::parse("codex").expect("codex"))
+    );
 
     #[cfg(not(feature = "sep2640-beta"))]
     {
@@ -1395,4 +1398,76 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
             );
         }
     }
+}
+
+#[test]
+fn print_config_supports_builtin_aliases_and_custom_clients_via_format() {
+    use af_skills_mcp::publish::render_client_config;
+
+    for (raw, expected_id, expects_toml, expects_stdio_type) in [
+        ("claude", "claude", false, true),
+        ("claude-code", "claude", false, true),
+        ("agy", "agy", false, false),
+        ("antigravity", "agy", false, false),
+        ("codex", "codex", true, false),
+    ] {
+        let opts = parse_cli_args(&["--print-config".to_string(), raw.to_string()])
+            .expect("parse builtin print-config");
+        let target = opts.print_config.as_ref().expect("target");
+        assert_eq!(target.id(), expected_id);
+        let rendered = render_client_config(target, "/bin/desk-skills", &opts);
+        if expects_toml {
+            assert!(rendered.contains("[mcp_servers.desk-skills]"), "{rendered}");
+        } else {
+            let parsed: Value = serde_json::from_str(&rendered).expect("valid json config");
+            let server = &parsed["mcpServers"]["desk-skills"];
+            assert_eq!(server["command"], "/bin/desk-skills");
+            assert_eq!(
+                server.get("type").is_some(),
+                expects_stdio_type,
+                "{rendered}"
+            );
+        }
+    }
+
+    assert!(parse_cli_args(&["--print-config".to_string(), "newcli".to_string()]).is_err());
+    assert!(parse_cli_args(&["--config-format".to_string(), "json".to_string()]).is_err());
+    assert!(
+        parse_cli_args(&[
+            "--print-config".to_string(),
+            "newcli".to_string(),
+            "--config-format".to_string(),
+            "xml".to_string(),
+        ])
+        .is_err()
+    );
+
+    let custom_json_stdio = parse_cli_args(&[
+        "--print-config".to_string(),
+        "newcli".to_string(),
+        "--config-format".to_string(),
+        "json-stdio".to_string(),
+    ])
+    .expect("custom json-stdio");
+    let rendered_stdio: Value = serde_json::from_str(&render_client_config(
+        custom_json_stdio.print_config.as_ref().expect("target"),
+        "/bin/desk-skills",
+        &custom_json_stdio,
+    ))
+    .expect("json");
+    assert_eq!(rendered_stdio["mcpServers"]["desk-skills"]["type"], "stdio");
+
+    let custom_toml_reversed = parse_cli_args(&[
+        "--config-format".to_string(),
+        "toml".to_string(),
+        "--print-config".to_string(),
+        "newcli".to_string(),
+    ])
+    .expect("custom toml reversed");
+    let rendered_toml = render_client_config(
+        custom_toml_reversed.print_config.as_ref().expect("target"),
+        "/bin/desk-skills",
+        &custom_toml_reversed,
+    );
+    assert!(rendered_toml.contains("[mcp_servers.desk-skills]"));
 }

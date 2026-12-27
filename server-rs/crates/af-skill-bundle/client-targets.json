@@ -1,0 +1,26 @@
+[
+  {
+    "id": "claude",
+    "aliases": ["claude-code"],
+    "projectDir": ".claude/skills",
+    "projectShadowDirs": [".claude/skills"],
+    "userShadowDirs": [".claude/skills"],
+    "mcpConfigFormat": "json_mcp_servers_stdio"
+  },
+  {
+    "id": "codex",
+    "aliases": [],
+    "projectDir": ".agents/skills",
+    "projectShadowDirs": [".agents/skills"],
+    "userShadowDirs": [".codex/skills", ".agents/skills"],
+    "mcpConfigFormat": "toml_mcp_servers"
+  },
+  {
+    "id": "agy",
+    "aliases": ["antigravity"],
+    "projectDir": ".agents/skills",
+    "projectShadowDirs": [".agents/skills", ".agent/skills"],
+    "userShadowDirs": [".agents/skills", ".agent/skills"],
+    "mcpConfigFormat": "json_mcp_servers"
+  }
+]

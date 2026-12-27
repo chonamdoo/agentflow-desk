@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::SkillBundleError;
 use crate::fs_no_follow::{
@@ -15,40 +16,271 @@ use crate::store::SKILL_MD;
 use crate::store::paths::validate_rel_path;
 use crate::tree::sha256_lower_hex;
 
-/// Target CLI surface for local skill materialization.
+const EMBEDDED_CLIENT_TARGETS: &str = include_str!("../client-targets.json");
+const MAX_CLIENT_ID_LEN: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClientTarget {
-    Claude,
-    Codex,
-    Agy,
+#[serde(rename_all = "snake_case")]
+pub enum McpConfigFormat {
+    JsonMcpServersStdio,
+    JsonMcpServers,
+    TomlMcpServers,
 }
 
-impl ClientTarget {
+impl McpConfigFormat {
     pub fn parse(raw: &str) -> Result<Self, SkillBundleError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "agy" => Ok(Self::Agy),
+            "json_mcp_servers_stdio" | "json-stdio" => Ok(Self::JsonMcpServersStdio),
+            "json_mcp_servers" | "json" => Ok(Self::JsonMcpServers),
+            "toml_mcp_servers" | "toml" => Ok(Self::TomlMcpServers),
             other => Err(SkillBundleError::rejected(
-                "invalid_client",
-                format!("Unsupported client '{other}'"),
+                "invalid_config_format",
+                format!("Unsupported config format '{other}': expected json-stdio, json, or toml"),
             )),
         }
     }
+}
 
-    pub fn active_dir_rel_str(self, skill_id: &str) -> String {
-        match self {
-            Self::Claude => format!(".claude/skills/{skill_id}"),
-            Self::Codex | Self::Agy => format!(".agents/skills/{skill_id}"),
-        }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClientTargetSpec {
+    pub id: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub project_dir: String,
+    #[serde(default)]
+    pub project_shadow_dirs: Vec<String>,
+    #[serde(default)]
+    pub user_shadow_dirs: Vec<String>,
+    pub mcp_config_format: McpConfigFormat,
+}
+
+fn validate_client_id(raw: &str) -> Result<String, SkillBundleError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_CLIENT_ID_LEN
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(SkillBundleError::rejected(
+            "invalid_client",
+            format!("Unsupported client '{raw}'"),
+        ));
+    }
+    Ok(normalized)
+}
+
+fn validate_rel_skill_dir(raw: &str) -> Result<String, SkillBundleError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(SkillBundleError::rejected(
+            "invalid_client_dir",
+            format!("Invalid relative skill directory '{raw}'"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+impl ClientTargetSpec {
+    pub fn validate(self) -> Result<Self, SkillBundleError> {
+        let id = validate_client_id(&self.id)?;
+        let aliases = self
+            .aliases
+            .into_iter()
+            .map(|alias| validate_client_id(&alias))
+            .collect::<Result<Vec<_>, _>>()?;
+        let project_dir = validate_rel_skill_dir(&self.project_dir)?;
+        let project_shadow_dirs = if self.project_shadow_dirs.is_empty() {
+            vec![project_dir.clone()]
+        } else {
+            self.project_shadow_dirs
+                .into_iter()
+                .map(|dir| validate_rel_skill_dir(&dir))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let user_shadow_dirs = if self.user_shadow_dirs.is_empty() {
+            vec![project_dir.clone()]
+        } else {
+            self.user_shadow_dirs
+                .into_iter()
+                .map(|dir| validate_rel_skill_dir(&dir))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(Self {
+            id,
+            aliases,
+            project_dir,
+            project_shadow_dirs,
+            user_shadow_dirs,
+            mcp_config_format: self.mcp_config_format,
+        })
     }
 
-    pub fn active_rel_str(self, skill_id: &str) -> String {
-        match self {
-            Self::Claude => format!(".claude/skills/{skill_id}/SKILL.md"),
-            Self::Codex | Self::Agy => format!(".agents/skills/{skill_id}/SKILL.md"),
+    pub fn matches(&self, raw: &str) -> bool {
+        let key = raw.trim();
+        self.id.eq_ignore_ascii_case(key)
+            || self
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    }
+}
+
+pub fn builtin_client_targets() -> &'static [ClientTargetSpec] {
+    static TARGETS: OnceLock<Vec<ClientTargetSpec>> = OnceLock::new();
+    TARGETS
+        .get_or_init(|| {
+            let parsed: Vec<ClientTargetSpec> =
+                serde_json::from_str(EMBEDDED_CLIENT_TARGETS).expect("valid client-targets.json");
+            parsed
+                .into_iter()
+                .map(|spec| spec.validate().expect("valid builtin client target"))
+                .collect()
+        })
+        .as_slice()
+}
+
+/// Target CLI surface for local skill materialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientTarget {
+    spec: ClientTargetSpec,
+}
+
+impl Serialize for ClientTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.spec.id)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClientTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ClientTarget {
+    pub fn from_spec(spec: ClientTargetSpec) -> Result<Self, SkillBundleError> {
+        Ok(Self {
+            spec: spec.validate()?,
+        })
+    }
+
+    pub fn parse_with_specs(
+        raw: &str,
+        specs: &[ClientTargetSpec],
+    ) -> Result<Self, SkillBundleError> {
+        let key = raw.trim().to_ascii_lowercase();
+        let Some(spec) = specs.iter().find(|spec| spec.matches(&key)) else {
+            return Err(SkillBundleError::rejected(
+                "invalid_client",
+                format!("Unsupported client '{key}'"),
+            ));
+        };
+        Self::from_spec(spec.clone())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, SkillBundleError> {
+        Self::parse_with_specs(raw, builtin_client_targets())
+    }
+
+    pub fn parse_or_override(
+        raw: &str,
+        project_dir: Option<&str>,
+        project_shadow_dirs: &[String],
+        user_shadow_dirs: &[String],
+        mcp_config_format: Option<McpConfigFormat>,
+    ) -> Result<Self, SkillBundleError> {
+        if project_dir.is_none()
+            && project_shadow_dirs.is_empty()
+            && user_shadow_dirs.is_empty()
+            && mcp_config_format.is_none()
+        {
+            return Self::parse(raw);
         }
+        let base = Self::parse(raw).ok();
+        let Some(resolved_project_dir) = project_dir
+            .map(ToString::to_string)
+            .or_else(|| base.as_ref().map(|target| target.spec.project_dir.clone()))
+        else {
+            return Err(SkillBundleError::rejected(
+                "invalid_client",
+                format!(
+                    "Unsupported client '{}'; pass --project-skills-dir to declare an unregistered client",
+                    raw.trim().to_ascii_lowercase()
+                ),
+            ));
+        };
+        let resolved_project_shadows = if project_shadow_dirs.is_empty() {
+            base.as_ref()
+                .map(|target| target.spec.project_shadow_dirs.clone())
+                .unwrap_or_default()
+        } else {
+            project_shadow_dirs.to_vec()
+        };
+        let resolved_user_shadows = if user_shadow_dirs.is_empty() {
+            base.as_ref()
+                .map(|target| target.spec.user_shadow_dirs.clone())
+                .unwrap_or_default()
+        } else {
+            user_shadow_dirs.to_vec()
+        };
+        let resolved_format = mcp_config_format
+            .or_else(|| base.as_ref().map(|target| target.spec.mcp_config_format))
+            .unwrap_or(McpConfigFormat::JsonMcpServers);
+        Self::from_spec(ClientTargetSpec {
+            id: base
+                .as_ref()
+                .map(|target| target.spec.id.clone())
+                .unwrap_or_else(|| raw.to_string()),
+            aliases: Vec::new(),
+            project_dir: resolved_project_dir,
+            project_shadow_dirs: resolved_project_shadows,
+            user_shadow_dirs: resolved_user_shadows,
+            mcp_config_format: resolved_format,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.spec.id
+    }
+
+    pub fn project_dir(&self) -> &str {
+        &self.spec.project_dir
+    }
+
+    pub fn project_shadow_dirs(&self) -> &[String] {
+        &self.spec.project_shadow_dirs
+    }
+
+    pub fn user_shadow_dirs(&self) -> &[String] {
+        &self.spec.user_shadow_dirs
+    }
+
+    pub fn mcp_config_format(&self) -> McpConfigFormat {
+        self.spec.mcp_config_format
+    }
+
+    pub fn spec(&self) -> &ClientTargetSpec {
+        &self.spec
+    }
+
+    pub fn active_dir_rel_str(&self, skill_id: &str) -> String {
+        format!("{}/{skill_id}", self.spec.project_dir)
+    }
+
+    pub fn active_rel_str(&self, skill_id: &str) -> String {
+        format!("{}/{skill_id}/{SKILL_MD}", self.spec.project_dir)
     }
 }
 
@@ -177,7 +409,7 @@ pub fn materialize_release(
 }
 
 fn collect_shadow_paths(
-    client: ClientTarget,
+    client: &ClientTarget,
     cwd: &Path,
     home_dir: Option<&Path>,
     skill_id: &str,
@@ -186,14 +418,9 @@ fn collect_shadow_paths(
     let mut shadows = Vec::new();
     let canonical_active = fs::canonicalize(active_path).ok();
 
-    let project_subdirs: &[&str] = match client {
-        ClientTarget::Claude => &[".claude/skills"],
-        ClientTarget::Codex => &[".agents/skills"],
-        ClientTarget::Agy => &[".agents/skills", ".agent/skills"],
-    };
     let mut ancestor_opt = Some(cwd);
     while let Some(dir) = ancestor_opt {
-        for sub in project_subdirs {
+        for sub in client.project_shadow_dirs() {
             let candidate = dir.join(sub).join(skill_id).join("SKILL.md");
             if candidate.exists() {
                 let is_active = canonical_active
@@ -208,12 +435,7 @@ fn collect_shadow_paths(
     }
 
     if let Some(home) = home_dir {
-        let user_subdirs: &[&str] = match client {
-            ClientTarget::Claude => &[".claude/skills"],
-            ClientTarget::Codex => &[".codex/skills", ".agents/skills"],
-            ClientTarget::Agy => &[".agents/skills", ".agent/skills"],
-        };
-        for sub in user_subdirs {
+        for sub in client.user_shadow_dirs() {
             let candidate = home.join(sub).join(skill_id).join("SKILL.md");
             if candidate.exists() {
                 let is_active = canonical_active
@@ -257,7 +479,7 @@ pub fn verify_materialized(
         })?;
     let selected_sha256 = sha256_lower_hex(raw_skill_md);
     let active_path = cwd.join(client.active_rel_str(id));
-    let shadowed_by = collect_shadow_paths(client, cwd, home_dir, id, &active_path);
+    let shadowed_by = collect_shadow_paths(&client, cwd, home_dir, id, &active_path);
     if !shadowed_by.is_empty() {
         return Err(SkillBundleError::rejected(
             "skill_shadowed",

@@ -25,10 +25,10 @@ use crate::bot_turn_context::MemoryDeduperAdapter;
 use crate::memory_scope::PriorInstructionUnit;
 use crate::migrate::DeskDb;
 use crate::projection::ProjectionReader;
-use crate::settings::{is_provider_disabled, read_disabled_providers};
-
-const DEFAULT_PROJECTION_PROVIDER: &str = "codex";
-const DEFAULT_MCP_ENTRY_PROVIDER: &str = "claude";
+use crate::settings::{
+    DefaultProviderKind, default_settings_json, is_provider_disabled, read_disabled_providers,
+    read_settings_json, resolve_default_provider_for_kind,
+};
 
 pub(crate) fn bot_owner_only_reason_on_conn(
     conn: &Connection,
@@ -217,6 +217,22 @@ impl DeskDb {
         self.bots().list_bot_channel_bindings(bot_id)
     }
 
+    fn projection_default_provider(&self) -> String {
+        let settings = self
+            .data_dir()
+            .map(read_settings_json)
+            .unwrap_or_else(default_settings_json);
+        resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings)
+    }
+
+    fn mcp_entry_default_provider(&self, data_dir: Option<&Path>) -> String {
+        let settings = data_dir
+            .or_else(|| self.data_dir())
+            .map(read_settings_json)
+            .unwrap_or_else(default_settings_json);
+        resolve_default_provider_for_kind(DefaultProviderKind::Session, &settings)
+    }
+
     pub fn list_harness_progress(
         &self,
         allowed_project_ids: Option<&[String]>,
@@ -224,10 +240,11 @@ impl DeskDb {
         let proj_conn = self
             .data_dir()
             .and_then(|dir| ProjectionReader::for_data_dir(dir).open_readonly());
+        let default_provider = self.projection_default_provider();
         self.bots().list_harness_progress_with_projection(
             allowed_project_ids,
             proj_conn.as_ref(),
-            DEFAULT_PROJECTION_PROVIDER,
+            &default_provider,
         )
     }
 
@@ -239,11 +256,12 @@ impl DeskDb {
         let proj_conn = self
             .data_dir()
             .and_then(|dir| ProjectionReader::for_data_dir(dir).open_readonly());
+        let default_provider = self.projection_default_provider();
         self.bots().get_harness_progress_with_projection(
             run_id,
             allowed_project_ids,
             proj_conn.as_ref(),
-            DEFAULT_PROJECTION_PROVIDER,
+            &default_provider,
         )
     }
 
@@ -380,8 +398,9 @@ impl DeskDb {
         bot_id: &str,
         data_dir: Option<&Path>,
     ) -> Result<Value, DbError> {
+        let default_mcp_provider = self.mcp_entry_default_provider(data_dir);
         self.bots()
-            .list_bot_integrations(bot_id, data_dir, DEFAULT_MCP_ENTRY_PROVIDER)
+            .list_bot_integrations(bot_id, data_dir, &default_mcp_provider)
     }
 
     pub fn preview_mcp_servers(
@@ -390,7 +409,8 @@ impl DeskDb {
         project_id: Option<&str>,
         bot_id: Option<&str>,
     ) -> Result<Vec<Value>, DbError> {
+        let default_mcp_provider = self.mcp_entry_default_provider(Some(data_dir));
         self.bots()
-            .preview_mcp_servers(data_dir, project_id, bot_id, DEFAULT_MCP_ENTRY_PROVIDER)
+            .preview_mcp_servers(data_dir, project_id, bot_id, &default_mcp_provider)
     }
 }

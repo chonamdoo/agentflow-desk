@@ -306,12 +306,17 @@ fn materialize_and_verify_detects_shadow_and_byte_drift() {
     fs::create_dir_all(&cwd).expect("cwd");
     fs::create_dir_all(&home).expect("home");
 
-    let dest =
-        materialize_release(ClientTarget::Codex, &cwd, "qa-summary", "1.0.0").expect("materialize");
+    let dest = materialize_release(
+        ClientTarget::parse("codex").expect("codex"),
+        &cwd,
+        "qa-summary",
+        "1.0.0",
+    )
+    .expect("materialize");
     assert!(dest.ends_with(".agents/skills/qa-summary/SKILL.md"));
 
     let report = verify_materialized(
-        ClientTarget::Codex,
+        ClientTarget::parse("codex").expect("codex"),
         "1.0.0",
         &cwd,
         Some(&home),
@@ -326,7 +331,7 @@ fn materialize_and_verify_detects_shadow_and_byte_drift() {
     fs::create_dir_all(&shadow_path).expect("shadow");
     fs::write(shadow_path.join("SKILL.md"), "shadow").expect("write shadow");
     let err_shadow = verify_materialized(
-        ClientTarget::Codex,
+        ClientTarget::parse("codex").expect("codex"),
         "1.0.0",
         &cwd,
         Some(&home),
@@ -348,21 +353,31 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
     fs::create_dir_all(&home).expect("home");
 
     assert_eq!(
-        materialize_release(ClientTarget::Codex, &cwd, "tdd", "1.0.0")
-            .unwrap_err()
-            .code(),
+        materialize_release(
+            ClientTarget::parse("codex").expect("codex"),
+            &cwd,
+            "tdd",
+            "1.0.0"
+        )
+        .unwrap_err()
+        .code(),
         "release_revoked"
     );
 
-    let dest = materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
-        .expect("materialize codebase-design");
+    let dest = materialize_release(
+        ClientTarget::parse("codex").expect("codex"),
+        &cwd,
+        "codebase-design",
+        "1.0.0",
+    )
+    .expect("materialize codebase-design");
     assert!(dest.ends_with(".agents/skills/codebase-design/SKILL.md"));
     let skill_dir = cwd.join(".agents/skills/codebase-design");
     assert!(skill_dir.join("references/DEEPENING.md").is_file());
     assert!(skill_dir.join("references/DESIGN-IT-TWICE.md").is_file());
 
     let report = verify_materialized(
-        ClientTarget::Codex,
+        ClientTarget::parse("codex").expect("codex"),
         "1.0.0",
         &cwd,
         Some(&home),
@@ -375,7 +390,7 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
     let stale = skill_dir.join("references/extra.md");
     fs::write(&stale, "undeclared\n").expect("write stale");
     let err_extra = verify_materialized(
-        ClientTarget::Codex,
+        ClientTarget::parse("codex").expect("codex"),
         "1.0.0",
         &cwd,
         Some(&home),
@@ -385,11 +400,16 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
     .unwrap_err();
     assert_eq!(err_extra.code(), "unexpected_skill_files");
 
-    let _ = materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
-        .expect("re-materialize prunes stale");
+    let _ = materialize_release(
+        ClientTarget::parse("codex").expect("codex"),
+        &cwd,
+        "codebase-design",
+        "1.0.0",
+    )
+    .expect("re-materialize prunes stale");
     assert!(!stale.exists());
     verify_materialized(
-        ClientTarget::Codex,
+        ClientTarget::parse("codex").expect("codex"),
         "1.0.0",
         &cwd,
         Some(&home),
@@ -405,14 +425,19 @@ fn multi_file_materialize_prunes_stale_files_and_rejects_symlinks_and_extra_file
         fs::remove_dir_all(skill_dir.join("references")).expect("rm refs");
         std::os::unix::fs::symlink(&outside, skill_dir.join("references")).expect("symlink refs");
         assert_eq!(
-            materialize_release(ClientTarget::Codex, &cwd, "codebase-design", "1.0.0")
-                .unwrap_err()
-                .code(),
+            materialize_release(
+                ClientTarget::parse("codex").expect("codex"),
+                &cwd,
+                "codebase-design",
+                "1.0.0"
+            )
+            .unwrap_err()
+            .code(),
             "symlink_rejected"
         );
         assert_eq!(
             verify_materialized(
-                ClientTarget::Codex,
+                ClientTarget::parse("codex").expect("codex"),
                 "1.0.0",
                 &cwd,
                 Some(&home),
@@ -1223,4 +1248,151 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
     assert!(tpl_text.contains("Speculative"));
     assert!(tpl_text.contains("verifiedScope"));
     assert!(tpl_text.contains("unverifiedScope"));
+}
+
+#[test]
+fn client_targets_support_builtins_aliases_custom_descriptors_and_reject_invalid_paths() {
+    use af_skill_bundle::materialize::{ClientTargetSpec, McpConfigFormat, builtin_client_targets};
+
+    for spec in builtin_client_targets() {
+        let target = ClientTarget::parse(&spec.id).expect("parse builtin id");
+        assert_eq!(target.id(), spec.id);
+        let serialized = serde_json::to_string(&target).expect("serialize target");
+        assert_eq!(serialized, format!("\"{}\"", spec.id));
+        let roundtrip: ClientTarget =
+            serde_json::from_str(&serialized).expect("deserialize target");
+        assert_eq!(roundtrip, target);
+        for alias in &spec.aliases {
+            let parsed = ClientTarget::parse(alias).expect("parse builtin alias");
+            assert_eq!(parsed.id(), spec.id);
+        }
+    }
+
+    assert_eq!(
+        ClientTarget::parse("unknown-cli").unwrap_err().code(),
+        "invalid_client"
+    );
+
+    let custom_specs = vec![ClientTargetSpec {
+        id: "newcli".to_string(),
+        aliases: vec!["new-cli".to_string()],
+        project_dir: ".newcli/skills".to_string(),
+        project_shadow_dirs: vec![".newcli/skills".to_string(), ".alt/skills".to_string()],
+        user_shadow_dirs: vec![".newcli-home/skills".to_string()],
+        mcp_config_format: McpConfigFormat::JsonMcpServers,
+    }];
+    let custom = ClientTarget::parse_with_specs("NEW-CLI", &custom_specs).expect("parse custom");
+    assert_eq!(custom.id(), "newcli");
+    assert_eq!(custom.project_dir(), ".newcli/skills");
+
+    let tmp = temp_dir("materialize-custom-provider");
+    let cwd = tmp.join("workspace/sub");
+    let home = tmp.join("home");
+    fs::create_dir_all(&cwd).expect("cwd");
+    fs::create_dir_all(&home).expect("home");
+
+    let dest =
+        materialize_release(custom.clone(), &cwd, "qa-summary", "1.0.0").expect("materialize");
+    assert!(dest.ends_with(".newcli/skills/qa-summary/SKILL.md"));
+
+    let report = verify_materialized(
+        custom.clone(),
+        "2.0.0",
+        &cwd,
+        Some(&home),
+        "qa-summary",
+        "1.0.0",
+    )
+    .expect("verify custom");
+    assert_eq!(report.client.id(), "newcli");
+    assert_eq!(report.release, "qa-summary@1.0.0");
+
+    let project_shadow = tmp.join("workspace/.alt/skills/qa-summary");
+    fs::create_dir_all(&project_shadow).expect("project shadow dir");
+    fs::write(project_shadow.join("SKILL.md"), "shadow").expect("write shadow");
+    assert_eq!(
+        verify_materialized(
+            custom.clone(),
+            "2.0.0",
+            &cwd,
+            Some(&home),
+            "qa-summary",
+            "1.0.0"
+        )
+        .unwrap_err()
+        .code(),
+        "skill_shadowed"
+    );
+    let _ = fs::remove_dir_all(tmp.join("workspace/.alt"));
+
+    let user_shadow = home.join(".newcli-home/skills/qa-summary");
+    fs::create_dir_all(&user_shadow).expect("user shadow dir");
+    fs::write(user_shadow.join("SKILL.md"), "shadow").expect("write user shadow");
+    assert_eq!(
+        verify_materialized(custom, "2.0.0", &cwd, Some(&home), "qa-summary", "1.0.0")
+            .unwrap_err()
+            .code(),
+        "skill_shadowed"
+    );
+
+    for bad_dir in ["", "/abs/skills", "../escape/skills", "a\\b/skills", "a\0b"] {
+        let err = ClientTarget::from_spec(ClientTargetSpec {
+            id: "badcli".to_string(),
+            aliases: Vec::new(),
+            project_dir: bad_dir.to_string(),
+            project_shadow_dirs: Vec::new(),
+            user_shadow_dirs: Vec::new(),
+            mcp_config_format: McpConfigFormat::JsonMcpServers,
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_client_dir", "{bad_dir:?}");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_af-skills");
+    let cli_cwd = tmp.join("cli-work");
+    fs::create_dir_all(&cli_cwd).expect("cli cwd");
+    let rejected = std::process::Command::new(bin)
+        .args([
+            "materialize",
+            "--client",
+            "unregistered-cli",
+            "--cwd",
+            cli_cwd.to_str().expect("cwd utf8"),
+            "--id",
+            "qa-summary",
+            "--version",
+            "1.0.0",
+        ])
+        .output()
+        .expect("run af-skills rejected");
+    assert!(!rejected.status.success());
+
+    let accepted = std::process::Command::new(bin)
+        .args([
+            "materialize",
+            "--client",
+            "unregistered-cli",
+            "--project-skills-dir",
+            ".customcli/skills",
+            "--cwd",
+            cli_cwd.to_str().expect("cwd utf8"),
+            "--id",
+            "qa-summary",
+            "--version",
+            "1.0.0",
+        ])
+        .output()
+        .expect("run af-skills accepted");
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(
+        cli_cwd
+            .join(".customcli/skills/qa-summary/SKILL.md")
+            .is_file()
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

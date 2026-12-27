@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{self, PathBuf};
 
+use af_skill_bundle::materialize::{ClientTarget, McpConfigFormat, builtin_client_targets};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -15,11 +16,50 @@ pub struct PublishConfig {
 }
 
 /// Supported client configuration snippet targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientConfigTarget {
-    Claude,
-    Codex,
-    Agy,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConfigTarget {
+    id: String,
+    format: McpConfigFormat,
+}
+
+impl ClientConfigTarget {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let target = ClientTarget::parse(raw).map_err(|err| err.to_string())?;
+        Ok(Self {
+            id: target.id().to_string(),
+            format: target.mcp_config_format(),
+        })
+    }
+
+    pub fn from_client_target(target: &ClientTarget) -> Self {
+        Self {
+            id: target.id().to_string(),
+            format: target.mcp_config_format(),
+        }
+    }
+
+    pub fn parse_with_format(raw: &str, format: McpConfigFormat) -> Result<Self, String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(format!("Unsupported client config target '{raw}'"));
+        }
+        Ok(Self {
+            id: trimmed,
+            format,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn format(&self) -> McpConfigFormat {
+        self.format
+    }
 }
 
 /// Parsed CLI options for `desk-skills`.
@@ -62,7 +102,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     let mut only_id: Option<String> = None;
     let mut explicit_mode: Option<ProtocolMode> = None;
     let mut no_beta = false;
-    let mut print_config: Option<ClientConfigTarget> = None;
+    let mut print_config_raw: Option<String> = None;
+    let mut config_format: Option<McpConfigFormat> = None;
     let mut listen_local: Option<SocketAddr> = None;
     let mut store: Option<PathBuf> = None;
     let mut channel: Option<String> = None;
@@ -111,21 +152,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                 explicit_mode = Some(parsed);
             }
             "--print-config" => {
-                if print_config.is_some() {
+                if print_config_raw.is_some() {
                     return Err("Duplicate '--print-config' flag".to_string());
                 }
-                let val = next_flag_value(args, &mut i, "--print-config")?;
-                let target = match val.as_str() {
-                    "claude" => ClientConfigTarget::Claude,
-                    "codex" => ClientConfigTarget::Codex,
-                    "agy" => ClientConfigTarget::Agy,
-                    other => {
-                        return Err(format!(
-                            "Unsupported client config target '{other}': expected claude, codex, or agy"
-                        ));
-                    }
-                };
-                print_config = Some(target);
+                print_config_raw = Some(next_flag_value(args, &mut i, "--print-config")?);
+            }
+            "--config-format" => {
+                if config_format.is_some() {
+                    return Err("Duplicate '--config-format' flag".to_string());
+                }
+                let val = next_flag_value(args, &mut i, "--config-format")?;
+                config_format = Some(McpConfigFormat::parse(&val).map_err(|err| err.to_string())?);
             }
             "--listen-local" => {
                 if listen_local.is_some() {
@@ -169,8 +206,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
                 );
             }
             other => {
+                let clients = builtin_client_targets()
+                    .iter()
+                    .map(|spec| spec.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|");
                 return Err(format!(
-                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <claude|codex|agy>, --listen-local <loopback-ip:port>, --store <dir> --channel <name>, --ttl-ms <{MIN_TTL_MS}..{MAX_TTL_MS}>, --receipt-log <path>"
+                    "Unsupported argument '{other}': allowed flags are --only <id>, --no-beta, --mode <unified|standard|sep2640-only>, --print-config <{clients}|custom> [--config-format <json-stdio|json|toml>], --listen-local <loopback-ip:port>, --store <dir> --channel <name>, --ttl-ms <{MIN_TTL_MS}..{MAX_TTL_MS}>, --receipt-log <path>"
                 ));
             }
         }
@@ -183,6 +225,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
         m
     } else {
         ProtocolMode::compile_default()
+    };
+
+    let print_config = match (print_config_raw, config_format) {
+        (Some(raw), Some(format)) => Some(ClientConfigTarget::parse_with_format(&raw, format)?),
+        (Some(raw), None) => Some(ClientConfigTarget::parse(&raw).map_err(|_| {
+            let clients = builtin_client_targets()
+                .iter()
+                .map(|spec| spec.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Unsupported client config target '{raw}': expected one of [{clients}] or pass --config-format <json-stdio|json|toml>"
+            )
+        })?),
+        (None, Some(_)) => {
+            return Err("'--config-format' requires '--print-config'".to_string());
+        }
+        (None, None) => None,
     };
 
     if store.is_some() != channel.is_some() {
@@ -215,7 +275,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
 
 /// Renders ready-to-use MCP client registration config for Claude Code, Codex CLI, or agy CLI.
 pub fn render_client_config(
-    target: ClientConfigTarget,
+    target: &ClientConfigTarget,
     bin_path: &str,
     opts: &CliOptions,
 ) -> String {
@@ -251,8 +311,8 @@ pub fn render_client_config(
         cli_args.push(receipt_log.to_string_lossy().into_owned());
     }
 
-    match target {
-        ClientConfigTarget::Claude => {
+    match target.format() {
+        McpConfigFormat::JsonMcpServersStdio => {
             let payload = json!({
                 "mcpServers": {
                     (SERVER_NAME): {
@@ -262,9 +322,9 @@ pub fn render_client_config(
                     }
                 }
             });
-            serde_json::to_string_pretty(&payload).expect("serialize claude config")
+            serde_json::to_string_pretty(&payload).expect("serialize stdio json config")
         }
-        ClientConfigTarget::Agy => {
+        McpConfigFormat::JsonMcpServers => {
             let payload = json!({
                 "mcpServers": {
                     (SERVER_NAME): {
@@ -273,9 +333,9 @@ pub fn render_client_config(
                     }
                 }
             });
-            serde_json::to_string_pretty(&payload).expect("serialize agy config")
+            serde_json::to_string_pretty(&payload).expect("serialize json config")
         }
-        ClientConfigTarget::Codex => {
+        McpConfigFormat::TomlMcpServers => {
             let cmd_escaped = serde_json::to_string(bin_path).expect("escape bin_path");
             let args_escaped = serde_json::to_string(&cli_args).expect("escape cli_args");
             format!("[mcp_servers.{SERVER_NAME}]\ncommand = {cmd_escaped}\nargs = {args_escaped}")
