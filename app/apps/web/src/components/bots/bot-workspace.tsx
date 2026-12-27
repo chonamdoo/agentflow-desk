@@ -124,6 +124,7 @@ import { useNewSessionStore } from "@/stores/new-session";
 import { useUiStore } from "@/stores/ui";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
+import { fetchBotChannelBindings } from "../channels/channels-api";
 import { unifiedConnectorsQuery } from "../channels/unified-connectors";
 import {
   AttachmentStrip,
@@ -2458,6 +2459,18 @@ export function BotWorkspace({
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
   const connectorsQuery = useQuery(unifiedConnectorsQuery, checklistQueryClient);
+  const botBindingsQuery = useQuery(
+    {
+      queryKey: ["bot-channel-bindings", activeBotId ?? ""],
+      queryFn: async ({ signal }) => {
+        const res = await fetchBotChannelBindings(activeBotId ?? "", signal);
+        return Array.isArray(res?.bindings) ? res.bindings : [];
+      },
+      enabled: Boolean(ambientQueryClient && activeBotId && !disconnected),
+      retry: false,
+    },
+    checklistQueryClient,
+  );
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
@@ -4317,8 +4330,16 @@ export function BotWorkspace({
         })()}
 
         {(() => {
-          const configuredConnectorCount = connectorsQuery.data?.connectors?.length ?? 0;
-          const hasConfiguredConnectors = configuredConnectorCount > 0;
+          const usableConnectors = (connectorsQuery.data?.connectors ?? []).filter(
+            (connector) => connector.state === "connected" && connector.hasCredentials !== false,
+          );
+          const usableConnectorCount = usableConnectors.length;
+          const hasUsableConnectors = usableConnectorCount > 0;
+          const usableConnectorIds = new Set(usableConnectors.map((connector) => connector.id));
+          const boundUsableConnectorCount = (botBindingsQuery.data ?? []).filter((binding) =>
+            usableConnectorIds.has(binding.connectorId),
+          ).length;
+          const hasBoundUsableConnector = boundUsableConnectorCount > 0;
           const activeRoutineCount = activeBot.routines.filter((r) => !r.paused).length;
           const hasPausedRoutine = activeBot.routines.some((r) => r.paused);
           const hasActiveRoutine = activeRoutineCount > 0;
@@ -4327,7 +4348,7 @@ export function BotWorkspace({
           const needsInitialSetup =
             hasSetupAlertState ||
             (chronologicalMessages.length === 0 &&
-              (!hasConfiguredConnectors || activeBot.routines.length === 0));
+              (!hasBoundUsableConnector || activeBot.routines.length === 0));
           if (!needsInitialSetup || dismissedOnboardingBotIds[activeBot.botId]) return null;
           const headline =
             activeBot.autonomyLevel === 0
@@ -4337,16 +4358,32 @@ export function BotWorkspace({
                 : hasPausedRoutine
                   ? "멈춤 상태인 예약이 있습니다"
                   : "다음 단계로 비서 설정을 마치세요";
-          const connectorDescription = hasConfiguredConnectors
-            ? `연결된 채널 ${configuredConnectorCount}개 · 이 봇에 연결`
-            : "Telegram · Slack · Gmail · 캘린더";
+          const connectorDescription = hasBoundUsableConnector
+            ? `이 봇에 연결됨 ${boundUsableConnectorCount}개`
+            : hasUsableConnectors
+              ? `연결 가능한 채널 ${usableConnectorCount}개 · 이 봇에 연결`
+              : "Telegram · Slack · Gmail · 캘린더";
           const routineDescription = hasActiveRoutine
             ? `활성 예약 ${activeRoutineCount}개`
             : activeBot.routines.length > 0
               ? `멈춤 상태 예약 ${activeBot.routines.length}개`
               : "아침 요약과 반복 작업 설정";
+          const scrollInspectorTarget = (selector: string) => {
+            const run = () => {
+              inspectorRef.current
+                ?.querySelector<HTMLElement>(selector)
+                ?.scrollIntoView?.({ block: "nearest" });
+            };
+            if (typeof globalThis.requestAnimationFrame === "function") {
+              globalThis.requestAnimationFrame(() => {
+                globalThis.requestAnimationFrame(run);
+              });
+              return;
+            }
+            run();
+          };
           const openExternalConnections = () => {
-            if (!hasConfiguredConnectors && router) {
+            if (!hasUsableConnectors && router) {
               void router.navigate({ to: "/channels" });
               return;
             }
@@ -4354,9 +4391,7 @@ export function BotWorkspace({
               setInspectorOpen(true);
               setInspectorTab("overview");
             });
-            inspectorRef.current
-              ?.querySelector<HTMLElement>('[data-testid="bot-connector-bindings"]')
-              ?.scrollIntoView?.({ block: "nearest" });
+            scrollInspectorTarget('[data-testid="bot-connector-bindings"]');
           };
           const openRoutinesSetup = () => {
             flushSync(() => {
@@ -4364,18 +4399,23 @@ export function BotWorkspace({
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
             });
-            inspectorRef.current
-              ?.querySelector<HTMLElement>('[data-testid="inspector-disclosure-routines"]')
-              ?.scrollIntoView?.({ block: "nearest" });
+            scrollInspectorTarget('[data-testid="inspector-disclosure-routines"]');
           };
           const startChatNow = () => {
+            if (runPromptInputDisabled) return;
             dismissOnboardingForBot(activeBot.botId);
             const inputEl = runPromptRef.current;
-            if (inputEl && !runPromptInputDisabled) {
+            if (inputEl) {
               inputEl.scrollIntoView?.({ block: "nearest" });
               inputEl.focus({ preventScroll: true });
             }
           };
+          const hasCompetingPrimaryButton =
+            runPrompt.trim().length > 0 ||
+            hasBotFiles ||
+            (inspectorOpen && inspectorTab === "overview") ||
+            Boolean(activeBotBrowserState.pendingApproval) ||
+            Boolean(activeBotBrowserState.activeWall);
           return (
             <div
               data-testid="bot-setup-guidance"
@@ -4403,7 +4443,7 @@ export function BotWorkspace({
                   data-testid="bot-onboarding-dismiss-btn"
                   aria-label="다음 단계 카드 닫기"
                   onClick={() => dismissOnboardingForBot(activeBot.botId)}
-                  className="shrink-0 text-fg3 hover:text-fg"
+                  className="shrink-0 text-fg3 hover:text-fg max-md:size-[var(--sz-control-lg)]"
                 >
                   <X className="size-3.5" />
                 </Button>
@@ -4413,10 +4453,10 @@ export function BotWorkspace({
                 <li className="flex flex-col gap-[var(--s2u)] px-[var(--s2_5u)] py-[var(--s2u)] sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)]">
                     <span
-                      className={hasConfiguredConnectors ? "shrink-0 text-fg" : "shrink-0 text-fg3"}
+                      className={hasBoundUsableConnector ? "shrink-0 text-fg" : "shrink-0 text-fg3"}
                     >
                       <StatusGlyph
-                        kind={hasConfiguredConnectors ? "done" : "idle"}
+                        kind={hasBoundUsableConnector ? "done" : "idle"}
                         className="size-3.5"
                       />
                     </span>
@@ -4498,9 +4538,12 @@ export function BotWorkspace({
                 </div>
                 <Button
                   type="button"
-                  variant="default"
+                  variant={
+                    hasCompetingPrimaryButton || runPromptInputDisabled ? "outline" : "default"
+                  }
                   size="sm"
                   data-testid="bot-onboarding-start-chat-btn"
+                  disabled={runPromptInputDisabled}
                   onClick={startChatNow}
                   className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
                 >

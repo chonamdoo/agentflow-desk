@@ -185,10 +185,10 @@ export function BotPackGallery({
         data-testid="bot-pack-onboarding-steps"
         className="flex flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-fg3"
       >
-        <span className="font-semibold text-fg">추가 후 한 번에 설정</span>
-        <span className="break-keep">1. 안전 모드로 추가 (매번 확인)</span>
-        <span className="break-keep">2. 외부 연결 · 예약 설정</span>
-        <span className="break-keep">3. 바로 대화 시작</span>
+        <span className="font-semibold text-fg">{t("bots.gallery.onboarding.title")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step1")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step2")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step3")}</span>
       </div>
 
       {packs.length > 0 ? (

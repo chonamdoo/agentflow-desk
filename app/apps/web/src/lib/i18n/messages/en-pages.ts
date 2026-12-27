@@ -1610,6 +1610,10 @@ export const enPages = {
   "bots.gallery.installSafeModeNote":
     "Added in safe mode. Runs always ask before acting, and scheduled routines start paused.",
   "bots.gallery.packDescriptionLabel": "About this bot",
+  "bots.gallery.onboarding.title": "Set up in one place after adding",
+  "bots.gallery.onboarding.step1": "1. Add in safe mode (ask every time)",
+  "bots.gallery.onboarding.step2": "2. Connect channels & schedules",
+  "bots.gallery.onboarding.step3": "3. Start chatting right away",
   "bots.workspace.descriptionLabel": "Description",
   "bots.workspace.startersHeading": "Starter prompts (click to fill)",
   "bots.workspace.toBot": "To: {name}",

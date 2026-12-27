@@ -282,6 +282,11 @@ test("T-07 personal assistant one-stop onboarding flow: gallery steps, create mo
 
   await guidance.getByTestId("bot-guidance-routines-btn").click();
   await expect(page.getByTestId("inspector-panel-routines")).toBeVisible();
+  await expect(page.getByTestId("inspector-panel-routines")).toBeInViewport();
+  await expect(guidance.getByTestId("bot-onboarding-start-chat-btn")).toHaveAttribute(
+    "data-variant",
+    "outline",
+  );
 
   await guidance.getByTestId("bot-onboarding-connect-btn").click();
   await expect(page).toHaveURL(/\/channels$/);
@@ -298,4 +303,22 @@ test("T-07 personal assistant one-stop onboarding flow: gallery steps, create mo
   await page.reload({ waitUntil: "networkidle" });
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
   await expect(page.getByTestId("bot-setup-guidance")).toHaveCount(0);
+
+  await page.goto(`${server.url}/bots`, { waitUntil: "networkidle" });
+  const researchInstallBtn = page.getByTestId("install-pack-btn-research_watch");
+  await researchInstallBtn.scrollIntoViewIfNeeded();
+  await researchInstallBtn.click();
+  const packModal = page.getByTestId("bot-pack-installer-modal");
+  await expect(packModal).toBeVisible();
+  await packModal.getByRole("checkbox").check();
+  await packModal.getByRole("button", { name: "안전 모드로 추가" }).click();
+  await expect(packModal).toBeHidden();
+
+  const packGuidance = page.getByTestId("bot-setup-guidance");
+  await expect(packGuidance).toBeVisible();
+  await expect(packGuidance).toContainText("매번 확인 모드로 시작했습니다");
+  await packGuidance.getByTestId("bot-guidance-routines-btn").click();
+  await expect(page.getByTestId("inspector-panel-routines")).toBeVisible();
+  await expect(page.getByTestId("inspector-panel-routines")).toBeInViewport();
+  await expect(outboundRuns).toEqual([]);
 });

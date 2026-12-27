@@ -388,6 +388,9 @@ describe("BotsPage workspace visibility & launch UX", () => {
 
     fireEvent.click(within(guidance).getByTestId("bot-guidance-routines-btn"));
     expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
+    expect(
+      within(guidance).getByTestId("bot-onboarding-start-chat-btn").getAttribute("data-variant"),
+    ).toBe("outline");
 
     fireEvent.click(within(guidance).getByTestId("bot-onboarding-connect-btn"));
     expect(screen.getByTestId("bot-connector-bindings")).toBeTruthy();
@@ -400,6 +403,93 @@ describe("BotsPage workspace visibility & launch UX", () => {
     expect(globalThis.sessionStorage.getItem("afdesk.bot-onboarding-dismissed")).toContain(
       "bot-onboard-l1",
     );
+  });
+
+  it("treats disconnected connectors as unconnected and disables start chat during estop while dismiss stays enabled", async () => {
+    const bot = {
+      botId: "bot-onboard-estop-1",
+      slug: "estop-onboard",
+      displayName: "Estop Helper",
+      kind: "specialist",
+      role: "Assistant",
+      soulSha256: HEX_C,
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: true,
+          estopEpoch: 2,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({ bots: [bot] });
+      }
+      if (path === "/api/connectors") {
+        return jsonResponse({
+          connectors: [
+            {
+              id: "conn-disconnected-1",
+              kind: "slack",
+              label: "Disconnected Slack",
+              transportMode: "webhook",
+              state: "disconnected",
+              hasCredentials: false,
+              credentialFingerprint: null,
+              accountLabel: null,
+              scopes: [],
+              allowlist: { allowlistedSenders: [] },
+              boundBotCount: 0,
+              lastInboundAt: null,
+              lastOutboundAt: null,
+              lastError: null,
+              updatedAt: "2026-12-27T00:00:00Z",
+            },
+          ],
+        });
+      }
+      if (path === "/api/bots/bot-onboard-estop-1") {
+        return jsonResponse({
+          bot,
+          routines: [],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage routeBotId="bot-onboard-estop-1" />);
+    const guidance = await screen.findByTestId("bot-setup-guidance");
+    expect(guidance.textContent).toContain("Telegram · Slack · Gmail · 캘린더");
+    expect(guidance.textContent).not.toContain("연결 가능한 채널");
+    expect(guidance.textContent).not.toContain("이 봇에 연결됨");
+
+    const startChatBtn = within(guidance).getByTestId(
+      "bot-onboarding-start-chat-btn",
+    ) as HTMLButtonElement;
+    expect(startChatBtn.disabled).toBe(true);
+    expect(startChatBtn.getAttribute("data-variant")).toBe("outline");
+
+    const dismissBtn = within(guidance).getByTestId(
+      "bot-onboarding-dismiss-btn",
+    ) as HTMLButtonElement;
+    expect(dismissBtn.disabled).toBe(false);
+    fireEvent.click(dismissBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("bot-setup-guidance")).toBeNull();
+    });
   });
 
   it("dismisses onboarding checklist card via close button and keeps it hidden on remount", async () => {
