@@ -172,7 +172,9 @@ pub fn compute_metrics_with_extras(
             | ItemEvent::HeadMoved { .. }
             | ItemEvent::MergedObserved { .. }
             | ItemEvent::ItemBudgetExceeded { .. }
-            | ItemEvent::KillSwitchAborted { .. } => {
+            | ItemEvent::KillSwitchAborted { .. }
+            | ItemEvent::ReviseRequested { .. }
+            | ItemEvent::ReviewEscalated { .. } => {
                 attempted_items.insert(id);
             }
             _ => {}

@@ -208,6 +208,9 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         PolicyDenyReason::ReadOnlyUnavailable => {
             "The provider does not support read-only execution."
         }
+        PolicyDenyReason::OwnerAutonomyCapReadOnly => {
+            "Owner autonomy cap is set to read_only (settings.autonomy.ownerCap); coding af start is blocked. Raise settings.autonomy.ownerCap to supervised or higher to start coding runs."
+        }
     }
 }
 

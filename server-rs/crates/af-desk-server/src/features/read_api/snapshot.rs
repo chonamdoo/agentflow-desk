@@ -48,15 +48,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
                 let allowed_ids = scope.allowed_in(db)?;
+                let owned_ids = scope.owned_in(db)?;
                 let mut sessions = db.snapshot_sessions_in_projects(allowed_ids.as_deref())?;
                 let mut archived_counts = db.archived_session_counts()?;
-                let mut inbox = db.list_inbox_for_session(
-                    Some("open"),
-                    None,
-                    None,
-                    allowed_ids.as_deref(),
-                    500,
-                )?;
+                let mut inbox =
+                    db.list_inbox_for_session(Some("open"), None, None, owned_ids.as_deref(), 500)?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
                     let (computed, version) = view.versioned_inbox();
                     inbox.extend(computed);

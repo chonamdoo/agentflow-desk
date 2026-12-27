@@ -443,6 +443,7 @@ pub struct WorkingCardData {
     pub details: WorkingDetails,
     pub details_expanded: bool,
     pub waiting_in_room: bool,
+    pub subtask_count: usize,
 }
 
 impl WorkingCardData {
@@ -544,6 +545,7 @@ pub struct WorkingCardCallbacks {
     pub on_copy_command: Option<WorkingCopyHandler>,
     pub on_relogin: Option<WorkingActionHandler>,
     pub on_dismiss: Option<WorkingActionHandler>,
+    pub on_open_subtasks: Option<WorkingActionHandler>,
 }
 
 #[derive(Clone)]
@@ -561,11 +563,16 @@ pub struct WorkingRoomData {
 }
 
 pub fn format_elapsed_ko(elapsed_ms: u64, show_tenths: bool) -> String {
-    if elapsed_ms >= 60_000 {
-        let total_secs = elapsed_ms / 1000;
-        let mins = total_secs / 60;
+    let total_secs = elapsed_ms / 1000;
+    let total_mins = total_secs / 60;
+    if total_mins >= 60 {
+        let hours = total_mins / 60;
+        let rem_mins = total_mins % 60;
+        return format!("{hours}시간 {rem_mins}분");
+    }
+    if total_mins >= 1 {
         let rem_secs = total_secs % 60;
-        return format!("{mins}:{rem_secs:02}");
+        return format!("{total_mins}분 {rem_secs}초");
     }
     if show_tenths && elapsed_ms >= 100 {
         let tenths = (elapsed_ms + 50) / 100;
@@ -576,7 +583,7 @@ pub fn format_elapsed_ko(elapsed_ms: u64, show_tenths: bool) -> String {
         }
         return format!("{whole}초");
     }
-    format!("{}초", elapsed_ms / 1000)
+    format!("{total_secs}초")
 }
 
 pub fn format_done_summary(command_count: usize, file_count: usize) -> Option<String> {
@@ -950,6 +957,33 @@ fn render_working_header(
         .child(status_text);
 
     header = header.child(elapsed_el).child(status_el);
+
+    if data.subtask_count > 0 {
+        let mut subtask_btn = div()
+            .id(SharedString::from(format!(
+                "working-open-subtasks-{}",
+                data.id
+            )))
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .py(px(space::S0_5U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .text_size(px(type_scale::XS3))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg2))
+            .whitespace_nowrap()
+            .child(format!("하위 작업 {}개 ›", data.subtask_count));
+        if let Some(cb) = callbacks.on_open_subtasks.clone() {
+            subtask_btn = subtask_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .on_click(move |_, _, cx| cb(cx));
+        }
+        header = header.child(subtask_btn);
+    }
 
     if let Some(action_btn) = render_header_action_button(
         &data.id,
@@ -2021,6 +2055,7 @@ mod tests {
             details: WorkingDetails::default(),
             details_expanded: false,
             waiting_in_room: false,
+            subtask_count: 0,
         }
     }
 
@@ -2096,14 +2131,16 @@ mod tests {
     fn elapsed_formatting_always_renders_concrete_duration_per_rule_one() {
         assert_eq!(format_elapsed_ko(0, false), "0초");
         assert_eq!(format_elapsed_ko(1_000, false), "1초");
-        assert_eq!(format_elapsed_ko(3_000, false), "3초");
+        assert_eq!(format_elapsed_ko(40_000, false), "40초");
         assert_eq!(format_elapsed_ko(59_999, false), "59초");
-        assert_eq!(format_elapsed_ko(60_000, false), "1:00");
-        assert_eq!(format_elapsed_ko(72_000, false), "1:12");
+        assert_eq!(format_elapsed_ko(60_000, false), "1분 0초");
+        assert_eq!(format_elapsed_ko(72_000, false), "1분 12초");
+        assert_eq!(format_elapsed_ko(760_000, false), "12분 40초");
+        assert_eq!(format_elapsed_ko(20_820_000, false), "5시간 47분");
         assert_eq!(format_elapsed_ko(4_200, true), "4.2초");
         assert_eq!(format_elapsed_ko(12_400, true), "12.4초");
         assert_eq!(format_elapsed_ko(6_000, true), "6초");
-        assert_eq!(format_elapsed_ko(72_400, true), "1:12");
+        assert_eq!(format_elapsed_ko(72_400, true), "1분 12초");
     }
 
     #[test]
@@ -2408,6 +2445,7 @@ mod tests {
             details: WorkingDetails::default(),
             details_expanded: false,
             waiting_in_room: false,
+            subtask_count: 0,
         };
         assert!(!inline_bot.shows_steps());
         assert!(!inline_bot.shows_streaming_prose());

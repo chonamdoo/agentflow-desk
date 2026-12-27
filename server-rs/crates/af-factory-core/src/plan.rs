@@ -234,6 +234,8 @@ pub struct Observations {
     pub pr_obs: Option<PrObs>,
     pub item_spend_usd: Option<f64>,
     pub open_inbox: Option<InboxKind>,
+    #[serde(default)]
+    pub own_open_previous_pr: bool,
 }
 
 impl Observations {
@@ -297,7 +299,7 @@ pub fn plan(
             resume_required,
         } => {
             if !*resume_required
-                && can_start_new_build(loop_state, limits)
+                && can_start_queued_item(item, loop_state, limits, obs.own_open_previous_pr)
                 && obs.board_run.is_none()
             {
                 if limits.spec_approval && !item.is_spec_approved() {
@@ -320,7 +322,7 @@ pub fn plan(
         } => {
             if !item.is_spec_blocking_build()
                 && obs.board_run.is_none()
-                && can_recover_initiated_build(loop_state, limits)
+                && can_recover_initiated_build(item, loop_state, limits, obs.own_open_previous_pr)
             {
                 effects.push(Effect::AfStart {
                     item_id: item.id.clone(),
@@ -422,20 +424,32 @@ fn plan_under_kill_switch(item: &ItemState, obs: &Observations) -> Vec<Effect> {
     }]
 }
 
-fn can_start_new_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+fn can_start_queued_item(
+    item: &ItemState,
+    loop_state: &LoopState,
+    limits: &FactoryLimits,
+    own_open_previous_pr: bool,
+) -> bool {
     if loop_state.effective_pause_reason(limits).is_some() {
         return false;
     }
     if loop_state.active_builds >= limits.max_concurrent_builds {
         return false;
     }
-    if loop_state.open_prs >= limits.max_open_prs {
+    if !(item.is_revise_queued() && own_open_previous_pr)
+        && loop_state.open_prs >= limits.max_open_prs
+    {
         return false;
     }
     true
 }
 
-fn can_recover_initiated_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+fn can_recover_initiated_build(
+    item: &ItemState,
+    loop_state: &LoopState,
+    limits: &FactoryLimits,
+    own_open_previous_pr: bool,
+) -> bool {
     if loop_state.effective_pause_reason(limits).is_some() {
         return false;
     }
@@ -443,7 +457,9 @@ fn can_recover_initiated_build(loop_state: &LoopState, limits: &FactoryLimits) -
     if other_active_builds >= limits.max_concurrent_builds {
         return false;
     }
-    if loop_state.open_prs >= limits.max_open_prs {
+    if !(item.is_revise_queued() && own_open_previous_pr)
+        && loop_state.open_prs >= limits.max_open_prs
+    {
         return false;
     }
     true

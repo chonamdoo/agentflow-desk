@@ -278,7 +278,43 @@ async fn fork_session_http_snapshot_and_ws_match_contracts() {
             .to_string();
 
         let fork_req = match turn_id {
-            Some(tid) => json!({ "title": format!("Fork {provider}"), "turnId": tid }),
+            Some(tid) => {
+                let db = DeskDb::open(&guard.path().join("data").join("agentflow.db"), None)
+                    .expect("open db");
+                let head_sha = String::from_utf8_lossy(
+                    &af_desk_server::git_env::git_std_command()
+                        .current_dir(&repo_dir)
+                        .args(["rev-parse", "HEAD"])
+                        .output()
+                        .expect("rev-parse HEAD")
+                        .stdout,
+                )
+                .trim()
+                .to_string();
+                let source_rec = db.get_session(&source_id).expect("source rec");
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+                         VALUES (?1, ?2, ?3, 'completed', '2026-12-13T00:00:00.000Z', '2026-12-13T00:00:01.000Z')",
+                        af_desk_db::rusqlite::params![source_id, tid, source_rec.root_thread_id],
+                    )?;
+                    Ok(())
+                })
+                .expect("insert codex turn");
+                let cp_ref =
+                    af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&source_id, 0);
+                run_git_sync(&repo_dir, &["update-ref", &cp_ref, &head_sha]);
+                db.insert_session_checkpoint(
+                    &source_id,
+                    0,
+                    &cp_ref,
+                    &head_sha,
+                    Some(tid),
+                    "2026-12-13T00:00:01.000Z",
+                )
+                .expect("insert codex checkpoint");
+                json!({ "title": format!("Fork {provider}"), "turnId": tid })
+            }
             None => json!({}),
         };
         let (st_fork, fork_body) = http_req(
@@ -302,7 +338,7 @@ async fn fork_session_http_snapshot_and_ws_match_contracts() {
 
         let mut expected_forked_from = json!({
             "sessionId": source_id,
-            "checkpoint": Value::Null,
+            "checkpoint": if turn_id.is_some() { json!(0) } else { Value::Null },
             "kind": "fork",
         });
         if let Some(tid) = turn_id {
@@ -373,7 +409,7 @@ async fn fork_session_http_snapshot_and_ws_match_contracts() {
         assert_eq!(found["startedBy"], json!({ "kind": "user" }));
         let mut expected_origin = json!({
             "sessionId": source_id,
-            "checkpoint": Value::Null,
+            "checkpoint": if turn_id.is_some() { json!(0) } else { Value::Null },
             "kind": "fork",
         });
         if let Some(tid) = turn_id {

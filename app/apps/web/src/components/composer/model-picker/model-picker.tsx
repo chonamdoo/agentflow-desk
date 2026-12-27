@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   effectiveAccountDisplayName,
@@ -81,6 +82,7 @@ export interface ModelPickerProps {
   shortcut?: boolean;
   align?: "start" | "end";
   triggerVariant?: "ghost" | "field";
+  requireReadOnly?: boolean;
 }
 
 const valueKey = (v: ModelChoice | null) =>
@@ -109,7 +111,9 @@ export function ModelPicker({
   openRequest = 0,
   align = "start",
   triggerVariant,
+  requireReadOnly,
 }: ModelPickerProps) {
+  const { t } = useI18n();
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
@@ -141,14 +145,27 @@ export function ModelPicker({
   // The user's custom model ids join the listed ones (§13).
   const { custom } = useCustomModels();
   const providers = withCustomModels(listed, custom);
+  const roleBlock = (candidate: ProviderInfo) =>
+    requireReadOnly && !supportsReadOnly(candidate)
+      ? t("models.needsReadOnly", { name: candidate.displayName })
+      : null;
+  const roleBlocked = providers.flatMap((p) => {
+    const reason = roleBlock(p);
+    return reason ? [{ id: p.id, reason }] : [];
+  });
   const tabs = providerTabs(providers, checks, lockedProvider, {
     favorites: true,
+    blocked: roleBlock,
     ...(handoff ? { handoff: { blocked: handoff.blocked, lasting: handoff.lasting } } : {}),
     switchHint,
   });
   const openTabs = openProviderTabs(tabs);
-  const tab: PickerTab | undefined = tabs.find((t) => t.id === tabId) ?? openTabs[0];
+  const tab: PickerTab | undefined =
+    tabs.find((t) => t.id === tabId && !(t.kind === "provider" && roleBlock(t.provider))) ??
+    openTabs[0];
   const provider = providers.find((p) => p.id === shown?.provider);
+  const blockedChoice = (providerId: string) =>
+    roleBlocked.some((entry) => entry.id === providerId);
   const resolved = resolveModel(provider, shown?.model ?? null);
   const model = shown ? resolved.model : undefined;
   const { levels, defaultEffort } = shown
@@ -156,10 +173,11 @@ export function ModelPicker({
     : { levels: [], defaultEffort: undefined };
   const effort = shown ? effectiveEffort(levels, shown.effort, defaultEffort) : null;
   const selectedKey = provider && model ? rowKey(provider.id, model.id) : null;
-  const showColumn = offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
+  const columnOffered =
+    offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
+  const showColumn = columnOffered && !(shown && blockedChoice(shown.provider));
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
-  const { t } = useI18n();
   const refreshIds =
     tab?.kind === "provider"
       ? [tab.id]
@@ -248,6 +266,7 @@ export function ModelPicker({
   }
 
   const commit = (next: ModelChoice) => {
+    if (blockedChoice(next.provider)) return;
     setOptimistic(next);
     onChange(next);
   };
@@ -258,7 +277,7 @@ export function ModelPicker({
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);
-    if (showColumn && effortLevels(row.provider, row.model).length > 0) {
+    if (columnOffered && effortLevels(row.provider, row.model).length > 0) {
       requestAnimationFrame(() => focusEffort(contentRef.current));
     } else {
       setOpen(false);
@@ -355,12 +374,26 @@ export function ModelPicker({
         onKeyDownCapture={onContentKeyDown}
         data-testid="model-picker"
       >
+        {roleBlocked.length > 0 && (
+          <ul
+            data-testid="model-picker-blocked"
+            className="w-80 min-w-full space-y-[var(--s1u)] border-b border-border px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-muted-foreground max-sm:w-auto"
+          >
+            {roleBlocked.map((entry) => (
+              <li key={entry.id} className="break-words">
+                {entry.reason}
+              </li>
+            ))}
+          </ul>
+        )}
         {openTabs.length === 0 ? (
           <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground">
-            <p data-testid="model-picker-empty-message">
-              {emptyState?.message ??
-                "No providers are connected. Check that the runner is running."}
-            </p>
+            {roleBlocked.length === 0 && (
+              <p data-testid="model-picker-empty-message">
+                {emptyState?.message ??
+                  "No providers are connected. Check that the runner is running."}
+              </p>
+            )}
             {!emptyState?.hideConnectShortcut && (
               <button
                 type="button"

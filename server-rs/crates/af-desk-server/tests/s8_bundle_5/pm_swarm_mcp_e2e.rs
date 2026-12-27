@@ -2066,6 +2066,34 @@ async fn pm_start_failure_returns_the_last_slot_at_once() {
     assert_eq!(fx.af_start_lines().len(), 3);
 }
 
+#[tokio::test]
+async fn pm_start_refuses_when_owner_cap_is_read_only() {
+    let fx = Fx::start(
+        "start-owner-ro",
+        &[("AFDESK_TEST_FLEET_POLL_TICK_MS", "50")],
+    )
+    .await;
+    let alpha = fx.seed().await;
+    let (alpha_path, alpha_body) = proposed_batch(&fx, &alpha).await;
+    fs::write(
+        fx.sub("data").join("settings.json"),
+        json!({ "autonomy": { "ownerCap": "read_only", "unattendedCap": "full" } }).to_string(),
+    )
+    .expect("write settings");
+    let alpha_result = fx.approve(&alpha_path, alpha_body).await;
+    assert_eq!(
+        alpha_result["dispatchError"]["code"], "owner_autonomy_cap_read_only",
+        "{alpha_result}"
+    );
+    assert!(
+        alpha_result["dispatchError"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+        "{alpha_result}"
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+}
+
 struct WaitingSlice {
     slice_id: String,
     request_id: String,

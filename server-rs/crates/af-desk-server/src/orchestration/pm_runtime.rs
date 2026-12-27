@@ -49,7 +49,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
-use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::features::af_cli::worker_autonomy::{
+    preset_to_autonomy_level, worker_preset_for_autonomy,
+};
 use crate::http_primitives::run_db;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::BoxBackendFuture;
@@ -2706,17 +2708,7 @@ impl DeskPmBackend {
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
             resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
-        let preset = capped_worker_preset(
-            &self.data_dir,
-            WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref()),
-            false,
-        )
-        .await;
-        let provider = start_provider_from_argv(&argv);
-        let argv = with_exec_args(argv, preset.exec_args(provider));
-        let pin = worker_pin_from_start_body(&body, &argv);
-        let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
-            .map_err(|(code, message)| PmToolError::new(code, message))?;
+        let requested_preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
         let estop_epoch = slice.authorized_estop_epoch;
         let pm_host_mode = self.state.current_host_mode();
         let pm_data_dir = self.data_dir.clone();
@@ -2725,8 +2717,14 @@ impl DeskPmBackend {
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
         let pm_explicit_model = worker_model.clone();
-        run_db(&self.db, move |db| {
-            if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
+        let pm_autonomy = crate::policy_shadow::AfStartAutonomy {
+            requested: preset_to_autonomy_level(requested_preset),
+            attended: false,
+        };
+        let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+            .map(ToString::to_string);
+        let effective_autonomy = run_db(&self.db, move |db| {
+            let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
                     db,
                     data_dir: &pm_data_dir,
@@ -2736,14 +2734,30 @@ impl DeskPmBackend {
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
                     write_target: Some(&pm_cwd),
+                    autonomy: pm_autonomy,
                 },
             ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                Ok(outcome) => outcome,
+                Err(reason) => return Err(crate::policy_shadow::stop_deny_db_error(reason)),
+            };
+            db.recheck_estop_epoch(estop_epoch)?;
+            if let Some(ref req_id) = pm_req_id {
+                crate::policy_shadow::record_af_start_cause_db(
+                    db,
+                    req_id,
+                    outcome.interactive_cause,
+                );
             }
-            db.recheck_estop_epoch(estop_epoch)
+            Ok(outcome.effective_autonomy)
         })
         .await
         .map_err(db_error)?;
+        let preset = worker_preset_for_autonomy(effective_autonomy);
+        let provider = start_provider_from_argv(&argv);
+        let argv = with_exec_args(argv, preset.exec_args(provider));
+        let pin = worker_pin_from_start_body(&body, &argv);
+        let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
+            .map_err(|(code, message)| PmToolError::new(code, message))?;
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();
@@ -2770,13 +2784,14 @@ impl DeskPmBackend {
                     explicit_provider: shadow_explicit_provider.as_deref(),
                     explicit_model: shadow_explicit_model.as_deref(),
                     write_target: Some(&shadow_cwd),
+                    autonomy: pm_autonomy,
                     actual: crate::policy_shadow::ActualExecution {
                         will_start: true,
                         deny_reason: None,
                         provider: shadow_explicit_provider.clone(),
                         model: shadow_explicit_model.clone(),
                         account: None,
-                        autonomy: None,
+                        autonomy: Some(effective_autonomy),
                         ask: None,
                     },
                 },

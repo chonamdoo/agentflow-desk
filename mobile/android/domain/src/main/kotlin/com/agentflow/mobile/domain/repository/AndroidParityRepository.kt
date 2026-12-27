@@ -86,7 +86,7 @@ interface BotParityRepository {
 }
 
 interface SessionParityRepository {
-    suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt>
+    suspend fun compactSession(host: HostProfile, sessionId: String, focus: String? = null): Result<SessionCompactReceipt>
     suspend fun updateCompactionPolicy(
         host: HostProfile,
         sessionId: String,

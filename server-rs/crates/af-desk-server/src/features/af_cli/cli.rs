@@ -27,7 +27,7 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
-use super::worker_autonomy::capped_worker_preset;
+use super::worker_autonomy::{preset_to_autonomy_level, worker_preset_for_autonomy};
 #[cfg(test)]
 use crate::af_exec::append_af_call_audit_with_limit;
 pub use crate::af_exec::resolve_af_launch_for_probe;
@@ -521,6 +521,10 @@ pub async fn handle(
                 }
             }
         }
+        let mut start_autonomy = crate::policy_shadow::AfStartAutonomy {
+            attended: TurnProvenance::for_actor(ctx.actor).attended,
+            ..Default::default()
+        };
         if op == "start" {
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
                 return Some(json_error_opts(
@@ -535,28 +539,9 @@ pub async fn handle(
             let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
             let project_autonomy =
                 resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
-            let preset = capped_worker_preset(
-                ctx.data_dir,
-                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref()),
-                TurnProvenance::for_actor(ctx.actor).attended,
-            )
-            .await;
-            let provider = start_provider_from_argv(&argv);
-            argv = with_exec_args(argv, preset.exec_args(provider));
-            let pin = worker_pin_from_start_body(&body, &argv);
-            let managed = argv.iter().any(|a| a == "--managed");
-            argv = match apply_af_start_worker_pin(argv, pin.as_ref(), managed, is_class_b_off()) {
-                Ok(v) => v,
-                Err((code, message)) => {
-                    return Some(json_error_opts(
-                        StatusCode::BAD_REQUEST,
-                        code,
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-            };
+            let requested_preset =
+                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            start_autonomy.requested = preset_to_autonomy_level(requested_preset);
             started_host_id = Some(host_id);
         }
         if op == "install" && !argv.iter().any(|a| a == "--root" || a == "--project") {
@@ -596,7 +581,7 @@ pub async fn handle(
                 .map(|entry| (entry.provider.id().to_string(), entry.model.clone()))
                 .collect();
             let policy_check = run_db(ctx.db, move |db| {
-                let mut res = crate::policy_shadow::enforce_af_start_policy(
+                let first = match crate::policy_shadow::enforce_af_start_policy(
                     crate::policy_shadow::AfStartPolicyParams {
                         db,
                         data_dir: &start_data_dir,
@@ -606,34 +591,83 @@ pub async fn handle(
                         explicit_provider: start_explicit_provider.as_deref(),
                         explicit_model: start_explicit_model.as_deref(),
                         write_target: Some(&start_cwd),
+                        autonomy: start_autonomy,
                     },
-                )
-                .map(|_| ());
-                if res.is_ok() {
-                    for (stage_provider, stage_model) in &stage_policy_targets {
-                        res = crate::policy_shadow::enforce_af_start_policy(
-                            crate::policy_shadow::AfStartPolicyParams {
-                                db,
-                                data_dir: &start_data_dir,
-                                host_mode: start_host_mode,
-                                scope_paused: false,
-                                project_paused: false,
-                                explicit_provider: Some(stage_provider.as_str()),
-                                explicit_model: Some(stage_model.as_str()),
-                                write_target: Some(&start_cwd),
-                            },
-                        )
-                        .map(|_| ());
-                        if res.is_err() {
-                            break;
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                let mut effective_autonomy = first.effective_autonomy;
+                let mut interactive_cause = first.interactive_cause;
+                for (stage_provider, stage_model) in &stage_policy_targets {
+                    match crate::policy_shadow::enforce_af_start_policy(
+                        crate::policy_shadow::AfStartPolicyParams {
+                            db,
+                            data_dir: &start_data_dir,
+                            host_mode: start_host_mode,
+                            scope_paused: false,
+                            project_paused: false,
+                            explicit_provider: Some(stage_provider.as_str()),
+                            explicit_model: Some(stage_model.as_str()),
+                            write_target: Some(&start_cwd),
+                            autonomy: start_autonomy,
+                        },
+                    ) {
+                        Ok(stage_outcome) => {
+                            if stage_outcome.effective_autonomy < effective_autonomy {
+                                effective_autonomy = stage_outcome.effective_autonomy;
+                                interactive_cause = stage_outcome.interactive_cause;
+                            }
                         }
+                        Err(reason) => return Ok(Err(reason)),
                     }
                 }
-                Ok(res)
+                Ok(Ok(crate::policy_shadow::AfStartPolicyOutcome {
+                    resolved_model: first.resolved_model,
+                    effective_autonomy,
+                    interactive_cause,
+                }))
             })
             .await;
-            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(policy_check) {
-                return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
+            let policy_outcome = match policy_check {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(reason)) => {
+                    return Some(crate::policy_shadow::stop_deny_http_response(
+                        reason,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                Err(err) => {
+                    return Some(
+                        crate::policy_shadow::StopEnforceError::StateUnavailable(err)
+                            .http_response(ctx.csp_host, ctx.skip_csp),
+                    );
+                }
+            };
+            if op == "start" {
+                let preset = worker_preset_for_autonomy(policy_outcome.effective_autonomy);
+                let provider = start_provider_from_argv(&argv);
+                argv = with_exec_args(argv, preset.exec_args(provider));
+                let pin = worker_pin_from_start_body(&body, &argv);
+                let managed = argv.iter().any(|a| a == "--managed");
+                argv = match apply_af_start_worker_pin(
+                    argv,
+                    pin.as_ref(),
+                    managed,
+                    is_class_b_off(),
+                ) {
+                    Ok(v) => v,
+                    Err((code, message)) => {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            code,
+                            &message,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
             }
             if op == "start"
                 && let Some((code, message)) = codex_managed_start_refusal(&argv)
@@ -658,6 +692,9 @@ pub async fn handle(
                 .get("project")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let shadow_autonomy = start_autonomy;
+            let shadow_effective_autonomy = policy_outcome.effective_autonomy;
+            let start_cause = policy_outcome.interactive_cause;
             crate::policy_shadow::spawn_shadow_task("af_start_api", move || {
                 let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                     crate::policy_shadow::AfStartShadowParams {
@@ -675,18 +712,34 @@ pub async fn handle(
                         explicit_provider: shadow_explicit_provider.as_deref(),
                         explicit_model: shadow_explicit_model.as_deref(),
                         write_target: Some(&shadow_cwd),
+                        autonomy: shadow_autonomy,
                         actual: crate::policy_shadow::ActualExecution {
                             will_start: true,
                             deny_reason: None,
                             provider: shadow_explicit_provider.clone(),
                             model: shadow_explicit_model.clone(),
                             account: None,
-                            autonomy: None,
+                            autonomy: Some(shadow_effective_autonomy),
                             ask: None,
                         },
                     },
                 );
             });
+            if op == "start"
+                && let Some(req_id) =
+                    crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+                        .map(ToString::to_string)
+            {
+                let actor_to_store = (!start_autonomy.attended).then(|| ctx.actor.to_string());
+                let _ = run_db(ctx.db, move |db| {
+                    crate::policy_shadow::record_af_start_cause_db(db, &req_id, start_cause);
+                    if let Some(actor) = actor_to_store.as_deref() {
+                        crate::policy_shadow::record_af_start_actor_db(db, &req_id, actor);
+                    }
+                    Ok(())
+                })
+                .await;
+            }
         }
         let removal_id = if op == "project-remove"
             && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
@@ -2930,7 +2983,7 @@ pub(crate) async fn apply_factory_stage_overrides(
         ));
     }
     for entry in overrides.values() {
-        crate::policy_shadow::enforce_af_start_policy_with_stop(
+        crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_policy::StopInput {
                 host_mode: crate::config::HostMode::Normal,
                 estop: false,
@@ -2941,8 +2994,17 @@ pub(crate) async fn apply_factory_stage_overrides(
             Some(entry.provider.id()),
             Some(entry.model.as_str()),
             Some(params.repo_path),
+            crate::policy_shadow::AfStartAutonomy {
+                requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                attended: false,
+            },
         )
-        .map_err(|reason| ("policy_denied", format!("{reason:?}")))?;
+        .map_err(|reason| {
+            (
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason).to_string(),
+            )
+        })?;
     }
     Ok(apply_stage_model_overrides(argv, &overrides, syntax))
 }

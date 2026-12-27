@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.network.di
 
 import com.agentflow.mobile.core.agui.AgUiSseClient
+import com.agentflow.mobile.core.network.api.AccountManagementApi
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.BotParityApi
 import com.agentflow.mobile.core.network.api.LiveSurfaceApi
@@ -154,6 +155,11 @@ object NetworkModule {
     @Singleton
     fun provideBotParityApi(retrofit: Retrofit): BotParityApi =
         retrofit.create(BotParityApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideAccountManagementApi(retrofit: Retrofit): AccountManagementApi =
+        retrofit.create(AccountManagementApi::class.java)
 
     @Provides
     @Singleton

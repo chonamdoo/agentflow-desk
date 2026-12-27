@@ -14,6 +14,7 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     ThemePalette, border, primary_action_style, radius, space, transparent, type_scale,
 };
+use crate::ui_components::nara::NaraDisplayLang;
 
 pub type AppUpdateLayoutProbe = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
 
@@ -230,6 +231,29 @@ pub fn is_official_release_url(raw: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+pub fn unconfigured_update_feed_notice(lang: NaraDisplayLang) -> &'static str {
+    lang.text(
+        "이 서버는 업데이트를 확인하지 않아요",
+        "This server doesn't check for updates",
+    )
+}
+
+pub fn is_unconfigured_update_feed(status: &UpdateStatusResponse) -> bool {
+    match status.check_configured {
+        Some(false) => true,
+        Some(true) => false,
+        None => status
+            .error
+            .as_deref()
+            .is_some_and(is_unconfigured_update_feed_error_message),
+    }
+}
+
+fn is_unconfigured_update_feed_error_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    trimmed.contains("원격 업데이트 피드") && trimmed.contains("설정되지 않았")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MacAppUpdatePhase {
     Available {
@@ -240,6 +264,7 @@ pub enum MacAppUpdatePhase {
         checked_at: Option<String>,
     },
     Checking,
+    Unconfigured,
     Error {
         reason: String,
     },
@@ -255,6 +280,7 @@ pub struct MacAppUpdateState {
     pub last_applied_seq: u64,
     pub last_success: Option<UpdateStatusResponse>,
     pub current_error: Option<String>,
+    pub feed_unconfigured: bool,
     pub notes_expanded: bool,
     pub guide_open: bool,
     pub deferred_notice_version: Option<String>,
@@ -271,6 +297,7 @@ impl MacAppUpdateState {
             last_applied_seq: 0,
             last_success: None,
             current_error: None,
+            feed_unconfigured: false,
             notes_expanded: false,
             guide_open: false,
             deferred_notice_version: None,
@@ -298,6 +325,7 @@ impl MacAppUpdateState {
         self.last_applied_seq = 0;
         self.last_success = None;
         self.current_error = None;
+        self.feed_unconfigured = false;
         self.guide_open = false;
     }
 
@@ -346,22 +374,30 @@ impl MacAppUpdateState {
 
         match result {
             Ok(status) => {
+                if status.enabled == Some(false) {
+                    self.feed_unconfigured = false;
+                    self.current_error = Some(
+                        "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다.".to_string(),
+                    );
+                    return true;
+                }
+                if is_unconfigured_update_feed(&status) {
+                    self.current_error = None;
+                    self.feed_unconfigured = true;
+                    return true;
+                }
                 if let Some(err) = status
                     .error
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    self.feed_unconfigured = false;
                     self.current_error = Some(err.to_string());
                     return true;
                 }
-                if status.enabled == Some(false) {
-                    self.current_error = Some(
-                        "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다.".to_string(),
-                    );
-                    return true;
-                }
                 if status.source.as_deref() != Some(DESKTOP_UPDATE_SOURCE) {
+                    self.feed_unconfigured = false;
                     self.current_error = Some(
                         "공식 Mac 앱 배포 피드가 연결되지 않아 서버 정보로 설치 버전을 판정하지 않습니다."
                             .to_string(),
@@ -374,23 +410,27 @@ impl MacAppUpdateState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 else {
+                    self.feed_unconfigured = false;
                     self.current_error =
                         Some("공식 Mac 앱 최신 버전 정보가 비어 있습니다.".to_string());
                     return true;
                 };
                 if compare_release_versions(latest, &self.installed.version).is_none() {
+                    self.feed_unconfigured = false;
                     self.current_error = Some(format!(
                         "배포 버전 형식({latest}) 또는 설치된 빌드({})를 비교할 수 없습니다.",
                         self.installed.version
                     ));
                     return true;
                 }
+                self.feed_unconfigured = false;
                 self.current_error = None;
                 self.last_success = Some(status);
                 true
             }
             Err(err) => {
                 let msg = err.trim();
+                self.feed_unconfigured = false;
                 self.current_error = Some(if msg.is_empty() {
                     "업데이트 확인 요청에 실패했습니다.".to_string()
                 } else {
@@ -404,6 +444,9 @@ impl MacAppUpdateState {
     pub fn phase(&self) -> MacAppUpdatePhase {
         if self.checking {
             return MacAppUpdatePhase::Checking;
+        }
+        if self.feed_unconfigured {
+            return MacAppUpdatePhase::Unconfigured;
         }
         if let Some(reason) = self.current_error.as_deref() {
             return MacAppUpdatePhase::Error {
@@ -725,62 +768,102 @@ pub struct MacUpdateCardCallbacks {
     pub on_toggle_defer: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacUpdateMarkTone {
+    Accent,
+    Neutral,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacUpdateCardCopy {
+    title: &'static str,
+    note: String,
+    icon: IconName,
+    tone: MacUpdateMarkTone,
+    available_latest: Option<String>,
+    shows_retry: bool,
+}
+
+fn build_mac_update_card_copy(
+    phase: &MacAppUpdatePhase,
+    lang: NaraDisplayLang,
+) -> MacUpdateCardCopy {
+    match phase {
+        MacAppUpdatePhase::Checking => MacUpdateCardCopy {
+            title: "새 버전을 확인하고 있어요",
+            note: "잠시만 기다려 주세요.".to_string(),
+            icon: IconName::Download,
+            tone: MacUpdateMarkTone::Accent,
+            available_latest: None,
+            shows_retry: false,
+        },
+        MacAppUpdatePhase::Unconfigured => MacUpdateCardCopy {
+            title: unconfigured_update_feed_notice(lang),
+            note: lang
+                .text(
+                    "새 버전 확인 주소가 설정되어 있지 않아요. 현재 버전을 계속 사용할 수 있어요.",
+                    "No update check address is configured. You can keep using the current version.",
+                )
+                .to_string(),
+            icon: IconName::Download,
+            tone: MacUpdateMarkTone::Neutral,
+            available_latest: None,
+            shows_retry: false,
+        },
+        MacAppUpdatePhase::Error { reason } => MacUpdateCardCopy {
+            title: "버전을 확인하지 못했어요",
+            note: format!("현재 버전을 계속 사용할 수 있어요. {reason}"),
+            icon: IconName::Alert,
+            tone: MacUpdateMarkTone::Error,
+            available_latest: None,
+            shows_retry: true,
+        },
+        MacAppUpdatePhase::Current { checked_at } => MacUpdateCardCopy {
+            title: "최신 버전입니다",
+            note: match checked_at.as_deref() {
+                Some(ts) => format!("마지막 확인: {ts}"),
+                None => "방금 확인했어요.".to_string(),
+            },
+            icon: IconName::Check,
+            tone: MacUpdateMarkTone::Accent,
+            available_latest: None,
+            shows_retry: false,
+        },
+        MacAppUpdatePhase::Available { latest, checked_at } => MacUpdateCardCopy {
+            title: "새 버전이 있습니다",
+            note: match checked_at.as_deref() {
+                Some(ts) => format!("설치된 Mac 앱보다 새 배포가 있습니다. (확인: {ts})"),
+                None => "설치된 Mac 앱보다 새 배포가 있습니다.".to_string(),
+            },
+            icon: IconName::Download,
+            tone: MacUpdateMarkTone::Accent,
+            available_latest: Some(latest.clone()),
+            shows_retry: false,
+        },
+    }
+}
+
 pub fn render_mac_app_update_card(
     state: &MacAppUpdateState,
     notes: Option<&UpdateNotesResponse>,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
     probe: Option<AppUpdateLayoutProbe>,
     callbacks: MacUpdateCardCallbacks,
 ) -> Div {
     let phase = state.phase();
     let deferred = state.is_current_available_deferred();
+    let card_copy = build_mac_update_card_copy(&phase, lang);
+    let title = card_copy.title;
+    let note_copy = card_copy.note;
+    let mark_icon = card_copy.icon;
+    let available_latest = card_copy.available_latest;
 
-    let (title, note_copy, mark_icon, is_error_mark, available_latest) = match &phase {
-        MacAppUpdatePhase::Checking => (
-            "새 버전을 확인하고 있어요",
-            "잠시만 기다려 주세요.".to_string(),
-            IconName::Download,
-            false,
-            None,
-        ),
-        MacAppUpdatePhase::Error { reason } => (
-            "버전을 확인하지 못했어요",
-            format!("현재 버전을 계속 사용할 수 있어요. {reason}"),
-            IconName::Alert,
-            true,
-            None,
-        ),
-        MacAppUpdatePhase::Current { checked_at } => (
-            "최신 버전입니다",
-            match checked_at.as_deref() {
-                Some(ts) => format!("마지막 확인: {ts}"),
-                None => "방금 확인했어요.".to_string(),
-            },
-            IconName::Check,
-            false,
-            None,
-        ),
-        MacAppUpdatePhase::Available { latest, checked_at } => (
-            "새 버전이 있습니다",
-            match checked_at.as_deref() {
-                Some(ts) => format!("설치된 Mac 앱보다 새 배포가 있습니다. (확인: {ts})"),
-                None => "설치된 Mac 앱보다 새 배포가 있습니다.".to_string(),
-            },
-            IconName::Download,
-            false,
-            Some(latest.clone()),
-        ),
-    };
-
-    let mark_bg = if is_error_mark {
-        rgb(palette.surface_elevated)
-    } else {
-        rgb(palette.brand_tile_bg)
-    };
-    let mark_fg = if is_error_mark {
-        rgb(palette.text_primary)
-    } else {
-        rgb(palette.brand_amber)
+    let (mark_bg, mark_fg) = match card_copy.tone {
+        MacUpdateMarkTone::Accent => (rgb(palette.brand_tile_bg), rgb(palette.brand_amber)),
+        MacUpdateMarkTone::Neutral => (rgb(palette.surface_elevated), rgb(palette.text_secondary)),
+        MacUpdateMarkTone::Error => (rgb(palette.surface_elevated), rgb(palette.text_primary)),
     };
 
     let mut version_row = div()
@@ -1063,6 +1146,7 @@ pub fn render_mac_app_update_card(
                     move |_, _, cx| on_check(cx),
                 ))
         }
+        MacAppUpdatePhase::Unconfigured => div(),
         MacAppUpdatePhase::Error { .. } => {
             let on_check = callbacks.on_check.clone();
             div()
@@ -1543,5 +1627,124 @@ mod tests {
         assert!(!st.apply_status_response(1, Some(seq1), Err("duplicate".to_string())));
         assert!(!st.apply_status_response(1, None, Err("stale unsequenced".to_string())));
         assert_eq!(st.available_version().as_deref(), Some("1.2.4"));
+    }
+
+    #[test]
+    fn unconfigured_feed_shows_neutral_ko_en_notice_without_alert_or_retry() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq1 = st.begin_check(1).expect("seq1");
+        let unconfigured_with_error = UpdateStatusResponse {
+            current: Some("1.2.3".to_string()),
+            latest: Some("9.9.9".to_string()),
+            update_available: Some(false),
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            error: Some(
+                "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
+                    .to_string(),
+            ),
+            check_configured: Some(false),
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq1), Ok(unconfigured_with_error)));
+        assert_eq!(st.phase(), MacAppUpdatePhase::Unconfigured);
+        assert_eq!(st.current_error, None);
+        assert_eq!(st.sidebar_notice_version(true), None);
+        assert!(!st.open_install_guide());
+
+        let ko = build_mac_update_card_copy(&st.phase(), NaraDisplayLang::Ko);
+        assert_eq!(ko.title, "이 서버는 업데이트를 확인하지 않아요");
+        assert_eq!(ko.icon, IconName::Download);
+        assert_eq!(ko.tone, MacUpdateMarkTone::Neutral);
+        assert!(!ko.shows_retry);
+        assert!(!ko.note.contains("AFDESK_UPDATE_CHECK_URL"));
+
+        let en = build_mac_update_card_copy(&st.phase(), NaraDisplayLang::En);
+        assert_eq!(en.title, "This server doesn't check for updates");
+        assert_eq!(en.icon, IconName::Download);
+        assert_eq!(en.tone, MacUpdateMarkTone::Neutral);
+        assert!(!en.shows_retry);
+        assert!(!en.note.contains("AFDESK_UPDATE_CHECK_URL"));
+
+        let seq2 = st.begin_check(1).expect("seq2");
+        let unconfigured_initial = UpdateStatusResponse {
+            current: Some("1.2.3".to_string()),
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            check_configured: Some(false),
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq2), Ok(unconfigured_initial)));
+        assert_eq!(st.phase(), MacAppUpdatePhase::Unconfigured);
+
+        let seq3 = st.begin_check(1).expect("seq3");
+        let legacy_unconfigured = UpdateStatusResponse {
+            current: Some("1.2.3".to_string()),
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            error: Some(
+                "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
+                    .to_string(),
+            ),
+            check_configured: None,
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq3), Ok(legacy_unconfigured)));
+        assert_eq!(st.phase(), MacAppUpdatePhase::Unconfigured);
+
+        st.reset_for_connection(2);
+        assert!(!st.feed_unconfigured);
+    }
+
+    #[test]
+    fn genuine_network_or_http_error_keeps_error_phase_and_retry() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        let seq1 = st.begin_check(1).expect("seq1");
+        assert!(st.apply_status_response(
+            1,
+            Some(seq1),
+            Err("업데이트 서버 연결 실패: connection refused".to_string()),
+        ));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Error { .. }));
+        assert!(!st.feed_unconfigured);
+        let net_copy = build_mac_update_card_copy(&st.phase(), NaraDisplayLang::Ko);
+        assert_eq!(net_copy.icon, IconName::Alert);
+        assert_eq!(net_copy.tone, MacUpdateMarkTone::Error);
+        assert!(net_copy.shows_retry);
+
+        let seq2 = st.begin_check(1).expect("seq2");
+        let configured_http_error = UpdateStatusResponse {
+            current: Some("1.2.3".to_string()),
+            enabled: Some(true),
+            source: Some("desktop".to_string()),
+            error: Some("업데이트 피드 오류 (HTTP 500)".to_string()),
+            check_configured: Some(true),
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq2), Ok(configured_http_error)));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Error { .. }));
+        assert!(!st.feed_unconfigured);
+        assert!(build_mac_update_card_copy(&st.phase(), NaraDisplayLang::En).shows_retry);
+        assert!(!is_unconfigured_update_feed(&UpdateStatusResponse {
+            error: Some(
+                "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다".to_string(),
+            ),
+            check_configured: Some(true),
+            ..Default::default()
+        }));
+
+        let seq3 = st.begin_check(1).expect("seq3");
+        let unconfigured_then_error = UpdateStatusResponse {
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            check_configured: Some(false),
+            ..Default::default()
+        };
+        assert!(st.apply_status_response(1, Some(seq3), Ok(unconfigured_then_error)));
+        assert_eq!(st.phase(), MacAppUpdatePhase::Unconfigured);
+        let seq4 = st.begin_check(1).expect("seq4");
+        assert!(st.apply_status_response(1, Some(seq4), Err("timeout".to_string())));
+        assert!(matches!(st.phase(), MacAppUpdatePhase::Error { .. }));
+        assert!(!st.feed_unconfigured);
     }
 }

@@ -60,17 +60,29 @@ fn recorded_permission(
     })
 }
 
+pub(crate) const fn preset_to_autonomy_level(preset: WorkerAutonomyPreset) -> AutonomyLevel {
+    match preset {
+        WorkerAutonomyPreset::Interactive => AutonomyLevel::Supervised,
+        WorkerAutonomyPreset::WorkspaceAuto => AutonomyLevel::WorkspaceAuto,
+        WorkerAutonomyPreset::FullBypass => AutonomyLevel::Full,
+    }
+}
+
+pub(crate) const fn worker_preset_for_autonomy(level: AutonomyLevel) -> WorkerAutonomyPreset {
+    match level {
+        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => WorkerAutonomyPreset::Interactive,
+        AutonomyLevel::WorkspaceAuto => WorkerAutonomyPreset::WorkspaceAuto,
+        AutonomyLevel::Full => WorkerAutonomyPreset::FullBypass,
+    }
+}
+
 fn cap_worker_preset(
     settings: &Value,
     requested: WorkerAutonomyPreset,
     attended: bool,
 ) -> WorkerAutonomyPreset {
     let (level, _) = effective_autonomy(&AutonomyInput {
-        requested: match requested {
-            WorkerAutonomyPreset::Interactive => AutonomyLevel::Supervised,
-            WorkerAutonomyPreset::WorkspaceAuto => AutonomyLevel::WorkspaceAuto,
-            WorkerAutonomyPreset::FullBypass => AutonomyLevel::Full,
-        },
+        requested: preset_to_autonomy_level(requested),
         owner_cap: read_owner_cap_level(settings),
         unattended_cap: read_unattended_cap_level(settings),
         shape_cap: AutonomyLevel::Full,
@@ -79,11 +91,7 @@ fn cap_worker_preset(
         attended,
         is_blackbox: false,
     });
-    match level {
-        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => WorkerAutonomyPreset::Interactive,
-        AutonomyLevel::WorkspaceAuto => WorkerAutonomyPreset::WorkspaceAuto,
-        AutonomyLevel::Full => WorkerAutonomyPreset::FullBypass,
-    }
+    worker_preset_for_autonomy(level)
 }
 
 #[cfg(test)]
@@ -166,6 +174,33 @@ mod tests {
             cap_worker_preset(&caps(json!("auto"), json!("full")), FullBypass, false),
             WorkspaceAuto
         );
+    }
+
+    #[test]
+    fn supervised_owner_cap_strips_bypass_flags_for_every_coding_provider_descriptor() {
+        use crate::providers::SupportedProvider;
+
+        let settings = caps(json!("supervised"), json!("full"));
+        for provider in SupportedProvider::ALL {
+            if !provider.descriptor().capabilities.af_coding_delegation {
+                continue;
+            }
+            let effective = cap_worker_preset(&settings, FullBypass, true);
+            assert_eq!(effective, Interactive, "{}", provider.id());
+            let exec_args = effective.exec_args(provider);
+            assert!(
+                exec_args.is_empty(),
+                "{} leaked exec_args under supervised ownerCap: {exec_args:?}",
+                provider.id()
+            );
+            for bypass in provider.descriptor().af_worker.exec_args.full_bypass {
+                assert!(
+                    !exec_args.contains(bypass),
+                    "{} kept full bypass flag {bypass} under supervised ownerCap",
+                    provider.id()
+                );
+            }
+        }
     }
 
     #[tokio::test]

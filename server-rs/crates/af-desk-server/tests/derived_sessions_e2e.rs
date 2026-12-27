@@ -3213,10 +3213,35 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
         );
     }
     for prov in runner_providers {
+        let id = prov["id"].as_str().expect("provider id");
+        let desc = SupportedProvider::from_id(id)
+            .expect("supported provider")
+            .descriptor();
+        let caps = desc.capabilities;
         assert_eq!(
             prov["capabilities"]["fork"],
-            json!(false),
-            "UI fork capability must remain false: {prov}"
+            json!(caps.fork_handoff),
+            "descriptor-driven fork capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["userQuestions"],
+            json!(caps.interactive_question),
+            "descriptor-driven userQuestions capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["subagents"],
+            json!(caps.subagents),
+            "descriptor-driven subagents capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["images"],
+            json!(caps.images),
+            "descriptor-driven images capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["planMode"],
+            json!(caps.plan_mode && prov["capabilities"]["readOnly"] == json!(true)),
+            "descriptor-driven planMode capability mismatch: {prov}"
         );
     }
     let sessions = snap["sessions"].as_array().expect("sessions array");
@@ -4098,6 +4123,570 @@ async fn session_title_from_the_first_line_is_replaced_once_and_only_by_the_util
         assert_eq!(st, StatusCode::OK, "{detail}");
         assert_eq!(detail["session"]["title"], title, "{detail}");
     }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_creates_dedicated_worktree_with_snapshot_checkpoint_guards_and_cleanup() {
+    let harness = DerivedHarness::start("fork-2667").await;
+    init_git_repo(&harness.repo_dir);
+    let repo = harness.repo_dir.clone();
+    let (st_proj, proj) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "fork-proj", "path": repo.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    fs::write(repo.join(".gitignore"), "ignored.log\n").expect("write gitignore");
+    fs::write(repo.join("tracked.txt"), "base-tracked\n").expect("write tracked");
+    fs::write(repo.join("deleted.txt"), "to-delete\n").expect("write deleted");
+    run_git_sync(&repo, &["add", ".gitignore", "tracked.txt", "deleted.txt"]);
+    run_git_sync(&repo, &["commit", "-m", "fork-2667-base"]);
+
+    let sub_origin = harness.root.join("sub-origin");
+    fs::create_dir_all(&sub_origin).expect("create sub origin");
+    run_git_sync(&sub_origin, &["init", "-b", "main"]);
+    fs::write(sub_origin.join("sub.txt"), "sub-clean\n").expect("write sub");
+    run_git_sync(&sub_origin, &["add", "sub.txt"]);
+    run_git_sync(&sub_origin, &["commit", "-m", "sub-base"]);
+    let sub_url = format!("file://{}", sub_origin.display());
+    run_git_sync(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_url,
+            "submod",
+        ],
+    );
+    run_git_sync(&repo, &["commit", "-m", "add-submodule"]);
+    let cp_commit_sha = run_git_sync(&repo, &["rev-parse", "HEAD"]);
+
+    let (st_src, src_body) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Fork Source",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_src, StatusCode::CREATED, "{src_body}");
+    let src_id = src_body["sessionId"].as_str().expect("src_id").to_string();
+
+    let db =
+        af_desk_db::DeskDb::open(&harness.data_dir.join("agentflow.db"), None).expect("open db");
+    let src_rec = db.get_session(&src_id).expect("src rec");
+    let src_branch_before = run_git_sync(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let turn_cp_id = "turn-with-cp";
+    let turn_no_cp_id = "turn-without-cp";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:01.000Z')",
+            af_desk_db::rusqlite::params![src_id, turn_cp_id, src_rec.root_thread_id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', '2026-12-27T00:01:00.000Z', '2026-12-27T00:01:01.000Z')",
+            af_desk_db::rusqlite::params![src_id, turn_no_cp_id, src_rec.root_thread_id],
+        )?;
+        Ok(())
+    })
+    .expect("insert turns");
+    let cp_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&src_id, 0);
+    run_git_sync(&repo, &["update-ref", &cp_ref, &cp_commit_sha]);
+    db.insert_session_checkpoint(
+        &src_id,
+        0,
+        &cp_ref,
+        &cp_commit_sha,
+        Some(turn_cp_id),
+        "2026-12-27T00:00:01.000Z",
+    )
+    .expect("insert cp");
+
+    fs::write(repo.join("tracked.txt"), "modified-uncommitted\n").expect("modify tracked");
+    fs::write(repo.join("staged.txt"), "staged-new\n").expect("write staged");
+    run_git_sync(&repo, &["add", "staged.txt"]);
+    fs::remove_file(repo.join("deleted.txt")).expect("delete tracked");
+    fs::write(repo.join("untracked.txt"), "untracked-new\n").expect("write untracked");
+    fs::write(repo.join("ignored.log"), "secret-ignored\n").expect("write ignored");
+    fs::write(repo.join("submod/sub.txt"), "sub-dirty-change\n").expect("dirty submodule");
+    let outside_file = harness.root.join("outside.txt");
+    fs::write(&outside_file, "do-not-escape\n").expect("write outside");
+    std::os::unix::fs::symlink("tracked.txt", repo.join("safe_link.txt")).expect("safe symlink");
+    std::os::unix::fs::symlink(&outside_file, repo.join("escape_abs.txt"))
+        .expect("abs escape symlink");
+    std::os::unix::fs::symlink("../outside.txt", repo.join("escape_rel.txt"))
+        .expect("rel escape symlink");
+    let nested_repo = repo.join("nested_repo");
+    fs::create_dir_all(nested_repo.join(".git")).expect("nested .git");
+    fs::write(nested_repo.join("inner.txt"), "nested-content\n").expect("nested file");
+
+    let (st_wt_fork, wt_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Working Tree Fork" })),
+        )
+        .await;
+    assert_eq!(st_wt_fork, StatusCode::CREATED, "{wt_fork}");
+    let wt_fork_id = wt_fork["sessionId"].as_str().expect("wt_fork_id");
+    let wt_fork_path = PathBuf::from(
+        wt_fork["session"]["worktreePath"]
+            .as_str()
+            .expect("wt_fork worktreePath"),
+    );
+    assert_ne!(wt_fork_path, repo);
+    assert_eq!(
+        wt_fork["session"]["cwd"].as_str(),
+        Some(wt_fork_path.to_str().expect("str"))
+    );
+    assert_ne!(
+        wt_fork["session"]["branch"].as_str(),
+        Some(src_branch_before.as_str())
+    );
+    assert_eq!(
+        db.get_session_worktree_origin(wt_fork_id)
+            .expect("worktree origin"),
+        af_desk_db::worktree_claims::WorktreeOrigin::DeskCreated
+    );
+    assert!(
+        db.get_session_worktree_identity(wt_fork_id, wt_fork_path.to_str().expect("str"))
+            .expect("identity query")
+            .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(wt_fork_path.join("tracked.txt")).expect("read forked tracked"),
+        "modified-uncommitted\n"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_fork_path.join("staged.txt")).expect("read forked staged"),
+        "staged-new\n"
+    );
+    assert!(!wt_fork_path.join("deleted.txt").exists());
+    assert_eq!(
+        fs::read_to_string(wt_fork_path.join("untracked.txt")).expect("read forked untracked"),
+        "untracked-new\n"
+    );
+    assert!(!wt_fork_path.join("ignored.log").exists());
+    assert!(
+        !wt_fork_path.join("submod/sub.txt").exists()
+            || fs::read_to_string(wt_fork_path.join("submod/sub.txt")).expect("sub")
+                != "sub-dirty-change\n"
+    );
+    assert_eq!(
+        fs::read_link(wt_fork_path.join("safe_link.txt")).expect("safe link preserved"),
+        PathBuf::from("tracked.txt")
+    );
+    assert!(fs::symlink_metadata(wt_fork_path.join("escape_abs.txt")).is_err());
+    assert!(fs::symlink_metadata(wt_fork_path.join("escape_rel.txt")).is_err());
+    assert!(!wt_fork_path.join("nested_repo/.git").exists());
+
+    assert_eq!(
+        run_git_sync(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        src_branch_before
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).expect("source untouched"),
+        "modified-uncommitted\n"
+    );
+
+    let (st_cp_fork, cp_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "turnId": turn_cp_id })),
+        )
+        .await;
+    assert_eq!(st_cp_fork, StatusCode::CREATED, "{cp_fork}");
+    let cp_fork_path = PathBuf::from(
+        cp_fork["session"]["worktreePath"]
+            .as_str()
+            .expect("cp_fork worktreePath"),
+    );
+    assert_eq!(
+        cp_fork["session"]["forkedFrom"],
+        json!({
+            "sessionId": src_id,
+            "checkpoint": 0,
+            "kind": "fork",
+            "turnId": turn_cp_id,
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(cp_fork_path.join("tracked.txt")).expect("cp tracked"),
+        "base-tracked\n"
+    );
+    assert!(cp_fork_path.join("deleted.txt").exists());
+    assert!(!cp_fork_path.join("untracked.txt").exists());
+
+    let (st_no_cp, no_cp_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "turnId": turn_no_cp_id })),
+        )
+        .await;
+    assert_eq!(st_no_cp, StatusCode::NOT_FOUND, "{no_cp_err}");
+    assert_eq!(no_cp_err["error"]["code"], "checkpoint_not_found");
+
+    let (st_bad_tid, bad_tid_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "turnId": "foreign-or-missing-turn" })),
+        )
+        .await;
+    assert_eq!(st_bad_tid, StatusCode::BAD_REQUEST, "{bad_tid_err}");
+    assert_eq!(bad_tid_err["error"]["code"], "invalid_request");
+
+    let non_git_dir = harness.root.join("non-git-proj");
+    fs::create_dir_all(&non_git_dir).expect("create non-git");
+    let (st_ng_p, ng_p) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "non-git",
+                "path": non_git_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_ng_p, StatusCode::CREATED, "{ng_p}");
+    let ng_pid = ng_p["project"]["id"].as_str().expect("ng_pid");
+    let (st_ng_s, ng_s) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": ng_pid,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": non_git_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_ng_s, StatusCode::CREATED, "{ng_s}");
+    let ng_sid = ng_s["sessionId"].as_str().expect("ng_sid");
+    let (st_ng_fork, ng_fork_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ng_sid}/fork"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_ng_fork, StatusCode::BAD_REQUEST, "{ng_fork_err}");
+    assert_eq!(ng_fork_err["error"]["code"], "fork_unsupported");
+
+    let (st_ev, ev_s) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "role": "agent",
+                "provider": "claude",
+                "sessionMode": "ideation",
+            })),
+        )
+        .await;
+    assert_eq!(st_ev, StatusCode::CREATED, "{ev_s}");
+    let ev_sid = ev_s["sessionId"].as_str().expect("ev_sid");
+    let (st_ev_fork, ev_fork_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{ev_sid}/fork"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_ev_fork, StatusCode::BAD_REQUEST, "{ev_fork_err}");
+    assert_eq!(ev_fork_err["error"]["code"], "fork_unsupported");
+
+    let (st_wk, wk_s) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_wk, StatusCode::CREATED, "{wk_s}");
+    let wk_sid = wk_s["sessionId"].as_str().expect("wk_sid");
+    let (st_wk_fork, wk_fork_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{wk_sid}/fork"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_wk_fork, StatusCode::BAD_REQUEST, "{wk_fork_err}");
+    assert_eq!(wk_fork_err["error"]["code"], "fork_unsupported");
+
+    let af_sid = "af:run-2667:task-1";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, af_run, created_at, updated_at)
+             VALUES (?1, ?2, 'agent', '{\"kind\":\"user\"}', 'af task', 'af:2667', '{\"projectId\":\"p\"}', 'claude', 'auto', 'idle', ?3, 'run-2667', '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z')",
+            af_desk_db::rusqlite::params![af_sid, pid, repo.display().to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("insert af session");
+    let (st_af_fork, af_fork_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{af_sid}/fork"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_af_fork, StatusCode::BAD_REQUEST, "{af_fork_err}");
+    assert_eq!(af_fork_err["error"]["code"], "fork_unsupported");
+
+    for busy_status in ["running", "waiting"] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET status = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![busy_status, src_id],
+            )?;
+            Ok(())
+        })
+        .expect("set busy status");
+        let (st_busy, busy_err) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{src_id}/fork"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st_busy, StatusCode::CONFLICT, "{busy_err}");
+        assert_eq!(busy_err["error"]["code"], "turn_running");
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+            af_desk_db::rusqlite::params![src_id],
+        )?;
+        Ok(())
+    })
+    .expect("restore idle status");
+
+    let branches_before = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
+    let derived_dir =
+        af_desk_server::workspace_isolation::sibling_workspace_root(&harness.data_dir)
+            .join("derived");
+    let dirs_before = fs::read_dir(&derived_dir)
+        .expect("read derived dir")
+        .count();
+    let sessions_before: i64 = db
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?))
+        .expect("count sessions before");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_fork_insert BEFORE INSERT ON sessions
+             WHEN NEW.forked_from LIKE '%\"fork\"%'
+             BEGIN SELECT RAISE(ABORT, 'injected_fork_insert_failure'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("install trigger");
+    let (st_fail, _fail_body) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Should Fail And Clean Up" })),
+        )
+        .await;
+    assert!(
+        st_fail.is_server_error() || st_fail.is_client_error(),
+        "{st_fail}"
+    );
+    let sessions_after: i64 = db
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?))
+        .expect("count sessions after");
+    assert_eq!(sessions_after, sessions_before);
+    let dirs_after = fs::read_dir(&derived_dir)
+        .expect("read derived dir after")
+        .count();
+    assert_eq!(dirs_after, dirs_before);
+    let branches_after = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
+    assert_eq!(branches_after, branches_before);
+
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_fork_insert;")?;
+        Ok(())
+    })
+    .expect("drop trigger");
+
+    fs::create_dir_all(repo.join("dir_to_file")).expect("create dir_to_file");
+    fs::write(repo.join("dir_to_file/x.txt"), "old-nested\n").expect("write nested");
+    run_git_sync(&repo, &["add", "dir_to_file/x.txt"]);
+    run_git_sync(&repo, &["commit", "-m", "add-dir-to-file"]);
+    fs::remove_dir_all(repo.join("dir_to_file")).expect("remove dir_to_file");
+    fs::write(repo.join("dir_to_file"), "now-a-file\n").expect("write file replacement");
+
+    let (st_d2f, d2f_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Dir To File Fork" })),
+        )
+        .await;
+    assert_eq!(st_d2f, StatusCode::CREATED, "{d2f_fork}");
+    let d2f_path = PathBuf::from(
+        d2f_fork["session"]["worktreePath"]
+            .as_str()
+            .expect("d2f wt"),
+    );
+    assert_eq!(
+        fs::read_to_string(d2f_path.join("dir_to_file")).expect("read replaced file"),
+        "now-a-file\n"
+    );
+    fs::remove_file(repo.join("dir_to_file")).expect("cleanup file replacement");
+    run_git_sync(&repo, &["checkout", "--", "dir_to_file"]);
+
+    let (st_eff_src, eff_src) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "effort": "high",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_eff_src, StatusCode::CREATED, "{eff_src}");
+    let eff_src_id = eff_src["sessionId"].as_str().expect("eff_src_id");
+    let (st_eff_fork, eff_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{eff_src_id}/fork"),
+            Some(json!({ "title": "Inherited Effort Fork" })),
+        )
+        .await;
+    assert_eq!(st_eff_fork, StatusCode::CREATED, "{eff_fork}");
+    assert_eq!(eff_fork["session"]["effort"], json!("high"));
+
+    let (st_bad_eff, bad_eff_body) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{eff_src_id}/fork"),
+            Some(json!({ "effort": "not-a-valid-effort" })),
+        )
+        .await;
+    assert_eq!(st_bad_eff, StatusCode::BAD_REQUEST, "{bad_eff_body}");
+
+    let branches_before_chain = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
+    let dirs_before_chain = fs::read_dir(&derived_dir)
+        .expect("read derived dir")
+        .count();
+    std::os::unix::fs::symlink(".", repo.join("chain_b")).expect("create chain_b");
+    std::os::unix::fs::symlink("chain_b/..", repo.join("chain_l")).expect("create chain_l");
+    let (st_chain, chain_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Should Reject Chained Symlink" })),
+        )
+        .await;
+    assert_eq!(st_chain, StatusCode::CONFLICT, "{chain_err}");
+    assert_eq!(chain_err["error"]["code"], "worktree_setup_failed");
+    assert_eq!(
+        fs::read_dir(&derived_dir)
+            .expect("read derived dir after chain")
+            .count(),
+        dirs_before_chain
+    );
+    assert_eq!(
+        run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]),
+        branches_before_chain
+    );
+    fs::remove_file(repo.join("chain_l")).expect("remove chain_l");
+    fs::remove_file(repo.join("chain_b")).expect("remove chain_b");
+
+    let cp_escape_turn = "turn-with-escape-cp";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', '2026-12-27T00:02:00.000Z', '2026-12-27T00:02:01.000Z')",
+            af_desk_db::rusqlite::params![src_id, cp_escape_turn, src_rec.root_thread_id],
+        )?;
+        Ok(())
+    })
+    .expect("insert cp escape turn");
+    std::os::unix::fs::symlink("../outside.txt", repo.join("cp_escape_link"))
+        .expect("create cp escape link");
+    run_git_sync(&repo, &["add", "cp_escape_link"]);
+    run_git_sync(&repo, &["commit", "-m", "checkpoint-with-escape-symlink"]);
+    let escape_cp_sha = run_git_sync(&repo, &["rev-parse", "HEAD"]);
+    let escape_cp_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&src_id, 1);
+    run_git_sync(&repo, &["update-ref", &escape_cp_ref, &escape_cp_sha]);
+    db.insert_session_checkpoint(
+        &src_id,
+        1,
+        &escape_cp_ref,
+        &escape_cp_sha,
+        Some(cp_escape_turn),
+        "2026-12-27T00:02:01.000Z",
+    )
+    .expect("insert escape cp");
+    run_git_sync(&repo, &["reset", "--hard", "HEAD~1"]);
+
+    let (st_cp_esc, cp_esc_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "turnId": cp_escape_turn })),
+        )
+        .await;
+    assert_eq!(st_cp_esc, StatusCode::CONFLICT, "{cp_esc_err}");
+    assert_eq!(cp_esc_err["error"]["code"], "worktree_setup_failed");
+    assert_eq!(
+        fs::read_dir(&derived_dir)
+            .expect("read derived dir after cp escape")
+            .count(),
+        dirs_before_chain
+    );
+    assert_eq!(
+        run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]),
+        branches_before_chain
+    );
+
+    let (st_cutoff_fork, cutoff_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Cutoff Recorded Fork" })),
+        )
+        .await;
+    assert_eq!(st_cutoff_fork, StatusCode::CREATED, "{cutoff_fork}");
+    let cutoff_fork_id = cutoff_fork["sessionId"].as_str().expect("cutoff fork id");
+    let recorded_cutoff = db
+        .get_session_fork_cutoff(cutoff_fork_id)
+        .expect("read cutoff")
+        .expect("cutoff recorded when turnId omitted");
+    assert_eq!(recorded_cutoff.source_session_id, src_id);
 
     harness.shutdown().await;
 }

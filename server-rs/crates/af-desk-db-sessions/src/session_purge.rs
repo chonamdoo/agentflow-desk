@@ -42,7 +42,7 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 8] = [
+const SESSION_FLAG_NAMES: [&str; 9] = [
     "session_resume_account",
     "session_resume_anchor",
     "session_account_reseed",
@@ -50,6 +50,7 @@ const SESSION_FLAG_NAMES: [&str; 8] = [
     "session_material_started",
     "last_turn_prov",
     "work_items_compact_pending",
+    "session_fork_cutoff",
     "agy_session_identity",
 ];
 

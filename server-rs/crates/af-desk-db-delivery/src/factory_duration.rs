@@ -87,7 +87,9 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
                 "ignored"
             }
         }
-        ItemEvent::Admitted { .. } | ItemEvent::Retry { .. } => "queued",
+        ItemEvent::Admitted { .. }
+        | ItemEvent::Retry { .. }
+        | ItemEvent::ReviseRequested { .. } => "queued",
         ItemEvent::StartInitiated
         | ItemEvent::StartAccepted { .. }
         | ItemEvent::SpecRequested { .. }
@@ -97,7 +99,9 @@ fn infer_stage_after_event(event: &ItemEvent, prev_stage: &str) -> &'static str 
         ItemEvent::RunDone { .. } | ItemEvent::Published { .. } | ItemEvent::Rereview { .. } => {
             "verifying"
         }
-        ItemEvent::PublishFailed | ItemEvent::ItemBudgetExceeded { .. } => "held",
+        ItemEvent::PublishFailed
+        | ItemEvent::ItemBudgetExceeded { .. }
+        | ItemEvent::ReviewEscalated { .. } => "held",
         ItemEvent::GatesEvaluated { report, .. } => {
             if !report.passed {
                 "held"

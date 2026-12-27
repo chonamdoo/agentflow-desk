@@ -17,6 +17,10 @@ impl DeskDb {
         SessionsDb(&self.handle).ensure_session_worktree_available(session_id)
     }
 
+    pub fn worktree_was_replaced(&self, session: &SessionRecord) -> Result<bool, DbError> {
+        SessionsDb(&self.handle).worktree_was_replaced(session)
+    }
+
     pub fn get_session_worktree_origin(&self, session_id: &str) -> Result<WorktreeOrigin, DbError> {
         SessionsDb(&self.handle).get_session_worktree_origin(session_id)
     }
