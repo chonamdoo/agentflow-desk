@@ -3232,7 +3232,7 @@ pub struct BotsPane {
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub workspace_root: Option<PathBuf>,
-    streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
+    pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
     pub genui_layout_probe: Option<GenUiLayoutProbe>,
 }
@@ -6001,6 +6001,9 @@ impl BotsPane {
             self.tool_output_blobs.clear();
             self.tool_output_blobs_order.clear();
             self.working_turns_by_bot.clear();
+            if let Ok(mut cache) = self.streaming_md_cache.lock() {
+                cache.clear();
+            }
             self.quiet_watchers.clear();
             self.recovery_policies.clear();
             self.messages_by_bot.clear();
@@ -13225,24 +13228,19 @@ impl BotsPane {
             let bot_id_for_list = bot.bot_id.clone();
             let bot_id_for_wheel = bot.bot_id.clone();
             let filtered_indices_arc = filtered_message_indices.map(Arc::new);
-            let streaming_message_id = self
-                .working_turns_by_bot
-                .get(&bot.bot_id)
-                .and_then(|t| t.streaming_message_id.as_deref());
-            let working_active = streaming_message_id.is_some()
-                && self
-                    .build_working_card_for_bot(
+            let row_filter = Arc::new(BotFeedRowFilter::from_turn(
+                self.working_turns_by_bot.get(&bot.bot_id),
+                &visible_genui,
+                || {
+                    self.build_working_card_for_bot(
                         bot,
                         runs,
                         messages,
                         self.bot_liveness(bot),
                         palette,
                     )
-                    .is_some_and(|card| card.visual_state.is_active_turn());
-            let row_filter = Arc::new(BotFeedRowFilter::from_visible_genui(
-                working_active,
-                streaming_message_id,
-                &visible_genui,
+                    .is_some_and(|card| card.visual_state.is_active_turn())
+                },
             ));
             let pane_for_list = pane_entity.clone();
             let pane_for_anchor = pane_entity.clone();
@@ -21670,11 +21668,13 @@ struct BotFeedRowFilter {
 }
 
 impl BotFeedRowFilter {
-    fn from_visible_genui(
-        working_active: bool,
-        streaming_message_id: Option<&str>,
+    fn from_turn(
+        turn: Option<&BotWorkingTurnState>,
         visible_genui: &[&GenUiBlock],
+        eval_working_active: impl FnOnce() -> bool,
     ) -> Self {
+        let streaming_message_id = turn.and_then(|t| t.streaming_message_id.as_deref());
+        let working_active = streaming_message_id.is_some() && eval_working_active();
         let streaming_msg_id = if working_active {
             streaming_message_id.map(str::to_owned)
         } else {
@@ -31317,7 +31317,7 @@ mod bot_tone_picker_tests {
     }
 
     #[test]
-    fn assistant_markdown_cache_matches_uncached_and_evicts_lru_with_timings() {
+    fn assistant_markdown_cache_matches_uncached_and_evicts_lru() {
         let cache = Arc::new(Mutex::new(StreamingMarkdownCache::default()));
         let sample = "## 점검 요약\n\n변경 파일 3건을 확인했습니다.\n\n- `bots_pane.rs`: 캐시 적용\n- `thread_pane.rs`: 변경 없음\n- `working_card.rs`: 상태 확인\n\n| 항목 | 결과 |\n| --- | --- |\n| 캐시 | 적중 |\n| 필터 | 호이스트 |\n\n```rust\nfn parse_cached() -> usize {\n    let values = [1, 2, 3, 4];\n    values.iter().sum()\n}\n```\n\n```a2ui\n{\"type\":\"card\",\"title\":\"승인 대기\"}\n```\n\n> 확인 후 다음 단계로 진행하세요.\n";
         let expected = parse_message_blocks(sample);
@@ -31332,8 +31332,19 @@ mod bot_tone_picker_tests {
         assert_eq!(third.as_slice(), parse_message_blocks(&updated).as_slice());
         assert!(!Arc::ptr_eq(&first, &third));
 
-        let streaming = parse_assistant_message_blocks(&cache, "bot-msg-stream", sample, true);
-        assert!(!Arc::ptr_eq(&first, &streaming));
+        let same_id_stream =
+            parse_assistant_message_blocks(&cache, "bot-msg-transition", sample, true);
+        let same_id_completed_1 =
+            parse_assistant_message_blocks(&cache, "bot-msg-transition", sample, false);
+        let same_id_completed_2 =
+            parse_assistant_message_blocks(&cache, "bot-msg-transition", sample, false);
+        assert_eq!(
+            same_id_stream.as_slice(),
+            parse_streaming_message_blocks(sample).as_slice()
+        );
+        assert_eq!(same_id_completed_1.as_slice(), expected.as_slice());
+        assert!(!Arc::ptr_eq(&same_id_stream, &same_id_completed_1));
+        assert!(Arc::ptr_eq(&same_id_completed_1, &same_id_completed_2));
 
         for idx in 0..130usize {
             let id = format!("evict-msg-{idx}");
@@ -31344,29 +31355,12 @@ mod bot_tone_picker_tests {
         assert!(!Arc::ptr_eq(&first, &after_evict));
         assert_eq!(after_evict.as_slice(), expected.as_slice());
 
-        let iterations = 400usize;
-        let uncached_start = std::time::Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(parse_message_blocks(std::hint::black_box(sample)));
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
         }
-        let uncached_elapsed = uncached_start.elapsed();
-
-        let _ = parse_assistant_message_blocks(&cache, "bench-msg", sample, false);
-        let cached_start = std::time::Instant::now();
-        for _ in 0..iterations {
-            std::hint::black_box(parse_assistant_message_blocks(
-                &cache,
-                "bench-msg",
-                std::hint::black_box(sample),
-                false,
-            ));
-        }
-        let cached_elapsed = cached_start.elapsed();
-        println!(
-            "theo2_md_cache iterations={iterations} uncached_us={} cached_us={}",
-            uncached_elapsed.as_micros(),
-            cached_elapsed.as_micros()
-        );
+        let after_clear = parse_assistant_message_blocks(&cache, "bot-msg-1", sample, false);
+        assert!(!Arc::ptr_eq(&after_evict, &after_clear));
+        assert_eq!(after_clear.as_slice(), expected.as_slice());
     }
 
     #[test]
@@ -31478,6 +31472,8 @@ mod bot_tone_picker_tests {
             SessionLiveness,
             Option<&BotWorkingTurnState>,
             &[GenUiBlock],
+            bool,
+            bool,
         ); 5] = [
             (
                 "active_with_work",
@@ -31486,6 +31482,8 @@ mod bot_tone_picker_tests {
                 SessionLiveness::Active,
                 Some(&active_turn),
                 &genui_blocks,
+                true,
+                true,
             ),
             (
                 "active_streaming_without_work",
@@ -31494,6 +31492,8 @@ mod bot_tone_picker_tests {
                 SessionLiveness::Idle,
                 Some(&active_turn),
                 &genui_blocks,
+                false,
+                true,
             ),
             (
                 "completed_card",
@@ -31502,6 +31502,8 @@ mod bot_tone_picker_tests {
                 SessionLiveness::Idle,
                 Some(&completed_turn),
                 &genui_blocks,
+                false,
+                true,
             ),
             (
                 "empty_runs_no_stream",
@@ -31510,6 +31512,8 @@ mod bot_tone_picker_tests {
                 SessionLiveness::Active,
                 Some(&no_stream_turn),
                 &[],
+                false,
+                false,
             ),
             (
                 "no_turn_empty_genui",
@@ -31518,6 +31522,8 @@ mod bot_tone_picker_tests {
                 SessionLiveness::Idle,
                 None,
                 &[],
+                false,
+                false,
             ),
         ];
 
@@ -31543,23 +31549,40 @@ mod bot_tone_picker_tests {
             (hide, has_card)
         };
 
-        for (label, runs, msgs, liveness, turn, blocks) in scenarios {
+        for (label, runs, msgs, liveness, turn, blocks, expect_stream_hidden, expect_eval_called) in
+            scenarios
+        {
             let visible = visible_genui_blocks(blocks);
-            let streaming_id = turn.and_then(|t| t.streaming_message_id.as_deref());
-            let working_active = streaming_id.is_some()
-                && build_bot_working_card_data(
-                    &bot,
-                    runs,
-                    msgs,
-                    &[],
-                    liveness,
-                    turn,
-                    2_000,
-                    palette,
-                )
-                .is_some_and(|card| card.visual_state.is_active_turn());
-            let filter =
-                BotFeedRowFilter::from_visible_genui(working_active, streaming_id, &visible);
+            let mut eval_called = false;
+            let filter = BotFeedRowFilter::from_turn(turn, &visible, || {
+                eval_called = true;
+                build_bot_working_card_data(&bot, runs, msgs, &[], liveness, turn, 2_000, palette)
+                    .is_some_and(|card| card.visual_state.is_active_turn())
+            });
+            assert_eq!(eval_called, expect_eval_called, "scenario={label}");
+            assert_eq!(
+                filter.should_hide_streaming_message("m-stream"),
+                expect_stream_hidden,
+                "scenario={label}"
+            );
+            if !blocks.is_empty() {
+                assert!(filter.has_stored_card("m-card-open"), "scenario={label}");
+                assert!(filter.has_stored_card("m-card-sub"), "scenario={label}");
+                assert!(
+                    !filter.has_stored_card("m-card-dismissed"),
+                    "scenario={label}"
+                );
+                assert!(!filter.has_stored_card("m-card-closed"), "scenario={label}");
+                assert!(
+                    !filter.has_stored_card("m-card-expired"),
+                    "scenario={label}"
+                );
+                assert!(
+                    !filter.has_stored_card("m-card-cancelled"),
+                    "scenario={label}"
+                );
+                assert!(!filter.has_stored_card("m-plain"), "scenario={label}");
+            }
             for msg in &messages {
                 let expected =
                     original_per_row(runs, msgs, liveness, turn, blocks, &msg.message_id);
@@ -31574,58 +31597,5 @@ mod bot_tone_picker_tests {
                 );
             }
         }
-
-        let frames = 100usize;
-        let visible_rows = 60usize;
-        let row_ids: Vec<&str> = (0..visible_rows)
-            .map(|i| messages[i % messages.len()].message_id.as_str())
-            .collect();
-
-        let before_start = std::time::Instant::now();
-        for _ in 0..frames {
-            for msg_id in &row_ids {
-                std::hint::black_box(original_per_row(
-                    &running_runs,
-                    &messages,
-                    SessionLiveness::Active,
-                    Some(&active_turn),
-                    &genui_blocks,
-                    msg_id,
-                ));
-            }
-        }
-        let before_elapsed = before_start.elapsed();
-
-        let after_start = std::time::Instant::now();
-        for _ in 0..frames {
-            let visible = visible_genui_blocks(&genui_blocks);
-            let streaming_id = active_turn.streaming_message_id.as_deref();
-            let working_active = streaming_id.is_some()
-                && build_bot_working_card_data(
-                    &bot,
-                    &running_runs,
-                    &messages,
-                    &[],
-                    SessionLiveness::Active,
-                    Some(&active_turn),
-                    2_000,
-                    palette,
-                )
-                .is_some_and(|card| card.visual_state.is_active_turn());
-            let filter =
-                BotFeedRowFilter::from_visible_genui(working_active, streaming_id, &visible);
-            for msg_id in &row_ids {
-                std::hint::black_box((
-                    filter.should_hide_streaming_message(msg_id),
-                    filter.has_stored_card(msg_id),
-                ));
-            }
-        }
-        let after_elapsed = after_start.elapsed();
-        println!(
-            "theo2_row_filter frames={frames} rows={visible_rows} before_us={} after_us={}",
-            before_elapsed.as_micros(),
-            after_elapsed.as_micros()
-        );
     }
 }
