@@ -304,6 +304,57 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 ctx.skip_csp,
             ))
         }
+        Some("worktree-conflicts") => {
+            let project_req_id = id.clone();
+            let loaded = run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                let mut storage_id = id.clone();
+                aliases.storage_id(&mut storage_id);
+                if scope.is_restricted() && !scope.allows(Some(&storage_id), &aliases) {
+                    return Err(af_desk_db::DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!("No project {project_req_id}"),
+                    });
+                }
+                let project = db.get_project(&storage_id)?;
+                let mut public_id = project.id.clone();
+                aliases.public_id(&mut public_id);
+                let sessions = db.list_sessions(Some(&storage_id), None, None, false)?;
+                Ok((public_id, project, sessions))
+            })
+            .await;
+            let (public_id, project, sessions) = match loaded {
+                Ok(data) => data,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let project_root = PathBuf::from(&project.path);
+            let default_branch = project.default_branch.clone();
+            let include_worktree_paths = !is_restricted
+                && !ctx.actor.starts_with("mobile:")
+                && ctx.grant == af_policy::ElevationGrant::Owner;
+            let report = tokio::task::spawn_blocking(move || {
+                crate::worktree_conflict::detect_project_worktree_conflicts(
+                    &public_id,
+                    &project_root,
+                    default_branch.as_deref(),
+                    &sessions,
+                    include_worktree_paths,
+                )
+            })
+            .await;
+            Some(match report {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "conflict_scan_failed",
+                    &err.to_string(),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            })
+        }
         Some("commands") => {
             let provider_filter = match parse_provider_filter_query(ctx.raw_query) {
                 Ok(filter) => filter,
@@ -1224,10 +1275,11 @@ mod tests {
         assert!(serde_json::to_value(after).is_err());
     }
 
-    async fn req_json(
+    async fn req_json_with_token(
         port: u16,
         method: &str,
         path: &str,
+        token: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         let stream = TcpStream::connect(("127.0.0.1", port))
@@ -1245,7 +1297,7 @@ mod tests {
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {TOKEN}"));
+            .header("authorization", format!("Bearer {token}"));
         let bytes = if let Some(val) = body {
             builder = builder.header("content-type", "application/json");
             Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
@@ -1258,6 +1310,15 @@ mod tests {
         let collected = resp.into_body().collect().await.expect("collect body");
         let val: Value = serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null);
         (status, val)
+    }
+
+    async fn req_json(
+        port: u16,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        req_json_with_token(port, method, path, TOKEN, body).await
     }
 
     #[test]
@@ -1544,6 +1605,7 @@ mod tests {
             instance_id: "894-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -1974,6 +2036,287 @@ mod tests {
             assert!(find_exec("runner"));
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn http_project_worktree_conflicts_enforces_overlap_and_mobile_scope() {
+        let root = temp_root("http-wt-conflicts");
+        let lock_home = root.join("home");
+        let data_dir = root.join("data");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        let p1_dir = root.join("repo-p1");
+        let p2_dir = root.join("repo-p2");
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        let wt_c = root.join("wt-c");
+        let wt_arch = root.join("wt-arch");
+        for dir in [
+            &lock_home,
+            &data_dir,
+            &discovery_home,
+            &discovery_bin,
+            &p1_dir,
+            &p2_dir,
+        ] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        for repo in [&p1_dir, &p2_dir] {
+            fs::create_dir_all(repo.join("src")).expect("mkdir src");
+            fs::write(repo.join("src/shared.rs"), "pub fn shared() {}\n").expect("write shared");
+            fs::write(repo.join("src/other.rs"), "pub fn other() {}\n").expect("write other");
+            git(repo, &["init", "-q", "-b", "main"]);
+            git(repo, &["config", "user.name", "Test"]);
+            git(repo, &["config", "user.email", "test@example.com"]);
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "init"]);
+        }
+        for (name, wt) in [("a", &wt_a), ("b", &wt_b), ("c", &wt_c), ("arch", &wt_arch)] {
+            git(
+                &p1_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("br-{name}"),
+                    &wt.display().to_string(),
+                    "main",
+                ],
+            );
+        }
+        fs::write(
+            wt_a.join("src/shared.rs"),
+            "pub fn shared() { let _ = 1; }\n",
+        )
+        .expect("edit a");
+        git(&wt_a, &["commit", "-q", "-am", "commit a"]);
+        fs::write(
+            wt_b.join("src/shared.rs"),
+            "pub fn shared() { let _ = 2; }\n",
+        )
+        .expect("edit b");
+        fs::write(wt_c.join("src/other.rs"), "pub fn other() { let _ = 3; }\n").expect("edit c");
+        fs::write(
+            wt_arch.join("src/shared.rs"),
+            "pub fn shared() { let _ = 4; }\n",
+        )
+        .expect("edit arch");
+
+        let config = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.7.14-d28c5".to_string(),
+            instance_id: "d28c5-inst".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let server =
+            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+                .await
+                .expect("spawn server");
+        let port = server.local_addr.port();
+
+        let (st, p1_resp) = req_json(
+            port,
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Repo One", "path": p1_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{p1_resp}");
+        let p1_id = p1_resp["project"]["id"]
+            .as_str()
+            .expect("p1 id")
+            .to_string();
+
+        let (st, p2_resp) = req_json(
+            port,
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Repo Two Secret", "path": p2_dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{p2_resp}");
+        let p2_id = p2_resp["project"]["id"]
+            .as_str()
+            .expect("p2 id")
+            .to_string();
+
+        let db = server.state().db.as_ref().expect("db").clone();
+        let insert_wt_session = |project_id: &str,
+                                 sid: &str,
+                                 provider: &str,
+                                 wt: &Path,
+                                 archived_at: Option<&str>| {
+            seed_session_row(&db, project_id, wt, sid, "agent", archived_at);
+            let wt_str = wt.to_string_lossy().into_owned();
+            db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET provider = ?1, worktree_path = ?2, title = ?3 WHERE id = ?4",
+                        params![provider, wt_str, format!("Title {sid}"), sid],
+                    )?;
+                    Ok(())
+                })
+                .expect("update session worktree");
+        };
+        let all_providers = super::SupportedProvider::ALL;
+        insert_wt_session(&p1_id, "wt-sess-a", all_providers[0].id(), &wt_a, None);
+        insert_wt_session(
+            &p1_id,
+            "wt-sess-b",
+            all_providers[1 % all_providers.len()].id(),
+            &wt_b,
+            None,
+        );
+        insert_wt_session(&p1_id, "wt-sess-c", all_providers[0].id(), &wt_c, None);
+        insert_wt_session(
+            &p1_id,
+            "wt-sess-arch",
+            all_providers[0].id(),
+            &wt_arch,
+            Some("2099-01-01T00:00:00.000Z"),
+        );
+        insert_wt_session(&p2_id, "wt-sess-p2", all_providers[0].id(), &p2_dir, None);
+
+        let mobile_token = "cds_d28c5_p1_ro";
+        let mobile_unrestricted_token = "cds_d28c5_unrestricted_std";
+        fs::write(
+            data_dir.join("remote-access.json"),
+            json!({
+                "devices": [
+                    {
+                        "id": "dev-d28c5-ro",
+                        "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_token.as_bytes()),
+                        "label": "Phone RO",
+                        "scope": "mobile:readonly",
+                        "boundHost": format!("127.0.0.1:{port}"),
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "projectIds": [p1_id]
+                    },
+                    {
+                        "id": "dev-d28c5-unrestricted",
+                        "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_unrestricted_token.as_bytes()),
+                        "label": "Phone Unrestricted",
+                        "scope": "mobile:standard",
+                        "boundHost": format!("127.0.0.1:{port}"),
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "projectIds": []
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write remote-access");
+        server.state().batch2_state.load_mobile_sessions(&data_dir);
+
+        let (owner_st, owner_body) = req_json(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/worktree-conflicts"),
+            None,
+        )
+        .await;
+        assert_eq!(owner_st, StatusCode::OK, "{owner_body}");
+        assert_eq!(owner_body["classA"], true);
+        assert_eq!(owner_body["activeSessionCount"], 3);
+        let conflicts = owner_body["conflicts"].as_array().expect("conflicts");
+        assert_eq!(conflicts.len(), 1, "{owner_body}");
+        assert_eq!(conflicts[0]["sessionA"]["id"], "wt-sess-a");
+        assert_eq!(conflicts[0]["sessionB"]["id"], "wt-sess-b");
+        assert_eq!(conflicts[0]["overlappingPaths"], json!(["src/shared.rs"]));
+        assert!(conflicts[0]["sessionA"]["worktreePath"].is_string());
+
+        let (ro_st, ro_body) = req_json_with_token(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/worktree-conflicts"),
+            mobile_token,
+            None,
+        )
+        .await;
+        assert_eq!(ro_st, StatusCode::OK, "{ro_body}");
+        assert_eq!(ro_body["conflicts"].as_array().expect("conflicts").len(), 1);
+        assert!(
+            ro_body["conflicts"][0]["sessionA"]
+                .get("worktreePath")
+                .is_none()
+        );
+        assert!(
+            ro_body["conflicts"][0]["sessionB"]
+                .get("worktreePath")
+                .is_none()
+        );
+        assert!(!ro_body.to_string().contains("wt-sess-p2"));
+
+        let (std_st, std_body) = req_json_with_token(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/worktree-conflicts"),
+            mobile_unrestricted_token,
+            None,
+        )
+        .await;
+        assert_eq!(std_st, StatusCode::OK, "{std_body}");
+        assert!(
+            std_body["conflicts"][0]["sessionA"]
+                .get("worktreePath")
+                .is_none()
+        );
+        assert!(
+            std_body["conflicts"][0]["sessionB"]
+                .get("worktreePath")
+                .is_none()
+        );
+
+        let (foreign_st, foreign_body) = req_json_with_token(
+            port,
+            "GET",
+            &format!("/api/projects/{p2_id}/worktree-conflicts"),
+            mobile_token,
+            None,
+        )
+        .await;
+        let (missing_st, missing_body) = req_json_with_token(
+            port,
+            "GET",
+            "/api/projects/nonexistent-project/worktree-conflicts",
+            mobile_token,
+            None,
+        )
+        .await;
+        assert_eq!(foreign_st, StatusCode::NOT_FOUND, "{foreign_body}");
+        assert_eq!(missing_st, StatusCode::NOT_FOUND, "{missing_body}");
+        assert_eq!(foreign_body["error"]["code"], "project_not_found");
+        assert_eq!(missing_body["error"]["code"], "project_not_found");
+
+        drop(db);
+        server.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

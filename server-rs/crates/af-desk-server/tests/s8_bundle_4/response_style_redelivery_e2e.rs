@@ -231,6 +231,7 @@ async fn spawn_style_server(
         instance_id: instance_id.to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

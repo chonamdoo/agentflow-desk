@@ -251,6 +251,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/diagnostics/harness",
+        "/api/diagnostics/harness",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/providers/*/update",
         "/api/providers/codex/update",
         MobileReadScopePolicy::DeniedForMobile,
@@ -278,7 +283,7 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/provider-accounts/*/impact",
         "/api/provider-accounts/acc-1/impact",
-        MobileReadScopePolicy::DeniedForMobile,
+        MobileReadScopePolicy::OwnerOnlyInHandler,
     ),
     route_policy(
         "/api/webhooks",

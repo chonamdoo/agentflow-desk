@@ -1161,6 +1161,7 @@ mod tests {
         let mut caps = Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items: Default::default(),
+            ..Default::default()
         };
         caps.items.insert(
             CapabilityId::PersonalAssistReplyStyle.id().into(),

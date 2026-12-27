@@ -350,6 +350,8 @@ pub struct ProviderLoginSessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_user_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -594,6 +596,7 @@ mod tests {
             request_id: None,
             auth_generation: Some(1),
             device_user_code: None,
+            authorization_url: None,
             reason_code: None,
             message: None,
             deduplicated: None,

@@ -293,6 +293,7 @@ mod tests {
             .into_iter()
             .map(|id| (id.id().to_string(), CapabilityState::Available))
             .collect(),
+            ..Default::default()
         }));
         state.reset_for_bot("bot-1".into(), Some(saved), host_mode, false);
         state

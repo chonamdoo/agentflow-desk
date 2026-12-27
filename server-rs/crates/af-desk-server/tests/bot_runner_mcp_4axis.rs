@@ -211,6 +211,7 @@ async fn runner_hub_hardened_bot_event_dedup_gap_stale_and_secret_rejection() {
         instance_id: "runner-4axis-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -544,6 +545,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
         instance_id: "mcp-4axis-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

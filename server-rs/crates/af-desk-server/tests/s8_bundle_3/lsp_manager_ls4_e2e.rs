@@ -410,6 +410,7 @@ async fn ls4_real_server_query_route_gates_new_operations_fail_closed_with_zero_
         instance_id: format!("inst-lsp-ls4-{}", Uuid::new_v4()),
         attach_port: Some(0),
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

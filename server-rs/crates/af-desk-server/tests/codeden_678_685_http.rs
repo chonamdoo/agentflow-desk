@@ -110,6 +110,7 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
         instance_id: "inst-678-685".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -429,6 +430,7 @@ async fn http_triage_accept_and_decline_decode_percent_encoded_item_id_and_popul
         instance_id: "inst-triage-percent".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -651,6 +653,7 @@ async fn http_session_create_rejects_inline_conflict_without_conflict_id() {
         instance_id: "inst-conflict-id".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

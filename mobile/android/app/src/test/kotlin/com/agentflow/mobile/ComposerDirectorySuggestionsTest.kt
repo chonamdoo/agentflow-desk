@@ -39,7 +39,21 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
+import java.io.File
+import java.io.FileOutputStream
+import org.robolectric.annotation.GraphicsMode
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
@@ -129,6 +143,24 @@ class ComposerDirectorySuggestionsTest {
         connectionLost = connectionLost,
     )
 
+    private fun dirItem(name: String, skills: Boolean = true) = ComposerDirectoryItem(
+        name = name,
+        kind = if (skills) ComposerDirectoryItem.KIND_SKILL else ComposerDirectoryItem.KIND_FILE,
+    )
+
+    private fun testSource(
+        hostId: String = "host-1",
+        baseUrl: String = "https://desk.example",
+        pairedAt: Long = 10L,
+        read: suspend (ComposerDirectoryTarget, Boolean) -> Result<List<String>>,
+    ) = ComposerDirectorySource(
+        hostId = hostId,
+        baseUrl = baseUrl,
+        pairedAt = pairedAt,
+    ) { target, skills, _ ->
+        read(target, skills).map { list -> list.map { dirItem(it, skills = skills) } }
+    }
+
     private fun suggestionMatcher(text: String) =
         hasText(text, substring = true) and
             hasClickAction() and
@@ -146,11 +178,7 @@ class ComposerDirectorySuggestionsTest {
         var draft by mutableStateOf("")
         var sends = 0
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { target, skills ->
+        val source = testSource() { target, skills ->
             requests += target to skills
             Result.success(
                 listOf(
@@ -218,11 +246,7 @@ class ComposerDirectorySuggestionsTest {
         var draft by mutableStateOf("")
         var sends = 0
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { target, skills ->
+        val source = testSource() { target, skills ->
             requests += target to skills
             Result.success(
                 listOf(
@@ -288,11 +312,7 @@ class ComposerDirectorySuggestionsTest {
         var target by mutableStateOf<ComposerDirectoryTarget?>(ComposerDirectoryTarget.Session("sess-1"))
         var provideHost by mutableStateOf(true)
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { reqTarget, skills ->
+        val source = testSource() { reqTarget, skills ->
             requests += reqTarget to skills
             Result.success(listOf(if (skills) "bot-skill" else "README.md"))
         }
@@ -373,7 +393,7 @@ class ComposerDirectorySuggestionsTest {
         val deferredDismissed = CompletableDeferred<Result<List<String>>>()
 
         var activeSource by mutableStateOf(
-            ComposerDirectorySource("host-a", "https://a.example", 1L) { _, _ ->
+            testSource("host-a", "https://a.example", 1L) { _, _ ->
                 deferredHostA.await()
             },
         )
@@ -399,7 +419,7 @@ class ComposerDirectorySuggestionsTest {
         input.performTextInput("/")
         composeRule.waitForIdle()
 
-        activeSource = ComposerDirectorySource("host-b", "https://a.example", 1L) { _, _ ->
+        activeSource = testSource("host-b", "https://a.example", 1L) { _, _ ->
             deferredHostB.await()
         }
         composeRule.waitForIdle()
@@ -411,7 +431,7 @@ class ComposerDirectorySuggestionsTest {
         composeRule.waitForIdle()
         suggestionNode("fresh-host-b-skill").assertIsDisplayed()
 
-        activeSource = ComposerDirectorySource("host-b", "https://c.example", 1L) { _, _ ->
+        activeSource = testSource("host-b", "https://c.example", 1L) { _, _ ->
             deferredBaseC.await()
         }
         composeRule.waitForIdle()
@@ -420,7 +440,7 @@ class ComposerDirectorySuggestionsTest {
         composeRule.waitForIdle()
         suggestionNode("fresh-base-c-skill").assertIsDisplayed()
 
-        activeSource = ComposerDirectorySource("host-b", "https://c.example", 2L) { _, _ ->
+        activeSource = testSource("host-b", "https://c.example", 2L) { _, _ ->
             deferredRepaired.await()
         }
         composeRule.waitForIdle()
@@ -429,7 +449,7 @@ class ComposerDirectorySuggestionsTest {
         composeRule.waitForIdle()
         suggestionNode("repaired-skill").assertIsDisplayed()
 
-        activeSource = ComposerDirectorySource("host-b", "https://c.example", 3L) { reqTarget, _ ->
+        activeSource = testSource("host-b", "https://c.example", 3L) { reqTarget, _ ->
             if (reqTarget == ComposerDirectoryTarget.Session("sess-1")) {
                 deferredSession1.await()
             } else {
@@ -447,7 +467,7 @@ class ComposerDirectorySuggestionsTest {
         composeRule.waitForIdle()
         suggestionNode("fresh-session-2-skill").assertIsDisplayed()
 
-        activeSource = ComposerDirectorySource("host-b", "https://c.example", 4L) { _, _ ->
+        activeSource = testSource("host-b", "https://c.example", 4L) { _, _ ->
             deferredDismissed.await()
         }
         composeRule.waitForIdle()
@@ -467,11 +487,7 @@ class ComposerDirectorySuggestionsTest {
         val pendingSkill = CompletableDeferred<Result<List<String>>>()
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
         var skillCalls = 0
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { reqTarget, skills ->
+        val source = testSource() { reqTarget, skills ->
             requests += reqTarget to skills
             if (skills) {
                 skillCalls += 1
@@ -572,11 +588,7 @@ class ComposerDirectorySuggestionsTest {
     fun manualPmAndProjectDirectivesArePreservedUntouchedWithoutSending() {
         var draft by mutableStateOf("")
         var sends = 0
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { _, _ ->
+        val source = testSource() { _, _ ->
             Result.success(listOf("plan", "project-sync"))
         }
 
@@ -625,11 +637,7 @@ class ComposerDirectorySuggestionsTest {
         var activeScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
         var sends = 0
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { target, skills ->
+        val source = testSource() { target, skills ->
             requests += target to skills
             when {
                 skills && target == ComposerDirectoryTarget.Home -> Result.success(listOf("home-skill"))
@@ -713,11 +721,7 @@ class ComposerDirectorySuggestionsTest {
     @Test
     fun projectSessionBotAndRoomSurfacesRespectDirectoryScope() {
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { target, skills ->
+        val source = testSource() { target, skills ->
             requests += target to skills
             when (target) {
                 is ComposerDirectoryTarget.Session -> Result.success(
@@ -871,11 +875,7 @@ class ComposerDirectorySuggestionsTest {
         var draft by mutableStateOf("")
         var sends = 0
         lateinit var inputModes: InputModeManager
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { _, skills ->
+        val source = testSource() { _, skills ->
             Result.success(
                 if (skills) listOf("review-pr", "deploy-check") else listOf("src/Main.kt"),
             )
@@ -934,11 +934,7 @@ class ComposerDirectorySuggestionsTest {
         var draft by mutableStateOf("")
         var sends = 0
         lateinit var inputModes: InputModeManager
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { _, skills ->
+        val source = testSource() { _, skills ->
             Result.success(
                 if (skills) listOf("review-pr", "deploy-check") else listOf("src/Main.kt"),
             )
@@ -998,11 +994,7 @@ class ComposerDirectorySuggestionsTest {
         var draft by mutableStateOf("")
         var target by mutableStateOf<ComposerDirectoryTarget>(malformedTargets.first())
         val requests = mutableListOf<Pair<ComposerDirectoryTarget, Boolean>>()
-        val source = ComposerDirectorySource(
-            hostId = "host-1",
-            baseUrl = "https://desk.example",
-            pairedAt = 10L,
-        ) { reqTarget, skills ->
+        val source = testSource() { reqTarget, skills ->
             requests += reqTarget to skills
             Result.success(listOf(if (skills) "review-pr" else "src/Main.kt"))
         }
@@ -1039,5 +1031,357 @@ class ComposerDirectorySuggestionsTest {
         assertEquals(listOf(ComposerDirectoryTarget.Session("sess-valid") to true), requests)
         composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
         suggestionNode("review-pr").assertIsDisplayed()
+    }
+
+    @Test
+    fun commandAndSkillParityShowsBothInsertsDistinctPrefixesAndHonorsExplicitSkillFilter() {
+        var draft by mutableStateOf("")
+        var sends = 0
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills, _ ->
+            if (!skills) {
+                Result.success(emptyList())
+            } else {
+                Result.success(
+                    listOf(
+                        ComposerDirectoryItem("review", "skill", "Review diff", null, "<scope>"),
+                        ComposerDirectoryItem("review", "command", "Run review command", "provider-a", "<target>"),
+                        ComposerDirectoryItem("ops:deploy-check", "command", "Check deploy state", "provider-a", null),
+                        ComposerDirectoryItem("skill:blocked-cmd", "command", "Should drop", null, null),
+                        ComposerDirectoryItem("custom-flow", "workflow", "Host custom command", "nova-ai", null),
+                    ),
+                )
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = { sends += 1 },
+                        directoryTarget = ComposerDirectoryTarget.Home,
+                        directoryProvider = "provider-a",
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("composer-directory-item-cmd-review").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-item-review").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-item-cmd-ops:deploy-check").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-item-cmd-custom-flow").assertIsDisplayed()
+        composeRule.onAllNodesWithText("blocked-cmd", substring = true).assertCountEquals(0)
+
+        composeRule.onNodeWithTag("composer-directory-item-cmd-ops:deploy-check").performClick()
+        composeRule.waitForIdle()
+        assertEquals("/ops:deploy-check ", draft)
+        assertEquals(0, sends)
+
+        input.performTextReplacement("/skill:rev")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-directory-item-review").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("composer-directory-item-cmd-review").assertCountEquals(0)
+        composeRule.onNodeWithTag("composer-directory-item-review").performClick()
+        composeRule.waitForIdle()
+        assertEquals("/skill:review ", draft)
+        assertEquals(0, sends)
+    }
+
+    @Test
+    fun slashPrefixFilteringDoesNotMatchSkillTokenCharacters() {
+        var draft by mutableStateOf("")
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills, _ ->
+            if (!skills) {
+                Result.success(emptyList())
+            } else {
+                Result.success(
+                    listOf(
+                        ComposerDirectoryItem("tdd", ComposerDirectoryItem.KIND_SKILL, "TDD skill"),
+                        ComposerDirectoryItem("lint-check", ComposerDirectoryItem.KIND_SKILL, "Lint skill"),
+                    ),
+                )
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = {},
+                        directoryTarget = ComposerDirectoryTarget.Home,
+                    )
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        for (query in listOf("/skill:l", "/l", "/i", "/k")) {
+            input.performTextReplacement(query)
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithTag("composer-directory-item-tdd").assertCountEquals(0)
+        }
+        input.performTextReplacement("/sk")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-directory-item-tdd").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-directory-item-lint-check").assertIsDisplayed()
+    }
+
+    @Test
+    fun staleProviderResponseDoesNotOverwriteNewerProviderSelection() {
+        var draft by mutableStateOf("/")
+        var provider by mutableStateOf("provider-a")
+        val deferredA = CompletableDeferred<Result<List<ComposerDirectoryItem>>>()
+        val deferredB = CompletableDeferred<Result<List<ComposerDirectoryItem>>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills, reqProvider ->
+            if (!skills) {
+                Result.success(emptyList())
+            } else if (reqProvider == "provider-a") {
+                deferredA.await()
+            } else {
+                deferredB.await()
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    UnifiedChatComposer(
+                        value = draft,
+                        placeholder = "메시지를 입력하세요",
+                        canSend = draft.isNotBlank(),
+                        isSending = false,
+                        onEdit = { draft = it },
+                        onSend = {},
+                        directoryTarget = ComposerDirectoryTarget.Session("sess-race"),
+                        directoryProvider = provider,
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        provider = "provider-b"
+        composeRule.waitForIdle()
+
+        deferredA.complete(Result.success(listOf(ComposerDirectoryItem("stale-a-cmd", ComposerDirectoryItem.KIND_COMMAND))))
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("composer-directory-item-cmd-stale-a-cmd").assertCountEquals(0)
+
+        deferredB.complete(Result.success(listOf(ComposerDirectoryItem("fresh-b-cmd", ComposerDirectoryItem.KIND_COMMAND))))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-directory-item-cmd-fresh-b-cmd").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("composer-directory-item-cmd-stale-a-cmd").assertCountEquals(0)
+    }
+
+    @Test
+    fun providerSwitchRefreshesSlashDirectorySupportsArbitraryProviderAndRoutesSessionOverride() {
+        val requests = mutableListOf<Triple<ComposerDirectoryTarget, Boolean, String?>>()
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { target, skills, provider ->
+            requests += Triple(target, skills, provider)
+            if (!skills) {
+                Result.success(listOf(dirItem("src/App.kt", skills = false)))
+            } else {
+                val cmdName = when (provider) {
+                    "nova-ai" -> "nova-check"
+                    "provider-b" -> "b-check"
+                    else -> "a-check"
+                }
+                Result.success(listOf(ComposerDirectoryItem(cmdName, "command", "Cmd for $provider", provider)))
+            }
+        }
+
+        var sessionState by mutableStateOf(
+            ProjectSessionUiState(
+                projectName = "AgentFlow",
+                sessionId = "sess-p1",
+                session = ProjectSessionSummary(
+                    sessionId = "sess-p1",
+                    projectId = "proj-p1",
+                    title = "세션",
+                    status = "idle",
+                    provider = "provider-a",
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    Box(Modifier.width(360.dp).height(740.dp)) {
+                        ProjectSessionScreen(
+                            state = sessionState,
+                            scope = MobileScope.MOBILE_STANDARD.wire,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            onEditInput = { sessionState = sessionState.copy(inputText = it) },
+                            onSendMessage = {},
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                            onRetry = {},
+                            onBack = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performClick()
+        input.performTextInput("/")
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(Triple(ComposerDirectoryTarget.Session("sess-p1"), true, "provider-a")))
+        composeRule.onNodeWithTag("composer-directory-item-cmd-a-check").assertIsDisplayed()
+
+        sessionState = sessionState.copy(
+            selectedModel = ChatModelOption("acc-b", "provider-b", "model-b", "Model B"),
+        )
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(Triple(ComposerDirectoryTarget.Session("sess-p1"), true, "provider-b")))
+        composeRule.onNodeWithTag("composer-directory-item-cmd-b-check").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("composer-directory-item-cmd-a-check").assertCountEquals(0)
+
+        sessionState = sessionState.copy(
+            selectedModel = ChatModelOption("acc-nova", "nova-ai", "nova-1", "Nova 1"),
+        )
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(Triple(ComposerDirectoryTarget.Session("sess-p1"), true, "nova-ai")))
+        composeRule.onNodeWithTag("composer-directory-item-cmd-nova-check").assertIsDisplayed()
+
+        input.performTextReplacement("@src")
+        composeRule.waitForIdle()
+        assertTrue(requests.contains(Triple(ComposerDirectoryTarget.Session("sess-p1"), false, null)))
+        suggestionNode("App.kt").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h640dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun captureSlashCommandsAndSkillsAt320dpLightAndDark() {
+        var darkTheme by mutableStateOf(false)
+        var draft by mutableStateOf("/")
+        var hostView: View? = null
+        val outDir = File(System.getProperty("af.evidence.dir") ?: "build/reports/screenshots/slash-commands-s01")
+        val source = ComposerDirectorySource(
+            hostId = "host-1",
+            baseUrl = "https://desk.example",
+            pairedAt = 10L,
+        ) { _, skills, _ ->
+            if (!skills) {
+                Result.success(emptyList())
+            } else {
+                Result.success(
+                    listOf(
+                        ComposerDirectoryItem(
+                            name = "ops:deploy-verification",
+                            kind = ComposerDirectoryItem.KIND_COMMAND,
+                            description = "배포 전 전체 빌드와 상태 점검을 실행합니다",
+                            provider = "provider-a",
+                            argumentHint = "<env>",
+                        ),
+                        ComposerDirectoryItem(
+                            name = "review-pr",
+                            kind = ComposerDirectoryItem.KIND_SKILL,
+                            description = "변경 사항을 두 축으로 요약하고 위험을 점검합니다",
+                            argumentHint = "<branch>",
+                        ),
+                        ComposerDirectoryItem(
+                            name = "custom-workflow-check",
+                            kind = "workflow",
+                            description = "임의 프로바이더 안전 확장 슬래시 명령입니다",
+                            provider = "nova-ai",
+                        ),
+                    ),
+                )
+            }
+        }
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                hostView = LocalView.current
+                CompositionLocalProvider(LocalComposerDirectory provides source) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(AgentFlowTokens.colors.bg)
+                            .padding(vertical = AgentFlowSpacing.s3u),
+                    ) {
+                        UnifiedChatComposer(
+                            value = draft,
+                            placeholder = "메시지를 입력하세요",
+                            canSend = true,
+                            isSending = false,
+                            onEdit = { draft = it },
+                            onSend = {},
+                            directoryTarget = ComposerDirectoryTarget.Home,
+                            directoryProvider = "provider-a",
+                        )
+                    }
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer-directory-panel").assertIsDisplayed()
+        val panelBounds = composeRule.onNodeWithTag("composer-directory-panel").getUnclippedBoundsInRoot()
+        assertTrue("panel right edge clipped: $panelBounds", panelBounds.right <= 320.dp)
+        savePng(renderView { hostView }, File(outDir, "slash-commands-light-320.png"))
+
+        composeRule.runOnIdle { darkTheme = true }
+        composeRule.waitForIdle()
+        val darkBounds = composeRule.onNodeWithTag("composer-directory-panel").getUnclippedBoundsInRoot()
+        assertTrue("dark panel right edge clipped: $darkBounds", darkBounds.right <= 320.dp)
+        savePng(renderView { hostView }, File(outDir, "slash-commands-dark-320.png"))
+    }
+
+    private fun renderView(provider: () -> View?): Bitmap {
+        composeRule.waitForIdle()
+        return composeRule.runOnIdle {
+            val view = requireNotNull(provider())
+            val width = view.width.takeIf { it > 0 } ?: view.measuredWidth
+            val height = view.height.takeIf { it > 0 } ?: view.measuredHeight
+            assertTrue(width > 0 && height > 0)
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bitmap))
+            bitmap
+        }
+    }
+
+    private fun savePng(bitmap: Bitmap, outFile: File) {
+        outFile.parentFile?.mkdirs()
+        FileOutputStream(outFile).use { stream ->
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream))
+        }
+        assertTrue(outFile.exists() && outFile.length() > 0L)
     }
 }

@@ -628,6 +628,7 @@ async fn spawn_guarded_server(root: &Path) -> RunningServer {
             version: "0.0.0-login-guard".to_string(),
             host_mode: HostMode::Normal,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: "login-guard".to_string(),
             legacy_upstream: None,
             shadow_log: None,

@@ -500,6 +500,7 @@ exec /bin/sleep 120
                 version: "test".into(),
                 host_mode: HostMode::Normal,
                 headless_host,
+                enable_ssh_attach: false,
                 instance_id: "fixture".into(),
                 legacy_upstream: None,
                 shadow_log: None,

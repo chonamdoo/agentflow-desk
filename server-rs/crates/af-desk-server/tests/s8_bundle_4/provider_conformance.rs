@@ -104,6 +104,7 @@ async fn spawn_test_server_in(
         instance_id: format!("conformance-{}", TEMP_SEQ.fetch_add(1, Ordering::Relaxed)),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode,
         resume_cmd: None,
     };

@@ -367,7 +367,7 @@ pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
 pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
     let canon = std::fs::canonicalize(path)?;
     let meta = std::fs::symlink_metadata(&canon)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path is symlink or non-directory",
@@ -378,6 +378,53 @@ pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
         dev: 0,
         ino: 0,
     })
+}
+
+#[cfg(unix)]
+pub fn open_pinned_dir_exact(path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a directory",
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is symlink or non-directory",
+        ));
+    }
+    let (dev, ino) = file_dev_ino(&lmeta);
+    if (cstat.dev, cstat.ino) != (dev, ino) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory changed while opening",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: path.to_path_buf(),
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn open_pinned_dir_exact(_path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exact no-follow directory pinning is unavailable on this platform",
+    ))
 }
 
 #[cfg(unix)]

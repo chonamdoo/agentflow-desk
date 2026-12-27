@@ -2,7 +2,8 @@ use crate::agy_sandbox_support::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedRea
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    oncall_repro, qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
+    host_managed_coding_worker, host_mobile_qa, oncall_repro, qa_headless_browser,
+    qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -517,6 +518,16 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
         #[cfg(not(feature = "skills-sync"))]
         state: disabled,
+    },
+    Row {
+        capability: Capability::HostManagedCodingWorker,
+        routes: &[],
+        state: host_managed_coding_worker,
+    },
+    Row {
+        capability: Capability::HostMobileQa,
+        routes: &[],
+        state: host_mobile_qa,
     },
 ];
 

@@ -1017,6 +1017,12 @@ impl ProviderDescriptor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthOriginSpec {
+    pub host: &'static str,
+    pub path_prefix: &'static str,
+}
+
 /// Setup probe and login command metadata for a provider.
 #[derive(Debug, Clone, Copy)]
 pub struct SetupSpec {
@@ -1027,6 +1033,7 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub oauth_origins: &'static [OAuthOriginSpec],
     pub sdk_required: bool,
 }
 
@@ -2999,7 +3006,7 @@ pub struct TurnRequest<'a> {
 }
 
 /// Concrete arguments and environment overrides for spawning a provider child process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProcessSpec {
     pub input: Option<String>,
     pub args: Vec<String>,
@@ -3007,6 +3014,88 @@ pub struct ProcessSpec {
     pub env_remove: Vec<String>,
     pub login_guard: login_dirs::LoginDirGuard,
     pub settings_at: Option<usize>,
+}
+
+fn is_redacted_process_env_key(key: &str) -> bool {
+    if af_redact::is_sensitive_key(key) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("AFDESK_EXT_MCP_")
+        || upper.starts_with("AF_MCP_SECRET_")
+        || upper.contains("AUTHORIZATION")
+        || upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+}
+
+fn sensitive_process_arg_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--append-system-prompt"
+            | "--system-prompt"
+            | "--resume"
+            | "--token"
+            | "--password"
+            | "--api-key"
+            | "--secret"
+            | "-H"
+            | "--header"
+    )
+}
+
+fn redact_process_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if sensitive_process_arg_option(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if let Some((opt, _)) = arg.split_once('=')
+            && sensitive_process_arg_option(opt)
+        {
+            out.push(format!("{opt}=[REDACTED]"));
+            continue;
+        }
+        out.push(af_redact::redact_sensitive_text(arg));
+    }
+    out
+}
+
+impl std::fmt::Debug for ProcessSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, std::borrow::Cow<'_, str>> = self
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let display = if is_redacted_process_env_key(k) {
+                    std::borrow::Cow::Borrowed("[REDACTED]")
+                } else {
+                    std::borrow::Cow::Owned(af_redact::redact_sensitive_text(v))
+                };
+                (k.as_str(), display)
+            })
+            .collect();
+        let redacted_args = redact_process_args(&self.args);
+        f.debug_struct("ProcessSpec")
+            .field("input", &self.input.as_ref().map(|_| "[REDACTED]"))
+            .field("args", &redacted_args)
+            .field("env", &redacted_env)
+            .field("env_remove", &self.env_remove)
+            .field("login_guard", &self.login_guard)
+            .field("settings_at", &self.settings_at)
+            .finish()
+    }
 }
 
 /// Output stream dialect parsed by `drivers::run_one_shot`.
@@ -3540,6 +3629,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -3613,6 +3703,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
@@ -4439,5 +4530,81 @@ pub(crate) mod tests {
             assert!(!cap.allows_native_exclusive());
             assert!(!cap.allows_host_exclusive());
         }
+    }
+
+    #[test]
+    fn process_spec_debug_redacts_mcp_oauth_tokens_and_sensitive_env() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AFDESK_EXT_MCP_TOKEN_0_REMOTE".to_string(),
+            "oauth-access-token-secret-xyz".to_string(),
+        );
+        env.insert(
+            "AFDESK_EXT_MCP_HDR_0_0_X_KEY".to_string(),
+            "custom-header-secret-xyz".to_string(),
+        );
+        env.insert(
+            "AF_MCP_SECRET_OAUTH".to_string(),
+            "af-mcp-secret-xyz".to_string(),
+        );
+        env.insert(
+            "Authorization".to_string(),
+            "Bearer auth-header-secret-xyz".to_string(),
+        );
+        env.insert("SAFE_VAR".to_string(), "visible-value".to_string());
+        let spec = ProcessSpec {
+            input: Some("prompt-secret-input-xyz".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "mcp_servers.remote.bearer_token_env_var=\"AFDESK_EXT_MCP_TOKEN_0_REMOTE\""
+                    .to_string(),
+                "--append-system-prompt".to_string(),
+                "secret-append-prompt-xyz".to_string(),
+                "--system-prompt".to_string(),
+                "secret-system-prompt-xyz".to_string(),
+                "--resume".to_string(),
+                "secret-resume-token-xyz".to_string(),
+                "--token".to_string(),
+                "secret-cli-token-xyz".to_string(),
+                "--password".to_string(),
+                "secret-cli-password-xyz".to_string(),
+                "--api-key".to_string(),
+                "secret-cli-apikey-xyz".to_string(),
+                "--secret".to_string(),
+                "secret-cli-val-xyz".to_string(),
+                "-H".to_string(),
+                "X-Custom: secret-short-hdr-xyz".to_string(),
+                "--header".to_string(),
+                "Authorization: Bearer secret-long-hdr-xyz".to_string(),
+                "--token=secret-inline-eq-xyz".to_string(),
+            ],
+            env,
+            env_remove: Vec::new(),
+            login_guard: login_dirs::LoginDirGuard::default(),
+            settings_at: None,
+        };
+        let dbg = format!("{spec:?}");
+        for secret in [
+            "oauth-access-token-secret-xyz",
+            "custom-header-secret-xyz",
+            "af-mcp-secret-xyz",
+            "auth-header-secret-xyz",
+            "prompt-secret-input-xyz",
+            "secret-append-prompt-xyz",
+            "secret-system-prompt-xyz",
+            "secret-resume-token-xyz",
+            "secret-cli-token-xyz",
+            "secret-cli-password-xyz",
+            "secret-cli-apikey-xyz",
+            "secret-cli-val-xyz",
+            "secret-short-hdr-xyz",
+            "secret-long-hdr-xyz",
+            "secret-inline-eq-xyz",
+        ] {
+            assert!(!dbg.contains(secret), "leaked {secret} in {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("--token=[REDACTED]"));
+        assert!(dbg.contains("visible-value"));
     }
 }

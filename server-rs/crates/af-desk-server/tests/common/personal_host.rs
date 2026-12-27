@@ -63,6 +63,7 @@ pub async fn spawn_test_app(
         instance_id: "conn-p3-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

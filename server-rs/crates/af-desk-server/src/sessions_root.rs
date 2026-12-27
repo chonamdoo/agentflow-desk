@@ -144,4 +144,5 @@ pub use af_desk_providers::visual_choice;
 pub mod wake_coalesce;
 pub mod work_items;
 pub use af_desk_providers::workspace_isolation;
+pub use af_desk_providers::worktree_conflict;
 pub use af_desk_providers::worktree_identity;

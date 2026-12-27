@@ -4653,6 +4653,7 @@ mod tests {
         Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
             items,
+            ..Default::default()
         }
     }
 

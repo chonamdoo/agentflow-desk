@@ -69,6 +69,7 @@ impl ServerFixture {
                 instance_id: "bot-compaction-e2e".to_string(),
                 attach_port: None,
                 headless_host: false,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },

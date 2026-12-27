@@ -96,6 +96,8 @@ pub struct CompletionCheckFailureSummary {
 pub struct CompletionCheckLastResult {
     #[serde(default)]
     pub failures: Vec<CompletionCheckFailureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +192,7 @@ pub struct EnqueueRetryTurnInput<'a> {
     pub chain_id: &'a str,
     pub expected_returned_count: i64,
     pub code_fingerprint: &'a str,
+    pub stable_code_fingerprint: Option<&'a str>,
     pub failure_signature: &'a str,
     pub failures: &'a [CompletionCheckFailureSummary],
     pub prompt: &'a str,
@@ -213,6 +216,7 @@ pub struct CompletionCheckClose<'a> {
     pub stopped_by: Option<&'a str>,
     pub stop_detail: Option<&'a str>,
     pub failures: Option<&'a [CompletionCheckFailureSummary]>,
+    pub code_fingerprint: Option<&'a str>,
 }
 
 impl<'a> CompletionCheckClose<'a> {
@@ -223,6 +227,7 @@ impl<'a> CompletionCheckClose<'a> {
             stopped_by: None,
             stop_detail: None,
             failures: Some(&[]),
+            code_fingerprint: None,
         }
     }
 
@@ -233,6 +238,7 @@ impl<'a> CompletionCheckClose<'a> {
             stopped_by: None,
             stop_detail: None,
             failures: None,
+            code_fingerprint: None,
         }
     }
 
@@ -255,7 +261,13 @@ impl<'a> CompletionCheckClose<'a> {
             stopped_by: None,
             stop_detail: None,
             failures: Some(failures),
+            code_fingerprint: None,
         }
+    }
+
+    pub fn with_code_fingerprint(mut self, code_fingerprint: Option<&'a str>) -> Self {
+        self.code_fingerprint = code_fingerprint;
+        self
     }
 }
 
@@ -1472,6 +1484,39 @@ impl DeskDb {
         })
     }
 
+    pub fn get_latest_completion_check_chain_for_session(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+    ) -> Result<Option<CompletionCheckChainRecord>, DbError> {
+        self.with_conn(|conn| {
+            if !table_ready(conn)? {
+                return Ok(None);
+            }
+            match turn_id {
+                Some(turn_id) => {
+                    let sql = format!(
+                        "{CHAIN_SELECT} WHERE session_id = ?1 \
+                         AND (origin_turn_id = ?2 OR (json_valid(auto_turn_ids_json) AND EXISTS \
+                         (SELECT 1 FROM json_each(auto_turn_ids_json) WHERE value = ?2))) \
+                         ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, params![session_id, turn_id], row_to_chain)
+                        .optional()
+                        .map_err(DbError::from)
+                }
+                None => {
+                    let sql = format!(
+                        "{CHAIN_SELECT} WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                    );
+                    conn.query_row(&sql, [session_id], row_to_chain)
+                        .optional()
+                        .map_err(DbError::from)
+                }
+            }
+        })
+    }
+
     pub fn get_open_completion_check_chain_for_auto_turn(
         &self,
         session_id: &str,
@@ -1880,6 +1925,9 @@ impl DeskDb {
                 if let Some(f) = close.failures.filter(|_| !already_stopped) {
                     last.failures = f.to_vec();
                 }
+                if !already_stopped {
+                    last.code_fingerprint = close.code_fingerprint.map(ToString::to_string);
+                }
                 let last_json = serde_json::to_string(&last)?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \
@@ -1952,6 +2000,7 @@ impl DeskDb {
                 let auto_ids_json = serde_json::to_string(&auto_ids)?;
                 let last_json = serde_json::to_string(&CompletionCheckLastResult {
                     failures: input.failures.to_vec(),
+                    code_fingerprint: input.stable_code_fingerprint.map(ToString::to_string),
                 })?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \

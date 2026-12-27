@@ -589,6 +589,7 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
             instance_id: format!("auto-skills-e2e-{provider}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -1594,6 +1595,7 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
             instance_id: format!("no-false-receipt-{provider}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -1933,6 +1935,7 @@ fi
         instance_id: "auto-skills-tr3".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

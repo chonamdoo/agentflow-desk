@@ -54,6 +54,7 @@ fn test_config(root: &std::path::Path) -> Config {
         web_dir: None,
         host_mode: HostMode::Normal,
         headless_host: false,
+        enable_ssh_attach: false,
     }
 }
 

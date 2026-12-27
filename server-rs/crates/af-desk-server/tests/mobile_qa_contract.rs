@@ -137,6 +137,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-qa".to_string(),
         legacy_upstream: None,
         shadow_log: None,
