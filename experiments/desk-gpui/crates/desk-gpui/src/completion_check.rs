@@ -24,7 +24,17 @@ fn truncate_chars_ellipsis(input: &str, max_chars: usize) -> String {
 }
 
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    let masked = crate::thread_pane::login_again::mask_secrets(raw);
+    let flattened = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    let masked = crate::thread_pane::login_again::mask_secrets(&flattened);
     let collapsed = masked.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return String::new();
@@ -575,6 +585,17 @@ mod tests {
             ("curl -H \"X-Api-Key: LEAK1\"", &["LEAK1"][..]),
             ("curl -H \"PRIVATE-TOKEN: LEAK7\"", &["LEAK7"][..]),
             ("curl -H \"Cookie: sid=LEAK5; a=b\"", &["LEAK5", "a=b"][..]),
+            ("cli --passwd hunter2", &["hunter2"][..]),
+            ("cli --credential secret1", &["secret1"][..]),
+            ("cli --access-key ak1", &["ak1"][..]),
+            ("cli --access-key=ak2", &["ak2"][..]),
+            ("cli --private-key pk1", &["pk1"][..]),
+            ("cli --private-key=pk2", &["pk2"][..]),
+            ("cli --auth tok1", &["tok1"][..]),
+            ("cli -auth tok2", &["tok2"][..]),
+            ("auth=tok3 run", &["tok3"][..]),
+            ("cli auth: tok4", &["tok4"][..]),
+            ("cli --password\nsecretLine", &["secretLine"][..]),
         ];
         for (raw, secrets) in cases {
             let out = sanitize_display_text(raw, MAX_DISPLAY_TEXT_CHARS);

@@ -11,12 +11,18 @@ use crate::theme::{ThemePalette, component_size, radius, space, type_scale};
 use crate::ui_components::nara::nara_action_button;
 use crate::working_card::{AUTH_REQUIRED_ERROR_CODE, WorkingCardData, WorkingVisualState};
 
-const SECRET_NAMES: [&str; 8] = [
+const SECRET_NAMES: [&str; 14] = [
     "token",
     "secret",
     "password",
+    "passwd",
     "cookie",
     "authorization",
+    "credential",
+    "access-key",
+    "access_key",
+    "private-key",
+    "private_key",
     "api-key",
     "api_key",
     "apikey",
@@ -26,7 +32,8 @@ pub(crate) const SECRET_MASK: &str = "[REDACTED]";
 
 pub(crate) fn is_secret_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    SECRET_NAMES.iter().any(|name| lower.contains(*name))
+    let trimmed = lower.trim_matches('-');
+    SECRET_NAMES.iter().any(|name| lower.contains(*name)) || trimmed == "auth"
 }
 
 pub(crate) fn is_secret_flag(token: &str) -> bool {
@@ -249,6 +256,7 @@ pub(crate) fn mask_secrets(text: &str) -> String {
                                 Hide::Next
                             }
                         })
+                        .or_else(|| (lower == "auth").then_some(Hide::Next))
                 });
                 named_by_flag = flag_scope.is_some();
             }
