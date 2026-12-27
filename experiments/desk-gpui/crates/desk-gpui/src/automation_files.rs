@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use desk_protocol::{AutomationExportFile, SkippedAutomation};
 use serde_json::{Value, json};
@@ -12,23 +13,16 @@ const MAX_IMPORT_ZIP_BYTES: u64 = 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_STEM_BYTES: usize = 200;
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const O_NONBLOCK_FLAG: i32 = 0x0000_0004;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const O_CLOEXEC_FLAG: i32 = 0x0100_0000;
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const ELOOP_ERRNO: i32 = 62;
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NONBLOCK_FLAG: i32 = 0x0000_0800;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_CLOEXEC_FLAG: i32 = 0x0008_0000;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const ELOOP_ERRNO: i32 = 40;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK_FLAG: i32 = 0x0000_0004;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC_FLAG: i32 = 0x0100_0000;
+#[cfg(target_os = "macos")]
+const ELOOP_ERRNO: i32 = 62;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAutomations {
@@ -83,6 +77,16 @@ pub fn save_automations_gated(
     gate: &Mutex<u64>,
     expected_gen: u64,
 ) -> Result<Option<SavedAutomations>, String> {
+    save_automations_gated_with_hook(folder, export, gate, expected_gen, || {})
+}
+
+fn save_automations_gated_with_hook(
+    folder: Option<&Path>,
+    export: AutomationExportFile,
+    gate: &Mutex<u64>,
+    expected_gen: u64,
+    on_staged: impl FnOnce(),
+) -> Result<Option<SavedAutomations>, String> {
     let bytes = if export.count == 0 {
         None
     } else {
@@ -92,18 +96,36 @@ pub fn save_automations_gated(
                 .ok_or("서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.")?,
         )
     };
-    let resolved_folder = folder.map(PathBuf::from).unwrap_or_else(downloads_folder);
-    let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
-    if *guard != expected_gen {
+    if *gate.lock().unwrap_or_else(|err| err.into_inner()) != expected_gen {
         return Ok(None);
     }
-    let path = match bytes {
-        Some(bytes) => Some(write_new_file(&resolved_folder, &export.file_name, &bytes)?),
-        None => None,
+    let Some(bytes) = bytes else {
+        let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
+        if *guard != expected_gen {
+            return Ok(None);
+        }
+        drop(guard);
+        return Ok(Some(SavedAutomations {
+            path: None,
+            count: export.count,
+            skipped: export.skipped,
+        }));
     };
+    let stem = sanitize_export_file_name(&export.file_name)?;
+    let resolved_folder = folder.map(PathBuf::from).unwrap_or_else(downloads_folder);
+    let staged = stage_temp_file(&resolved_folder, &bytes)?;
+    on_staged();
+    let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
+    if *guard != expected_gen {
+        drop(guard);
+        cleanup_staged(&staged);
+        return Ok(None);
+    }
+    let published = publish_staged(&staged, &stem);
     drop(guard);
+    cleanup_staged(&staged);
     Ok(Some(SavedAutomations {
-        path,
+        path: Some(published?),
         count: export.count,
         skipped: export.skipped,
     }))
@@ -207,8 +229,28 @@ fn remove_if_same_file(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let stem = sanitize_export_file_name(name)?;
+struct StagedExport {
+    folder: PathBuf,
+    tmp_path: PathBuf,
+    #[cfg(unix)]
+    expected_folder: (u64, u64),
+    #[cfg(unix)]
+    created_id: (u64, u64),
+}
+
+fn cleanup_staged(staged: &StagedExport) {
+    #[cfg(unix)]
+    remove_if_same_file(
+        &staged.folder,
+        staged.expected_folder,
+        &staged.tmp_path,
+        staged.created_id,
+    );
+    #[cfg(not(unix))]
+    remove_if_same_file(&staged.tmp_path);
+}
+
+fn stage_temp_file(folder: &Path, bytes: &[u8]) -> Result<StagedExport, String> {
     let failed = |err: std::io::Error| {
         format!(
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
@@ -230,23 +272,21 @@ fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, St
     }
     #[cfg(unix)]
     let expected_folder = file_id(&folder_meta);
-    for turn in 1..=SAME_NAME_TRIES {
+    for _ in 0..SAME_NAME_TRIES {
         #[cfg(unix)]
         if !folder_matches_id(folder, expected_folder) {
             return Err(folder_changed());
         }
-        let path = folder.join(match turn {
-            1 => format!("{stem}.zip"),
-            _ => format!("{stem}-{turn}.zip"),
-        });
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = folder.join(format!(".af-export-{}-{seq}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG);
         }
-        let mut file = match options.open(&path) {
+        let mut file = match options.open(&tmp_path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(failed(err)),
@@ -259,22 +299,67 @@ fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, St
             };
             file_id(&meta)
         };
+        let staged = StagedExport {
+            folder: folder.to_path_buf(),
+            tmp_path,
+            #[cfg(unix)]
+            expected_folder,
+            #[cfg(unix)]
+            created_id,
+        };
         #[cfg(unix)]
-        if !folder_matches_id(folder, expected_folder) {
+        if !folder_matches_id(&staged.folder, staged.expected_folder) {
             return Err(folder_changed());
         }
         if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            #[cfg(unix)]
-            remove_if_same_file(folder, expected_folder, &path, created_id);
-            #[cfg(not(unix))]
-            remove_if_same_file(&path);
+            cleanup_staged(&staged);
             return Err(failed(err));
         }
-        return Ok(path);
+        return Ok(staged);
+    }
+    Err(format!(
+        "{} 폴더에 임시 파일을 만들지 못했어요. 정리한 뒤 다시 해 주세요.",
+        folder.display()
+    ))
+}
+
+fn publish_staged(staged: &StagedExport, stem: &str) -> Result<PathBuf, String> {
+    let failed = |err: std::io::Error| {
+        format!(
+            "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
+            staged.folder.display()
+        )
+    };
+    let folder_changed = || {
+        format!(
+            "{} 폴더가 저장 도중 바뀌어서 파일을 저장하지 않았어요.",
+            staged.folder.display()
+        )
+    };
+    for turn in 1..=SAME_NAME_TRIES {
+        #[cfg(unix)]
+        if !folder_matches_id(&staged.folder, staged.expected_folder)
+            || !std::fs::symlink_metadata(&staged.tmp_path).is_ok_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                    && file_id(&meta) == staged.created_id
+            })
+        {
+            return Err(folder_changed());
+        }
+        let target = staged.folder.join(match turn {
+            1 => format!("{stem}.zip"),
+            _ => format!("{stem}-{turn}.zip"),
+        });
+        match std::fs::hard_link(&staged.tmp_path, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(failed(err)),
+        }
     }
     Err(format!(
         "{} 폴더에 같은 이름의 파일이 너무 많아요. 정리한 뒤 다시 해 주세요.",
-        folder.display()
+        staged.folder.display()
     ))
 }
 
@@ -293,7 +378,7 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
     let path = Path::new(typed.trim());
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG | O_NONBLOCK_FLAG);
@@ -301,7 +386,7 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
     let file = match options.open(path) {
         Ok(file) => file,
         Err(err) => {
-            #[cfg(unix)]
+            #[cfg(target_os = "macos")]
             if err.raw_os_error() == Some(ELOOP_ERRNO) {
                 return Some(Err(format!(
                     "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
@@ -423,6 +508,50 @@ mod tests {
             .expect("stale check succeeds");
         assert_eq!(res, None);
         assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn gate_is_unlocked_during_staging_and_late_invalidation_cleans_temp_file() {
+        let folder = folder("staging-gate");
+        let gate = Mutex::new(5u64);
+        let zip = encode_base64(b"PK\x05\x06");
+        let mut hook_ran = false;
+        let res = save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 5, || {
+            hook_ran = true;
+            let mut guard = gate
+                .try_lock()
+                .expect("context_gate must not be held while staging temp file");
+            assert_eq!(
+                std::fs::read_dir(&folder).expect("folder").count(),
+                1,
+                "temp file should already be staged outside the lock"
+            );
+            *guard = 6;
+        })
+        .expect("late stale check succeeds");
+        assert!(hook_ran);
+        assert_eq!(res, None);
+        assert_eq!(
+            std::fs::read_dir(&folder).expect("folder").count(),
+            0,
+            "temp file must be removed when generation changes before publish"
+        );
+        let saved =
+            save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 6, || {
+                assert!(gate.try_lock().is_ok());
+            })
+            .expect("matching save succeeds")
+            .expect("published");
+        assert_eq!(
+            saved.path.as_deref(),
+            Some(folder.join("agentflow-automations.zip").as_path())
+        );
+        assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 1);
+        assert_eq!(
+            std::fs::read(folder.join("agentflow-automations.zip")).expect("published zip"),
+            b"PK\x05\x06"
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 

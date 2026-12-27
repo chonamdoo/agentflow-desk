@@ -1659,7 +1659,6 @@ impl AutomationsPane {
         let folder = self.export_folder.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let _done = done;
             let res = match client.export_automations().await {
                 Ok(export) => {
                     let saved = tokio::task::spawn_blocking(move || {
@@ -1682,36 +1681,40 @@ impl AutomationsPane {
             };
             let _ = tx.send(res).await;
         });
-        cx.spawn(async move |this, cx| match rx.recv().await {
-            Ok(res) => {
-                let _ = this.update(cx, |pane, cx| {
-                    if pane.current_context_gen() != ctx_gen {
-                        return;
-                    }
-                    pane.transfer_busy = false;
-                    match res {
-                        Ok(saved) => {
-                            if saved.count == 0 && !saved.skipped.is_empty() {
-                                pane.error_message = Some(saved.notice());
-                            } else {
-                                pane.status_message = Some(saved.notice());
-                            }
-                            pane.exported = Some(saved);
+        cx.spawn(async move |this, cx| {
+            let _done = done;
+            match rx.recv().await {
+                Ok(res) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.current_context_gen() != ctx_gen {
+                            return;
                         }
-                        Err(err) => pane.error_message = Some(err),
-                    }
-                    cx.notify();
-                });
+                        pane.transfer_busy = false;
+                        match res {
+                            Ok(saved) => {
+                                if saved.count == 0 && !saved.skipped.is_empty() {
+                                    pane.error_message = Some(saved.notice());
+                                } else {
+                                    pane.status_message = Some(saved.notice());
+                                }
+                                pane.exported = Some(saved);
+                            }
+                            Err(err) => pane.error_message = Some(err),
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.current_context_gen() != ctx_gen {
+                            return;
+                        }
+                        pane.transfer_busy = false;
+                        cx.notify();
+                    });
+                }
             }
-            Err(_) => {
-                let _ = this.update(cx, |pane, cx| {
-                    if pane.current_context_gen() != ctx_gen {
-                        return;
-                    }
-                    pane.transfer_busy = false;
-                    cx.notify();
-                });
-            }
+            drop(_done);
         })
         .detach();
     }

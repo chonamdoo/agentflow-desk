@@ -9476,6 +9476,8 @@ impl DeskApp {
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                self.automations_pane
+                    .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                 let (dest, port) = match &self.connection_mode {
                     ConnectionMode::Remote {
                         destination,
