@@ -263,6 +263,9 @@ fn run_restore_journey(
         capability_available: true,
         turn_running: false,
         in_flight: false,
+        loading: false,
+        has_error: false,
+        loaded_matches_scope: true,
         scope: DiffScopeChoice::Session,
         selected_turn_id: None,
         file_count: shown_paths.len(),
@@ -396,13 +399,8 @@ fn run_review_send_journey(
         ))
         .map_err(|err| err.to_string())?;
     check(
-        matches!(
-            sent.status,
-            desk_protocol::SendMessageStatus::Sent
-                | desk_protocol::SendMessageStatus::Steered
-                | desk_protocol::SendMessageStatus::Queued
-        ),
-        &format!("unexpected send status: {:?}", sent.status),
+        sent.is_accepted_delivery(),
+        &format!("unexpected send status: {sent:?}"),
     )?;
     review.finish_send(session_id, retry.request_id, Ok(()));
     check(
@@ -410,6 +408,21 @@ fn run_review_send_journey(
         "successful review send must clear sent comment",
     )?;
     wait_for_idle(runtime, owner, session_id)?;
+
+    let duplicate_sent = runtime
+        .block_on(owner.send_session_message_with_client_id(
+            session_id,
+            &retry.message,
+            WhenBusy::Queue,
+            &retry.client_message_id,
+        ))
+        .map_err(|err| err.to_string())?;
+    check(
+        duplicate_sent.duplicate && duplicate_sent.is_accepted_delivery(),
+        &format!(
+            "duplicate retry after completion must succeed with duplicate=true: {duplicate_sent:?}"
+        ),
+    )?;
 
     let recorded = sqlite(
         database,
@@ -419,8 +432,10 @@ fn run_review_send_journey(
         ),
     )?;
     check(
-        recorded.parse::<i64>().unwrap_or(0) >= 1,
-        &format!("expected review message in server events, got {recorded}"),
+        recorded.parse::<i64>().unwrap_or(0) == 1,
+        &format!(
+            "expected exactly 1 recorded review message event after duplicate retry, got {recorded}"
+        ),
     )?;
     Ok(())
 }

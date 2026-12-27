@@ -3426,14 +3426,13 @@ impl BackendController {
                 )
                 .await
             {
-                Ok(resp) => match resp.status {
-                    desk_protocol::SendMessageStatus::Sent
-                    | desk_protocol::SendMessageStatus::Steered
-                    | desk_protocol::SendMessageStatus::Queued => Ok(()),
-                    desk_protocol::SendMessageStatus::Unknown => {
+                Ok(resp) => {
+                    if resp.is_accepted_delivery() {
+                        Ok(())
+                    } else {
                         Err("unknown_delivery".to_string())
                     }
-                },
+                }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx
@@ -3452,7 +3451,7 @@ impl BackendController {
         connection_generation: u64,
         req: RestoreFilesRequest,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some(client) = self.client_for_view(connection_generation) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionFilesRestored {
                 session_id,
                 connection_generation,

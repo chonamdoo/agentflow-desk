@@ -488,11 +488,11 @@ impl DiffReviewState {
             && let Some(item) = list.iter_mut().find(|c| c.id == existing_id)
             && item.path == path
             && item.scope_key == scope_key
+            && item.file_entry == file_entry
         {
             item.range = range;
             item.moved = None;
             item.quote = quote;
-            item.file_entry = file_entry;
             item.outdated = false;
             return Some((existing_id, true));
         }
@@ -534,20 +534,25 @@ impl DiffReviewState {
             return None;
         }
         let sid = self.active_session_id.clone()?;
-        let body = {
-            let list = self.comments_by_session.get_mut(&sid)?;
-            let item = list.iter_mut().find(|c| c.id == id)?;
-            let initial = item.draft.clone().unwrap_or_else(|| item.body.clone());
-            item.draft = Some(initial.clone());
-            initial
-        };
-        if let Some(prev) = self.editing_id.take()
+        if let Some(prev) = self.editing_id.clone()
             && prev != id
         {
+            let has_unsaved = self
+                .comments_by_session
+                .get(&sid)
+                .and_then(|list| list.iter().find(|c| c.id == prev))
+                .is_some_and(ReviewComment::is_unsaved);
+            if has_unsaved {
+                return None;
+            }
             self.cancel_comment(&prev);
         }
+        let list = self.comments_by_session.get_mut(&sid)?;
+        let item = list.iter_mut().find(|c| c.id == id)?;
+        let initial = item.draft.clone().unwrap_or_else(|| item.body.clone());
+        item.draft = Some(initial.clone());
         self.editing_id = Some(id.to_string());
-        Some(body)
+        Some(initial)
     }
 
     pub fn save_comment(&mut self, id: &str, raw_text: &str) -> bool {
@@ -722,7 +727,7 @@ impl DiffReviewState {
         let request_id = self.next_request_id;
         let client_message_id = match self.pending_client_keys.get(&sid) {
             Some((prev_msg, prev_id)) if prev_msg == &message => prev_id.clone(),
-            _ => format!("review-{sid}-{request_id}"),
+            _ => desk_protocol::new_review_client_message_id(),
         };
         self.pending_client_keys
             .insert(sid.clone(), (message.clone(), client_message_id.clone()));
@@ -758,12 +763,18 @@ impl DiffReviewState {
         match result {
             Ok(()) => {
                 self.pending_client_keys.remove(session_id);
+                let mut cleared_editing = false;
                 if let Some(list) = self.comments_by_session.get_mut(session_id) {
                     list.retain(|c| {
-                        !sending
-                            .sent_items
-                            .iter()
-                            .any(|(id, body)| id == &c.id && &c.body == body && c.draft.is_none())
+                        let sent = sending.sent_items.iter().any(|(id, body)| {
+                            id == &c.id
+                                && &c.body == body
+                                && c.draft.as_deref().is_none_or(|d| d.trim() == c.body.trim())
+                        });
+                        if sent && self.editing_id.as_deref() == Some(c.id.as_str()) {
+                            cleared_editing = true;
+                        }
+                        !sent
                     });
                     if list.is_empty() {
                         self.comments_by_session.remove(session_id);
@@ -771,11 +782,18 @@ impl DiffReviewState {
                 }
                 if self.active_session_id.as_deref() == Some(session_id) {
                     self.list_expanded = false;
+                    if cleared_editing {
+                        self.editing_id = None;
+                        self.selection = None;
+                    }
                 }
                 self.notices_by_session
                     .insert(session_id.to_string(), ReviewNoticeKind::Sent);
             }
             Err(err) => {
+                if should_drop_pending_client_key(&err) {
+                    self.pending_client_keys.remove(session_id);
+                }
                 self.notices_by_session
                     .insert(session_id.to_string(), ReviewNoticeKind::SendFailed(err));
             }
@@ -848,6 +866,7 @@ impl DiffReviewState {
         side: DiffSide,
         line_number: u64,
         scope_key: &str,
+        file_entry: Option<FilePatchIdentity>,
     ) -> usize {
         self.active_comments()
             .iter()
@@ -855,11 +874,19 @@ impl DiffReviewState {
                 !c.outdated
                     && c.scope_key == scope_key
                     && c.path == path
+                    && c.file_entry == file_entry
                     && c.current_range().end_side == side
                     && c.current_range().end == line_number
             })
             .count()
     }
+}
+
+fn should_drop_pending_client_key(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("idempotency_key_conflict")
+        || lower.contains("invalid_client_message_id")
+        || lower.contains("http error 401")
 }
 
 pub fn diff_scope_key(scope: DiffScopeChoice, turn_id: Option<&str>) -> String {
@@ -1451,5 +1478,94 @@ mod tests {
             }
         );
         assert_eq!(quote, vec!["-old".to_string(), "+new".to_string()]);
+    }
+
+    #[test]
+    fn uuid_client_id_conflict_drop_unmodified_open_edit_and_patch_scoped_counts() {
+        let mut state = DiffReviewState::default();
+        state.set_session_context(Some("sess-1"), Some("proj-1"));
+        let entry_a = FilePatchIdentity {
+            signature: 11,
+            nth: 0,
+            shared: true,
+        };
+        let entry_b = FilePatchIdentity {
+            signature: 22,
+            nth: 0,
+            shared: true,
+        };
+        let (id1, _) = state
+            .start_or_update_comment(
+                "src/dup.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 5,
+                    side: DiffSide::Additions,
+                    end: 5,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+a".into()],
+                Some(entry_a),
+                false,
+            )
+            .expect("id1");
+        assert!(state.save_comment(&id1, "Note A"));
+        assert_eq!(
+            state.line_comment_count(
+                "src/dup.rs",
+                DiffSide::Additions,
+                5,
+                "session",
+                Some(entry_a)
+            ),
+            1
+        );
+        assert_eq!(
+            state.line_comment_count(
+                "src/dup.rs",
+                DiffSide::Additions,
+                5,
+                "session",
+                Some(entry_b)
+            ),
+            0
+        );
+
+        let (id2, _) = state
+            .start_or_update_comment(
+                "src/other.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 1,
+                    side: DiffSide::Additions,
+                    end: 1,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+x".into()],
+                None,
+                false,
+            )
+            .expect("id2");
+        assert!(state.save_comment(&id2, "Note B"));
+
+        assert_eq!(state.begin_edit(&id1).as_deref(), Some("Note A"));
+        state.set_draft(&id1, "Unsaved change".into());
+        assert!(state.begin_edit(&id2).is_none());
+        assert_eq!(state.editing_id.as_deref(), Some(id1.as_str()));
+
+        state.set_draft(&id1, "Note A".into());
+        let send1 = state.begin_send().expect("send 1");
+        assert!(send1.client_message_id.starts_with("review-"));
+        assert_ne!(send1.client_message_id, "review-sess-1-1");
+        state.finish_send(
+            "sess-1",
+            send1.request_id,
+            Err("http error 409: idempotency_key_conflict".into()),
+        );
+        let send2 = state.begin_send().expect("send 2");
+        assert_ne!(send2.client_message_id, send1.client_message_id);
+        state.finish_send("sess-1", send2.request_id, Ok(()));
+        assert_eq!(state.saved_count(), 0);
+        assert!(state.editing_id.is_none());
     }
 }

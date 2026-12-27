@@ -30,6 +30,9 @@ pub enum RestoreBlockReason {
     Offline,
     CapabilityUnavailable,
     TurnRunning,
+    Loading,
+    LoadError,
+    ScopeMismatch,
     UnsupportedScope,
     NoChanges,
 }
@@ -59,6 +62,15 @@ impl RestoreBlockReason {
                 "진행 중인 턴이 끝난 뒤 되돌릴 수 있어요.",
                 "Stop or wait for the active turn before restoring files.",
             ),
+            Self::Loading => lang.text("변경 내역을 불러오는 중이에요.", "Loading diff changes…"),
+            Self::LoadError => lang.text(
+                "변경 내역을 불러오지 못해 되돌릴 수 없어요.",
+                "Cannot restore because the diff failed to load.",
+            ),
+            Self::ScopeMismatch => lang.text(
+                "선택한 범위의 변경 내역을 먼저 새로고침하세요.",
+                "Refresh the diff for the selected scope first.",
+            ),
             Self::UnsupportedScope => lang.text(
                 "되돌릴 턴이나 전체 세션을 선택하세요.",
                 "Pick a turn or the whole session to restore.",
@@ -79,6 +91,9 @@ pub struct RestoreContext<'a> {
     pub capability_available: bool,
     pub turn_running: bool,
     pub in_flight: bool,
+    pub loading: bool,
+    pub has_error: bool,
+    pub loaded_matches_scope: bool,
     pub scope: DiffScopeChoice,
     pub selected_turn_id: Option<&'a str>,
     pub file_count: usize,
@@ -106,12 +121,21 @@ pub fn evaluate_restore_eligibility(ctx: &RestoreContext<'_>) -> Result<(), Rest
     if ctx.turn_running {
         return Err(RestoreBlockReason::TurnRunning);
     }
+    if ctx.loading {
+        return Err(RestoreBlockReason::Loading);
+    }
+    if ctx.has_error {
+        return Err(RestoreBlockReason::LoadError);
+    }
     match ctx.scope {
         DiffScopeChoice::Session => {}
         DiffScopeChoice::Turn if ctx.selected_turn_id.is_some_and(|s| !s.trim().is_empty()) => {}
         DiffScopeChoice::Turn | DiffScopeChoice::Uncommitted => {
             return Err(RestoreBlockReason::UnsupportedScope);
         }
+    }
+    if !ctx.loaded_matches_scope {
+        return Err(RestoreBlockReason::ScopeMismatch);
     }
     if ctx.file_count == 0 {
         return Err(RestoreBlockReason::NoChanges);
@@ -399,6 +423,9 @@ mod tests {
             capability_available: true,
             turn_running: false,
             in_flight: false,
+            loading: false,
+            has_error: false,
+            loaded_matches_scope: true,
             scope,
             selected_turn_id: turn_id,
             file_count: 2,
@@ -409,6 +436,27 @@ mod tests {
     fn eligibility_fails_closed_for_unavailable_states() {
         let mut ctx = eligible_ctx(DiffScopeChoice::Session, None);
         assert_eq!(evaluate_restore_eligibility(&ctx), Ok(()));
+
+        ctx.loading = true;
+        assert_eq!(
+            evaluate_restore_eligibility(&ctx),
+            Err(RestoreBlockReason::Loading)
+        );
+        ctx.loading = false;
+
+        ctx.has_error = true;
+        assert_eq!(
+            evaluate_restore_eligibility(&ctx),
+            Err(RestoreBlockReason::LoadError)
+        );
+        ctx.has_error = false;
+
+        ctx.loaded_matches_scope = false;
+        assert_eq!(
+            evaluate_restore_eligibility(&ctx),
+            Err(RestoreBlockReason::ScopeMismatch)
+        );
+        ctx.loaded_matches_scope = true;
 
         ctx.has_session = false;
         assert_eq!(

@@ -7472,6 +7472,7 @@ impl DeskApp {
         });
         self.thread_pane
             .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        self.sync_diff_pane_guard_context(cx);
         if let Some(round) = round {
             self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
             let tool_request = self.pending_tool_approvals_seq;
@@ -8718,7 +8719,8 @@ impl DeskApp {
 
     fn sync_diff_pane_guard_context(&mut self, cx: &mut Context<Self>) {
         let connection_generation = self.backend.connection_generation();
-        let connected = self.inbox_pane.read(cx).connection.is_live();
+        let connected = self.surface_state.connection.connected
+            && self.inbox_pane.read(cx).connection.is_live();
         let (archived, read_only, turn_running) = {
             let tp = self.thread_pane.read(cx);
             (
@@ -10257,6 +10259,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_diff_pane_guard_context(cx);
                 self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -12004,6 +12007,7 @@ impl DeskApp {
                     pane.connection.see_server(server);
                     pane.finish_recheck(round, result, apply_tools)
                 });
+                self.sync_diff_pane_guard_context(cx);
                 if changed {
                     self.recalculate_confirm_counts(cx);
                     cx.notify();
@@ -13258,12 +13262,11 @@ impl DeskApp {
                         }
                         self.diff_pane.update(cx, |pane, cx| {
                             pane.loading = false;
-                            pane.error_message = Some(err);
+                            pane.error_message = Some(err.clone());
+                            pane.restore.cancel_confirm();
                             if should_open_restore {
                                 pane.restore.notice =
-                                    Some(diff_pane::restore::RestoreNoticeKind::Blocked(
-                                        diff_pane::restore::RestoreBlockReason::NoChanges,
-                                    ));
+                                    Some(diff_pane::restore::RestoreNoticeKind::Error(err));
                             }
                             cx.notify();
                         });

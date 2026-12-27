@@ -212,6 +212,9 @@ pub struct DiffPane {
     pub diff_view_mode: DiffViewMode,
     pub file_picker_open: bool,
     pub selected_turn_id: Option<String>,
+    pub loaded_scope: Option<DiffScopeChoice>,
+    pub loaded_turn_id: Option<String>,
+    file_patch_identities: Vec<diff_review::FilePatchIdentity>,
     pub turns: Vec<DiffTurn>,
     pub files: Vec<DiffFileEntry>,
     pub rows: Vec<VirtualDiffRow>,
@@ -344,6 +347,9 @@ impl DiffPane {
             diff_view_mode: DiffViewMode::Unified,
             file_picker_open: false,
             selected_turn_id: None,
+            loaded_scope: None,
+            loaded_turn_id: None,
+            file_patch_identities: Vec::new(),
             turns: Vec::new(),
             files: Vec::new(),
             rows: Vec::new(),
@@ -446,6 +452,9 @@ impl DiffPane {
             self.line_count = 0;
             self.selected_file_index = 0;
             self.selected_turn_id = None;
+            self.loaded_scope = None;
+            self.loaded_turn_id = None;
+            self.file_patch_identities.clear();
             sync_scope_slot(&self.current_scope_slot, self.scope, None);
             #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
             {
@@ -532,6 +541,9 @@ impl DiffPane {
         self.line_count = 0;
         self.selected_file_index = 0;
         self.selected_turn_id = None;
+        self.loaded_scope = None;
+        self.loaded_turn_id = None;
+        self.file_patch_identities.clear();
         sync_scope_slot(&self.current_scope_slot, self.scope, None);
         #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
         {
@@ -680,6 +692,16 @@ impl DiffPane {
         self.split_first_row_by_file = split_first_row_by_file;
         self.line_count = diff_lines;
         self.displayed_session_id = Some(sid.clone());
+        let (loaded_scope, loaded_turn_id) = match &result.scope {
+            desk_protocol::DiffScope::Session => (Some(DiffScopeChoice::Session), None),
+            desk_protocol::DiffScope::Uncommitted => (Some(DiffScopeChoice::Uncommitted), None),
+            desk_protocol::DiffScope::Turn { turn_id } => {
+                (Some(DiffScopeChoice::Turn), Some(turn_id.clone()))
+            }
+            desk_protocol::DiffScope::Compare { .. } => (None, None),
+        };
+        self.loaded_scope = loaded_scope;
+        self.loaded_turn_id = loaded_turn_id;
         self.selected_file_index = 0;
         self.loading = false;
         self.error_message = None;
@@ -691,6 +713,9 @@ impl DiffPane {
             self.sync_review_composer_from_draft(restored_draft);
         }
         let file_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        self.file_patch_identities = (0..file_paths.len())
+            .filter_map(|ix| diff_review::file_patch_identity(&self.rows, &file_paths, ix))
+            .collect();
         let scope_key = diff_review::diff_scope_key(self.scope, self.selected_turn_id.as_deref());
         self.review
             .reanchor_for_rows(&scope_key, &self.rows, &file_paths);
@@ -895,6 +920,32 @@ impl DiffPane {
         self.on_restore_files = Some(handler);
     }
 
+    fn loaded_matches_current_scope(&self) -> bool {
+        self.loaded_scope == Some(self.scope) && self.loaded_turn_id == self.selected_turn_id
+    }
+
+    fn build_restore_context<'a>(
+        &self,
+        selected_turn_id: Option<&'a str>,
+    ) -> restore::RestoreContext<'a> {
+        restore::RestoreContext {
+            has_session: self.session_id.is_some(),
+            connected: self.session_connected,
+            archived: self.session_archived,
+            read_only: self.session_read_only,
+            capability_available: self
+                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
+            turn_running: self.session_turn_running,
+            in_flight: self.restore.in_flight,
+            loading: self.loading,
+            has_error: self.error_message.is_some(),
+            loaded_matches_scope: self.loaded_matches_current_scope(),
+            scope: self.scope,
+            selected_turn_id,
+            file_count: self.files.len(),
+        }
+    }
+
     pub fn set_session_guard_context(
         &mut self,
         connection_generation: u64,
@@ -909,22 +960,11 @@ impl DiffPane {
         self.session_read_only = read_only;
         self.session_turn_running = turn_running;
         let selected_turn_id = self.selected_turn_id.clone();
-        let ctx = restore::RestoreContext {
-            has_session: self.session_id.is_some(),
-            connected: self.session_connected,
-            archived: self.session_archived,
-            read_only: self.session_read_only,
-            capability_available: self
-                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
-            turn_running: self.session_turn_running,
-            in_flight: self.restore.in_flight,
-            scope: self.scope,
-            selected_turn_id: selected_turn_id.as_deref(),
-            file_count: self.files.len(),
-        };
-        let sid = self.session_id.as_deref();
-        self.restore
-            .revalidate_confirm(sid, connection_generation, &ctx);
+        let sid = self.session_id.clone();
+        let ctx = self.build_restore_context(selected_turn_id.as_deref());
+        let mut restore = std::mem::take(&mut self.restore);
+        restore.revalidate_confirm(sid.as_deref(), connection_generation, &ctx);
+        self.restore = restore;
     }
 
     fn sync_review_composer_from_draft(&mut self, draft: Option<String>) {
@@ -938,19 +978,7 @@ impl DiffPane {
     }
 
     pub fn restore_context(&self) -> restore::RestoreContext<'_> {
-        restore::RestoreContext {
-            has_session: self.session_id.is_some(),
-            connected: self.session_connected,
-            archived: self.session_archived,
-            read_only: self.session_read_only,
-            capability_available: self
-                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
-            turn_running: self.session_turn_running,
-            in_flight: self.restore.in_flight,
-            scope: self.scope,
-            selected_turn_id: self.selected_turn_id.as_deref(),
-            file_count: self.files.len(),
-        }
+        self.build_restore_context(self.selected_turn_id.as_deref())
     }
 
     pub fn request_restore_all(&mut self, cx: &mut Context<Self>) {
@@ -963,20 +991,9 @@ impl DiffPane {
         };
         let explicit_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
         let selected_turn_id = self.selected_turn_id.clone();
-        let ctx = restore::RestoreContext {
-            has_session: true,
-            connected: self.session_connected,
-            archived: self.session_archived,
-            read_only: self.session_read_only,
-            capability_available: self
-                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
-            turn_running: self.session_turn_running,
-            in_flight: self.restore.in_flight,
-            scope: self.scope,
-            selected_turn_id: selected_turn_id.as_deref(),
-            file_count: self.files.len(),
-        };
-        let _ = self.restore.request_confirm(
+        let ctx = self.build_restore_context(selected_turn_id.as_deref());
+        let mut restore = std::mem::take(&mut self.restore);
+        let _ = restore.request_confirm(
             sid,
             self.connection_generation,
             &ctx,
@@ -984,6 +1001,7 @@ impl DiffPane {
             explicit_paths,
             false,
         );
+        self.restore = restore;
         cx.notify();
     }
 
@@ -997,20 +1015,9 @@ impl DiffPane {
         let path = file.path.clone();
         let removes_file = restore::RestoreConfirmState::is_single_file_removal(file.change);
         let selected_turn_id = self.selected_turn_id.clone();
-        let ctx = restore::RestoreContext {
-            has_session: true,
-            connected: self.session_connected,
-            archived: self.session_archived,
-            read_only: self.session_read_only,
-            capability_available: self
-                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
-            turn_running: self.session_turn_running,
-            in_flight: self.restore.in_flight,
-            scope: self.scope,
-            selected_turn_id: selected_turn_id.as_deref(),
-            file_count: self.files.len(),
-        };
-        let _ = self.restore.request_confirm(
+        let ctx = self.build_restore_context(selected_turn_id.as_deref());
+        let mut restore = std::mem::take(&mut self.restore);
+        let _ = restore.request_confirm(
             sid,
             self.connection_generation,
             &ctx,
@@ -1018,6 +1025,7 @@ impl DiffPane {
             vec![path],
             removes_file,
         );
+        self.restore = restore;
         cx.notify();
     }
 
@@ -1028,24 +1036,12 @@ impl DiffPane {
 
     pub fn confirm_restore(&mut self, cx: &mut Context<Self>) {
         let selected_turn_id = self.selected_turn_id.clone();
-        let ctx = restore::RestoreContext {
-            has_session: self.session_id.is_some(),
-            connected: self.session_connected,
-            archived: self.session_archived,
-            read_only: self.session_read_only,
-            capability_available: self
-                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
-            turn_running: self.session_turn_running,
-            in_flight: self.restore.in_flight,
-            scope: self.scope,
-            selected_turn_id: selected_turn_id.as_deref(),
-            file_count: self.files.len(),
-        };
-        let (sid, req_gen, req) = match self.restore.take_confirmed(
-            self.session_id.as_deref(),
-            self.connection_generation,
-            &ctx,
-        ) {
+        let sid = self.session_id.clone();
+        let ctx = self.build_restore_context(selected_turn_id.as_deref());
+        let mut restore = std::mem::take(&mut self.restore);
+        let taken = restore.take_confirmed(sid.as_deref(), self.connection_generation, &ctx);
+        self.restore = restore;
+        let (sid, req_gen, req) = match taken {
             Ok(confirmed) => confirmed,
             Err(_) => {
                 cx.notify();
@@ -1096,6 +1092,10 @@ impl DiffPane {
         cx: &mut Context<Self>,
     ) {
         self.review.finish_send(session_id, request_id, result);
+        if self.review.editing_id.is_none() {
+            self.review_composer = ComposerBuffer::new();
+            self.review_input_focused = false;
+        }
         cx.notify();
     }
 
@@ -1462,6 +1462,9 @@ impl DiffPane {
     ) {
         self.scope = scope;
         self.selected_turn_id = turn_id.clone();
+        self.loaded_scope = None;
+        self.loaded_turn_id = None;
+        self.restore.cancel_confirm();
         sync_scope_slot(&self.current_scope_slot, scope, turn_id.clone());
         self.loading = true;
         self.error_message = None;
@@ -6035,10 +6038,13 @@ fn render_virtual_row(
             let comment_count = anchor
                 .and_then(|a| {
                     let path = pane.files.get(a.file_index)?.path.as_str();
-                    Some(
-                        pane.review
-                            .line_comment_count(path, a.side, a.line_number, ctx.scope_key),
-                    )
+                    Some(pane.review.line_comment_count(
+                        path,
+                        a.side,
+                        a.line_number,
+                        ctx.scope_key,
+                        pane.file_patch_identities.get(a.file_index).copied(),
+                    ))
                 })
                 .unwrap_or(0);
             let (bg, fg, sign_fg, prefix): (Rgba, Rgba, Rgba, &str) = match kind {
@@ -6201,10 +6207,13 @@ fn render_split_cell(
     let comment_count = anchor
         .and_then(|a| {
             let path = pane.files.get(a.file_index)?.path.as_str();
-            Some(
-                pane.review
-                    .line_comment_count(path, a.side, a.line_number, ctx.scope_key),
-            )
+            Some(pane.review.line_comment_count(
+                path,
+                a.side,
+                a.line_number,
+                ctx.scope_key,
+                pane.file_patch_identities.get(a.file_index).copied(),
+            ))
         })
         .unwrap_or(0);
     let (bg, fg, sign_fg, prefix): (Rgba, Rgba, Rgba, &str) = match cell.kind {

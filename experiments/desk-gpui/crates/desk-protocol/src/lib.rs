@@ -451,7 +451,7 @@ pub use transcript::{
     SessionWorkItemHistoryResponse, SessionWorkItemsResponse, SubagentItemFields, SubagentStats,
     TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn,
     TurnStatus, UserMessageFields, UserQuestionItemFields, WhenBusy,
-    latest_followups_from_snapshot,
+    latest_followups_from_snapshot, new_review_client_message_id,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
