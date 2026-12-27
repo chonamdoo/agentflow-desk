@@ -5342,23 +5342,71 @@ async fn resolve_handoff_context_for_session_with_gen(
     .await?;
     if session.resume_token.is_none()
         && let Some(forked) = session.forked_from.as_ref()
-        && forked.get("kind").and_then(Value::as_str) == Some("side_chat")
+        && let Some(kind) = forked.get("kind").and_then(Value::as_str)
         && let Some(parent_id) = forked.get("sessionId").and_then(Value::as_str)
     {
         let up_to_turn = forked
             .get("turnId")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let parent_ctx =
-            load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
-        let combined = match (parent_ctx, context) {
-            (Some(parent), Some(child)) => Some(format!("{parent}\n\n{child}")),
-            (Some(parent), None) => Some(parent),
-            (None, child) => child,
-        };
-        return Ok((combined, floor, focus_gen));
+        if kind == "side_chat" {
+            let parent_ctx =
+                load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
+            let combined = match (parent_ctx, context) {
+                (Some(parent), Some(child)) => Some(format!("{parent}\n\n{child}")),
+                (Some(parent), None) => Some(parent),
+                (None, child) => child,
+            };
+            return Ok((combined, floor, focus_gen));
+        }
+        if kind == "fork" {
+            let combined = load_fork_handoff_context(
+                db,
+                parent_id,
+                up_to_turn.as_deref(),
+                &session.id,
+                turn_id,
+            )
+            .await?;
+            return Ok((combined, floor, focus_gen));
+        }
     }
     Ok((context, floor, focus_gen))
+}
+
+type TurnsAndItems = (Vec<Value>, Vec<Value>);
+
+fn load_turns_and_items_up_to_on_db(
+    d: &af_desk_db::DeskDb,
+    session_id: &str,
+    up_to_turn_id: Option<&str>,
+) -> Result<Option<TurnsAndItems>, DbError> {
+    if let Err(DbError::NotFound { .. }) = d.get_session(session_id) {
+        return Ok(None);
+    }
+    let mut turns_raw = d.list_turns(session_id)?;
+    if let Some(cutoff) = up_to_turn_id {
+        let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff) else {
+            return Ok(None);
+        };
+        turns_raw.truncate(idx + 1);
+    }
+    let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
+    let turns: Vec<_> = turns_raw
+        .into_iter()
+        .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
+        .collect();
+    let mut items_raw = d.list_items(session_id)?;
+    if up_to_turn_id.is_some() {
+        items_raw.retain(|rec| allowed_turn_ids.contains(&rec.turn_id));
+    }
+    let all_items: Vec<_> = items_raw
+        .into_iter()
+        .map(|record| {
+            json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
+        })
+        .collect();
+    Ok(Some((turns, all_items)))
 }
 
 async fn load_side_chat_parent_handoff_context(
@@ -5369,34 +5417,50 @@ async fn load_side_chat_parent_handoff_context(
     let parent_id = parent_session_id.to_string();
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     run_db(db, move |d| {
-        if let Err(DbError::NotFound { .. }) = d.get_session(&parent_id) {
+        let Some((turns, all_items)) =
+            load_turns_and_items_up_to_on_db(d, &parent_id, cutoff_turn.as_deref())?
+        else {
             return Ok(None);
-        }
-        let mut turns_raw = d.list_turns(&parent_id)?;
-        if let Some(cutoff) = cutoff_turn.as_deref() {
-            let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff) else {
-                return Ok(None);
-            };
-            turns_raw.truncate(idx + 1);
-        }
-        let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
-        let turns: Vec<_> = turns_raw
-            .into_iter()
-            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
-            .collect();
-        let mut items_raw = d.list_items(&parent_id)?;
-        if cutoff_turn.is_some() {
-            items_raw.retain(|rec| allowed_turn_ids.contains(&rec.turn_id));
-        }
-        let all_items: Vec<_> = items_raw
-            .into_iter()
-            .map(|record| {
-                json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
-            })
-            .collect();
+        };
         Ok(build_conversation_handoff_context_with_paths(
             &all_items, &turns, "", false,
         ))
+    })
+    .await
+}
+
+async fn load_fork_handoff_context(
+    db: &Arc<DeskDb>,
+    parent_session_id: &str,
+    up_to_turn_id: Option<&str>,
+    child_session_id: &str,
+    exclude_turn_id: &str,
+) -> Result<Option<String>, DbError> {
+    let parent_id = parent_session_id.to_string();
+    let cutoff_turn = up_to_turn_id.map(ToString::to_string);
+    let child_id = child_session_id.to_string();
+    let exclude_id = exclude_turn_id.to_string();
+    run_db(db, move |d| {
+        let parent_data = load_turns_and_items_up_to_on_db(d, &parent_id, cutoff_turn.as_deref())?;
+        let child_data = load_turns_and_items_up_to_on_db(d, &child_id, None)?;
+        let (parent_turns, parent_items) = parent_data.unwrap_or_default();
+        let (child_turns, child_items) = child_data.unwrap_or_default();
+        let mut parent_messages =
+            prior_conversation_messages(&parent_items, &parent_turns, "", false);
+        parent_messages.sort_unstable_by_key(|message| message.0);
+        let mut child_messages =
+            prior_conversation_messages(&child_items, &child_turns, &exclude_id, false);
+        child_messages.sort_unstable_by_key(|message| message.0);
+        let combined = parent_messages
+            .iter()
+            .map(|(_, tid, speaker, text)| ((false, *tid), *speaker, text.as_str()))
+            .chain(
+                child_messages
+                    .iter()
+                    .map(|(_, tid, speaker, text)| ((true, *tid), *speaker, text.as_str())),
+            )
+            .collect::<Vec<_>>();
+        Ok(format_conversation_handoff(combined.into_iter().rev()))
     })
     .await
 }
@@ -22115,6 +22179,183 @@ sys.stdout.flush()
         assert!(valid.contains("PARENT-TURN-ONE"), "{valid}");
         assert!(!valid.contains("PARENT-TURN-TWO"), "{valid}");
         assert!(!valid.contains("OTHER-SECRET"), "{valid}");
+    }
+
+    #[tokio::test]
+    async fn fork_handoff_respects_turn_id_redaction_attachments_and_combined_caps() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let make_session = |forked_from: Option<serde_json::Value>| {
+            let mut body = json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": "/tmp",
+                "autonomy": "supervised",
+            });
+            if let Some(ff) = forked_from {
+                body["forkedFrom"] = ff;
+            }
+            db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("create session")
+                .0
+        };
+        let parent = make_session(None);
+        let secret = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let mut parent_turn_ids = Vec::new();
+        for idx in 1..=14 {
+            let t = db
+                .append_session_turn_message(
+                    &parent.id,
+                    "messages",
+                    &json!({
+                        "text": format!("PARENT-USER-{idx} token={secret}"),
+                        "attachments": [{
+                            "name": format!("spec-{idx}.md"),
+                            "path": format!("/secret/host/dir/spec-{idx}.md")
+                        }]
+                    }),
+                    TurnOrigin::Host,
+                )
+                .expect("parent msg");
+            let tid = t["turnId"].as_str().expect("tid").to_string();
+            let thread_id = t["threadId"].as_str().expect("thread").to_string();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1), 'tool_call', 'completed', ?5, '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:00.000Z')",
+                    af_desk_db::rusqlite::params![
+                        parent.id,
+                        format!("tool-{idx}"),
+                        thread_id,
+                        tid,
+                        json!({ "kind": "tool_call", "output": format!("TOOL-SECRET-{idx}") }).to_string(),
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(position), 0) + 1 FROM items WHERE session_id = ?1), 'assistant_message', 'completed', ?5, '2026-12-27T00:00:01.000Z', '2026-12-27T00:00:01.000Z')",
+                    af_desk_db::rusqlite::params![
+                        parent.id,
+                        format!("asst-{idx}"),
+                        thread_id,
+                        tid,
+                        json!({ "kind": "assistant_message", "text": format!("PARENT-ASST-{idx}") }).to_string(),
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE turns SET status = 'completed' WHERE id = ?1",
+                    af_desk_db::rusqlite::params![tid],
+                )?;
+                conn.execute(
+                    "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                    af_desk_db::rusqlite::params![parent.id],
+                )?;
+                Ok(())
+            })
+            .expect("complete parent turn");
+            parent_turn_ids.push(tid);
+        }
+
+        let child = make_session(Some(json!({
+            "sessionId": parent.id,
+            "kind": "fork",
+            "turnId": parent_turn_ids[11],
+        })));
+        let missing = super::load_fork_handoff_context(
+            &db,
+            &parent.id,
+            Some("nonexistent-turn"),
+            &child.id,
+            "",
+        )
+        .await
+        .expect("missing turnId");
+        assert_eq!(missing, None);
+
+        let first_turn_ctx = super::load_fork_handoff_context(
+            &db,
+            &parent.id,
+            Some(&parent_turn_ids[11]),
+            &child.id,
+            "current-turn",
+        )
+        .await
+        .expect("first turn ctx")
+        .expect("some first turn ctx");
+        assert!(
+            first_turn_ctx.contains("PARENT-USER-12"),
+            "{first_turn_ctx}"
+        );
+        assert!(
+            first_turn_ctx.contains("PARENT-ASST-12"),
+            "{first_turn_ctx}"
+        );
+        assert!(
+            !first_turn_ctx.contains("PARENT-USER-13"),
+            "{first_turn_ctx}"
+        );
+        assert!(
+            !first_turn_ctx.contains("PARENT-USER-14"),
+            "{first_turn_ctx}"
+        );
+        assert!(!first_turn_ctx.contains("TOOL-SECRET-"), "{first_turn_ctx}");
+        assert!(first_turn_ctx.contains("spec-12.md"), "{first_turn_ctx}");
+        assert!(
+            !first_turn_ctx.contains("/secret/host/dir/"),
+            "{first_turn_ctx}"
+        );
+        assert!(!first_turn_ctx.contains(&secret), "{first_turn_ctx}");
+        assert!(
+            first_turn_ctx.chars().count() <= super::MAX_HANDOFF_CHARS,
+            "len={}",
+            first_turn_ctx.chars().count()
+        );
+
+        let child_t1 = db
+            .append_session_turn_message(
+                &child.id,
+                "messages",
+                &json!({ "text": format!("CHILD-TURN-1 {}", "x".repeat(2500)) }),
+                TurnOrigin::Host,
+            )
+            .expect("child t1");
+        let child_t1_id = child_t1["turnId"]
+            .as_str()
+            .expect("child t1 id")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE id = ?1",
+                af_desk_db::rusqlite::params![child_t1_id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                af_desk_db::rusqlite::params![child.id],
+            )?;
+            Ok(())
+        })
+        .expect("finish child t1");
+
+        let combined_ctx = super::load_fork_handoff_context(
+            &db,
+            &parent.id,
+            Some(&parent_turn_ids[11]),
+            &child.id,
+            "child-turn-2",
+        )
+        .await
+        .expect("combined ctx")
+        .expect("some combined ctx");
+        assert!(combined_ctx.contains("CHILD-TURN-1"), "{combined_ctx}");
+        assert!(combined_ctx.contains("PARENT-USER-12"), "{combined_ctx}");
+        assert!(!combined_ctx.contains("PARENT-USER-1 "), "{combined_ctx}");
+        assert!(!combined_ctx.contains("PARENT-USER-13"), "{combined_ctx}");
+        assert!(
+            combined_ctx.chars().count() <= super::MAX_HANDOFF_CHARS,
+            "combined len={}",
+            combined_ctx.chars().count()
+        );
     }
 
     struct BehaviorQaTestFixture {

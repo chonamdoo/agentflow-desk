@@ -703,6 +703,14 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **다른 대화와 비교 (`#3383`).** `POST /api/sessions/:id/diff`의 `kind: "compare"`는 `sessionId` 대화의 마지막 체크포인트와 비교하고 `against`를 싣는다. 다른 프로젝트는 `409 different_project`, 다른 실행기는 `409 different_runner`, 체크포인트가 없으면 `409 no_checkpoints`, 볼 수 없는 대화는 `404 session_not_found`다.
 
+- **대화 갈라내기 (`#2667`).** `POST /api/sessions/:id/fork`는 새 세션을 위한 전용 git 워크트리(`desk_created`)를 만든다. 원본 세션의 `cwd`, 브랜치, 대화 기록은 바꾸지 않는다.
+  - **지원 대상.** git 저장소의 `agent` 세션만 지원한다. git 저장소가 아닌 프로젝트, 일상 대화, `af`에 결속된 세션, 다른 역할의 세션은 `400 fork_unsupported`다. 실행 중이거나 대기 중인 세션은 `409 turn_running`이다.
+  - **코드.** `turnId`가 오면 그 턴 끝에 기록한 체크포인트를 복원한다. 체크포인트가 없으면 `404 checkpoint_not_found`, `turnId`가 원본 세션에 속하지 않으면 `400 invalid_request`다. `turnId`가 없으면 추적 파일의 미커밋 변경과 미추적 파일을 포함해 현재 작업 트리를 옮기며, `.gitignore`에 맞는 파일과 서브모듈 내부 변경은 제외한다. 심볼릭 링크는 워크트리 루트 밖으로 벗어나거나 `.git`을 복사하지 않도록 안전하게 처리한다.
+  - **실패 정리.** 워크트리 생성이나 코드 복사가 실패하면 새 세션을 만들지 않고, 일부 만들어진 워크트리와 브랜치를 정리한다.
+  - **대화 인계.** `side_chat`과 같은 경로와 상한(최근 12턴, 전체 8,000자, 메시지당 2,000자, user/assistant 텍스트만, 도구 출력 제외, 첨부는 파일명만, `af_redact` 비밀 가림)으로 원본 대화를 새 세션 첫 턴에 넘긴다. `turnId`가 오면 그 턴까지만 포함하며 원본 세션에 없으면 `400 invalid_request`다. 이후 턴에 `resumeToken`이 없으면 원본 인계와 갈라낸 세션의 이전 턴을 합쳐 상한 안에서 최신 순으로 앞에 붙인다.
+  - **정리.** 새 워크트리는 `desk_created`로 기록하며 §49의 보관·기간 정리·수동 삭제 규칙을 따른다.
+  - **능력 표기.** `runner.providers[].capabilities.fork`는 첫 턴 인계를 받는 프로바이더면 `true`, 아니면 `false`다(설명자 기반, 프로바이더 이름 분기 0건).
+
 - **줄 선 말 (`#2828`).** 답변 중에 보낸 말은 줄을 서고 앞 턴이 끝나면 차례로 나간다. `POST /api/sessions/:id/queue/:messageId/send-now`는 도는 턴을 멈추고 고른 말을 다음 턴으로 보낸다. 나머지 말은 순서를 지킨다. 어느 프로바이더든 같다(`capabilities.steer`를 보지 않는다). 도는 턴이 없어도 고른 말을 보낸다. 이미 나갔거나 지운 말은 `409 already_sent`다. 그 턴의 권한은 보낸 쪽과 누른 쪽 가운데 좁은 쪽이다. 소유자는 모든 말을 고치고(`PATCH`) 지우고(`DELETE`) 지금 보낼 수 있다. `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 말을 지우고 지금 보낼 수 있다(§7.6). 내용은 소유자만 고친다. 휴대폰의 고치기, 홈 대화와 `af` 작업에 줄 선 말, 봇이나 서버가 넣은 말, 보낸 쪽이 적히지 않은 말은 `403 owner_required`, 다른 프로젝트는 없는 대화와 같은 `404 session_not_found`, `mobile:readonly`는 `403 forbidden`이고 모두 쓰기 0이다.
 - **멈춘 말 (`#3192`).** 휴대폰 연결을 끊으면 그 휴대폰이 보낸 줄 선 말을 멈춘 말(`held`)로 바꾼다. 끊음은 소유자의 기기 하나 해제와 전체 해제, 휴대폰의 연결 해제와 로그아웃, 키가 바뀌어 서버가 한 해제, 연결 기한 만료를 말한다. 휴대폰 권한은 끊고 다시 연결해 줄이므로 권한 줄이기도 같은 규칙을 따른다. 이 규칙은 위 **손으로 압축 (`#2831`)**·**줄 선 말 (`#2828`)**·§7.6 **휴대폰의 줄 선 말 (`#2817`)**에 더해 적용한다.
   - 서버는 줄 선 말마다 로그인 정보에서 확인한 보낸 휴대폰을 저장한다. 요청 본문이 적은 값은 쓰지 않는다.
@@ -2827,14 +2835,14 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 이 절은 외부 클라이언트가 프로바이더의 실시간 TODO·자식 작업 스트림 **미지원**, **지원하나 실제 0건 발행**, **구버전 서버 미확인**을 구분하도록 `GET /api/snapshot`의 프로바이더 능력 응답을 확장하는 규칙이다(소유자 승인 `#797#issuecomment-7665281267`, `#815` 선택지 B).
 
-1. **기존 `subagents` 의미 불변.** `runner.providers[].capabilities.subagents`가 뜻하는 도구 실행·권한 가능 여부는 변경하지 않는다. 프로바이더가 보고한 TODO 상태, 실제 자식 실행, 영속 체크리스트를 서로 승격하지 않는다.
+1. **기존 `subagents` 의미 불변.** `runner.providers[].capabilities.subagents`가 뜻하는 도구 실행·권한 가능 여부는 변경하지 않는다. 프로바이더가 보고한 TODO 상태, 실제 자식 실행, 영속 체크리스트를 서로 승격하지 않는다. 2026-12-27 소유자 지시(`G-011`, `#2667`)에 따라 `model_discovery.rs`가 고정값 `false`로 내보내던 `planMode`, `images`, `userQuestions`, `subagents`는 각 프로바이더 설명자의 실제 값으로 채운다.
 2. **신규 선택 필드 (서버 송신 vs 클라이언트 역직렬화 타입 분리).** `GET /api/snapshot`의 `providers[].capabilities`와 `runner.providers[].capabilities`에 불리언 필드 두 개를 추가한다(JSON `camelCase`: `liveTodoStream`·`liveSubagentStream`). 서버 송신(`af-desk-server`)은 non-optional `live_todo_stream: bool`·`live_subagent_stream: bool`로 직렬화하고, 클라이언트 역직렬화는 구버전 서버의 키 부재를 `unknown`으로 구분하기 위해 GPUI(`desk-protocol`) `Option<bool>` + `#[serde(default)]`, Web/TS `z.boolean().optional()`, Android·iOS nullable 불리언(`Boolean?` / `Bool?`)으로 받는다:
 
    | 프로바이더 | 기존 `subagents` | `liveTodoStream` | `liveSubagentStream` |
    |---|---|---|---|
-   | `claude` | 기존 값 유지(무변경) | `true` | `true` |
-   | `codex` | 기존 값 유지(무변경) | `true` | `true` |
-   | `agy` | 기존 값 유지(무변경) | `true` | `false` |
+   | `claude` | `true` (설명자 값) | `true` | `true` |
+   | `codex` | `true` (설명자 값) | `true` | `true` |
+   | `agy` | `false` (설명자 값) | `true` | `false` |
 
    - 두 필드는 "해당 프로바이더 어댑터가 구조화된 TODO·자식 이벤트를 실시간 스트림·재생·스냅샷 계약(`todo_list`·`subagent` 항목)으로 연결하는가"만 선언한다.
    - `read_only` 세션에서 도구가 거절되거나 모델이 도구를 호출하지 않아도 스트림 지원(`true`)과 실제 실행 0건은 충돌하지 않는다.
@@ -3817,7 +3825,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 세션 행과 `desk_flags`의 `session_worktree_identity:<sessionId>` 등록은 같은 쓰기 트랜잭션에서 처리한다. 등록 경로와 지문을 확인하지 못하면 `desk_created`를 기록하지 않는다.
 
-일반 포크와 재등록은 `desk_created`를 부여하거나 상속하지 않는다. 새 연결 워크트리를 실제로 생성한 파생 세션은 독립적인 생성 증명을 사용한다.
+새 연결 워크트리를 만들지 않는 재등록은 `desk_created`를 부여하거나 상속하지 않는다. 갈라낸 대화를 포함해 새 연결 워크트리를 실제로 생성한 세션은 원본과 따로 된 생성 증명을 사용한다.
 
 ### 49.3 자동 정리
 

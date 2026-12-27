@@ -4285,6 +4285,42 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let requested_turn_id = match body.get("turnId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Some(ctx.err(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                "turnId must be a non-empty string",
+                            ));
+                        }
+                        Some(trimmed.to_string())
+                    }
+                    Some(_) => {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "turnId must be a string",
+                        ));
+                    }
+                };
+                let _session_guard = ctx.state.session_lock(&sid).lock_owned().await;
+                if ctx
+                    .state
+                    .session
+                    .active_turns
+                    .lock()
+                    .ok()
+                    .is_some_and(|guard| guard.contains_key(&sid))
+                {
+                    return Some(ctx.err(
+                        StatusCode::CONFLICT,
+                        "turn_running",
+                        "Wait for the running or waiting turn to finish first",
+                    ));
+                }
                 let data_dir = ctx.data_dir.to_path_buf();
                 let fork_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
                 let top_blackbox_fork = body.get("blackbox").and_then(Value::as_bool) == Some(true)
@@ -4295,21 +4331,25 @@ pub async fn handle(
                 af_desk_db::settings::canonicalize_requested_autonomy(&mut body);
                 let checks_enabled =
                     crate::completion_checks::is_feature_enabled(&ctx.state.session);
-                let res = run_db(ctx.db, move |db| {
-                    let source = db.get_session(&sid)?;
+                let sid_pre = sid.clone();
+                let data_dir_pre = data_dir.clone();
+                let body_pre = body.clone();
+                let turn_id_pre = requested_turn_id.clone();
+                let precheck = run_db(ctx.db, move |db| {
+                    let source = db.get_session(&sid_pre)?;
                     source.validate_wire_role()?;
-                    if af_desk_db::settings::requested_session_provider(&body).is_none() {
+                    if af_desk_db::settings::requested_session_provider(&body_pre).is_none() {
                         new_session_provider_id(&source.provider)?;
                     }
                     let mut resolved = resolve_session_body_with_enabled_provider(
                         db,
-                        &data_dir,
+                        &data_dir_pre,
                         &source.role,
                         source.project_id.as_deref(),
                         Some(&source.provider),
-                        &body,
+                        &body_pre,
                     )?;
-                    let settings = af_desk_db::read_settings_json(&data_dir);
+                    let settings = af_desk_db::read_settings_json(&data_dir_pre);
                     let next_provider = resolved
                         .get("provider")
                         .and_then(Value::as_str)
@@ -4329,7 +4369,7 @@ pub async fn handle(
                             db,
                             &settings,
                             &source,
-                            &body,
+                            &body_pre,
                             &resolved,
                             &next_role,
                             fork_actor_grant,
@@ -4348,7 +4388,7 @@ pub async fn handle(
                         .and_then(Value::as_bool)
                         .unwrap_or(source.plan_mode);
                     if crate::providers::is_agy_read_only_session_input(
-                        &data_dir,
+                        &data_dir_pre,
                         &next_provider,
                         &next_role,
                         Some(&next_autonomy),
@@ -4356,11 +4396,260 @@ pub async fn handle(
                     ) {
                         return Err(agy_ro_conflict_err());
                     }
+                    if crate::session_runner::is_everyday_session_record(&source)
+                        || crate::turn_git_checkpoint::is_af_run_session(&source)
+                        || !source.role.eq_ignore_ascii_case("agent")
+                    {
+                        return Err(DbError::InvalidInput {
+                            code: "fork_unsupported",
+                            message: "Only git-backed agent sessions support fork".to_string(),
+                        });
+                    }
+                    if source.archived_at.is_some() || source.status == "archived" {
+                        return Err(DbError::Conflict {
+                            code: "session_archived",
+                            message: "Cannot fork an archived session".to_string(),
+                        });
+                    }
+                    let project = source
+                        .project_id
+                        .as_deref()
+                        .filter(|pid| !pid.trim().is_empty())
+                        .map(|pid| db.get_project(pid))
+                        .transpose()?;
+                    let Some(project) = project else {
+                        return Err(DbError::InvalidInput {
+                            code: "fork_unsupported",
+                            message: "Only git-backed agent sessions in a project support fork"
+                                .to_string(),
+                        });
+                    };
+                    if project.archived_at.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "project_archived",
+                            message: "Cannot fork a session in an archived project".to_string(),
+                        });
+                    }
+                    let snapshot = db.load_derived_source_snapshot(&sid_pre)?;
+                    if source.status == "running"
+                        || source.status == "waiting"
+                        || snapshot.has_active_turn
+                    {
+                        return Err(DbError::Conflict {
+                            code: "turn_running",
+                            message: "Wait for the running or waiting turn to finish first"
+                                .to_string(),
+                        });
+                    }
+                    db.ensure_session_worktree_available(&sid_pre)?;
+                    let (checkpoint_index, checkpoint_commit) =
+                        if let Some(tid) = turn_id_pre.as_deref() {
+                            let turns = db.list_turns(&sid_pre)?;
+                            if !turns.iter().any(|t| t.id == tid) {
+                                return Err(DbError::InvalidInput {
+                                    code: "invalid_request",
+                                    message: format!(
+                                        "Turn '{tid}' does not belong to session '{sid_pre}'"
+                                    ),
+                                });
+                            }
+                            let checkpoints = db.list_session_checkpoints(&sid_pre)?;
+                            let Some(cp) = checkpoints
+                                .iter()
+                                .rev()
+                                .find(|c| c.turn_id.as_deref() == Some(tid))
+                            else {
+                                return Err(DbError::NotFound {
+                                    code: "checkpoint_not_found",
+                                    message: format!("No checkpoint recorded for turn '{tid}'"),
+                                });
+                            };
+                            (Some(cp.index), Some(cp.commit.clone()))
+                        } else {
+                            (None, None)
+                        };
+                    Ok((
+                        source,
+                        project,
+                        resolved,
+                        next_provider,
+                        next_plan_mode,
+                        checkpoint_index,
+                        checkpoint_commit,
+                    ))
+                })
+                .await;
+                let (
+                    source,
+                    project,
+                    resolved,
+                    next_provider,
+                    next_plan_mode,
+                    checkpoint_index,
+                    checkpoint_commit,
+                ) = match precheck {
+                    Ok(v) => v,
+                    Err(DbError::Conflict { code, .. })
+                        if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                    {
+                        return Some(crate::providers::agy_read_only_unavailable_response(
+                            Some(ctx.data_dir),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let new_session_id = af_desk_db::write::new_uuid();
+                let prepared = match crate::routes_batch3::derived_sessions::prepare_fork_worktree(
+                    ctx,
+                    &source,
+                    project.default_branch.as_deref(),
+                    &new_session_id,
+                    checkpoint_commit.as_deref(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(resp) => return Some(*resp),
+                };
+                let sid_commit = sid.clone();
+                let source_id_commit = source.id.clone();
+                let project_id_commit = project.id.clone();
+                let wt_str_commit = prepared.worktree_str.clone();
+                let branch_commit = prepared.branch.clone();
+                let base_branch_commit = prepared.base_branch.clone();
+                let fp_commit = prepared.fingerprint.clone();
+                let identity_commit = prepared.identity.clone();
+                let new_sid_commit = new_session_id.clone();
+                let turn_id_commit = requested_turn_id.clone();
+                let res = run_db(ctx.db, move |db| {
+                    let latest_source = db.get_session(&sid_commit)?;
+                    if latest_source.archived_at.is_some() || latest_source.status == "archived" {
+                        return Err(DbError::Conflict {
+                            code: "session_archived",
+                            message: "Cannot fork an archived session".to_string(),
+                        });
+                    }
+                    let latest_snapshot = db.load_derived_source_snapshot(&sid_commit)?;
+                    if latest_source.status == "running"
+                        || latest_source.status == "waiting"
+                        || latest_snapshot.has_active_turn
+                    {
+                        return Err(DbError::Conflict {
+                            code: "turn_running",
+                            message: "Wait for the running or waiting turn to finish first"
+                                .to_string(),
+                        });
+                    }
+                    if identity_commit.binding() != crate::worktree_identity::PathBinding::Same
+                        || identity_commit.fingerprint().as_deref() != Some(fp_commit.as_str())
+                    {
+                        return Err(DbError::Conflict {
+                            code: "worktree_identity_mismatch",
+                            message: "Created worktree identity changed before session registration"
+                                .to_string(),
+                        });
+                    }
+                    let title = resolved
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| source.title.clone().map(|t| format!("{t} (fork)")));
+                    let body_autonomy = af_desk_db::settings::requested_autonomy(&resolved);
+                    let raw_body_meta = resolved
+                        .get("startMeta")
+                        .or_else(|| resolved.get("start_meta"));
+                    let body_explicit_flag = raw_body_meta
+                        .and_then(|m| m.get("autonomyExplicit"))
+                        .and_then(Value::as_bool);
+                    let source_explicit = source
+                        .start_meta
+                        .as_ref()
+                        .and_then(|m| m.get("autonomyExplicit"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    let (autonomy, autonomy_explicit) = if let Some(explicit) =
+                        body_autonomy.filter(|_| body_explicit_flag != Some(false))
+                    {
+                        (explicit.to_string(), true)
+                    } else if af_desk_db::models::is_read_only_chat(source.forked_from.as_ref()) {
+                        ("read_only".to_string(), true)
+                    } else if source_explicit {
+                        (source.autonomy.clone(), true)
+                    } else {
+                        (
+                            body_autonomy
+                                .unwrap_or(source.autonomy.as_str())
+                                .to_string(),
+                            false,
+                        )
+                    };
+                    let mut start_meta = af_desk_db::settings::with_autonomy_explicit_meta(
+                        raw_body_meta,
+                        autonomy_explicit,
+                    );
+                    if let Some(meta_obj) = start_meta.as_object_mut() {
+                        if !meta_obj.contains_key("sessionMode")
+                            && !meta_obj.contains_key("session_mode")
+                            && let Some(mode) = source.session_mode.as_ref()
+                        {
+                            meta_obj.insert("sessionMode".to_string(), mode.clone());
+                        }
+                        if !meta_obj.contains_key("lens")
+                            && let Some(lens) = source.lens.as_ref()
+                        {
+                            meta_obj.insert("lens".to_string(), lens.clone());
+                        }
+                        meta_obj.insert(
+                            "workspaceMode".to_string(),
+                            Value::String("worktree".to_string()),
+                        );
+                    }
+                    let mut forked_from = json!({
+                        "sessionId": source_id_commit,
+                        "checkpoint": checkpoint_index,
+                        "kind": "fork",
+                    });
+                    if let Some(tid) = turn_id_commit.as_deref() {
+                        forked_from["turnId"] = Value::String(tid.to_string());
+                    }
+                    let create_input = json!({
+                        "id": new_sid_commit,
+                        "projectId": project_id_commit,
+                        "role": source.role,
+                        "parentSessionId": source.id,
+                        "startedBy": { "kind": "user" },
+                        "purpose": resolved.get("purpose").and_then(Value::as_str).unwrap_or(&source.purpose),
+                        "scope": source.scope,
+                        "title": title,
+                        "provider": next_provider,
+                        "model": resolved.get("model").and_then(Value::as_str).or(source.model.as_deref()),
+                        "effort": resolved.get("effort").and_then(Value::as_str).or(source.effort.as_deref()),
+                        "autonomy": autonomy,
+                        "planMode": next_plan_mode,
+                        "startMeta": start_meta,
+                        "status": "idle",
+                        "cwd": wt_str_commit,
+                        "worktreePath": wt_str_commit,
+                        "branch": branch_commit,
+                        "baseBranch": base_branch_commit,
+                        "forkedFrom": forked_from,
+                        "accountId": source.account_id,
+                    });
+                    let proof = af_desk_db::worktree_claims::CreatedWorktree {
+                        session_id: new_sid_commit,
+                        project_id: project_id_commit,
+                        path: wt_str_commit,
+                        fingerprint: fp_commit,
+                    };
                     let registry = session_registry(db, &source)?;
-                    let (session, seq) = db.fork_session(
-                        &sid,
-                        &resolved,
+                    let (session, seq) = db.create_derived_session_with_worktree(
+                        &create_input,
+                        Some(&branch_commit),
+                        Some(&base_branch_commit),
                         af_desk_db::UsageInitiatorKind::from_grant(fork_actor_grant),
+                        &proof,
                     )?;
                     let mut session = crate::completion_checks::show_approved_commands_on_db(
                         db,
@@ -4391,16 +4680,26 @@ pub async fn handle(
                             ctx.skip_csp,
                         )
                     }
-                    Err(DbError::Conflict { code, .. })
-                        if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                    {
-                        crate::providers::agy_read_only_unavailable_response(
-                            Some(ctx.data_dir),
-                            ctx.csp_host,
-                            ctx.skip_csp,
+                    Err(err) => {
+                        crate::routes_batch3::derived_sessions::cleanup_fork_worktree(
+                            &prepared.repo_top,
+                            &prepared.worktree_path,
+                            &prepared.branch,
                         )
+                        .await;
+                        match err {
+                            DbError::Conflict { code, .. }
+                                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                            {
+                                crate::providers::agy_read_only_unavailable_response(
+                                    Some(ctx.data_dir),
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
+                            other => db_error_response(other, &b1),
+                        }
                     }
-                    Err(err) => db_error_response(err, &b1),
                 });
             }
             if action == "side-chat" && *method == Method::POST {

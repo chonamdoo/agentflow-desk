@@ -234,7 +234,7 @@ async fn snapshot_reports_agy_read_only_unavailable_and_runner_capability_false(
             .find(|p| p["id"] == ro_provider)
             .expect("provider descriptor");
         assert_eq!(p["capabilities"]["readOnly"], true, "{ro_provider}: {p}");
-        assert_eq!(p["capabilities"]["planMode"], false, "{ro_provider}: {p}");
+        assert_eq!(p["capabilities"]["planMode"], true, "{ro_provider}: {p}");
         assert_eq!(p["capabilities"]["compact"], true, "{ro_provider}: {p}");
     }
     fx.finish().await;

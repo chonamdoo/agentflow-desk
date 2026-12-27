@@ -1058,19 +1058,39 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     })
     .expect("set worktree_path on s1");
 
-    let (st_fork, forked) = http_req(
+    let (st_fork_worker, fork_worker_err) = http_req(
         port,
         Method::POST,
         &format!("/api/sessions/{s1_id}/fork"),
-        Some(json!({ "title": "forked co-owner" })),
+        Some(json!({ "title": "forked worker rejected" })),
     )
     .await;
-    assert_eq!(st_fork, StatusCode::CREATED);
-    let s2_id = forked["session"]["id"].as_str().expect("s2 id").to_string();
+    assert_eq!(st_fork_worker, StatusCode::BAD_REQUEST, "{fork_worker_err}");
+    assert_eq!(fork_worker_err["error"]["code"], "fork_unsupported");
+
+    let (st_s2, s2_created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "worker",
+            "provider": "claude",
+            "title": "co-owner",
+            "cwd": wt_shared.display().to_string(),
+            "worktreePath": wt_shared.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_s2, StatusCode::CREATED, "{s2_created}");
+    let s2_id = s2_created["session"]["id"]
+        .as_str()
+        .expect("s2 id")
+        .to_string();
     assert_eq!(
-        forked["session"]["worktreePath"].as_str(),
+        s2_created["session"]["worktreePath"].as_str(),
         Some(wt_shared.to_str().expect("wt str")),
-        "fork_session must propagate worktree_path"
+        "co-owner session must share worktree_path"
     );
 
     assert!(
