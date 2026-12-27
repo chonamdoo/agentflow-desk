@@ -1952,29 +1952,7 @@ impl Render for AfStartTaskModal {
                     source,
                     ..
                 } => {
-                    if is_managed_only_team_pin(id, *version) {
-                        if self.state.effective_managed_model().is_some() {
-                            (
-                                StatusTone::Running,
-                                "팀 고정",
-                                format!(
-                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 선택한 모델로 관리형 실행을 시작합니다."
-                                ),
-                                None,
-                                None,
-                            )
-                        } else {
-                            (
-                                StatusTone::Needs,
-                                "관리형 실행 필요",
-                                format!(
-                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 이 흐름은 관리형 실행이 필요해 모델을 선택해야 시작할 수 있습니다."
-                                ),
-                                None,
-                                None,
-                            )
-                        }
-                    } else if selector.is_none() {
+                    if selector.is_none() {
                         (
                             StatusTone::Failed,
                             "고정 흐름 없음",
@@ -1984,6 +1962,28 @@ impl Render for AfStartTaskModal {
                             None,
                             reason.as_deref(),
                         )
+                    } else if is_managed_only_team_pin(id, *version) {
+                        if self.state.effective_managed_model().is_some() {
+                            (
+                                StatusTone::Running,
+                                "팀 고정",
+                                format!(
+                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 선택한 모델로 관리형 실행(Linux 호스트 필요)을 시작합니다."
+                                ),
+                                None,
+                                reason.as_deref(),
+                            )
+                        } else {
+                            (
+                                StatusTone::Needs,
+                                "관리형 실행 필요",
+                                format!(
+                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 이 흐름은 관리형 실행이 필요하며(Linux 호스트) 모델을 선택해야 시작할 수 있습니다."
+                                ),
+                                None,
+                                reason.as_deref(),
+                            )
+                        }
                     } else if selector.as_deref() == Some("doc-stage1") && !*routable {
                         (
                             StatusTone::Running,

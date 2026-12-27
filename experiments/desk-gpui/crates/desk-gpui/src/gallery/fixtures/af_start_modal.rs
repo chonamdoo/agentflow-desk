@@ -30,7 +30,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "loading-model-badge-hidden", Empty, loading_model_badge_hidden, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정", "!text:기본 개발 흐름 · Claude · Claude Sonnet 4.5"]), None;
     "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨", "custom-release (이 저장소) · Claude · Claude Sonnet 4.5"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
-    "team-pinned-path", Blocked, team_pinned_path, || sv(&["새 작업 시작", "실행 불가", "선택 불가", LONG_TEAM_PIN_PATH]), None;
+    "team-pinned-path", Blocked, team_pinned_path, || sv(&["새 작업 시작", "실행 불가", "기본 1단계 · 선택 불가", LONG_TEAM_PIN_PATH]), None;
     "long-text", LongText, long_text, || sv(&["새 작업 시작", "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요.", LONG_REFUSAL_ERR]), None;
 );
 

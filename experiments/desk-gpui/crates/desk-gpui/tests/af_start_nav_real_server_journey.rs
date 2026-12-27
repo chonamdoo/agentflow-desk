@@ -467,6 +467,30 @@ fn seed_project_and_verify_server_refusal(
             "expected invalid team pin from real server, got {:?}",
             invalid_list.pinned_composition
         );
+        std::fs::write(
+            &team_yaml_path,
+            "schema: 1\ncomposition:\n  id: parallel\n  version: 2\n",
+        )
+        .expect("write unavailable parallel@2 pin");
+        let unavailable_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions with unavailable version pin");
+        assert!(
+            matches!(
+                unavailable_list.pinned_composition,
+                Some(desk_protocol::AfTeamCompositionPin::Id {
+                    ref id,
+                    version: 2,
+                    selector: None,
+                    routable: false,
+                    reason: Some(_),
+                    ..
+                }) if id == "parallel"
+            ),
+            "expected unavailable id pin with selector=None from real server, got {:?}",
+            unavailable_list.pinned_composition
+        );
         std::fs::remove_file(&team_yaml_path).expect("remove temporary team.yaml");
         let cleared_list = client
             .list_af_compositions("proj-nav-1")
