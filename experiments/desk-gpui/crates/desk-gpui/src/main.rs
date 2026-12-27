@@ -9351,6 +9351,13 @@ impl DeskApp {
         });
         self.bots_pane
             .update(cx, |pane, cx| pane.set_english(english, cx));
+        if self.swarm_batches_state.set_display_lang(if english {
+            crate::ui_components::nara::NaraDisplayLang::En
+        } else {
+            crate::ui_components::nara::NaraDisplayLang::Ko
+        }) {
+            cx.notify();
+        }
     }
 
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
