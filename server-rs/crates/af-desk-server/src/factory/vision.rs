@@ -813,28 +813,88 @@ fn rollback_existing_atomic(
     swap: &StagedSwap,
     backup_name: &std::ffi::OsStr,
 ) -> Result<(), String> {
-    use rustix::fs::{AtFlags, FileType, RenameFlags, renameat_with, statat, unlinkat};
+    rollback_existing_atomic_with_hooks(swap, backup_name, || {}, || {})
+}
+
+#[cfg(all(unix, any(target_vendor = "apple", target_os = "linux")))]
+fn rollback_existing_atomic_with_hooks(
+    swap: &StagedSwap,
+    backup_name: &std::ffi::OsStr,
+    after_first_exchange: impl FnOnce(),
+    before_second_exchange: impl FnOnce(),
+) -> Result<(), String> {
+    use rustix::fs::{AtFlags, FileType, RenameFlags, linkat, renameat_with, statat, unlinkat};
 
     let target_path = swap.dir_path.join(&swap.file_name);
     let backup_path = swap.dir_path.join(backup_name);
-    if let Err(err) = renameat_with(
+    let (orig_dev, orig_ino) = match statat(&swap.dir_fd, backup_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+            (stat_dev(&st), st.st_ino)
+        }
+        Ok(_) => {
+            let msg = format!(
+                "failed to restore previous vision file at {}: backup {} is not a regular file",
+                target_path.display(),
+                backup_path.display()
+            );
+            eprintln!("{msg}");
+            return Err(msg);
+        }
+        Err(err) => {
+            let msg = format!(
+                "failed to restore previous vision file at {}: could not inspect backup {}: {}",
+                target_path.display(),
+                backup_path.display(),
+                std::io::Error::from(err)
+            );
+            eprintln!("{msg}");
+            return Err(msg);
+        }
+    };
+    let swap_name = std::ffi::OsString::from(format!(".vision.rollback-{}", new_uuid()));
+    let swap_path = swap.dir_path.join(&swap_name);
+    if let Err(err) = linkat(
         &swap.dir_fd,
         backup_name,
         &swap.dir_fd,
-        &swap.file_name,
-        RenameFlags::EXCHANGE,
+        &swap_name,
+        AtFlags::empty(),
     ) {
         let msg = format!(
-            "failed to restore previous vision file from {} to {}: {}; backup preserved at {}",
+            "failed to prepare rollback link {} from {}: {}; backup preserved at {}",
+            swap_path.display(),
             backup_path.display(),
-            target_path.display(),
             std::io::Error::from(err),
             backup_path.display()
         );
         eprintln!("{msg}");
         return Err(msg);
     }
-    let swapped_matches = match statat(&swap.dir_fd, backup_name, AtFlags::SYMLINK_NOFOLLOW) {
+    if let Err(err) = renameat_with(
+        &swap.dir_fd,
+        &swap_name,
+        &swap.dir_fd,
+        &swap.file_name,
+        RenameFlags::EXCHANGE,
+    ) {
+        let mut msg = format!(
+            "failed to restore previous vision file from {} to {}: {}; backup preserved at {}",
+            backup_path.display(),
+            target_path.display(),
+            std::io::Error::from(err),
+            backup_path.display()
+        );
+        if let Err(cleanup_err) = unlinkat(&swap.dir_fd, &swap_name, AtFlags::empty()) {
+            msg = format!(
+                "{msg}; failed to remove rollback link {}: {}",
+                swap_path.display(),
+                std::io::Error::from(cleanup_err)
+            );
+        }
+        eprintln!("{msg}");
+        return Err(msg);
+    }
+    let swapped_matches = match statat(&swap.dir_fd, &swap_name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
                 && stat_dev(&st) == swap.staged_dev
@@ -843,37 +903,117 @@ fn rollback_existing_atomic(
         Err(_) => false,
     };
     if !swapped_matches {
+        after_first_exchange();
+        match statat(&swap.dir_fd, &swap.file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st)
+                if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                    && stat_dev(&st) == orig_dev
+                    && st.st_ino == orig_ino => {}
+            Ok(_) => {
+                let msg = format!(
+                    "failed to restore previous vision file at {}: target changed concurrently before and during rollback; displaced concurrent file preserved at {}; backup preserved at {}",
+                    target_path.display(),
+                    swap_path.display(),
+                    backup_path.display()
+                );
+                eprintln!("{msg}");
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "failed to restore previous vision file at {}: target changed concurrently before rollback and current target could not be verified ({}); displaced concurrent file preserved at {}; backup preserved at {}",
+                    target_path.display(),
+                    std::io::Error::from(err),
+                    swap_path.display(),
+                    backup_path.display()
+                );
+                eprintln!("{msg}");
+                return Err(msg);
+            }
+        }
+        before_second_exchange();
         if let Err(swap_back_err) = renameat_with(
             &swap.dir_fd,
-            backup_name,
+            &swap_name,
             &swap.dir_fd,
             &swap.file_name,
             RenameFlags::EXCHANGE,
         ) {
             let msg = format!(
-                "failed to restore previous vision file at {}: target changed concurrently and restoring concurrent file from {} failed: {}; concurrent file preserved at {}",
+                "failed to restore previous vision file at {}: target changed concurrently and restoring concurrent file from {} failed: {}; concurrent file preserved at {}; backup preserved at {}",
                 target_path.display(),
-                backup_path.display(),
+                swap_path.display(),
                 std::io::Error::from(swap_back_err),
+                swap_path.display(),
                 backup_path.display()
             );
             eprintln!("{msg}");
             return Err(msg);
         }
-        let msg = format!(
-            "failed to restore previous vision file at {}: target changed concurrently before rollback; backup preserved at {}",
-            target_path.display(),
-            backup_path.display()
-        );
-        eprintln!("{msg}");
-        return Err(msg);
+        match statat(&swap.dir_fd, &swap_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st)
+                if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+                    && stat_dev(&st) == orig_dev
+                    && st.st_ino == orig_ino =>
+            {
+                let mut msg = format!(
+                    "failed to restore previous vision file at {}: target changed concurrently before rollback; backup preserved at {}",
+                    target_path.display(),
+                    backup_path.display()
+                );
+                if let Err(cleanup_err) = unlinkat(&swap.dir_fd, &swap_name, AtFlags::empty()) {
+                    msg = format!(
+                        "{msg}; failed to remove rollback link {}: {}",
+                        swap_path.display(),
+                        std::io::Error::from(cleanup_err)
+                    );
+                }
+                eprintln!("{msg}");
+                return Err(msg);
+            }
+            Ok(_) => {
+                let msg = format!(
+                    "failed to restore previous vision file at {}: target changed concurrently again during rollback; previous concurrent file placed at target, displaced concurrent file preserved at {}, backup preserved at {}",
+                    target_path.display(),
+                    swap_path.display(),
+                    backup_path.display()
+                );
+                eprintln!("{msg}");
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "failed to restore previous vision file at {}: target changed concurrently again during rollback and displaced file at {} could not be verified ({}); backup preserved at {}",
+                    target_path.display(),
+                    swap_path.display(),
+                    std::io::Error::from(err),
+                    backup_path.display()
+                );
+                eprintln!("{msg}");
+                return Err(msg);
+            }
+        }
+    }
+    let mut cleanup_errors = Vec::new();
+    if let Err(err) = unlinkat(&swap.dir_fd, &swap_name, AtFlags::empty()) {
+        cleanup_errors.push(format!(
+            "failed to remove swapped-out staged file {}: {}",
+            swap_path.display(),
+            std::io::Error::from(err)
+        ));
     }
     if let Err(err) = unlinkat(&swap.dir_fd, backup_name, AtFlags::empty()) {
-        let msg = format!(
-            "restored previous vision file at {}, but failed to remove swapped-out staged file {}: {}",
-            target_path.display(),
+        cleanup_errors.push(format!(
+            "failed to remove vision backup {}: {}",
             backup_path.display(),
             std::io::Error::from(err)
+        ));
+    }
+    if !cleanup_errors.is_empty() {
+        let msg = format!(
+            "restored previous vision file at {}, but {}",
+            target_path.display(),
+            cleanup_errors.join("; ")
         );
         eprintln!("{msg}");
         return Err(msg);
@@ -2312,6 +2452,188 @@ mod tests {
             fs::metadata(&root_vision).expect("new winner meta").ino(),
             new_winner_ino
         );
+        assert_no_vision_temp_files(&[root.as_path(), af_dir.as_path()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, any(target_vendor = "apple", target_os = "linux")))]
+    #[test]
+    fn rollback_double_exchange_race_preserves_original_backup_and_concurrent_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = unique_dir("rollback-double-exchange-race");
+        let af_dir = root.join(".agent-flow");
+        fs::create_dir_all(&af_dir).expect("mkdir");
+        let vision_file = af_dir.join("VISION.md");
+        fs::write(&vision_file, "# Original\n").expect("seed original");
+        let orig_ino = fs::metadata(&vision_file).expect("orig meta").ino();
+        let canonical_root = validate_project_root(&root).expect("canonical root");
+        let target_rel = validate_relative_vision_path(DEFAULT_VISION_REL_PATH).expect("rel");
+        let file_name = target_rel.file_name().expect("file name");
+
+        let swap_early = stage_and_swap_vision(
+            &root,
+            &canonical_root,
+            &target_rel,
+            file_name,
+            "# Staged Early\n",
+        )
+        .expect("stage early");
+        let backup_early = swap_early.backup_name.clone().expect("backup early");
+        let w1_tmp = af_dir.join(".w1-early.tmp");
+        fs::write(&w1_tmp, "# Concurrent Winner 1\n").expect("write w1");
+        let w1_ino = fs::metadata(&w1_tmp).expect("w1 meta").ino();
+        fs::rename(&w1_tmp, &vision_file).expect("replace target with w1");
+        let w2_tmp = af_dir.join(".w2-early.tmp");
+        fs::write(&w2_tmp, "# Concurrent Winner 2\n").expect("write w2");
+        let w2_ino = fs::metadata(&w2_tmp).expect("w2 meta").ino();
+
+        let early_err = rollback_existing_atomic_with_hooks(
+            &swap_early,
+            &backup_early,
+            || {
+                fs::rename(&w2_tmp, &vision_file).expect("replace target with w2 before check");
+            },
+            || {},
+        )
+        .expect_err("double race before target check must fail closed");
+        assert!(
+            early_err.contains("changed concurrently before and during rollback"),
+            "unexpected error: {early_err}"
+        );
+        assert!(
+            early_err.contains("displaced concurrent file preserved at"),
+            "unexpected error: {early_err}"
+        );
+        assert!(
+            early_err.contains("backup preserved at"),
+            "unexpected error: {early_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&vision_file).expect("w2 stays on target"),
+            "# Concurrent Winner 2\n"
+        );
+        assert_eq!(fs::metadata(&vision_file).expect("w2 meta").ino(), w2_ino);
+        let backup_early_path = af_dir.join(&backup_early);
+        assert_eq!(
+            fs::read_to_string(&backup_early_path).expect("backup preserved"),
+            "# Original\n"
+        );
+        assert_eq!(
+            fs::metadata(&backup_early_path).expect("backup meta").ino(),
+            orig_ino
+        );
+        let rollback_links: Vec<_> = fs::read_dir(&af_dir)
+            .expect("read af_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vision.rollback-")
+            })
+            .collect();
+        assert_eq!(
+            rollback_links.len(),
+            1,
+            "w1 must be preserved in rollback link"
+        );
+        assert_eq!(
+            fs::read_to_string(rollback_links[0].path()).expect("w1 preserved"),
+            "# Concurrent Winner 1\n"
+        );
+        assert_eq!(
+            fs::metadata(rollback_links[0].path())
+                .expect("w1 meta")
+                .ino(),
+            w1_ino
+        );
+        fs::remove_file(rollback_links[0].path()).expect("cleanup rollback link");
+        fs::remove_file(&backup_early_path).expect("cleanup backup");
+
+        fs::write(&vision_file, "# Original 2\n").expect("reseed original");
+        let orig2_ino = fs::metadata(&vision_file).expect("orig2 meta").ino();
+        let swap_late = stage_and_swap_vision(
+            &root,
+            &canonical_root,
+            &target_rel,
+            file_name,
+            "# Staged Late\n",
+        )
+        .expect("stage late");
+        let backup_late = swap_late.backup_name.clone().expect("backup late");
+        let late_w1_tmp = af_dir.join(".w1-late.tmp");
+        fs::write(&late_w1_tmp, "# Late Winner 1\n").expect("write late w1");
+        let late_w1_ino = fs::metadata(&late_w1_tmp).expect("late w1 meta").ino();
+        fs::rename(&late_w1_tmp, &vision_file).expect("replace target with late w1");
+        let late_w2_tmp = af_dir.join(".w2-late.tmp");
+        fs::write(&late_w2_tmp, "# Late Winner 2\n").expect("write late w2");
+        let late_w2_ino = fs::metadata(&late_w2_tmp).expect("late w2 meta").ino();
+
+        let late_err = rollback_existing_atomic_with_hooks(
+            &swap_late,
+            &backup_late,
+            || {},
+            || {
+                fs::rename(&late_w2_tmp, &vision_file)
+                    .expect("replace target with late w2 before second exchange");
+            },
+        )
+        .expect_err("double race before second exchange must fail closed");
+        assert!(
+            late_err.contains("changed concurrently again during rollback"),
+            "unexpected error: {late_err}"
+        );
+        assert!(
+            late_err.contains("displaced concurrent file preserved at"),
+            "unexpected error: {late_err}"
+        );
+        assert!(
+            late_err.contains("backup preserved at"),
+            "unexpected error: {late_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&vision_file).expect("late w1 on target"),
+            "# Late Winner 1\n"
+        );
+        assert_eq!(
+            fs::metadata(&vision_file).expect("late w1 meta").ino(),
+            late_w1_ino
+        );
+        let backup_late_path = af_dir.join(&backup_late);
+        assert_eq!(
+            fs::read_to_string(&backup_late_path).expect("backup intact"),
+            "# Original 2\n"
+        );
+        assert_eq!(
+            fs::metadata(&backup_late_path).expect("backup meta").ino(),
+            orig2_ino
+        );
+        let late_links: Vec<_> = fs::read_dir(&af_dir)
+            .expect("read af_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".vision.rollback-")
+            })
+            .collect();
+        assert_eq!(
+            late_links.len(),
+            1,
+            "late w2 must be preserved in rollback link"
+        );
+        assert_eq!(
+            fs::read_to_string(late_links[0].path()).expect("late w2 preserved"),
+            "# Late Winner 2\n"
+        );
+        assert_eq!(
+            fs::metadata(late_links[0].path())
+                .expect("late w2 meta")
+                .ino(),
+            late_w2_ino
+        );
+        fs::remove_file(late_links[0].path()).expect("cleanup late rollback link");
+        fs::remove_file(&backup_late_path).expect("cleanup late backup");
         assert_no_vision_temp_files(&[root.as_path(), af_dir.as_path()]);
         let _ = fs::remove_dir_all(&root);
     }
