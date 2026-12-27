@@ -40,6 +40,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
@@ -296,6 +297,78 @@ class Ux4bDeepLinkRecreationTest {
         assertTrue(restored.state.launchIntentConsumed)
         assertNull(restored.state.pendingPairingUri)
         assertEquals(qaAnchor, restored.state.pendingQaAnchor)
+    }
+
+    @Test
+    fun consumedQaDeepLinkDoesNotPersistOrReplayOnRecreation() {
+        val qaAnchor = QaResumeAnchor(
+            afRun = "run-qa-9",
+            requestId = "req-qa-9",
+            attempt = 2,
+            platform = QaPlatform.ANDROID,
+        )
+        val qaUri = "agentflow://qa?afRun=run-qa-9&requestId=req-qa-9&attempt=2&platform=android"
+        val qaIntent = Intent(Intent.ACTION_VIEW, Uri.parse(qaUri))
+        val gate = IncomingDeepLinkGate()
+
+        assertEquals(IncomingDeepLink.Qa(qaAnchor), gate.onLaunchIntent(qaIntent, restoredFromSavedState = false))
+        assertEquals(qaAnchor, gate.state.pendingQaAnchor)
+
+        gate.markQaConsumed()
+        assertNull(gate.state.pendingQaAnchor)
+        val stripped = IncomingDeepLinkParser.stripConsumedDeepLink(qaIntent)
+        assertNull(stripped?.data)
+
+        val savedState = Bundle()
+        gate.saveState(savedState)
+        assertFalse(savedState.containsKey("agentflow.deeplink.pending_qa_uri"))
+
+        val recreated = IncomingDeepLinkGate()
+        recreated.restoreState(savedState)
+        assertNull(recreated.state.pendingQaAnchor)
+        assertNull(recreated.onLaunchIntent(qaIntent, restoredFromSavedState = true))
+        assertNull(recreated.state.pendingQaAnchor)
+
+        val pushQaIntent = Intent(Intent.ACTION_VIEW).apply {
+            putExtra("kind", "qa.result")
+            putExtra("afRun", "run-qa-9")
+            putExtra("requestId", "req-qa-9")
+            putExtra("platform", "android")
+            putExtra("attempt", "2")
+        }
+        assertEquals(IncomingDeepLink.Qa(qaAnchor), recreated.onNewIntent(pushQaIntent))
+        recreated.markQaConsumed()
+        val strippedPush = IncomingDeepLinkParser.stripConsumedDeepLink(pushQaIntent)
+        assertNull(strippedPush?.getStringExtra("kind"))
+
+        val secondSavedState = Bundle()
+        recreated.saveState(secondSavedState)
+        assertFalse(secondSavedState.containsKey("agentflow.deeplink.pending_qa_uri"))
+
+        val recreatedAgain = IncomingDeepLinkGate()
+        recreatedAgain.restoreState(secondSavedState)
+        assertNull(recreatedAgain.state.pendingQaAnchor)
+    }
+
+    @Test
+    fun mainActivityClearsPendingQaUriFromSavedInstanceStateOnLaunchAndLegacyRestore() {
+        val qaUri = "agentflow://qa?afRun=run-qa-7&requestId=req-qa-7&attempt=1&platform=android"
+        val qaIntent = Intent(Intent.ACTION_VIEW, Uri.parse(qaUri))
+        val launchController = Robolectric.buildActivity(MainActivity::class.java, qaIntent).create()
+        val outState = Bundle()
+        launchController.saveInstanceState(outState)
+        assertFalse(outState.containsKey("agentflow.deeplink.pending_qa_uri"))
+        launchController.destroy()
+
+        val legacyBundle = Bundle().apply {
+            putBoolean("agentflow.deeplink.launch_intent_consumed", true)
+            putString("agentflow.deeplink.pending_qa_uri", qaUri)
+        }
+        val legacyController = Robolectric.buildActivity(MainActivity::class.java, qaIntent).create(legacyBundle)
+        val resavedState = Bundle()
+        legacyController.saveInstanceState(resavedState)
+        assertFalse(resavedState.containsKey("agentflow.deeplink.pending_qa_uri"))
+        legacyController.destroy()
     }
 
     @Test

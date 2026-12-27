@@ -25,7 +25,6 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.BoundedPaging
-import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerReducer
@@ -4241,41 +4240,6 @@ class BotCatalogViewModel @Inject constructor(
                         busyBotIds = (mutableState.value.busyBotIds - botId).toImmutableSet(),
                     )
                     effectChannel.trySend(error.message ?: "봇을 삭제하지 못했습니다")
-                }
-        }
-    }
-}
-
-@Immutable
-data class ConnectorsUiState(
-    val connectors: ImmutableList<ConnectorHealthSummary> = persistentListOf(),
-    val isLoading: Boolean = false,
-    val errorMessage: String? = null,
-)
-
-@HiltViewModel
-class ConnectorsViewModel @Inject constructor(
-    private val botOperations: BotOperationsRepository,
-) : ViewModel() {
-    private val mutableState = MutableStateFlow(ConnectorsUiState())
-    val state: StateFlow<ConnectorsUiState> = mutableState.asStateFlow()
-
-    fun load() {
-        mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
-        viewModelScope.launch {
-            botOperations.loadConnectors()
-                .onSuccess { list ->
-                    mutableState.value = mutableState.value.copy(
-                        connectors = list.toImmutableList(),
-                        isLoading = false,
-                        errorMessage = null,
-                    )
-                }
-                .onFailure { error ->
-                    mutableState.value = mutableState.value.copy(
-                        isLoading = false,
-                        errorMessage = error.message ?: "연결 상태를 불러오지 못했습니다",
-                    )
                 }
         }
     }

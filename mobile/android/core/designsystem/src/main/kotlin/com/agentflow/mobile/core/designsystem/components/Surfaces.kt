@@ -40,7 +40,6 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -140,33 +139,6 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
 
 internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
     if (screenHeightDp <= 760 && screenWidthDp <= 760) AgentFlowTopBarMetrics.compactMinHeight else AgentFlowTopBarMetrics.minHeight
-
-@Composable
-fun LayerHeader(
-    title: String,
-    closeLabel: String,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier,
-    onBack: (() -> Unit)? = null,
-    action: (@Composable () -> Unit)? = null,
-) {
-    val config = LocalConfiguration.current
-    Row(
-        modifier = modifier.fillMaxWidth().heightIn(min = backHeaderMinHeight(config.screenWidthDp, config.screenHeightDp)),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-    ) {
-        if (onBack == null) {
-            ScreenTitle(title, Modifier.weight(1f))
-        } else {
-            BackHeader(onBack, modifier = Modifier.weight(1f), label = title)
-        }
-        action?.invoke()
-        IconButton(onClick = onClose, modifier = Modifier.size(AgentFlowComponentSize.controlMd)) {
-            Icon(DsIcons.Close, contentDescription = closeLabel, tint = AgentFlowTokens.colors.fg)
-        }
-    }
-}
 
 @Composable
 fun BackHeader(

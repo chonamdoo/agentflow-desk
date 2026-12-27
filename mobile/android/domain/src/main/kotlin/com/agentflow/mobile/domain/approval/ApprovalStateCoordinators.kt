@@ -87,8 +87,6 @@ class ApprovalDispatchLedger @Inject constructor() {
         approvalId in inFlightIds
     }
 
-    fun tryBeginFlight(approvalId: String): Boolean = tryBeginFlightForGeneration(approvalId) != null
-
     fun tryBeginFlightForGeneration(approvalId: String): Long? = synchronized(lock) {
         if (!inFlightIds.add(approvalId)) {
             return null
@@ -142,11 +140,6 @@ class ApprovalDispatchLedger @Inject constructor() {
             )
         }
     }
-
-    fun beginNetworkDispatch(
-        approvalId: String,
-        action: String,
-    ): Long = requireNotNull(beginNetworkDispatchForGeneration(approvalId, action, null))
 
     fun beginNetworkDispatchForGeneration(
         approvalId: String,

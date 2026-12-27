@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Bundle
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -26,6 +27,7 @@ import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.prefs.DisplayMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.FixMethodOrder
 import org.junit.Rule
@@ -146,6 +148,32 @@ class DeepLinkRecreationRealServerE2eTest {
 
             waitForText("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
+        } finally {
+            finishAllMainActivities()
+        }
+    }
+
+    @Test
+    fun t3_qaDeepLinkClearsPendingQaUriAcrossActivityRecreation() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val qaUri = "agentflow://qa?afRun=run-qa-e2e&requestId=req-qa-e2e&attempt=1&platform=android&requiresBiometric=false"
+        val qaIntent = Intent(Intent.ACTION_VIEW, Uri.parse(qaUri), context, MainActivity::class.java)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+
+        try {
+            val activity = launchMainActivity(qaIntent)
+            val savedState = Bundle()
+            runOnMain {
+                instrumentation.callActivityOnSaveInstanceState(activity, savedState)
+            }
+            assertFalse(savedState.containsKey("agentflow.deeplink.pending_qa_uri"))
+
+            val recreated = recreateAndWaitForNewActivity(activity)
+            val resavedState = Bundle()
+            runOnMain {
+                instrumentation.callActivityOnSaveInstanceState(recreated, resavedState)
+            }
+            assertFalse(resavedState.containsKey("agentflow.deeplink.pending_qa_uri"))
         } finally {
             finishAllMainActivities()
         }
