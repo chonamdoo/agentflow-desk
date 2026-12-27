@@ -139,6 +139,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                             lastFrameAt = event.lastFrameAt,
                             reasonCode = event.reasonCode,
                             message = event.message,
+                            generation = event.generation,
                         )
                         is LiveSurfaceServerEvent.ControlChanged -> listener.onControlChanged(
                             surfaceId = event.surfaceId,

@@ -1477,6 +1477,7 @@ fun AgentFlowAppShell(
                             },
                             liveSurfaceOverlaySlot = if (
                                 liveSurfaceState.sessionId == key.sessionId &&
+                                liveSurfaceCapabilities.isReported &&
                                 !liveSurfaceState.isOpen &&
                                 liveSurfaceState.pickerOpen
                             ) {

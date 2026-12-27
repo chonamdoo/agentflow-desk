@@ -130,7 +130,9 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         assertTrue(live.surfaceAvailable)
         assertTrue(live.remoteControlAvailable)
         assertEquals(LiveCapabilityState.Available, live.android)
-        assertEquals(LiveCapabilityState.Unavailable("missing_dependency"), live.ios)
+        val onMac = System.getProperty("os.name").orEmpty().startsWith("Mac")
+        val iosReason = if (onMac) "missing_dependency" else "unsupported_platform"
+        assertEquals(LiveCapabilityState.Unavailable(iosReason), live.ios)
 
         val first = phone(token, MobileScope.MOBILE_STANDARD, createSession("첫 대화"), live)
         compose.runOnIdle { first.openKind(LiveSurfaceKind.ANDROID) }
@@ -147,7 +149,10 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         )
         compose.runOnIdle { second.openKind(LiveSurfaceKind.IOS) }
         await { second.state.value.openingKind == null }
-        assertEquals("컴퓨터에 iOS 시뮬레이터 도구가 없어요.", second.state.value.openFailure)
+        assertEquals(
+            if (onMac) "컴퓨터에 iOS 시뮬레이터 도구가 없어요." else "이 컴퓨터에서는 쓸 수 없어요.",
+            second.state.value.openFailure,
+        )
         assertFalse(second.state.value.isOpen)
 
         compose.runOnIdle { first.openKind(LiveSurfaceKind.CHROME) }

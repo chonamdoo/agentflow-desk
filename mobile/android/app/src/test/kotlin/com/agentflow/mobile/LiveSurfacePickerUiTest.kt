@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.LiveCapabilityState
 import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
+import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceState
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
@@ -178,6 +179,26 @@ class LiveSurfacePickerUiTest {
         }
         compose.onNodeWithTag("live-surface-more").performClick()
         compose.onAllNodesWithText("화면 캡처").assertCountEquals(0)
+        compose.onAllNodesWithText("기기 바꾸기").assertCountEquals(0)
+        compose.onNodeWithTag("live-surface-switch").assertIsNotEnabled()
+
+        val ios = android.copy(surfaceId = "s-ios", kind = LiveSurfaceKind.IOS, displayName = "iPhone 17")
+        compose.runOnIdle { state = state.copy(surfaces = persistentListOf(android, ios)) }
+        compose.onNodeWithTag("live-surface-switch").assertIsEnabled().performClick()
+        compose.onNodeWithTag("live-surface-switch-item-s-ios").assertExists()
+        compose.onAllNodesWithTag("live-surface-switch-open-chrome").assertCountEquals(0)
+
+        compose.runOnIdle { state = state.copy(isReadOnly = false, activeSurfaceId = "s-ios") }
+        compose.onNodeWithTag("live-surface-home").assertExists()
+        compose.onAllNodesWithTag("live-surface-back").assertCountEquals(0)
+
+        val redacted = android.copy(state = LiveSurfaceState.PAUSED, reasonCode = LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN)
+        compose.runOnIdle {
+            state = state.copy(surfaces = persistentListOf(redacted), activeSurfaceId = "s-android", sensitiveRedacted = false)
+        }
+        compose.onNodeWithTag("live-surface-sensitive-notice").assertExists()
+        compose.runOnIdle { state = state.copy(surfaces = persistentListOf(android)) }
+        compose.onAllNodesWithTag("live-surface-sensitive-notice").assertCountEquals(0)
 
         compose.runOnIdle {
             state = state.copy(

@@ -42,6 +42,7 @@ interface LiveSurfaceEventListener {
         lastFrameAt: String?,
         reasonCode: String?,
         message: String?,
+        generation: Long = 0L,
     )
     fun onControlChanged(
         surfaceId: String,

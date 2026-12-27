@@ -206,7 +206,7 @@ internal fun LiveSurfaceMirrorContent(
             textFieldValue = TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length))
         }
     }
-    val unopenedKinds = if (state.available) {
+    val unopenedKinds = if (state.available && !state.isReadOnly) {
         LIVE_SURFACE_OPENABLE_KINDS.filter { state.surfaceOfKind(it) == null }
     } else {
         emptyList()
@@ -217,13 +217,15 @@ internal fun LiveSurfaceMirrorContent(
         else -> active.subtitle
     }
     val deviceLocked = state.deviceLocked || active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
+    val sensitiveRedacted = state.sensitiveRedacted ||
+        active.reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
     val canControlNow = state.canSendControlInput
     val canInteract = !state.controlBlocked && active.canControl &&
         !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
-    val showBack = canInteract && active.actions.back
+    val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
-        !state.sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
+        !sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
     val header = state.latestFrameHeader
     val frameGen = header?.generation
     val frameSeq = header?.frameSeq
@@ -346,7 +348,7 @@ internal fun LiveSurfaceMirrorContent(
                                         Column {
                                             Text(liveSurfaceKindLabel(kind))
                                             Text(
-                                                text = reason ?: if (state.isReadOnly) "꺼짐" else "열기",
+                                                text = reason ?: "열기",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = tokens.fg3,
                                             )
@@ -465,7 +467,7 @@ internal fun LiveSurfaceMirrorContent(
                     )
                 }
 
-                if (state.sensitiveRedacted) {
+                if (sensitiveRedacted) {
                     NaraNote(
                         title = "민감한 화면 보호 중",
                         reason = "인증 화면이 보여 잠시 가렸어요. 그 화면이 닫히면 다시 보여요.",
@@ -542,7 +544,7 @@ internal fun LiveSurfaceMirrorContent(
                         contentAlignment = Alignment.Center,
                     ) {
                         val currentBitmap = bitmap
-                        if (currentBitmap != null && !state.sensitiveRedacted && !deviceLocked && !state.isPaused) {
+                        if (currentBitmap != null && !sensitiveRedacted && !deviceLocked && !state.isPaused) {
                             Image(
                                 bitmap = currentBitmap.asImageBitmap(),
                                 contentDescription = "${active.displayName} 화면",
@@ -553,7 +555,7 @@ internal fun LiveSurfaceMirrorContent(
                             Text(
                                 text = when {
                                     state.openingKind != null -> "${liveSurfaceKindLabel(state.openingKind)} 여는 중…"
-                                    state.sensitiveRedacted -> "가려 둔 화면이에요"
+                                    sensitiveRedacted -> "가려 둔 화면이에요"
                                     deviceLocked -> "잠금이 풀리면 다시 보여요"
                                     state.isReconnecting -> "다시 연결하는 중…"
                                     state.isDisconnected -> "연결이 끊겼어요"

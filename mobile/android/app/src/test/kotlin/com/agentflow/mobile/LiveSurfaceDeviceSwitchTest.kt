@@ -2,6 +2,7 @@ package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.LiveCapabilityState
 import com.agentflow.mobile.core.model.LiveSurfaceActionCapabilities
+import com.agentflow.mobile.core.model.LiveSurfaceCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceFrame
@@ -60,9 +61,16 @@ class LiveSurfaceDeviceSwitchTest {
         var targets = listOf(LiveSurfaceTarget("emulator-5554", "Pixel 8"))
         var createError: Throwable? = null
         var createGate: CompletableDeferred<Unit>? = null
+        var listGate: CompletableDeferred<Unit>? = null
+        var targetGate: CompletableDeferred<Unit>? = null
+        var ticketError: Throwable? = null
         lateinit var listener: LiveSurfaceEventListener
 
-        override suspend fun listSurfaces(sessionId: String) = Result.success(surfaces)
+        override suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>> {
+            val answer = surfaces
+            listGate?.await()
+            return Result.success(answer)
+        }
 
         override suspend fun createSurface(
             sessionId: String,
@@ -80,11 +88,15 @@ class LiveSurfaceDeviceSwitchTest {
             return Result.success(Unit)
         }
 
-        override suspend fun listAndroidTargets() = Result.success(targets)
+        override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> {
+            targetGate?.await()
+            return Result.success(targets)
+        }
 
-        override suspend fun issueTicket(surfaceId: String) = Result.success(
-            LiveSurfaceTicket(surfaceId, "tk", LiveSurfaceConstants.WS_PATH, "", 30L, LiveSurfaceConstants.TICKET_SCOPE, true),
-        )
+        override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> =
+            ticketError?.let { Result.failure(it) } ?: Result.success(
+                LiveSurfaceTicket(surfaceId, "tk", LiveSurfaceConstants.WS_PATH, "", 30L, LiveSurfaceConstants.TICKET_SCOPE, true),
+            )
 
         override fun openStream(
             ticket: LiveSurfaceTicket,
@@ -329,6 +341,183 @@ class LiveSurfaceDeviceSwitchTest {
     }
 
     @Test
+    fun lateListNeverOverridesTheLiveStream() = runVmTest {
+        val paused = surface(LiveSurfaceKind.ANDROID).copy(
+            state = LiveSurfaceState.PAUSED,
+            reasonCode = LiveSurfaceConstants.ERROR_DEVICE_LOCKED,
+        )
+        val desk = Desk(listOf(paused))
+        val vm = attached(desk)
+        vm.openOverlay()
+        runCurrent()
+        goLive(desk, "s-android")
+
+        desk.listGate = CompletableDeferred()
+        vm.refreshSurfaces()
+        runCurrent()
+        desk.listener.onStateChanged("s-android", LiveSurfaceState.LIVE, null, null, null, generation = 3L)
+        desk.listGate?.complete(Unit)
+        runCurrent()
+        assertEquals(LiveSurfaceState.LIVE, vm.state.value.activeSurface?.state)
+        assertNull(vm.state.value.activeSurface?.reasonCode)
+        desk.listener.onFrame(frame(9L, generation = 2L))
+        runCurrent()
+        assertNull(vm.frameBytes.value)
+        desk.listener.onFrame(frame(1L, generation = 3L))
+        runCurrent()
+        assertNotNull(vm.frameBytes.value)
+
+        desk.surfaces = listOf(surface(LiveSurfaceKind.ANDROID))
+        desk.listener.onStateChanged(
+            "s-android",
+            LiveSurfaceState.PAUSED,
+            null,
+            LiveSurfaceConstants.ERROR_DEVICE_LOCKED,
+            null,
+            generation = 4L,
+        )
+        vm.refreshSurfaces()
+        runCurrent()
+        assertEquals(LiveSurfaceState.PAUSED, vm.state.value.activeSurface?.state)
+        assertNull(vm.frameBytes.value)
+        vm.detachSession()
+    }
+
+    @Test
+    fun frameRightAfterAForcedPauseErrorStaysHidden() = runVmTest {
+        val desk = Desk(listOf(surface(LiveSurfaceKind.ANDROID)))
+        val vm = attached(desk)
+        vm.openOverlay()
+        runCurrent()
+        goLive(desk, "s-android")
+        listOf(LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN, LiveSurfaceConstants.ERROR_DEVICE_LOCKED).forEachIndexed { index, code ->
+            desk.listener.onFrame(frame(1L + index * 2))
+            runCurrent()
+            assertNotNull(vm.frameBytes.value)
+            desk.listener.onError(code, "paused by policy", retryable = false)
+            desk.listener.onFrame(frame(2L + index * 2))
+            runCurrent()
+            assertNull(vm.frameBytes.value)
+            assertEquals(code == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN, vm.state.value.sensitiveRedacted)
+            assertEquals(code == LiveSurfaceConstants.ERROR_DEVICE_LOCKED, vm.state.value.deviceLocked)
+            desk.listener.onStateChanged("s-android", LiveSurfaceState.LIVE, null, null, null)
+            runCurrent()
+        }
+        vm.detachSession()
+    }
+
+    @Test
+    fun losingPermissionOrToolStopsAnOpeningInProgress() = runVmTest {
+        val withoutAndroid = ALL_LIVE_CAPABILITIES.copy(android = LiveCapabilityState.Unavailable("disabled"))
+        listOf(ALL_LIVE_CAPABILITIES to true, withoutAndroid to false).forEach { (capabilities, readOnly) ->
+            val desk = Desk(listOf(surface(LiveSurfaceKind.CHROME)))
+            val vm = attached(desk)
+            vm.openOverlay()
+            runCurrent()
+            goLive(desk, "s-chrome")
+
+            desk.targetGate = CompletableDeferred()
+            vm.openKind(LiveSurfaceKind.ANDROID)
+            runCurrent()
+            vm.attachSession("sess-1", capabilities, isReadOnly = readOnly, hostKey = "desk-a")
+            assertNull(vm.state.value.openingKind)
+            desk.targetGate?.complete(Unit)
+            runCurrent()
+            assertTrue(desk.created.isEmpty())
+
+            vm.attachSession("sess-1", ALL_LIVE_CAPABILITIES, isReadOnly = false, hostKey = "desk-a")
+            desk.createGate = CompletableDeferred()
+            vm.openKind(LiveSurfaceKind.ANDROID)
+            runCurrent()
+            assertEquals(1, desk.created.size)
+            vm.attachSession("sess-1", capabilities, isReadOnly = readOnly, hostKey = "desk-a")
+            assertNull(vm.state.value.openingKind)
+            assertNotNull(vm.state.value.openFailure)
+            desk.createGate?.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("s-android"), desk.deleted)
+            assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+            assertEquals("s-chrome", desk.streamed.last())
+            assertTrue(vm.state.value.isOpen)
+            vm.detachSession()
+        }
+    }
+
+    @Test
+    fun choicesAndPickerCloseWhenTheServerStopsReportingTheFeature() = runVmTest {
+        val desk = Desk()
+        desk.targets = listOf(LiveSurfaceTarget("emulator-5554", "Pixel 8"), LiveSurfaceTarget("emulator-5556", "Tablet"))
+        val vm = attached(desk)
+        vm.openPicker()
+        vm.openKind(LiveSurfaceKind.ANDROID)
+        runCurrent()
+        assertEquals(2, vm.state.value.targetChoices.size)
+        vm.attachSession("sess-1", ALL_LIVE_CAPABILITIES, isReadOnly = true, hostKey = "desk-a")
+        assertTrue(vm.state.value.targetChoices.isEmpty())
+
+        val unavailable = ALL_LIVE_CAPABILITIES.copy(surface = LiveCapabilityState.Unavailable("disabled"))
+        vm.attachSession("sess-1", unavailable, isReadOnly = false, hostKey = "desk-a")
+        vm.openPicker()
+        assertTrue(vm.state.value.pickerOpen)
+        vm.attachSession("sess-1", LiveSurfaceCapabilities(), isReadOnly = false, hostKey = "desk-a")
+        assertFalse(vm.state.value.pickerOpen)
+        vm.detachSession()
+    }
+
+    @Test
+    fun switchFailureReasonSurvivesWhenThePreviousScreenIsGoneToo() = runVmTest {
+        val desk = Desk(listOf(surface(LiveSurfaceKind.CHROME)))
+        val vm = attached(desk)
+        vm.openOverlay()
+        runCurrent()
+        goLive(desk, "s-chrome")
+        desk.createError = LiveSurfaceHttpException(409, "conflict", code = "in_use")
+        desk.ticketError = LiveSurfaceHttpException(404, "연결 표를 받지 못했습니다 (HTTP 404)")
+        vm.openKind(LiveSurfaceKind.ANDROID)
+        runCurrent()
+        assertFalse(vm.state.value.isOpen)
+        assertTrue(vm.state.value.pickerOpen)
+        assertTrue(vm.state.value.openFailure.orEmpty().startsWith("Android 에뮬레이터 화면을 다른 작업에서"))
+        vm.detachSession()
+    }
+
+    @Test
+    fun listRequestedBeforeCreationDoesNotDropTheNewScreen() = runVmTest {
+        val desk = Desk()
+        val vm = attached(desk)
+        desk.createGate = CompletableDeferred()
+        vm.openKind(LiveSurfaceKind.CHROME)
+        runCurrent()
+        val lateList = CompletableDeferred<Unit>()
+        desk.listGate = lateList
+        vm.refreshSurfaces()
+        runCurrent()
+        desk.listGate = null
+        desk.createGate?.complete(Unit)
+        runCurrent()
+        lateList.complete(Unit)
+        runCurrent()
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        vm.detachSession()
+    }
+
+    @Test
+    fun iosNeverReceivesABackKey() = runVmTest {
+        val ios = surface(LiveSurfaceKind.IOS)
+        val desk = Desk(listOf(ios.copy(actions = ios.actions.copy(back = true))))
+        val vm = attached(desk)
+        vm.openOverlay()
+        runCurrent()
+        goLive(desk, "s-ios")
+        vm.sendKey(LiveSurfaceKey.BACK)
+        assertEquals(0, desk.claims)
+        assertTrue(desk.sent.isEmpty())
+        vm.sendKey(LiveSurfaceKey.HOME)
+        assertEquals(1, desk.claims)
+        vm.detachSession()
+    }
+
+    @Test
     fun forcedPauseEndingInTheBackgroundWaitsForTheForeground() = runVmTest {
         val desk = Desk(listOf(surface(LiveSurfaceKind.ANDROID)))
         val vm = attached(desk)
@@ -398,7 +587,7 @@ class LiveSurfaceDeviceSwitchTest {
             kind = kind,
             state = LiveSurfaceState.LIVE,
             displayName = kind.wire,
-            actions = LiveSurfaceActionCapabilities(tap = true, swipe = true, unicodeText = true, home = true, back = true),
+            actions = LiveSurfaceActionCapabilities(tap = true, swipe = true, unicodeText = true, home = true, back = kind != LiveSurfaceKind.IOS),
             controlEpoch = 1L,
             canControl = true,
             generation = 1L,

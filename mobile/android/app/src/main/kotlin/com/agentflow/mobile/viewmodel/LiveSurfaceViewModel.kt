@@ -141,6 +141,9 @@ class LiveSurfaceViewModel @Inject constructor(
     private var attachedHostKey: String = ""
     private var openSequence: Long = 0L
     private var resumeOnLive: Boolean = false
+    private var listEpoch: Long = 0L
+    private var suspendedSurfaceId: String? = null
+    private var failureBeforeRestore: String? = null
 
     private sealed interface PendingControlAction {
         data class Key(val key: LiveSurfaceKey) : PendingControlAction
@@ -162,6 +165,8 @@ class LiveSurfaceViewModel @Inject constructor(
             if (current.capabilities != capabilities || current.isReadOnly != isReadOnly) {
                 _state.update { it.copy(capabilities = capabilities, isReadOnly = isReadOnly) }
                 dropLeaseWhenControlIsBlocked()
+                cancelOpeningWhenBlocked()
+                if (current.capabilities.isReported != capabilities.isReported) closePicker()
             }
             return
         }
@@ -185,6 +190,34 @@ class LiveSurfaceViewModel @Inject constructor(
             current.activeSurface?.let { activeStream?.releaseControl(it.controlEpoch) }
         }
         _state.update { it.copy(holdsLocalControlLease = false, textInputOpen = false, textInputDraft = "") }
+    }
+
+    private fun cancelOpeningWhenBlocked() {
+        val current = _state.value
+        val pendingKind = current.openingKind
+            ?: LiveSurfaceKind.ANDROID.takeIf { current.targetChoices.isNotEmpty() }
+            ?: return
+        val reason = openBlockReason(pendingKind) ?: return
+        openSequence += 1L
+        _state.update {
+            it.copy(openingKind = null, targetChoices = persistentListOf(), openFailure = reason)
+        }
+        restoreSuspendedStream(reason)
+    }
+
+    private fun openBlockReason(kind: LiveSurfaceKind): String? {
+        val current = _state.value
+        if (current.isReadOnly) return READ_ONLY_OPEN_MESSAGE
+        return liveCapabilityReasonText(kind, current.capabilities.forKind(kind))
+    }
+
+    private fun restoreSuspendedStream(reason: String): Boolean {
+        val surfaceId = suspendedSurfaceId ?: return false
+        suspendedSurfaceId = null
+        if (!_state.value.isOpen || userClosed) return false
+        startStream(surfaceId)
+        failureBeforeRestore = reason
+        return true
     }
 
     fun openPicker() {
@@ -220,18 +253,13 @@ class LiveSurfaceViewModel @Inject constructor(
             }
             if (!isCurrentOpen(sessionGen, sequence)) return@launch
             applySurfaces(listed)
-            val state = _state.value
-            val existing = if (targetId == null) state.surfaceOfKind(kind) else null
+            val existing = if (targetId == null) _state.value.surfaceOfKind(kind) else null
             if (existing != null) {
                 showOpened(existing.surfaceId)
                 return@launch
             }
-            val blocked = when {
-                state.isReadOnly -> READ_ONLY_OPEN_MESSAGE
-                else -> liveCapabilityReasonText(kind, state.capabilities.forKind(kind))
-            }
-            if (blocked != null) {
-                failOpen(blocked)
+            openBlockReason(kind)?.let { reason ->
+                failOpen(reason)
                 return@launch
             }
             val target = when {
@@ -242,6 +270,10 @@ class LiveSurfaceViewModel @Inject constructor(
                         return@launch
                     }
                     if (!isCurrentOpen(sessionGen, sequence)) return@launch
+                    openBlockReason(kind)?.let { reason ->
+                        failOpen(reason)
+                        return@launch
+                    }
                     if (targets.isEmpty()) {
                         failOpen(NO_ANDROID_TARGET_MESSAGE)
                         return@launch
@@ -265,8 +297,8 @@ class LiveSurfaceViewModel @Inject constructor(
         sequence: Long,
     ) {
         val hostKey = attachedHostKey
-        val previousSurfaceId = _state.value.activeSurfaceId.takeIf { _state.value.isOpen }
-        if (previousSurfaceId != null) {
+        suspendedSurfaceId = _state.value.activeSurfaceId.takeIf { _state.value.isOpen }
+        if (suspendedSurfaceId != null) {
             closeStreamOnly()
             clearFrame()
             _state.update {
@@ -281,9 +313,12 @@ class LiveSurfaceViewModel @Inject constructor(
         val created = repository.createSurface(sessionId, kind, targetId)
         if (!isCurrentOpen(sessionGen, sequence)) {
             created.getOrNull()?.takeIf { attachedHostKey == hostKey }?.let { repository.deleteSurface(it.surfaceId) }
+            if (sessionGeneration == sessionGen && _state.value.isOpen && !isAppBackgrounded) activeStream?.resume()
             return
         }
         created.onSuccess { surface ->
+            suspendedSurfaceId = null
+            listEpoch += 1L
             _state.update { state ->
                 state.copy(
                     surfaces = (state.surfaces.filterNot { it.surfaceId == surface.surfaceId } + surface).toImmutableList(),
@@ -291,12 +326,9 @@ class LiveSurfaceViewModel @Inject constructor(
             }
             showOpened(surface.surfaceId)
         }.onFailure { err ->
-            failOpen(openFailureText(kind, err))
-            if (previousSurfaceId != null && _state.value.isOpen && !userClosed) {
-                startStream(previousSurfaceId)
-            } else {
-                refreshSurfaces(preserveError = true)
-            }
+            val reason = openFailureText(kind, err)
+            failOpen(reason)
+            if (!restoreSuspendedStream(reason)) refreshSurfaces(preserveError = true)
         }
     }
 
@@ -343,12 +375,13 @@ class LiveSurfaceViewModel @Inject constructor(
         val sid = _state.value.sessionId ?: return
         if (!_state.value.available) return
         val expectedSessionGen = sessionGeneration
+        val expectedListEpoch = listEpoch
         _state.update { it.copy(loading = true, errorMessage = if (preserveError) it.errorMessage else null) }
         viewModelScope.launch {
             repository.listSurfaces(sid)
                 .onSuccess { list ->
                     if (sessionGeneration != expectedSessionGen) return@onSuccess
-                    applySurfaces(list)
+                    if (listEpoch == expectedListEpoch) applySurfaces(list)
                     _state.update { it.copy(loading = false) }
                 }
                 .onFailure { err ->
@@ -372,6 +405,9 @@ class LiveSurfaceViewModel @Inject constructor(
                             controlOwnerLabel = existing.controlOwnerLabel,
                             canControl = existing.canControl,
                             generation = maxOf(existing.generation, incoming.generation),
+                            state = existing.state,
+                            reasonCode = existing.reasonCode,
+                            message = existing.message,
                         )
                     } else {
                         incoming
@@ -399,7 +435,7 @@ class LiveSurfaceViewModel @Inject constructor(
                 holdsLocalControlLease = keepLease,
                 textInputOpen = if (activeChanged || !keepLease) false else current.textInputOpen,
                 textInputDraft = if (activeChanged || !keepLease) "" else current.textInputDraft,
-                )
+            )
         }
     }
 
@@ -416,6 +452,7 @@ class LiveSurfaceViewModel @Inject constructor(
         pendingControlClaim = false
         pendingControlAction = null
         pendingTextInput = null
+        failureBeforeRestore = null
         val surfaceChanged = current.activeSurfaceId != targetId
         clearFrame()
         _state.update {
@@ -440,6 +477,7 @@ class LiveSurfaceViewModel @Inject constructor(
         val current = _state.value
         if (current.surfaces.none { it.surfaceId == surfaceId }) return
         if (current.activeSurfaceId == surfaceId && current.isOpen) return
+        failureBeforeRestore = null
         closeStreamOnly()
         _frameBytes.value = null
         reconnectAttempt = 0
@@ -469,6 +507,8 @@ class LiveSurfaceViewModel @Inject constructor(
     fun closeOverlay() {
         userClosed = true
         openSequence += 1L
+        suspendedSurfaceId = null
+        failureBeforeRestore = null
         pendingControlClaim = false
         pendingControlAction = null
         pendingTextInput = null
@@ -626,7 +666,7 @@ class LiveSurfaceViewModel @Inject constructor(
             return
         }
         if (key == LiveSurfaceKey.HOME && !active.actions.home) return
-        if (key == LiveSurfaceKey.BACK && !active.actions.back) return
+        if (key == LiveSurfaceKey.BACK && (!active.actions.back || active.kind == LiveSurfaceKind.IOS)) return
         if (!_state.value.holdsLocalControlLease || active.controlOwner != LiveSurfaceControlOwner.USER) {
             pendingControlAction = PendingControlAction.Key(key)
             claimControl()
@@ -700,6 +740,8 @@ class LiveSurfaceViewModel @Inject constructor(
         if (expectedSessionId != null && _state.value.sessionId != expectedSessionId) return
         sessionGeneration += 1L
         openSequence += 1L
+        suspendedSurfaceId = null
+        failureBeforeRestore = null
         userClosed = true
         idleRefreshJob?.cancel()
         idleRefreshJob = null
@@ -777,12 +819,15 @@ class LiveSurfaceViewModel @Inject constructor(
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
                             reconnectAttempt = 0
+                            failureBeforeRestore = null
                             pendingControlClaim = false
                             pendingControlAction = null
                             updateSurface(surfaceId) { current ->
                                 current.copy(
                                     state = state,
                                     generation = generation,
+                                    reasonCode = current.reasonCode.takeIf { state == LiveSurfaceState.PAUSED },
+                                    message = current.message.takeIf { state == LiveSurfaceState.PAUSED },
                                     controlEpoch = controlEpoch,
                                     controlOwner = controlOwner,
                                     canControl = canControl,
@@ -808,6 +853,7 @@ class LiveSurfaceViewModel @Inject constructor(
                         lastFrameAt: String?,
                         reasonCode: String?,
                         message: String?,
+                        generation: Long,
                     ) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
@@ -818,6 +864,7 @@ class LiveSurfaceViewModel @Inject constructor(
                                 current.copy(
                                     state = state,
                                     lastFrameAt = lastFrameAt ?: current.lastFrameAt,
+                                    generation = maxOf(current.generation, generation),
                                     reasonCode = reasonCode,
                                     message = message,
                                 )
@@ -931,11 +978,14 @@ class LiveSurfaceViewModel @Inject constructor(
                     override fun onFrame(frame: LiveSurfaceFrame) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
-                            if (_state.value.isPaused || isAppBackgrounded) {
+                            val current = _state.value
+                            if (current.isPaused || current.sensitiveRedacted || current.deviceLocked || isAppBackgrounded ||
+                                frame.header.generation < (current.activeSurface?.generation ?: 0L)
+                            ) {
                                 acknowledgeFrame(frame.header.generation, frame.header.frameSeq)
                                 return@launch
                             }
-                            val currentHeader = _state.value.latestFrameHeader
+                            val currentHeader = current.latestFrameHeader
                             if (currentHeader != null &&
                                 currentHeader.generation == frame.header.generation &&
                                 frame.header.frameSeq <= currentHeader.frameSeq
@@ -949,8 +999,6 @@ class LiveSurfaceViewModel @Inject constructor(
                                     latestFrameHeader = frame.header,
                                     frameSequence = frame.header.frameSeq,
                                     lastFrameAt = frameTimestamp,
-                                    sensitiveRedacted = false,
-                                    deviceLocked = false,
                                 )
                             }
                         }
@@ -1131,6 +1179,8 @@ class LiveSurfaceViewModel @Inject constructor(
         pendingControlAction = null
         pendingTextInput = null
         _frameBytes.value = null
+        val shownFailure = failureBeforeRestore ?: message
+        failureBeforeRestore = null
         _state.update { current ->
             val remaining = current.surfaces.filterNot { it.surfaceId == surfaceId }.toImmutableList()
             current.copy(
@@ -1146,7 +1196,7 @@ class LiveSurfaceViewModel @Inject constructor(
                 holdsLocalControlLease = false,
                 errorMessage = message,
                 pickerOpen = current.pickerOpen || current.isOpen,
-                openFailure = message,
+                openFailure = shownFailure,
             )
         }
         refreshSurfaces(preserveError = true)
