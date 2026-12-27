@@ -3520,13 +3520,14 @@ impl QaGitProcessGuard {
     }
 
     async fn reap(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.as_mut() {
             af_desk_routes::process_group::reap_held_process_group(
-                &mut child,
+                child,
                 self.pgid,
                 QA_GIT_KILL_GRACE,
             )
             .await;
+            self.child = None;
         }
         if let Some(task) = self.stdout_task.take() {
             task.abort();
@@ -3612,11 +3613,13 @@ async fn run_qa_git_command(
         };
         let status = child_ref.wait().await?;
         let (Some(stdout_handle), Some(stderr_handle)) =
-            (guard.stdout_task.take(), guard.stderr_task.take())
+            (guard.stdout_task.as_mut(), guard.stderr_task.as_mut())
         else {
             return Err(std::io::Error::other("qa git pipe task missing"));
         };
         let (stdout_res, stderr_res) = tokio::join!(stdout_handle, stderr_handle);
+        guard.stdout_task = None;
+        guard.stderr_task = None;
         Ok((
             status,
             stdout_res.unwrap_or((Vec::new(), false)),
