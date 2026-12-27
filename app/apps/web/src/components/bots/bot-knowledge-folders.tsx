@@ -22,7 +22,24 @@ type BotFolder = z.infer<typeof BotFolder>;
 
 const BotFolderList = z.object({ folders: z.array(BotFolder) });
 
+const RegisteredFolderList = z.object({
+  folders: z.array(BotFolder.pick({ folderId: true, label: true, rootPath: true })),
+});
+
 const Failure = z.object({ error: z.object({ message: z.string() }) });
+
+async function listFolders(botId: string): Promise<BotFolder[]> {
+  const [registered, granted] = await Promise.all([
+    request("knowledge-folders"),
+    request(`${encodeURIComponent(botId)}/knowledge-folders`),
+  ]);
+  const own = new Map(
+    BotFolderList.parse(granted).folders.map((folder) => [folder.folderId, folder]),
+  );
+  return RegisteredFolderList.parse(registered).folders.map(
+    (folder) => own.get(folder.folderId) ?? { ...folder, access: "none", allowedSubpaths: [] },
+  );
+}
 
 async function request(path: string, method = "GET", body?: unknown): Promise<unknown> {
   const res = await fetch(`${serverOrigin}/api/bots/${path}`, {
@@ -76,8 +93,7 @@ export function BotKnowledgeFolders({
   const queryKey = ["bot-knowledge-folders", botId];
   const list = useQuery({
     queryKey,
-    queryFn: async () =>
-      BotFolderList.parse(await request(`${encodeURIComponent(botId)}/knowledge-folders`)).folders,
+    queryFn: () => listFolders(botId),
     retry: false,
   });
   const [label, setLabel] = useState("");

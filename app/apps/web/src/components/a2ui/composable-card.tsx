@@ -525,7 +525,11 @@ export function A2UiComposableCard({
     nodes.map((node) => render(node, new Set()));
 
   return (
-    <div data-slot="a2ui-composable" className="flex min-w-0 flex-col gap-2.5">
+    <div
+      data-slot="a2ui-composable"
+      data-a2ui={root?.component}
+      className="flex min-w-0 flex-col gap-2.5"
+    >
       {fold ? (
         <>
           {visible(page.slice(0, fold.head))}
