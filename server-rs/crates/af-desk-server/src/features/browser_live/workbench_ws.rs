@@ -200,8 +200,8 @@ pub async fn serve_workbench_browser_ws(
     slot.unregister_viewer(&viewer.viewer_id).await;
 }
 
-async fn send_initial_snapshot(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_initial_snapshot<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
 ) -> Result<(), ()> {
@@ -227,8 +227,8 @@ fn should_restart_screencast(
     wants_watch && (sync_watch || !watching || !screencast_active)
 }
 
-async fn send_snapshot(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_snapshot<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
     sync_watch: bool,
@@ -354,8 +354,8 @@ async fn open_workbench_locked(
         .map_err(|err| (err.code, err.message))
 }
 
-async fn handle_client_message(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn handle_client_message<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     open_ctx: &BrowserOpenContext<'_>,
     manager: &LiveBrowserManager,
     slot: &WorkbenchSessionSlot,
@@ -633,8 +633,8 @@ async fn send_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     send_json(ws, &payload).await
 }
 
-async fn send_error(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_error<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     code: &str,
     message: &str,
 ) -> Result<(), ()> {
@@ -761,29 +761,47 @@ mod tests {
             session_locker: &session_locker,
         };
         let slot = WorkbenchSessionSlot::new();
+        let mut viewer = ViewerLoopState {
+            owner: true,
+            round: Default::default(),
+            previous: None,
+            observation: None,
+            session_id: "missing-session".to_string(),
+            viewer_id: format!("ui-{}", Uuid::new_v4()),
+            wants_watch: false,
+            watching: false,
+            settings: ViewerSettings {
+                quality: DEFAULT_QUALITY,
+                max_width: DEFAULT_MAX_WIDTH,
+                max_height: DEFAULT_MAX_HEIGHT,
+                max_fps: DEFAULT_MAX_FPS,
+            },
+        };
 
-        let (code, message) =
-            open_workbench_locked(&open_ctx, &manager, &slot, "missing-session", None, false)
-                .await
-                .expect_err("missing session should fail");
-        assert_eq!(code, "session_not_found");
-        assert!(
-            session_lock.try_lock().is_ok(),
-            "session lock must be released before WS error send"
-        );
-
-        let (server_io, _client_io) = tokio::io::duplex(64);
+        let (server_io, _client_io) = tokio::io::duplex(1);
         let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
-        let filler = "x".repeat(4096);
-        let payload =
-            json!({ "type": "error", "code": code, "message": format!("{message}-{filler}") });
-        let send_fut = send_json(&mut server_ws, &payload);
-        let stalled = tokio::time::timeout(std::time::Duration::from_millis(50), send_fut).await;
-        assert!(stalled.is_err(), "expected stalled client write to block");
-        assert!(
-            session_lock.try_lock().is_ok(),
-            "session lock must stay free while stalled WS send waits"
-        );
+        let open_msg = json!({ "type": "open" });
+        {
+            let msg_fut = handle_client_message(
+                &mut server_ws,
+                &open_ctx,
+                &manager,
+                &slot,
+                &mut viewer,
+                &open_msg,
+            );
+            tokio::pin!(msg_fut);
+            tokio::select! {
+                res = &mut msg_fut => {
+                    panic!("expected handle_client_message WS send to block on backpressure, got {res:?}");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+            assert!(
+                session_lock.try_lock().is_ok(),
+                "session lock must be free while handle_client_message waits on stalled WS send"
+            );
+        }
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
