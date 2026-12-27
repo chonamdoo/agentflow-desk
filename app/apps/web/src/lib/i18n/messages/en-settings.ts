@@ -1102,8 +1102,7 @@ export const enSettings = {
   "mcp.owner.remote":
     "Adding your own server or an OAuth token works only on the computer running the server.",
   "mcp.owner.viewOnly": "View-only access cannot add servers or change tokens.",
-  "mcp.owner.unknown":
-    "Could not check your access, so adding servers and OAuth tokens is locked.",
+  "mcp.owner.unknown": "Could not check your access, so adding servers and OAuth tokens is locked.",
   "mcp.secrets.memoryOnly":
     "By default secrets stay in server memory only and are lost when the server restarts.",
   "mcp.secrets.remember": "Save them encrypted (kept after a server restart).",
