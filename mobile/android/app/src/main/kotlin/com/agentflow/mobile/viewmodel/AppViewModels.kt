@@ -1,9 +1,11 @@
 package com.agentflow.mobile.viewmodel
 
+import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.NoOpPendingPairingDraftStore
 import com.agentflow.mobile.PendingPairingDraftStore
 import com.agentflow.mobile.core.model.A2UiRawJson
@@ -2889,20 +2891,24 @@ class BriefingViewModel internal constructor(
     private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
+    private val compactRepository: SessionParityRepository? = null,
 ) : ViewModel() {
 
     @Inject
     constructor(
         quickInstruction: QuickInstructionRepository,
         realtimeRepository: DeskRealtimeRepository,
+        compactRepository: SessionParityRepository,
     ) : this(
         quickInstruction = quickInstruction,
         realtimeRepository = realtimeRepository,
         activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
+        compactRepository = compactRepository,
     )
 
+    private var compactInFlight = false
     private val mutableState = MutableStateFlow(BriefingUiState())
     val state: StateFlow<BriefingUiState> = mutableState.asStateFlow()
 
@@ -3191,13 +3197,80 @@ class BriefingViewModel internal constructor(
         }
     }
 
-    fun send(sessionId: String?, projects: List<RegisteredProject> = emptyList()) {
+    private fun requestCompact(
+        current: BriefingUiState,
+        sentText: String,
+        focus: String,
+        sessionId: String?,
+        projectTargeted: Boolean,
+        host: HostProfile?,
+        providers: ProviderDirectory,
+    ) {
+        val refusal = CompactCommand.refusal(
+            focus = focus,
+            writable = host != null && MobileScope.isMobileOwner(host.scope),
+            hasAttachments = current.attachments.isNotEmpty(),
+            hasLinkedTarget = projectTargeted,
+            provider = current.currentProvider,
+            providers = providers,
+        )
+        val repository = compactRepository
+        if (refusal != null || host == null || sessionId == null || repository == null) {
+            mutableState.value = current.copy(
+                resultMessage = refusal ?: CompactCommand.FAILED_NOTICE,
+                resultIsError = true,
+            )
+            return
+        }
+        if (compactInFlight) return
+        compactInFlight = true
+        mutableState.value = current.copy(resultMessage = CompactCommand.PENDING_NOTICE, resultIsError = false)
+        viewModelScope.launch {
+            val result = try {
+                repository.compactSession(host, sessionId, focus.takeIf { it.isNotEmpty() })
+            } finally {
+                compactInFlight = false
+            }
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val latest = mutableState.value
+            if (latest.sessionId != current.sessionId) return@launch
+            mutableState.value = latest.copy(
+                input = if (result.isSuccess && latest.input.trim() == sentText) "" else latest.input,
+                resultMessage = if (result.isSuccess) {
+                    CompactCommand.REQUESTED_NOTICE
+                } else {
+                    result.exceptionOrNull()?.message ?: CompactCommand.FAILED_NOTICE
+                },
+                resultIsError = result.isFailure,
+            )
+        }
+    }
+
+    fun send(
+        sessionId: String?,
+        projects: List<RegisteredProject> = emptyList(),
+        host: HostProfile? = null,
+        providers: ProviderDirectory = ProviderDirectory(),
+    ) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
         if (!BriefingReducer.canSend(current, targetSessionId)) return
         val trimmedInput = current.input.trim()
         val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
         val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
+        val compactFocus = CompactCommand.focusOf(trimmedInput)
+        if (compactFocus != null) {
+            requestCompact(
+                current = current,
+                sentText = trimmedInput,
+                focus = compactFocus,
+                sessionId = targetSessionId,
+                projectTargeted = explicitProjectId != null || directive != null,
+                host = host,
+                providers = providers,
+            )
+            return
+        }
         if (explicitProjectId != null || directive != null) {
             if (current.attachments.isNotEmpty()) {
                 mutableState.value = current.copy(
@@ -3910,6 +3983,7 @@ class SettingsViewModel @Inject constructor(
                 errorMessage = errorMessage,
                 slices = slices,
                 allowConversationAccountSwitch = failoverSnapshot.allowConversationAccountSwitch,
+                allowAccountManagement = failoverSnapshot.allowAccountManagement,
                 selectedNewChatAccounts = filteredSelections,
             )
         }

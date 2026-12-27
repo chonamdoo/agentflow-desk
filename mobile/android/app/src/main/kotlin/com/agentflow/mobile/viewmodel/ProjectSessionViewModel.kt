@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
@@ -22,6 +23,7 @@ import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.ReportedTodoList
@@ -45,6 +47,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.starter.StarterDraftComposerState
@@ -223,6 +226,7 @@ data class ProjectSessionUiState(
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val reloadCount: Int = 0,
+    val composerNotice: String? = null,
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -252,6 +256,7 @@ class ProjectSessionViewModel internal constructor(
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val compactRepository: SessionParityRepository? = null,
 ) : ViewModel() {
 
     @Inject
@@ -263,6 +268,7 @@ class ProjectSessionViewModel internal constructor(
         sessionExpiry: SessionExpiry,
         starterIssuesRepository: StarterIssuesRepository,
         recallRepository: ConversationRecallRepository,
+        compactRepository: SessionParityRepository,
     ) : this(
         repository = repository,
         realtimeRepository = realtimeRepository,
@@ -275,6 +281,7 @@ class ProjectSessionViewModel internal constructor(
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
         clockMs = System::currentTimeMillis,
+        compactRepository = compactRepository,
     )
 
     private enum class LoadOutcome {
@@ -439,6 +446,7 @@ class ProjectSessionViewModel internal constructor(
     )
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
+    private val compactingSessionIds = mutableSetOf<String>()
     private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
     private var freshEpoch = 0
@@ -1304,6 +1312,7 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             inputText = text,
             errorMessage = null,
+            composerNotice = null,
             starter = nextStarter,
         )
         if (pendingRecallSends[current.sessionId]?.let { it.fingerprint.text != text.trim() } == true) {
@@ -2149,7 +2158,7 @@ class ProjectSessionViewModel internal constructor(
         sendMessage()
     }
 
-    fun sendMessage() {
+    fun sendMessage(providers: ProviderDirectory = ProviderDirectory()) {
         val current = mutableState.value
         val sentText = current.inputText.trim()
         val sentAttachments = current.attachments
@@ -2163,12 +2172,75 @@ class ProjectSessionViewModel internal constructor(
         ) {
             return
         }
-        val selectedRef = current.starter.selectedIssueRef
-        if (selectedRef == null) {
-            verifyRecallAndSend(current, sentText, sentAttachments)
+        val compactFocus = CompactCommand.focusOf(sentText)
+        if (compactFocus != null) {
+            requestCompact(current, sentText, compactFocus, providers)
             return
         }
-        revalidateSelectedIssueAndSend(current, selectedRef)
+        if (current.composerNotice != null) mutableState.value = current.copy(composerNotice = null)
+        val pending = mutableState.value
+        val selectedRef = pending.starter.selectedIssueRef
+        if (selectedRef == null) {
+            verifyRecallAndSend(pending, sentText, sentAttachments)
+            return
+        }
+        revalidateSelectedIssueAndSend(pending, selectedRef)
+    }
+
+    private fun requestCompact(
+        current: ProjectSessionUiState,
+        sentText: String,
+        focus: String,
+        providers: ProviderDirectory,
+    ) {
+        val sessionId = current.sessionId
+        val host = hostRepository?.activeProfile?.value
+        val refusal = CompactCommand.refusal(
+            focus = focus,
+            writable = host != null && MobileScope.isMobileOwner(host.scope),
+            hasAttachments = current.attachments.isNotEmpty(),
+            hasLinkedTarget = current.starter.selectedIssueRef != null || current.recall.attachedQuotes.isNotEmpty(),
+            provider = current.session?.provider,
+            providers = providers,
+        )
+        val repository = compactRepository
+        if (refusal != null || host == null || repository == null) {
+            mutableState.value = current.copy(composerNotice = refusal ?: CompactCommand.FAILED_NOTICE)
+            return
+        }
+        if (!compactingSessionIds.add(sessionId)) return
+        val hostSessionKey = currentHostSessionKey(sessionId)
+        mutableState.value = current.copy(composerNotice = CompactCommand.PENDING_NOTICE, errorMessage = null)
+        viewModelScope.launch {
+            val result = try {
+                repository.compactSession(host, sessionId, focus.takeIf { it.isNotEmpty() })
+            } finally {
+                compactingSessionIds.remove(sessionId)
+            }
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            if (currentHostSessionKey(sessionId) != hostSessionKey) return@launch
+            val latest = mutableState.value
+            if (latest.sessionId != sessionId) {
+                val saved = draftsBySessionId[sessionId]
+                if (result.isSuccess && saved != null && saved.composer.text.trim() == sentText) {
+                    val cleared = saved.copy(composer = saved.composer.copy(text = ""))
+                    if (cleared.hasContent) draftsBySessionId[sessionId] = cleared else draftsBySessionId.remove(sessionId)
+                }
+                return@launch
+            }
+            mutableState.value = latest.copy(
+                inputText = if (result.isSuccess && latest.inputText.trim() == sentText) "" else latest.inputText,
+                composerNotice = if (result.isSuccess) {
+                    CompactCommand.REQUESTED_NOTICE
+                } else {
+                    result.exceptionOrNull()?.message ?: CompactCommand.FAILED_NOTICE
+                },
+            )
+            saveCurrentSessionDraft()
+            if (result.isSuccess && visibleSessionId == sessionId) {
+                loadInternal(sessionId = sessionId, forcePoll = true, suppressFailureUi = true)
+            }
+        }
     }
 
     private fun revalidateSelectedIssueAndSend(

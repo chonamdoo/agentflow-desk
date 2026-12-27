@@ -93,6 +93,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             accounts = accounts,
             allowConversationAccountSwitch = settingsDto.mobile.allowConversationAccountSwitch,
             providers = providers,
+            allowAccountManagement = accountsRes.body()?.mobileAllowAccountManagement == true,
         )
     }
 

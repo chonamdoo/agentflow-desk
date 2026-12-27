@@ -1122,6 +1122,7 @@ data class SessionQueuedMessage(
     val sender: String? = null,
     val createdAt: String = "",
     val editable: Boolean? = null,
+    val held: Boolean = false,
 )
 
 @Immutable
@@ -1131,6 +1132,7 @@ data class QueuedSessionMessage(
     val sender: String? = null,
     val createdAt: String = "",
     val editable: Boolean = false,
+    val held: Boolean = false,
 )
 
 class SessionDetailFetchException(
