@@ -2328,7 +2328,7 @@ gates:
 ### 27.1 단일 코어 비침범
 
 - **QA는 `af`의 입력이 아니다.** QA 결과(PASS 포함)는 `run.done`, 병합, 릴리스, 카드 완료를 승인하지 않는다(`isAfRunDone: false`).
-- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 요청의 커밋 SHA는 서버가 가진 `af` 투영(`<home>/projection.db`, §20.1)의 `meta['project_board:<id>'].prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
+- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 연결 열쇠는 core의 `af_run` id다. `projection.db`(§20.1) 추적 프로젝트의 요청 커밋 SHA는 `meta['project_board:<id>'].prs[].sha`에서만 고르며(`afRun` 생략 `400 invalid_request`, PR 없음 `409 pr_required`, 불일치 `409 commit_sha_mismatch`, 손상·불완전 `projection.db` `500`), 절대 `git HEAD`로 폴백하지 않는다. `projection.db`가 없거나 프로젝트가 미등록인 미추적 프로젝트(`X06b` 호환 경로)는 호출자 `commitSha` 호환을 유지하고, `commitSha`를 생략/`null`/빈 문자열로 보내면 서버가 등록된 프로젝트 Git 루트의 `HEAD^{commit}`을 격리 실행으로 직접 결정한다(`rev-parse --show-toplevel`이 정규화된 프로젝트 경로와 일치해야 함, `#3220`). 미추적 프로젝트에서 결정하지 못하면 QA 행을 만들지 않고 `404 project_not_found`, `409 project_archived`, `409 commit_sha_unavailable`(원시 git stderr·서버 절대 경로 비노출 고정 문구), `504 commit_sha_timeout`, 또는 `502 commit_sha_resolution_failed`로 거절한다. `git HEAD` 조회 뒤 단일 `agentflow.db` 쓰기 트랜잭션 안에서 보관 상태(`archived_at`)와 `projects.path`를 원자적으로 재검사하고, 삽입 직전에 외부 읽기 전용 `projection.db`(§20.1, `AfProjector` 비동기 기록) 추적 상태를 재조회한다(추적 전환 시 생략 규칙으로 `prs[].sha` 채움 또는 `409 pr_required`).
 - **서버가 Mac에 명령을 밀지 않는다.** Mac QA 노드가 당겨서(pull) 실행하며, 서버가 주는 것은 등록된 `suite_id`와 커밋 SHA뿐이다.
 
 ### 27.2 요청, 승인, 인증
@@ -5161,6 +5161,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-25 · #2714 스킬 화면에서 켜기 (§26.2)
 
 `POST /api/bots/:id/skills/activate`가 `skillId`만으로 켜지게 했다. 까닭: 앱은 서버 PC의 폴더 경로를 모르고 실행 기록도 없어 스킬 화면에서 켤 수 없었다(`#2714`). `skillDir`은 받지 않고 `runId`는 선택이며, 부를 수 있는 쪽을 소유자·`ssh-attach`·`mobile:standard`로 정했다. 소유자 승인은 2026-12-25다. 닿는 패키지는 `af-desk-db`, `af-desk-server`다.
+
+### 2026-12-27 · #3220 QA 커밋 SHA 서버 결정 (`§27.1`)
+
+`POST /api/qa/requests`에서 `projection.db` 미추적 프로젝트(`X06b` 호환 경로)가 `commitSha`를 생략/`null`/빈 문자열로 보낼 때, 서버가 등록된 프로젝트 Git 루트의 `HEAD^{commit}`을 격리 실행(`configure_isolated_git_cmd`, `GIT_NO_LAZY_FETCH=1`, `LC_ALL=C`, `--show-toplevel` 경계 검사, 프로세스 그룹 타임아웃 정리)으로 직접 결정하고 원시 `git stderr`와 서버 절대 경로를 응답에서 제외하도록 했다. `projection.db` 추적 프로젝트는 기존대로 `prs[].sha`만 허용하고(`afRun` 생략 `400 invalid_request`, PR 없음 `409 pr_required`, 불일치 `409 commit_sha_mismatch`, 손상·불완전 `500`) 절대 `git HEAD`로 폴백하지 않는다. 새 오류 코드 `409 commit_sha_unavailable`, `504 commit_sha_timeout`, `502 commit_sha_resolution_failed`와 단일 `agentflow.db` 쓰기 트랜잭션 내 `archived_at`·`projects.path` 원자적 재검사 및 삽입 직전 외부 읽기 전용 `projection.db` 추적 상태 재조회를 명시했다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3162 상태 뿌리를 찾지 못할 때 (`§7.1`)
 

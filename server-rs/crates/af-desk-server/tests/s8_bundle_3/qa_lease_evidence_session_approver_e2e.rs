@@ -909,6 +909,42 @@ async fn qa_request_commit_sha_resolves_from_af_projection_and_fails_closed() {
     assert_eq!(st, StatusCode::CREATED, "{created_web_style}");
     assert_eq!(created_web_style["commitSha"], pr_sha);
 
+    let (st, created_empty_sha) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-web-proj-empty-sha",
+            "projectId": pid,
+            "afRun": "run-with-pr",
+            "commitSha": "",
+            "suiteId": "p0-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created_empty_sha}");
+    assert_eq!(created_empty_sha["request"]["commitSha"], pr_sha);
+    assert_eq!(created_empty_sha["grouped"], true);
+
+    let (st, no_pr_omitted_sha) = http_req_with_token(
+        port,
+        Method::POST,
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "requestId": "req-web-nopr-omitted-sha",
+            "projectId": pid,
+            "afRun": "run-without-pr",
+            "suiteId": "p0-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{no_pr_omitted_sha}");
+    assert_eq!(no_pr_omitted_sha["error"]["code"], "pr_required");
+
     let (st, spoofed_sha) = http_req_with_token(
         port,
         Method::POST,
