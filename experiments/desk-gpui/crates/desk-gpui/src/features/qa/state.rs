@@ -447,7 +447,6 @@ pub fn can_discard_qa(
         && request.discarded_at.is_none()
 }
 
-/// Computes whether the QA node is considered online across pane state and active request metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QaNodeStatus {
     Unknown,
@@ -459,10 +458,16 @@ pub fn effective_qa_node_status(
     pane_status: QaNodeStatus,
     active_request: Option<&QaRequest>,
 ) -> QaNodeStatus {
-    if active_request.is_some_and(|r| !r.node_online) {
-        QaNodeStatus::Offline
-    } else {
-        pane_status
+    match pane_status {
+        QaNodeStatus::Unknown => QaNodeStatus::Unknown,
+        QaNodeStatus::Offline => QaNodeStatus::Offline,
+        QaNodeStatus::Online => {
+            if active_request.is_some_and(|r| !r.node_online) {
+                QaNodeStatus::Offline
+            } else {
+                QaNodeStatus::Online
+            }
+        }
     }
 }
 
@@ -919,6 +924,10 @@ mod tests {
         assert!(!can_discard_qa(QaSessionCapability::Owner, &req, false));
         assert_eq!(
             effective_qa_node_status(QaNodeStatus::Unknown, None),
+            QaNodeStatus::Unknown
+        );
+        assert_eq!(
+            effective_qa_node_status(QaNodeStatus::Unknown, Some(&req)),
             QaNodeStatus::Unknown
         );
         assert_eq!(

@@ -2988,7 +2988,9 @@ pub struct DeskApp {
 pub(crate) struct QaPaneObservation {
     pub(crate) selected_request_id: Option<String>,
     pub(crate) selected_commit_sha: Option<String>,
+    pub(crate) selected_request_node_online: Option<bool>,
     pub(crate) node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) effective_node_status: crate::features::qa::state::QaNodeStatus,
     pub(crate) has_qa_verifier_bot: bool,
     pub(crate) rendered_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
     pub(crate) artifact_preview_summary: Option<String>,
@@ -3825,7 +3827,12 @@ impl DeskApp {
         QaPaneObservation {
             selected_request_id: pane.selected_request_id.clone(),
             selected_commit_sha: selected_req.map(|req| req.commit_sha.clone()),
+            selected_request_node_online: selected_req.map(|req| req.node_online),
             node_status: pane.node_status,
+            effective_node_status: crate::features::qa::state::effective_qa_node_status(
+                pane.node_status,
+                pane.active_request(),
+            ),
             has_qa_verifier_bot: pane.has_qa_verifier_bot,
             rendered_bounds: pane.rendered_bounds_snapshot(),
             artifact_preview_summary: pane.artifact_preview_summary(),
@@ -10017,6 +10024,7 @@ impl DeskApp {
             self.bots_last_usage_fetch = None;
             self.live_todo_support.clear();
             self.live_subagent_support.clear();
+            self.hydration.qa_dirty = true;
             self.qa_pane.update(cx, |pane, cx| {
                 pane.set_nodes_error(cx);
                 pane.set_has_qa_verifier_bot(false, cx);
@@ -15040,7 +15048,7 @@ impl DeskApp {
                 patch_gen,
                 message,
             } => {
-                let matched = {
+                let (matched, restored_provider) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
                         .lock()
@@ -15049,18 +15057,37 @@ impl DeskApp {
                         .session_providers_slot
                         .lock()
                         .expect("session_providers");
-                    apply_session_model_patch_failed(
+                    let matched = apply_session_model_patch_failed(
                         &self.provider_registry,
                         &mut pending_guard,
                         &self.sessions_meta,
                         &mut providers_guard,
                         &session_id,
                         patch_gen,
-                    )
+                    );
+                    let restored_provider = matched
+                        .then(|| providers_guard.get(&session_id).cloned())
+                        .flatten();
+                    (matched, restored_provider)
                 };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let (todo_support, subagent_support) = match restored_provider.as_deref() {
+                        Some(provider) => (
+                            self.live_todo_support_for(provider),
+                            self.live_subagent_support_for(provider),
+                        ),
+                        None => (
+                            desk_protocol::LiveStreamSupport::Unknown,
+                            desk_protocol::LiveStreamSupport::Unknown,
+                        ),
+                    };
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_live_stream_support(todo_support, subagent_support);
+                        pane.refresh_subagent_support(&session_id, subagent_support);
+                        cx.notify();
+                    });
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {

@@ -410,6 +410,7 @@ pub fn run() {
                         && sha == head_sha
                     {
                         assert_ne!(sha, "0000000");
+                        assert_eq!(obs.selected_request_node_online, Some(false));
                         break rid;
                     }
                     assert!(
@@ -418,6 +419,27 @@ pub fn run() {
                     );
                     cx.background_executor().timer(Duration::from_millis(20)).await;
                 };
+
+                let _ = ui_tx_flow.try_send(BackendMsg::QaNodesLoaded(Err(
+                    "simulated node query failure with existing offline request".to_string(),
+                )));
+                let req_err_deadline = Instant::now();
+                loop {
+                    let obs = app_entity
+                        .read_with(cx, |app, cx| app.qa_pane_observation(cx))
+                        .expect("read qa node status after node error with existing request");
+                    if obs.node_status == QaNodeStatus::Unknown
+                        && obs.effective_node_status == QaNodeStatus::Unknown
+                        && obs.selected_request_node_online == Some(false)
+                    {
+                        break;
+                    }
+                    assert!(
+                        req_err_deadline.elapsed() < Duration::from_secs(5),
+                        "DeskApp QaPane let request node_online=false override Unknown node status"
+                    );
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
 
                 let (upload_tx, upload_rx) = async_channel::bounded::<()>(1);
                 let client_upload = client_flow.clone();
