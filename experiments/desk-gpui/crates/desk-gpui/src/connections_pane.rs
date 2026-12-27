@@ -76,6 +76,7 @@ pub struct ConnectionsPane {
     pub active_tab: ConnectionsTab,
     pub ops_view: Entity<ChannelsOpsView>,
     pub personal_view: Entity<PersonalConnectionsView>,
+    _ops_observer: gpui::Subscription,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub mcp_connectors: Vec<McpConnectorSummary>,
     pub gate: ConnectorGateState,
@@ -187,8 +188,10 @@ pub fn gate_block_reason(
 impl ConnectionsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
         let ops_view = cx.new(ChannelsOpsView::new);
+        let _ops_observer = cx.observe(&ops_view, |_, _, cx| cx.notify());
         let pane = cx.weak_entity();
         let pane_sync = cx.weak_entity();
+        let pane_linked = cx.weak_entity();
         ops_view.update(cx, |ops, _| {
             ops.set_find_connectors(Rc::new(move |_, cx| {
                 let _ = pane.update(cx, |pane, cx| {
@@ -198,10 +201,14 @@ impl ConnectionsPane {
             }));
             ops.set_on_connectors_changed(Rc::new(move |resp, cx| {
                 let _ = pane_sync.update(cx, |pane, cx| {
-                    pane.connectors = resp.connectors;
-                    pane.mcp_connectors = resp.mcp_connectors;
-                    pane.gate = resp.gate;
-                    cx.notify();
+                    pane.apply_connectors_from_ops(resp, cx);
+                });
+            }));
+            ops.set_on_personal_linked(Rc::new(move |cx| {
+                let _ = pane_linked.update(cx, |pane, cx| {
+                    pane.personal_view.update(cx, |personal, cx| {
+                        personal.reload(cx);
+                    });
                 });
             }));
         });
@@ -214,6 +221,7 @@ impl ConnectionsPane {
             active_tab: ConnectionsTab::Connectors,
             ops_view,
             personal_view,
+            _ops_observer,
             connectors: Vec::new(),
             mcp_connectors: Vec::new(),
             gate: ConnectorGateState::default(),
@@ -279,6 +287,27 @@ impl ConnectionsPane {
         });
     }
 
+    fn apply_connectors_from_ops(
+        &mut self,
+        resp: UnifiedConnectorsResponse,
+        cx: &mut Context<Self>,
+    ) {
+        self.connectors = resp.connectors;
+        self.mcp_connectors = resp.mcp_connectors;
+        self.gate = resp.gate;
+        let runtime_blocked = self.estop_active || self.host_mode != HostMode::Normal;
+        let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        let ops_connectors = self.connectors.clone();
+        let ops_gate = self.gate.clone();
+        self.ops_view.update(cx, |ops, cx| {
+            ops.set_connectors_snapshot(ops_connectors, ops_gate, runtime_blocked, cx);
+        });
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_gate_blocked(blocked, cx);
+        });
+        cx.notify();
+    }
+
     pub fn apply_response(&mut self, resp: UnifiedConnectorsResponse, cx: &mut Context<Self>) {
         self.connectors = resp.connectors;
         self.mcp_connectors = resp.mcp_connectors;
@@ -286,12 +315,12 @@ impl ConnectionsPane {
         self.loading = false;
         self.busy = false;
         self.error_message = None;
+        let runtime_blocked = self.estop_active || self.host_mode != HostMode::Normal;
         let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
-        let mut ops_gate = self.gate.clone();
-        ops_gate.blocked = blocked;
         let ops_connectors = self.connectors.clone();
+        let ops_gate = self.gate.clone();
         self.ops_view.update(cx, |ops, cx| {
-            ops.set_connectors_snapshot(ops_connectors, ops_gate, cx);
+            ops.set_connectors_snapshot(ops_connectors, ops_gate, runtime_blocked, cx);
         });
         self.personal_view.update(cx, |personal, cx| {
             personal.set_gate_blocked(blocked, cx);
@@ -317,12 +346,12 @@ impl ConnectionsPane {
     ) {
         self.host_mode = host_mode;
         self.estop_active = estop_active;
+        let runtime_blocked = self.estop_active || self.host_mode != HostMode::Normal;
         let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
-        let mut ops_gate = self.gate.clone();
-        ops_gate.blocked = blocked;
         let ops_connectors = self.connectors.clone();
+        let ops_gate = self.gate.clone();
         self.ops_view.update(cx, |ops, cx| {
-            ops.set_connectors_snapshot(ops_connectors, ops_gate, cx);
+            ops.set_connectors_snapshot(ops_connectors, ops_gate, runtime_blocked, cx);
         });
         self.personal_view.update(cx, |personal, cx| {
             personal.set_gate_blocked(blocked, cx);
@@ -444,7 +473,9 @@ impl ConnectionsPane {
         );
         let can_tg_toggle = crate::channels_ops_view::is_switchable_telegram_connector(item);
         let tg_auto_receive = item.auto_receive.unwrap_or(false);
-        let tg_badge = crate::channels_ops_view::telegram_receive_badge(item, gate_blocked);
+        let tg_badge = can_tg_toggle
+            .then(|| crate::channels_ops_view::telegram_receive_badge(item, gate_blocked))
+            .flatten();
         let can_personal_link = crate::channels_ops_view::is_linkable_personal_connector(item);
         let ops_view_ref = self.ops_view.read(cx);
         let tg_busy = ops_view_ref.telegram_toggle_busy();
@@ -452,6 +483,7 @@ impl ConnectionsPane {
             .telegram_toggle_error(&item.id)
             .map(str::to_string);
         let link_busy = ops_view_ref.personal_link_busy(&item.id);
+        let any_link_busy = ops_view_ref.any_personal_link_busy();
         let link_msg = ops_view_ref
             .personal_link_message(&item.id)
             .map(|(ok, s)| (ok, s.to_string()));
@@ -572,7 +604,7 @@ impl ConnectionsPane {
                                     } else {
                                         "개인 연결"
                                     },
-                                    controls_enabled && !link_busy,
+                                    controls_enabled && !any_link_busy,
                                     palette,
                                     cx.listener(move |_, _, _, cx| {
                                         ops_for_link.update(cx, |ops, cx| {

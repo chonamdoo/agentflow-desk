@@ -803,5 +803,58 @@ async fn channels_personal_and_send_request_roundtrip_against_real_server() {
     assert!(!send_req_resp.approval_id.is_empty());
     assert_eq!(send_req_resp.preview.payload_sha256.len(), 64);
 
+    let approvals = client
+        .list_bot_approvals()
+        .await
+        .expect("list_bot_approvals");
+    let card = approvals
+        .iter()
+        .find(|a| a.approval_id == send_req_resp.approval_id)
+        .expect("created send-request approval card must be listed");
+    assert_eq!(card.bot_id, bot_id);
+    assert_eq!(card.run_id, "run-2877-send");
+    assert_eq!(card.payload_sha256, send_req_resp.preview.payload_sha256);
+
+    let unbound_bot = client
+        .create_bot(&CreateBotRequest {
+            slug: "unbound-bot-2877".to_string(),
+            display_name: "Unbound Bot 2877".to_string(),
+            kind: "worker".to_string(),
+            role: "ops".to_string(),
+            autonomy_level: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("create unbound bot");
+    let unbound_err = client
+        .request_connector_send(
+            "slack-2877",
+            &OutboundSendRequestBody {
+                bot_id: unbound_bot.bot_id,
+                run_id: "run-2877-unbound".to_string(),
+                action_id: None,
+                action_class: None,
+                ttl_ms: None,
+                preview: OutboundSendPreviewInput {
+                    connector_id: "slack-2877".to_string(),
+                    kind: ExternalConnectorKind::Slack,
+                    account_label: "Ops2877".to_string(),
+                    recipients_or_target: vec!["C_OPS".to_string()],
+                    subject: None,
+                    body_preview: "should be rejected".to_string(),
+                    attachment_count: 0,
+                    attachment_sha256s: Vec::new(),
+                    thread_id: None,
+                },
+            },
+        )
+        .await
+        .expect_err("unbound bot send-request must be rejected");
+    match &unbound_err {
+        DeskError::HttpStatus { status, .. } => assert_eq!(*status, 403),
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+    assert_eq!(personal_error_reason(&unbound_err), "binding_not_found");
+
     server_guard.shutdown();
 }

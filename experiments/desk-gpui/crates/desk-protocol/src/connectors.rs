@@ -872,6 +872,12 @@ mod tests {
         assert_eq!(issue["action"], "deny");
         assert_eq!(issue["payloadSha256"], sha);
         assert_eq!(issue["policyEpoch"], 3);
+
+        let ticket = json!({ "ticketId": "tkt_1", "approvalId": "apr_123", "action": "deny" });
+        let dispatch = build_dispatch_ticket_body(ticket.clone(), Some("rejected_from_gpui"));
+        assert_eq!(dispatch["kind"], "ticket");
+        assert_eq!(dispatch["ticket"], ticket);
+        assert_eq!(dispatch["reason"], "rejected_from_gpui");
     }
 
     #[test]
@@ -957,12 +963,6 @@ mod tests {
         assert_eq!(resp.policy_epoch, 2);
         assert_eq!(resp.status, "pending");
         assert_eq!(resp.preview.payload_sha256, "e".repeat(64));
-
-        let ticket = json!({ "ticketId": "tkt_1", "approvalId": "apr_123", "action": "deny" });
-        let dispatch = build_dispatch_ticket_body(ticket.clone(), Some("rejected_from_gpui"));
-        assert_eq!(dispatch["kind"], "ticket");
-        assert_eq!(dispatch["ticket"], ticket);
-        assert_eq!(dispatch["reason"], "rejected_from_gpui");
     }
 
     #[test]

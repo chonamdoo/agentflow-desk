@@ -378,6 +378,9 @@ pub fn personal_error_label_ko(code: &str) -> &'static str {
         "more_pages" => "다음 페이지가 남았습니다. 조건을 좁혀 다시 조회하세요.",
         "disabled" => "조회가 꺼져 있습니다. 허용할 봇과 작업을 선택하세요.",
         "invalid_input" => "별칭은 제어 문자를 제외하고 40자까지 쓸 수 있습니다.",
+        "invalid_imap_config" => "IMAP 호스트, 포트, 계정 또는 메일함 설정을 확인하세요.",
+        "estop_active" => "전체 봇 멈춤이 켜져 있어 작업을 실행할 수 없습니다.",
+        "host_boot_hold" => "재개 대기 중에는 외부 연결 작업을 실행할 수 없습니다.",
         "invalid_oauth_input" => "로그인 설정을 확인하세요.",
         "personal_read_denied" => "이 대화의 작업 허용을 확인하세요.",
         "protected_storage_unavailable" => {
@@ -974,6 +977,18 @@ mod tests {
         assert_eq!(
             personal_error_label_ko("personal_connection_not_found"),
             "연결된 커넥터를 찾지 못했습니다."
+        );
+        assert_eq!(
+            personal_error_label_ko("invalid_imap_config"),
+            "IMAP 호스트, 포트, 계정 또는 메일함 설정을 확인하세요."
+        );
+        assert_eq!(
+            personal_error_label_ko("estop_active"),
+            "전체 봇 멈춤이 켜져 있어 작업을 실행할 수 없습니다."
+        );
+        assert_eq!(
+            personal_error_label_ko("host_boot_hold"),
+            "재개 대기 중에는 외부 연결 작업을 실행할 수 없습니다."
         );
     }
 }

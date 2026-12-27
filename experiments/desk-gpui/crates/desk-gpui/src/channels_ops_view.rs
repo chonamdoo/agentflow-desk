@@ -333,6 +333,44 @@ pub fn format_personal_link_error_ko(err: &desk_protocol::DeskError) -> String {
     format!("{} ({reason})", personal_error_label_ko(&reason))
 }
 
+pub fn allows_multiple_recipients(kind: ExternalConnectorKind) -> bool {
+    kind == ExternalConnectorKind::Gmail
+}
+
+pub fn is_send_request_connector(connector: &ExternalConnectorStatus) -> bool {
+    connector.kind != ExternalConnectorKind::ImapSmtp
+}
+
+fn is_current_generation_and_config(
+    current_gen: u64,
+    expected_gen: u64,
+    current_config: Option<&DeskConfig>,
+    expected_config: &DeskConfig,
+) -> bool {
+    current_gen == expected_gen && current_config == Some(expected_config)
+}
+
+fn effective_gate_blocked(gate: &ConnectorGateState, runtime_blocked: bool) -> bool {
+    gate.blocked
+        || gate.estop
+        || (!gate.host_mode.is_empty() && gate.host_mode != "normal")
+        || runtime_blocked
+}
+
+fn clear_outbound_send_buffers(
+    bot_id: &mut ComposerBuffer,
+    run_id: &mut ComposerBuffer,
+    targets: &mut ComposerBuffer,
+    subject: &mut ComposerBuffer,
+    body: &mut ComposerBuffer,
+) {
+    bot_id.clear();
+    run_id.clear();
+    targets.clear();
+    subject.clear();
+    body.clear();
+}
+
 pub struct OutboundSendFormInput<'a> {
     pub connector: &'a ExternalConnectorStatus,
     pub bot_id: &'a str,
@@ -345,6 +383,9 @@ pub struct OutboundSendFormInput<'a> {
 pub fn build_outbound_send_request(
     input: OutboundSendFormInput<'_>,
 ) -> Result<OutboundSendRequestBody, String> {
+    if !is_send_request_connector(input.connector) {
+        return Err("IMAP/SMTP 커넥터는 외부 발송 승인 요청을 지원하지 않습니다.".to_string());
+    }
     let bot_id = input.bot_id.trim();
     let run_id = input.run_id.trim();
     let body_preview = input.body_preview.trim();
@@ -357,6 +398,12 @@ pub fn build_outbound_send_request(
         .collect();
     if bot_id.is_empty() || run_id.is_empty() || recipients_or_target.is_empty() {
         return Err("봇 ID, 실행 ID, 수신 대상 1개 이상이 필요합니다.".to_string());
+    }
+    if !allows_multiple_recipients(input.connector.kind) && recipients_or_target.len() > 1 {
+        return Err(format!(
+            "{} 채널은 수신 대상을 1개만 입력할 수 있습니다.",
+            input.connector.kind.label()
+        ));
     }
     if body_preview.is_empty() {
         return Err("발송 미리보기 본문을 입력해 주세요.".to_string());
@@ -579,6 +626,7 @@ pub struct ChannelsOpsView {
     find_connectors: Option<webhook_ingress_card::FindConnectors>,
     connectors: Vec<ExternalConnectorStatus>,
     connector_gate: ConnectorGateState,
+    runtime_gate_blocked: bool,
     telegram_toggle_busy_id: Option<String>,
     telegram_toggle_errors: HashMap<String, String>,
     personal_link_busy_id: Option<String>,
@@ -592,6 +640,7 @@ pub struct ChannelsOpsView {
     send_req_result: Option<OutboundSendRequestResponse>,
     send_req_error: Option<String>,
     on_connectors_changed: Option<std::rc::Rc<dyn Fn(UnifiedConnectorsResponse, &mut App)>>,
+    on_personal_linked: Option<std::rc::Rc<dyn Fn(&mut App)>>,
 }
 
 impl Focusable for ChannelsOpsView {
@@ -663,6 +712,7 @@ impl ChannelsOpsView {
             find_connectors: None,
             connectors: Vec::new(),
             connector_gate: ConnectorGateState::default(),
+            runtime_gate_blocked: false,
             telegram_toggle_busy_id: None,
             telegram_toggle_errors: HashMap::new(),
             personal_link_busy_id: None,
@@ -676,6 +726,26 @@ impl ChannelsOpsView {
             send_req_result: None,
             send_req_error: None,
             on_connectors_changed: None,
+            on_personal_linked: None,
+        }
+    }
+
+    fn apply_connectors_gate_update(
+        &mut self,
+        connectors: Vec<ExternalConnectorStatus>,
+        mut gate: ConnectorGateState,
+    ) {
+        gate.blocked = effective_gate_blocked(&gate, self.runtime_gate_blocked);
+        self.connectors = connectors;
+        self.connector_gate = gate;
+        if self.send_req_connector_id.text().trim().is_empty()
+            && let Some(first) = self
+                .connectors
+                .iter()
+                .find(|c| is_send_request_connector(c))
+        {
+            self.send_req_connector_id
+                .replace_text_in_range(None, &first.id);
         }
     }
 
@@ -683,16 +753,11 @@ impl ChannelsOpsView {
         &mut self,
         connectors: Vec<ExternalConnectorStatus>,
         gate: ConnectorGateState,
+        runtime_gate_blocked: bool,
         cx: &mut Context<Self>,
     ) {
-        self.connectors = connectors;
-        self.connector_gate = gate;
-        if self.send_req_connector_id.text().trim().is_empty()
-            && let Some(first) = self.connectors.first()
-        {
-            self.send_req_connector_id
-                .replace_text_in_range(None, &first.id);
-        }
+        self.runtime_gate_blocked = runtime_gate_blocked;
+        self.apply_connectors_gate_update(connectors, gate);
         cx.notify();
     }
 
@@ -701,6 +766,10 @@ impl ChannelsOpsView {
         callback: std::rc::Rc<dyn Fn(UnifiedConnectorsResponse, &mut App)>,
     ) {
         self.on_connectors_changed = Some(callback);
+    }
+
+    pub fn set_on_personal_linked(&mut self, callback: std::rc::Rc<dyn Fn(&mut App)>) {
+        self.on_personal_linked = Some(callback);
     }
 
     pub fn telegram_toggle_error(&self, connector_id: &str) -> Option<&str> {
@@ -723,10 +792,26 @@ impl ChannelsOpsView {
         self.personal_link_busy_id.as_deref() == Some(connector_id)
     }
 
+    pub fn any_personal_link_busy(&self) -> bool {
+        self.personal_link_busy_id.is_some()
+    }
+
+    fn clear_outbound_send_form(&mut self) {
+        clear_outbound_send_buffers(
+            &mut self.send_req_bot_id,
+            &mut self.send_req_run_id,
+            &mut self.send_req_targets,
+            &mut self.send_req_subject,
+            &mut self.send_req_body,
+        );
+    }
+
     pub fn refresh_connectors_snapshot(&mut self, cx: &mut Context<Self>) {
         let Ok(client) = self.current_client() else {
             return;
         };
+        let req_gen = self.request_generation;
+        let req_config = client.config().clone();
         self.spawn_backend_task(
             cx,
             async move {
@@ -735,18 +820,26 @@ impl ChannelsOpsView {
                     .await
                     .map_err(|e| e.to_string())
             },
-            |view, result, cx| {
-                if let Ok(resp) = result {
-                    view.connectors = resp.connectors.clone();
-                    view.connector_gate = resp.gate.clone();
-                    if view.send_req_connector_id.text().trim().is_empty()
-                        && let Some(first) = view.connectors.first()
-                    {
-                        view.send_req_connector_id
-                            .replace_text_in_range(None, &first.id);
+            move |view, result, cx| {
+                let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
+                if !is_current_generation_and_config(
+                    view.request_generation,
+                    req_gen,
+                    cur_config.as_ref(),
+                    &req_config,
+                ) {
+                    if view.loaded_config.as_ref() != cur_config.as_ref() {
+                        view.reset_for_config(cur_config.as_ref());
+                        cx.notify();
                     }
+                    return;
+                }
+                if let Ok(resp) = result {
+                    let mut emitted = resp.clone();
+                    view.apply_connectors_gate_update(resp.connectors, resp.gate);
+                    emitted.gate = view.connector_gate.clone();
                     if let Some(cb) = view.on_connectors_changed.clone() {
-                        cb(resp, cx);
+                        cb(emitted, cx);
                     }
                     cx.notify();
                 }
@@ -771,6 +864,8 @@ impl ChannelsOpsView {
                 return;
             }
         };
+        let req_gen = self.request_generation;
+        let req_config = client.config().clone();
         self.telegram_toggle_busy_id = Some(connector_id.clone());
         self.telegram_toggle_errors.remove(&connector_id);
         cx.notify();
@@ -789,11 +884,25 @@ impl ChannelsOpsView {
                     .map_err(|e| e.to_string())
             },
             move |view, result, cx| {
+                let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
+                if !is_current_generation_and_config(
+                    view.request_generation,
+                    req_gen,
+                    cur_config.as_ref(),
+                    &req_config,
+                ) {
+                    if view.loaded_config.as_ref() != cur_config.as_ref() {
+                        view.reset_for_config(cur_config.as_ref());
+                        cx.notify();
+                    }
+                    return;
+                }
                 view.telegram_toggle_busy_id = None;
                 match result {
                     Ok(resp) => {
-                        view.connectors = resp.connectors.clone();
-                        view.connector_gate = resp.gate.clone();
+                        let mut emitted = resp.clone();
+                        view.apply_connectors_gate_update(resp.connectors, resp.gate);
+                        emitted.gate = view.connector_gate.clone();
                         view.status_banner = Some(if next_auto_receive {
                             "Telegram 자동 수신을 켰습니다. 이전 밀린 메시지는 건너뜁니다."
                                 .to_string()
@@ -801,7 +910,7 @@ impl ChannelsOpsView {
                             "Telegram 자동 수신을 껐습니다. 보내기만 동작합니다.".to_string()
                         });
                         if let Some(cb) = view.on_connectors_changed.clone() {
-                            cb(resp, cx);
+                            cb(emitted, cx);
                         }
                     }
                     Err(err) => {
@@ -831,6 +940,8 @@ impl ChannelsOpsView {
                 return;
             }
         };
+        let req_gen = self.request_generation;
+        let req_config = client.config().clone();
         self.personal_link_busy_id = Some(connector_id.clone());
         self.personal_link_messages.remove(&connector_id);
         cx.notify();
@@ -847,6 +958,19 @@ impl ChannelsOpsView {
                 res.map_err(|err| format_personal_link_error_ko(&err))
             },
             move |view, result, cx| {
+                let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
+                if !is_current_generation_and_config(
+                    view.request_generation,
+                    req_gen,
+                    cur_config.as_ref(),
+                    &req_config,
+                ) {
+                    if view.loaded_config.as_ref() != cur_config.as_ref() {
+                        view.reset_for_config(cur_config.as_ref());
+                        cx.notify();
+                    }
+                    return;
+                }
                 view.personal_link_busy_id = None;
                 match result {
                     Ok(linked) => {
@@ -854,6 +978,9 @@ impl ChannelsOpsView {
                         view.personal_link_messages
                             .insert(connector_id, (true, msg.clone()));
                         view.status_banner = Some(msg);
+                        if let Some(cb) = view.on_personal_linked.clone() {
+                            cb(cx);
+                        }
                     }
                     Err(err) => {
                         view.personal_link_messages
@@ -867,7 +994,7 @@ impl ChannelsOpsView {
     }
 
     fn submit_outbound_send_request(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.connector_gate.blocked {
             return;
         }
         let cid = self.send_req_connector_id.text().trim().to_string();
@@ -902,6 +1029,8 @@ impl ChannelsOpsView {
                 return;
             }
         };
+        let req_gen = self.request_generation;
+        let req_config = client.config().clone();
         self.busy = true;
         self.send_req_error = None;
         cx.notify();
@@ -914,7 +1043,20 @@ impl ChannelsOpsView {
                     .await
                     .map_err(|e| e.to_string())
             },
-            |view, result, cx| {
+            move |view, result, cx| {
+                let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
+                if !is_current_generation_and_config(
+                    view.request_generation,
+                    req_gen,
+                    cur_config.as_ref(),
+                    &req_config,
+                ) {
+                    if view.loaded_config.as_ref() != cur_config.as_ref() {
+                        view.reset_for_config(cur_config.as_ref());
+                        cx.notify();
+                    }
+                    return;
+                }
                 view.busy = false;
                 match result {
                     Ok(resp) => {
@@ -924,6 +1066,7 @@ impl ChannelsOpsView {
                         ));
                         view.send_req_result = Some(resp);
                         view.send_req_error = None;
+                        view.clear_outbound_send_form();
                     }
                     Err(err) => {
                         view.send_req_error = Some(err);
@@ -984,13 +1127,19 @@ impl ChannelsOpsView {
         self.email_preview_result = None;
         self.inbound_test_result = None;
         self.connectors.clear();
-        self.connector_gate = ConnectorGateState::default();
+        self.connector_gate = ConnectorGateState {
+            blocked: self.runtime_gate_blocked,
+            ..ConnectorGateState::default()
+        };
         self.telegram_toggle_busy_id = None;
         self.telegram_toggle_errors.clear();
         self.personal_link_busy_id = None;
         self.personal_link_messages.clear();
+        self.send_req_connector_id.clear();
+        self.clear_outbound_send_form();
         self.send_req_result = None;
         self.send_req_error = None;
+        self.busy = false;
         self.loading = false;
         self.last_loaded_at = None;
         self.loaded_config = next.cloned();
@@ -2872,12 +3021,28 @@ impl ChannelsOpsView {
             primary_action_style(palette, !self.busy && !self.connector_gate.blocked);
         let (danger_fg, _, danger_border) = danger_pill_colors(palette);
 
+        let sendable_connectors: Vec<&ExternalConnectorStatus> = self
+            .connectors
+            .iter()
+            .filter(|c| is_send_request_connector(c))
+            .collect();
+        let selected_allows_multi = self
+            .connectors
+            .iter()
+            .find(|c| c.id == self.send_req_connector_id.text().trim())
+            .is_some_and(|c| allows_multiple_recipients(c.kind));
+        let targets_label = if selected_allows_multi {
+            "수신 대상 (쉼표 구분)"
+        } else {
+            "수신 대상 (단일 채널/ID)"
+        };
+
         let mut connector_chips = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(space::S1_5U));
-        for (ix, conn) in self.connectors.iter().enumerate() {
+        for (ix, conn) in sendable_connectors.iter().enumerate() {
             let cid = conn.id.clone();
             let active = self.send_req_connector_id.text().trim() == conn.id;
             let label = format!("{} · {}", conn.kind.label(), conn.label);
@@ -2939,7 +3104,7 @@ impl ChannelsOpsView {
                     .child("직접 발송하지 않고 승인 요청 카드만 생성합니다. 실제 전송은 소유자 승인 후에만 실행됩니다."),
             );
 
-        if !self.connectors.is_empty() {
+        if !sendable_connectors.is_empty() {
             card = card.child(connector_chips);
         }
 
@@ -2987,8 +3152,12 @@ impl ChannelsOpsView {
                         ChannelFieldSpec {
                             id: "send-req-targets-input".into(),
                             key: ChannelsFieldKey::SendReqTargets,
-                            label: "수신 대상 (쉼표 구분)",
-                            placeholder: "C_OPS",
+                            label: targets_label,
+                            placeholder: if selected_allows_multi {
+                                "a@example.com, b@example.com"
+                            } else {
+                                "C_OPS"
+                            },
                         },
                         palette,
                         window,
@@ -4786,7 +4955,7 @@ mod tests {
             connector: &slack,
             bot_id: "bot-ops",
             run_id: "run-1",
-            targets_csv: "C_OPS, C_LOG",
+            targets_csv: "C_OPS",
             subject: "  ",
             body_preview: "배포 완료 안내",
         })
@@ -4794,9 +4963,135 @@ mod tests {
         assert_eq!(ok.bot_id, "bot-ops");
         assert_eq!(ok.run_id, "run-1");
         assert_eq!(ok.preview.connector_id, "slack-1");
-        assert_eq!(ok.preview.recipients_or_target, vec!["C_OPS", "C_LOG"]);
+        assert_eq!(ok.preview.recipients_or_target, vec!["C_OPS"]);
         assert_eq!(ok.preview.subject, None);
         assert_eq!(ok.preview.attachment_count, 0);
         assert!(ok.preview.attachment_sha256s.is_empty());
+
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &slack,
+                bot_id: "bot-ops",
+                run_id: "run-1",
+                targets_csv: "C_OPS, C_LOG",
+                subject: "",
+                body_preview: "multi rejected on slack",
+            })
+            .is_err()
+        );
+
+        let gmail = sample_connector(
+            "gmail-1",
+            ExternalConnectorKind::Gmail,
+            ConnectorTransportMode::OauthPolling,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        let gmail_ok = build_outbound_send_request(OutboundSendFormInput {
+            connector: &gmail,
+            bot_id: "bot-ops",
+            run_id: "run-2",
+            targets_csv: "a@example.com, b@example.com",
+            subject: "보고",
+            body_preview: "multi allowed on gmail",
+        })
+        .expect("gmail multi recipients");
+        assert_eq!(
+            gmail_ok.preview.recipients_or_target,
+            vec!["a@example.com", "b@example.com"]
+        );
+
+        let imap = sample_connector(
+            "imap-1",
+            ExternalConnectorKind::ImapSmtp,
+            ConnectorTransportMode::ImapSmtp,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        assert!(!is_send_request_connector(&imap));
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &imap,
+                bot_id: "bot-ops",
+                run_id: "run-3",
+                targets_csv: "a@example.com",
+                subject: "",
+                body_preview: "unsupported on imap",
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn generation_guard_and_runtime_gate_preserve_safety_invariants() {
+        let cfg_a = DeskConfig::new("http://127.0.0.1:10001", "token-a").unwrap();
+        let cfg_b = DeskConfig::new("http://127.0.0.1:10002", "token-b").unwrap();
+        assert!(is_current_generation_and_config(3, 3, Some(&cfg_a), &cfg_a));
+        assert!(!is_current_generation_and_config(
+            4,
+            3,
+            Some(&cfg_a),
+            &cfg_a
+        ));
+        assert!(!is_current_generation_and_config(
+            3,
+            3,
+            Some(&cfg_b),
+            &cfg_a
+        ));
+        assert!(!is_current_generation_and_config(3, 3, None, &cfg_a));
+
+        let open_gate = ConnectorGateState {
+            blocked: false,
+            code: None,
+            host_mode: "normal".to_string(),
+            estop: false,
+        };
+        assert!(!effective_gate_blocked(&open_gate, false));
+        assert!(effective_gate_blocked(&open_gate, true));
+        let estop_gate = ConnectorGateState {
+            estop: true,
+            ..open_gate.clone()
+        };
+        assert!(effective_gate_blocked(&estop_gate, false));
+        let hold_gate = ConnectorGateState {
+            host_mode: "boot-hold".to_string(),
+            ..open_gate
+        };
+        assert!(effective_gate_blocked(&hold_gate, false));
+    }
+
+    #[test]
+    fn outbound_send_form_fields_clear_after_success() {
+        let mut bot_id = ComposerBuffer::new();
+        let mut run_id = ComposerBuffer::new();
+        let mut targets = ComposerBuffer::new();
+        let mut subject = ComposerBuffer::new();
+        let mut body = ComposerBuffer::new();
+        for (buf, val) in [
+            (&mut bot_id, "bot-1"),
+            (&mut run_id, "run-1"),
+            (&mut targets, "C_OPS"),
+            (&mut subject, "subj"),
+            (&mut body, "hello"),
+        ] {
+            buf.replace_text_in_range(None, val);
+        }
+        clear_outbound_send_buffers(
+            &mut bot_id,
+            &mut run_id,
+            &mut targets,
+            &mut subject,
+            &mut body,
+        );
+        assert!(
+            bot_id.text().is_empty()
+                && run_id.text().is_empty()
+                && targets.text().is_empty()
+                && subject.text().is_empty()
+                && body.text().is_empty()
+        );
     }
 }
