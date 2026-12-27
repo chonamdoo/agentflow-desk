@@ -3229,6 +3229,7 @@ public struct ProviderAccountQuotaSnapshotDTO: Decodable, Sendable {
     public let worstRemainingPercent: Double?
     public let status: String?
     public let resetsAt: FlexibleTimestamp?
+    public let limitingResetsAt: FlexibleTimestamp?
 }
 
 public struct ProviderAccountStatusDTO: Decodable, Sendable {

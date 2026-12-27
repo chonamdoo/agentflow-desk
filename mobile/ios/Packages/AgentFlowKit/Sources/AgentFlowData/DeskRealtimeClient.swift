@@ -264,6 +264,7 @@ public enum DeskRealtimeFrameParser {
             case followupsUpdated(DeskSessionEvent)
             case autonomyUpdated(DeskSessionEvent)
             case failover(DeskSessionEvent)
+            case archived(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -337,7 +338,7 @@ public enum DeskRealtimeFrameParser {
                       cursor.accept(envelope.seq, ephemeral: false) else {
                     continue
                 }
-                signals.append(.resyncSignal)
+                signals.append(.archived(.resync(sessionId: sessionId)))
             case "session.deleted":
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue
@@ -402,7 +403,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event), .failover(let event), .archived(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {
@@ -912,6 +913,9 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             onResync: {
                 .resync(sessionId: sessionId)
             },
+            onSameConnectionResync: { reason in
+                reason == "projection_updated" ? .changed(sessionId: sessionId) : .resync(sessionId: sessionId)
+            },
             onDisconnect: {
                 .disconnected(sessionId: sessionId)
             },
@@ -955,7 +959,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
         streamWebSocketFrames(
             onResync: { .reconnected },
-            onSameConnectionResync: { .resync },
+            onSameConnectionResync: { _ in .resync },
             onDisconnect: { .disconnected },
             emitResyncOnInitialHello: true
         ) { data, _ in
@@ -1030,7 +1034,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
-        onSameConnectionResync: (@Sendable () -> Element)? = nil,
+        onSameConnectionResync: (@Sendable (String) -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
         emitResyncOnInitialHello: Bool = false,
         trackConnectionId: Bool = false,
@@ -1135,10 +1139,10 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                     cursor.resume(from: seq, subscribingFrom: seq, previous: previous)
                                 }
                                 if needsResync {
-                                    let emit = resync.reason == "server_restarted"
-                                        ? onResync
-                                        : (onSameConnectionResync ?? onResync)
-                                    if let resyncItem = emit?() {
+                                    let resyncItem = resync.reason == "server_restarted"
+                                        ? onResync?()
+                                        : (onSameConnectionResync?(resync.reason) ?? onResync?())
+                                    if let resyncItem {
                                         continuation.yield(resyncItem)
                                     }
                                 }

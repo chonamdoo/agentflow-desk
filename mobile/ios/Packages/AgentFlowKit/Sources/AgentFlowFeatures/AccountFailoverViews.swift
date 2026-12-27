@@ -713,6 +713,7 @@ struct AccountFailoverLimitSheetHost: View {
                 let sheetId = "account-limit-notice-\(notice.id)"
                 LimitReachedNoticeSheet(
                     notice: notice,
+                    ownerAutoRotate: store.state.ownerAutoRotate(for: notice.provider),
                     onOpenSettings: {
                         NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
                         ownedLimitSheetId = nil
@@ -770,6 +771,7 @@ struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let notice: ProviderLimitReachedNotice
+    let ownerAutoRotate: Bool?
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -785,7 +787,9 @@ struct LimitReachedNoticeSheet: View {
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(FailoverNoticeCopy.limitReachedBody(provider: providerDisplay, resetsAt: notice.resetsAt))
+                Text(FailoverNoticeCopy.limitReachedBody(
+                    provider: providerDisplay, resetsAt: notice.resetsAt, ownerAutoRotate: ownerAutoRotate
+                ))
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)

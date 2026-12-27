@@ -16,12 +16,13 @@ final class AccountRotationTests: XCTestCase {
         failure: String? = nil,
         remaining: Int? = 50,
         resetsAt: String? = nil,
+        enabled: Bool = true,
         verification: String = "verified",
         isolation: String = "isolated_verified",
         authState: String? = "ready"
     ) -> ProviderAccountItem {
         ProviderAccountItem(
-            id: id, provider: aurora, label: id, authMode: "subscription_cli", enabled: true, priority: 0,
+            id: id, provider: aurora, label: id, authMode: "subscription_cli", enabled: enabled, priority: 0,
             remainingPercent: remaining, resetsAt: resetsAt, verificationState: verification,
             isolationStatus: isolation, failureClass: failure, authState: authState
         )
@@ -52,7 +53,9 @@ final class AccountRotationTests: XCTestCase {
         return try XCTUnwrap(slices.first { $0.provider == aurora })
     }
 
-    private func load(policies: String, capabilities: String = "{}") async throws -> AccountFailoverSnapshot {
+    private func load(
+        policies: String, capabilities: String = "{}", accounts: String = "[]"
+    ) async throws -> AccountFailoverSnapshot {
         let fixture = try await Wave3TestHarness.makeFixture()
         var root = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(testProviderSnapshotJSON.utf8)) as? [String: Any]
@@ -63,7 +66,7 @@ final class AccountRotationTests: XCTestCase {
             switch request.url?.path {
             case "/api/snapshot": return (200, body)
             case "/api/provider-accounts":
-                return (200, Data("{\"accounts\":[],\"accountCapabilitiesByProvider\":\(capabilities)}".utf8))
+                return (200, Data("{\"accounts\":\(accounts),\"accountCapabilitiesByProvider\":\(capabilities)}".utf8))
             case "/api/usage/limits": return (200, Data("{\"windows\":[]}".utf8))
             default: return (404, Data("{}".utf8))
             }
@@ -143,13 +146,19 @@ final class AccountRotationTests: XCTestCase {
         XCTAssertNil(AccountRecoveryClassifier.classify(account("a", failure: "billing_inactive", verification: "needs_login")))
     }
 
-    func testDangerBannerNeedsAStoppedAccountAndNothingUsable() throws {
+    func testDangerBannerShowsWhenNoActiveAccountIsUsable() throws {
         let stopped = account("a", failure: "billing_inactive")
         let limited = account("b", remaining: 0, resetsAt: "2026-12-28T05:00:00Z")
         let now = try XCTUnwrap(HostResourcesFormatter.parseSampledAt("2026-12-28T03:00:00Z"))
 
         XCTAssertFalse(try slice([stopped, account("b")]).hasNoUsableAccount)
-        XCTAssertFalse(try slice([limited]).hasNoUsableAccount)
+        XCTAssertTrue(try slice([limited]).hasNoUsableAccount)
+        for state in ["unverified", "unsupported", "needs_login"] {
+            XCTAssertTrue(try slice([account("c", verification: state)]).hasNoUsableAccount, state)
+        }
+        XCTAssertFalse(try slice([]).hasNoUsableAccount)
+        XCTAssertFalse(try slice([account("off", failure: "billing_inactive", enabled: false)]).hasNoUsableAccount)
+        XCTAssertTrue(try slice([limited, account("off", enabled: false)]).hasNoUsableAccount)
         XCTAssertTrue(try slice([stopped]).hasNoUsableAccount)
         XCTAssertTrue(try slice([stopped, account("c", authState: "needs_login")]).hasNoUsableAccount)
 
@@ -157,6 +166,28 @@ final class AccountRotationTests: XCTestCase {
         XCTAssertTrue(empty.hasNoUsableAccount)
         XCTAssertEqual(empty.earliestReset(after: now), now.addingTimeInterval(7200))
         XCTAssertNil(empty.earliestReset(after: now.addingTimeInterval(7200)))
+    }
+
+    func testResetTimeComesFromTheLimitedWindow() async throws {
+        func item(weekly: String, limiting: String) -> String {
+            """
+            {"id":"acc-1","account":{"id":"acc-1","providerKind":"aurora","label":"업무 계정","authMode":"subscription_cli","enabled":true},
+             "status":{"accountId":"acc-1","authState":"ready","verificationState":"verified","quotaSnapshot":{
+               "status":"limited","limitingResetsAt":\(limiting),
+               "windows":[
+                 {"provider":"aurora","windowId":"five_hour","label":"5h","status":"ok","usedPercent":20,"resetsAt":"2026-12-28T05:00:00Z"},
+                 {"provider":"aurora","windowId":"weekly","label":"weekly","status":"limited","usedPercent":100,"resetsAt":\(weekly)}
+               ]}}}
+            """
+        }
+        let weekly = #""2026-12-31T00:00:00Z""#
+        for (window, limiting) in [(weekly, "null"), ("null", weekly)] {
+            let loaded = try await load(policies: "{}", accounts: "[\(item(weekly: window, limiting: limiting))]")
+            let slice = try XCTUnwrap(AccountFailoverProjection.buildSlices(snapshot: loaded).first { $0.provider == aurora })
+            let now = try XCTUnwrap(HostResourcesFormatter.parseSampledAt("2026-12-28T03:00:00Z"))
+            XCTAssertTrue(slice.hasNoUsableAccount)
+            XCTAssertEqual(slice.earliestReset(after: now), HostResourcesFormatter.parseSampledAt("2026-12-31T00:00:00Z"))
+        }
     }
 
     func testStoppedAccountCannotStartANewConversation() {
@@ -252,6 +283,28 @@ final class AccountRotationTests: XCTestCase {
         XCTAssertTrue(DeskRealtimeFrameParser.parseSessionEvents(from: frame(seq: 7), sessionId: "s-1", cursor: &cursor).isEmpty)
     }
 
+    func testLimitSheetSaysNothingAboutRotationUntilThePolicyIsKnown() throws {
+        let reducer = AccountFailoverReducer()
+        let reached = ProviderLimitReachedNotice(
+            sessionId: "s-1", projectId: nil, provider: "aurora", model: nil, accountId: "a", accountLabel: nil, resetsAt: nil,
+            allBackupsLimited: false, recommendedBackupAccountId: nil, recommendedBackupAccountLabel: nil, message: "", lastPrompt: nil
+        )
+        let shown = reducer.reduce(state: AccountFailoverState(), intent: .receivedRealtime(.limitReached(reached)))
+        XCTAssertEqual(shown.effects.count, 1)
+        XCTAssertNil(shown.state.ownerAutoRotate(for: "aurora"))
+        let unknown = FailoverNoticeCopy.limitReachedBody(provider: "오로라", resetsAt: nil, ownerAutoRotate: nil)
+        XCTAssertFalse(unknown.contains("자동"))
+
+        let policy = ProviderFailoverPolicyData(ownerAutoRotate: true)
+        let loaded = reducer.reduce(state: shown.state, intent: .loaded(
+            snapshot([account("a")], policy: policy),
+            generation: shown.state.loadGeneration, startEpoch: shown.state.policyEpoch
+        )).state
+        XCTAssertEqual(loaded.activeLimitNotice, reached)
+        XCTAssertEqual(loaded.ownerAutoRotate(for: "aurora"), true)
+        XCTAssertTrue(reducer.reduce(state: loaded, intent: .receivedRealtime(.limitReached(reached))).effects.isEmpty)
+    }
+
     func testSessionFailoverStaysOutOfTheGlobalToast() {
         let reducer = AccountFailoverReducer()
         func toast(_ data: Data) -> ProviderFailoverNotification? {
@@ -294,6 +347,61 @@ final class AccountRotationTests: XCTestCase {
         ProjectSessionView.handleRealtimeEvent(.deleted(sessionId: "s-1"), store: deleted)
         ProjectSessionView.handleRealtimeEvent(event, store: deleted)
         XCTAssertNil(deleted.state.failoverNotice)
+    }
+
+    @MainActor
+    func testArchivedOrUnavailableConversationKeepsNoNotice() throws {
+        let event = try XCTUnwrap(DeskRealtimeFrameParser.parseSessionEvents(from: frame(), sessionId: "s-1").first)
+        let archivedFrame = Data(#"{"type":"events","events":[{"seq":2,"type":"session.archived","payload":{"sessionId":"s-1"}}]}"#.utf8)
+        let archivedEvents = DeskRealtimeFrameParser.parseSessionEvents(from: archivedFrame, sessionId: "s-1")
+        XCTAssertEqual(archivedEvents, [.resync(sessionId: "s-1")])
+        func openedStore() -> ProjectSessionStore {
+            let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { _, _ in }
+            store.send(.open(sessionId: "s-1", projectName: "desk", cachedSession: nil))
+            ProjectSessionView.handleRealtimeEvent(event, store: store)
+            XCTAssertNotNil(store.state.failoverNotice)
+            return store
+        }
+        let archivedSession = ProjectSessionSummary(
+            id: "s-1", projectId: "p-1", title: "대화", status: "archived", updatedAt: Date()
+        )
+
+        let archivedLive = openedStore()
+        archivedEvents.forEach { ProjectSessionView.handleRealtimeEvent($0, store: archivedLive) }
+        XCTAssertNil(archivedLive.state.failoverNotice)
+
+        let archived = openedStore()
+        archived.send(.loaded(
+            ProjectSessionDetail(session: archivedSession, messages: []), generation: archived.state.loadGeneration
+        ))
+        let unavailable = openedStore()
+        unavailable.send(.loadUnavailable(
+            statusCode: 404, code: "not_found", message: "", generation: unavailable.state.loadGeneration
+        ))
+        for store in [archived, unavailable] {
+            XCTAssertNil(store.state.failoverNotice)
+            ProjectSessionView.handleRealtimeEvent(event, store: store)
+            XCTAssertNil(store.state.failoverNotice)
+        }
+    }
+
+    func testNoticeIsAnchoredBeforeQueuedUserMessages() throws {
+        guard case .failover(_, let event)? = DeskRealtimeFrameParser.parseSessionEvents(from: frame(), sessionId: "s-1").first else {
+            throw NoFailoverEvent()
+        }
+        func message(_ id: String, _ role: BotChatRole, _ state: SessionMessageTurnState = .sent) -> ProjectSessionMessage {
+            ProjectSessionMessage(id: id, role: role, content: id, createdAt: Date(timeIntervalSince1970: 0), turnState: state)
+        }
+        let sent = [message("u-1", .user), message("a-1", .assistant)]
+        for (messages, anchor) in [
+            (sent, "a-1"), (sent + [message("q-1", .user, .queued), message("q-2", .user, .queued)], "a-1"),
+            ([message("q-1", .user, .queued)], nil),
+        ] as [([ProjectSessionMessage], String?)] {
+            var state = ProjectSessionState(sessionId: "s-1")
+            state.messages = messages
+            let next = ProjectSessionReducer().reduce(state: state, intent: .realtimeFailover(sessionId: "s-1", event: event)).state
+            XCTAssertEqual(next.failoverNotice, SessionFailoverNotice(event: event, anchorMessageId: anchor))
+        }
     }
 
     #if os(macOS)

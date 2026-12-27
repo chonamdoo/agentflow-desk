@@ -27,7 +27,7 @@ struct OwnerAutoRotateStatusView: View {
                 .accessibilityIdentifier("owner-auto-rotate-proactive-\(providerWire)")
             }
             ForEach(
-                [OwnerAutoRotateCopy.terms, OwnerAutoRotateCopy.phoneNotice, OwnerAutoRotateCopy.readOnlyNotice],
+                [OwnerAutoRotateCopy.terms, OwnerAutoRotateCopy.phoneNotice, NaraCopy.phoneLockNotice],
                 id: \.self
             ) { notice in
                 AccountCaption(text: notice)

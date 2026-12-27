@@ -3734,6 +3734,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.session = resolvedCardState == detail.session.linkedCardState
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
+            if detail.session.isArchived {
+                next.failoverNotice = nil
+            }
             let remoteModelChanged = previousSession.map {
                 $0.provider != detail.session.provider || $0.model != detail.session.model
             } ?? false
@@ -3826,6 +3829,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isOffline = false
             next.errorMessage = nil
             next.accessState = .unavailable(statusCode: statusCode, code: code)
+            next.failoverNotice = nil
             next.isSending = false
             next.isInterrupting = false
             if next.hasPendingResync, !next.sessionId.isEmpty {
@@ -4646,11 +4650,15 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .realtimeFailover(let eventSessionId, let event):
             guard event.isSessionScoped, event.targetId == eventSessionId,
-                  next.sessionId == eventSessionId, !next.isDeleted else {
+                  next.sessionId == eventSessionId, !next.isDeleted,
+                  !next.accessState.isUnavailable, next.session?.isArchived != true else {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = true
-            next.failoverNotice = SessionFailoverNotice(event: event, anchorMessageId: next.messages.last?.id)
+            next.failoverNotice = SessionFailoverNotice(
+                event: event,
+                anchorMessageId: next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
+            )
             return ReduceResult(state: next)
 
         case .clearFailoverNotice:

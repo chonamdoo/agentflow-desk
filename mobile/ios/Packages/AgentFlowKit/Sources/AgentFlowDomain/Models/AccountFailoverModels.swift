@@ -433,12 +433,16 @@ public enum FailoverNoticeCopy {
     public static let dismissLabel = "닫기"
     public static let manualRetryNotice = "구독 한도에 도달해도 다른 계정으로 자동 전환하지 않습니다. 초기화 시각 이후 같은 계정으로 직접 다시 시도하거나 새 대화를 시작하세요."
 
-    public static func limitReachedBody(provider: String, resetsAt: String?) -> String {
+    public static let unknownPolicyNotice = "초기화 시각 이후 직접 다시 시도하거나 새 대화를 시작하세요."
+    public static let ownerAutoRotateNotice = "컴퓨터에서 시작한 일은 쓸 수 있는 내 다른 계정이 있으면 자동으로 이어서 실행합니다. 휴대폰에서 시작한 일은 멈추니 초기화 시각 이후 직접 다시 시도하거나 새 대화를 시작하세요."
+
+    public static func limitReachedBody(provider: String, resetsAt: String?, ownerAutoRotate: Bool?) -> String {
+        let nextStep = ownerAutoRotate.map { $0 ? ownerAutoRotateNotice : manualRetryNotice } ?? unknownPolicyNotice
         let reset = FailoverTimelineLine.localTime(resetsAt) ?? resetsAt?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let reset, !reset.isEmpty {
-            return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 예정 시각은 \(reset)입니다. \(manualRetryNotice)"
+            return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 예정 시각은 \(reset)입니다. \(nextStep)"
         }
-        return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 시각은 미제공입니다. \(manualRetryNotice)"
+        return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 시각은 미제공입니다. \(nextStep)"
     }
 
     public static func quotaBadgeLabel(remainingPercent: Int?, isLimited: Bool) -> String {
@@ -656,7 +660,8 @@ public struct AccountFailoverReducer: MviReducer {
             return ReduceResult(state: next)
         case .receivedRealtime(.limitReached(let notice)):
             next.activeLimitNotice = notice
-            return ReduceResult(state: next)
+            guard !next.hasLoadedSnapshot, !next.isLoading else { return ReduceResult(state: next) }
+            return reduce(state: next, intent: .load)
         case .dismissFailoverToast:
             next.activeFailoverToast = nil
             return ReduceResult(state: next)

@@ -24,6 +24,7 @@ public struct ProviderFailoverPolicyData: Sendable, Equatable {
 }
 
 extension ProviderAccountItem {
+    private static let unusableVerificationStates: Set<String> = ["needs_login", "unverified", "unsupported"]
     private static let signedOutAuthStates: Set<String> = ["needs_login", "missing_key", "not_connected", "error"]
     private static let blockingFailures: Set<String> = [
         "cli_auth_expired", "account_org_mismatch", "workspace_permission_denied", "subscription_limit_exhausted"
@@ -39,7 +40,7 @@ extension ProviderAccountItem {
 
     public var isUsable: Bool {
         enabled && !isBillingInactive && !isOutOfQuota
-            && verificationState != "needs_login"
+            && !Self.unusableVerificationStates.contains(verificationState ?? "")
             && !Self.signedOutAuthStates.contains(authState ?? "")
             && !Self.blockingFailures.contains(failureClass ?? "")
     }
@@ -60,7 +61,7 @@ extension ProviderFailoverSlice {
     }
 
     public var hasNoUsableAccount: Bool {
-        usableAccountCount == 0 && allAccounts.contains(where: \.isBillingInactive)
+        usableAccountCount == 0 && allAccounts.contains(where: \.enabled)
     }
 
     public func earliestReset(after now: Date) -> Date? {
@@ -78,6 +79,13 @@ extension ProviderFailoverSlice {
     }
 }
 
+extension AccountFailoverState {
+    public func ownerAutoRotate(for wire: String) -> Bool? {
+        guard hasLoadedSnapshot, let provider = snapshot.providers.id(for: wire) else { return nil }
+        return settingsSlice.slices.first { $0.provider == provider }?.ownerAutoRotate ?? false
+    }
+}
+
 public enum OwnerAutoRotateCopy {
     public static let title = "구독 한도 시 자동 전환"
     public static let summary = "한도가 차면 내 다른 계정으로 이어서 실행해요"
@@ -85,7 +93,6 @@ public enum OwnerAutoRotateCopy {
     public static let proactiveSummary = "남은 사용량 기준"
     public static let terms = "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다"
     public static let phoneNotice = "휴대폰에서 시작한 일은 자동으로 전환하지 않아요. 한도가 차면 멈춰요."
-    public static let readOnlyNotice = "소유자만 바꿀 수 있어요. 여기서는 볼 수만 있어요."
     public static let singleAccount = "계정이 하나뿐이에요. 같은 AI의 계정을 하나 더 넣으면 전환할 수 있어요."
     public static let sameProviderOnly = "다른 회사의 AI로는 바꾸지 않아요."
     public static let billingBadge = "결제 중단"

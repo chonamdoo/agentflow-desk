@@ -166,7 +166,10 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
         let isLimited = summaries.contains(where: \.isLimited) || snapshotLimited
         let fallbackRemaining = statusSnapshot?.worstRemainingPercent.map { Int($0.rounded()) }
         let primaryRemaining = summaries.first?.remainingPercent ?? fallbackRemaining
-        let primaryReset = summaries.first?.resetsAt ?? statusSnapshot?.resetsAt?.date.map { formatter.string(from: $0) }
+        let firstReset = summaries.first?.resetsAt ?? statusSnapshot?.resetsAt?.date.map { formatter.string(from: $0) }
+        let limitedReset = summaries.filter { $0.isLimited || $0.remainingPercent == 0 }.compactMap(\.resetsAt).max()
+            ?? statusSnapshot?.limitingResetsAt?.date.map { formatter.string(from: $0) }
+        let primaryReset = isLimited || primaryRemaining == 0 ? limitedReset ?? firstReset : firstReset
         return (primaryRemaining, isLimited, primaryReset, summaries, usageMeta?.fetchedAt)
     }
 }
