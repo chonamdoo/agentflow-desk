@@ -112,6 +112,7 @@ const EXPECTED_IDS: &[&str] = &[
     "skills.sync",
     "sessions.pm_work_tasks",
     "sessions.inline_reports",
+    "sessions.results",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];

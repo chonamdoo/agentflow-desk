@@ -282,6 +282,7 @@ impl Registry {
                 | "session.deleted" => "/projectId",
                 "session.created" | "session.updated" | "session.archived" => "/session/projectId",
                 "inbox.created" | "inbox.updated" => "/item/projectId",
+                "artifact.created" => "/artifact/projectId",
                 _ => continue,
             };
             let view = match &registry {

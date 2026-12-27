@@ -237,6 +237,7 @@ mod tailscale_desired;
 mod tailscale_serve_pairing;
 #[path = "../triangulation_e2e.rs"]
 mod triangulation_e2e;
+mod turn_results_e2e;
 #[path = "../usage_initiator_kind_journey_e2e.rs"]
 mod usage_initiator_kind_journey_e2e;
 #[path = "../usage_ledger_e2e.rs"]

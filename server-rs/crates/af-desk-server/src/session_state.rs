@@ -88,6 +88,7 @@ pub struct SessionRuntimeState {
     pub af_attach: Mutex<Option<Arc<dyn crate::session_extensions::AfAttachNotifier>>>,
     pub limit_resume_notify: Arc<tokio::sync::Notify>,
     pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
+    pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub work_tasks_host: std::sync::OnceLock<Arc<dyn WorkTasksHost>>,
 }
 
@@ -123,6 +124,7 @@ impl SessionRuntimeState {
             af_attach: Mutex::default(),
             limit_resume_notify: Arc::default(),
             completion_checks: Arc::default(),
+            disk_guard: Arc::default(),
             work_tasks_host: Default::default(),
         }
     }

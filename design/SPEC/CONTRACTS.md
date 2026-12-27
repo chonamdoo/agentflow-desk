@@ -724,6 +724,24 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **보관된 대화의 줄 선 말 (`#3380`).** 보관된 대화의 `PATCH /api/sessions/:id/queue/:messageId`와 `POST /api/sessions/:id/queue/:messageId/send-now`는 `409 session_archived`(역할 대화는 `409 role_session_archived`)이고 쓰기 0이다. `DELETE`는 `queued_messages` 항목은 보관하기 전과 같은 사람이 지울 수 있고, `turn-` 대기 턴 삭제는 역할 대화에서만 허용된다(§7.6, `#3844`). 어느 경우든 대화는 보관된 채로 남는다.
 
 - **저절로 나가는 줄 선 말의 권한 (`#3409`).** 저절로 나가는 줄 선 말은 그 말의 대기 권한 기록으로만 돈다. 기록이 없으면(멈추기·긴급 정지·정책 중단 등으로 지워진 뒤) 따로 남긴 보낸 사람 기록을 쓰지 않고 가장 좁은 권한으로 돈다(`ElevationGrant::Absent`, 지켜보는 사람 없음). 승인을 묻는 대화에서도 승인 요청 없이 거절될 수 있다. `지금 보내기`는 보낸 쪽과 누른 쪽 가운데 좁은 쪽 권한으로 돈다.
+- **대화의 결과물 (`#3224`).** 대화의 턴에서 AI가 만든 문서형 파일을 서버가 결과물로 등록한다. 모든 프로바이더와 모델에 같은 방법을 쓴다. 도구 호출, 파일 변경 신호, 답의 글에 기대지 않는다.
+  - **찾기.** 서버는 턴 시작과 끝에 그 대화의 작업 폴더에서 대상 확장자 파일의 목록을 비교한다. 새로 생겼거나 내용이 바뀐 파일이 대상이다. git 저장소에서는 git이 무시하는 파일을 뺀다.
+  - **대상 확장자.** 문서(`md`, `txt`, `pdf`, `html`, `docx`, `pptx`), 표(`csv`, `tsv`, `xlsx`), 그림(`png`, `jpg`, `jpeg`, `webp`, `gif`, `svg`), 소리(`mp3`, `wav`, `m4a`), 영상(`mp4`, `mov`, `webm`)이다. 코드와 설정 파일은 결과물이 아니며 Diff에서 본다.
+  - **뺀다.** 자격 증명과 보호 경로(§30.6, 읽기 금지 파일 규칙), `.git`, `.agent-flow`, 심볼릭 링크, 작업 폴더 밖의 파일.
+  - **누가 만들었는지 모르면 등록하지 않는다.** 같은 작업 폴더에서 파일을 쓸 수 있는 다른 턴이 겹쳐 돌았으면 그 턴의 파일은 등록하지 않는다. 지어내지 않는다.
+  - **저장.** 서버는 파일을 `<home>/artifacts/<sessionId>/results/`에 복사한다. 원본이 바뀌거나 워크트리를 지워도 그때의 결과물이 남는다. `path`는 서버 데이터 폴더 기준 상대 경로다.
+  - **한도.** 파일당 20MB, 턴당 20개와 합 200MB다. 데이터 볼륨 빈 공간이 2GB 아래면 복사하지 않는다. 못 담은 파일이 있으면 그 대화에 `notice` 항목으로 개수와 이유를 알린다. 조용히 빼지 않는다.
+  - **행.** `sessionId`, `projectId`, `threadId`, `itemId`를 채운다. `itemId`는 그 턴의 마지막 답 항목이고, 답이 없으면 그 턴의 마지막 항목이다. `name`은 작업 폴더 기준 상대 경로다. `kind`는 그림이면 `image`, 나머지는 `file`이다. 같은 대화의 같은 `name`은 같은 결과물의 여러 판이며 가장 새 행이 지금 판이다.
+  - **한 번만.** `id`는 대화, 턴, `name`으로 정한다. 서버를 다시 켜거나 끝 처리를 다시 해도 행이 늘지 않는다.
+  - **실패하거나 멈춘 턴**이 만든 파일도 같은 규칙으로 등록한다.
+  - **등록 실패**는 턴의 결과를 바꾸지 않는다.
+  - **읽기.** `GET /api/artifacts?sessionId=<id>&origin=turn`은 이 규칙으로 등록한 결과물만 새 것부터 준다. 다시 열어도 같은 목록이다. 앱은 직접 고르지 않는다. 내용과 정보는 기존 `GET /api/artifacts/:id`, `…/:id/meta`다.
+  - **권한.** 지금 결과물 읽기 규칙 그대로다. `mobile:standard`와 `mobile:readonly`는 허용된 프로젝트의 것만 읽는다. 허용되지 않은 결과물은 목록에서 빠지고, 직접 부르면 `404 artifact_not_found`다. 휴대폰이 결과물을 만들거나 지우는 새 경로는 없다.
+  - **사건.** 등록하면 기존 `artifact.created`를 보낸다. 프로젝트를 제한한 휴대폰에는 허용 프로젝트의 것만 보낸다.
+  - **옛 자료.** 이전에 만든 파일과 이전 행은 그대로 둔다. `threadId`·`itemId`를 채워 넣지 않는다. 사람 첨부의 등록은 바꾸지 않는다.
+  - **그림 하루 한도.** `itemId`가 있는 행은 그림 엔진의 하루 한도에 세지 않는다.
+  - **완료가 아니다.** 결과물 등록은 `run.done`, 병합, 카드 완료를 뜻하지 않는다. 완료 판정은 `run.done`뿐이다.
+  - **끄기.** 파일 찾기와 복사는 지워도 되는 보조(Class B)다. `AFDESK_B_OFF=1`이면 새로 등록하지 않는다. 이미 등록한 결과물은 그대로 읽는다.
 
 - **인라인 시각 보고서(`report.v1`, D17 S0, §37 제5~6항).** `render_report` MCP 도구가 검증·컴파일한 보고서는 열린 턴의 임시 저장소에 보관되는 `assistant_message` 부속 `genuiBlocks[]`(`presentation: "report.v1"`)다. 턴이 성공하면 최종 본문과 같은 트랜잭션에 원자적으로 저장하고 `agent.item.completed`로 전달한다. 턴이 취소·실패·재시도되거나 계정이 바뀌면 해당 시도의 임시 보고서를 즉시 폐기한다. 도구 성공 응답(`state: "staged"`)은 검증과 임시 보관 성공만 뜻하며 DB 저장 완료나 화면 표시를 보장하지 않는다.
 
@@ -1340,6 +1358,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **예산 알림 (`inbox_items`, #2651).** 사용량 기록, `PUT /api/usage/settings`, `usage`를 담은 `PATCH /api/settings` 뒤에 예산의 아는 지출이 `warnAtPercent` 또는 한도에 닿으면 기존 종류 `message`(`notify: needs_you`, `priority: normal`)로 행 하나를 만든다. `id`는 `budget:<budgetId>:<periodStart>:<warn|exceeded>@<기준 금액>`이고(기준 금액은 그 알림이 생기는 USD 금액, 예: 한도 50, 80%면 `warn@40`과 `exceeded@50`) 같은 `id`는 처리하거나 치운 뒤에도 다시 만들지 않는다. 예산마다 열린 알림은 하나이며, 새 알림이 생기거나 기준 금액이 바뀌거나 예산을 지우거나 끄면 앞의 알림을 `resolved`로 바꾼다. 기간이 끝났다는 까닭만으로 바꾸지 않는다. `projectId`는 예산의 프로젝트이고 전체 예산은 `null`이다. 예산에 적힌 등록 id와 저장 id는 같은 프로젝트로 보며, 예산 금액과 알림이 같은 방법으로 찾는다. 제목에 기간, 프로젝트, 아는 금액과 한도를 적고, 가격을 모르는 사용량이 있으면 그 사실도 적는다. 아는 지출만으로 기준에 닿지 않으면 만들지 않는다. 알리기만 하고 실행은 멈추지 않는다.
 - **예산의 하루와 한 달 (#2651).** 예산 알림과 `tzOffsetMinutes`를 보내지 않은 `GET /api/usage/budgets`는 같은 함수로 기간을 센다. 시간대는 `usage-settings.json`의 `timezone`이고, `null`이면 서버 컴퓨터의 시간대다. `tzOffsetMinutes`를 보낸 요청은 그 값을 쓴다.
 - **멈춘 말 알림 (`inbox_items`, `#3192`).** 대화에 멈춘 말이 하나라도 있으면 기존 종류 `message`(`notify: needs_you`, `priority: high`)의 행을 대화마다 하나 둔다. `id`는 `held:<sessionId>`이고 `sessionId`·`projectId`는 그 대화의 값이다. 제목은 `멈춘 말이 있어요 · <대화 제목>`이고 `body`는 `null`이다. 말의 내용은 싣지 않는다. 행을 만들거나 닫힌 행을 다시 열 때 `inbox.created`를 남긴다. 이미 열려 있으면 더 만들지 않는다. 그 대화의 멈춘 말이 모두 없어지면 같은 트랜잭션에서 행을 `resolved`(`resolution: {"by":"codeden","note":"…"}`)로 바꾸고 `inbox.updated`를 남긴다. 소유자가 행을 치워도 멈춘 말은 남으며, 새로 멈춘 말이 생기면 행을 다시 연다. 소유자가 아닌 호출자는 이 행을 `resolve`·`dismiss`할 수 없다(`403 owner_required`, 묶음 `dismiss`는 이 행을 건너뛴다).
+- **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
@@ -2412,6 +2431,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **통합 앱 내 실시간 미러링 표지 (D21 S0, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`). 기본 상태는 모두 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. `live.remote_control`은 `live.surface` 및 대상 플랫폼 표지가 함께 열린 경우에만 동작하며, 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **자율 Todo 수명주기 표지 유보 (D23 S0 + S1C, `ADR-0042`).** S0 + S1C 계약 단계에서는 새 `CapabilityId`를 `capabilities.rs`에 등록하지 않는다. 런타임 배선 시 등록하며 `capabilities.schema`는 `1`을 유지한다.
+- **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -5783,3 +5803,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-25 · #3192 끊긴 휴대폰의 줄 선 말 멈추기
 
 §7.4와 §7.6에 멈춘 말(`held`)을 더하고 §20.2에 확인함 알림을 더했다. 휴대폰 연결을 끊거나 권한을 줄였을 때 그 휴대폰의 남은 예약을 어떻게 할지 정해져 있지 않았다. 이제 멈춰 두고 소유자만 보내거나 지우며, 확인함에 대화마다 한 줄을 올린다. 멈춘 말이 있는 대화와 그 프로젝트는 보관을 막는다. 소유자가 2026-12-25에 정했다(`#3192`).
+
+### 2026-12-25 · #3224 AI가 만든 결과물을 대화에 묶기
+
+§7.4, §20.2, §28에 대화의 결과물을 더했다. 이전에는 AI가 만든 문서와 표가 등록되지 않았고 `threadId`·`itemId`가 늘 비었다. 이제 턴이 만든 문서형 파일을 서버가 등록한다. 옛 자료는 빈 채로 둔다.

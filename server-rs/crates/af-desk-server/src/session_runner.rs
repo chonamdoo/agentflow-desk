@@ -2127,12 +2127,9 @@ fn spawn_cli_clear_drain_waiter(
             if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
                 return;
             }
-            let still_active = state
-                .active_turns
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains_key(&sid);
-            if still_active {
+            let session_lock = state.session_lock(&sid);
+            let _session_guard = session_lock.lock().await;
+            if has_active_turn(&state, &sid) {
                 continue;
             }
             drop(waiter_guard);
@@ -2176,6 +2173,14 @@ where
     Err(DbError::Poisoned)
 }
 
+fn has_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
+    state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(session_id)
+}
+
 pub async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
@@ -2183,6 +2188,9 @@ pub async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
+    if has_active_turn(state, session_id) {
+        return;
+    }
     if retry_queue_drain_db(
         session_id,
         "flush_expired_mobile_devices",
@@ -2230,6 +2238,9 @@ pub async fn drain_next_queued_turn(
             return;
         }
         Err(_) => return,
+    }
+    if has_active_turn(state, session_id) {
+        return;
     }
     let next_queued = match retry_queue_drain_db(
         session_id,
@@ -2289,6 +2300,9 @@ pub async fn drain_next_queued_turn(
     .ok()
     .flatten()
     .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+    if has_active_turn(state, session_id) {
+        return;
+    }
     spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(db),
@@ -9009,6 +9023,14 @@ pub fn spawn_session_turn_with_provenance(
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if params.is_queued_recovery
+            && let Some(active) = guard.get(&params.session.id)
+        {
+            let running_turn_id = active.turn_id.clone();
+            drop(guard);
+            keep_running_bot_login(&params, &running_turn_id);
+            return;
+        }
         if let Some(prev) = guard.remove(&params.session.id) {
             let _ = prev.cancel_tx.send(());
         }
@@ -10154,6 +10176,19 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let mut turn_results =
+            crate::turn_results::start_turn(crate::turn_results::TurnResultsStart {
+                db: &db,
+                realtime: &realtime,
+                disk_guard: &state.disk_guard,
+                data_dir: &data_dir,
+                session_id: &session.id,
+                thread_id: &thread_id,
+                turn_id: &turn_id,
+                cwd: &cli.cwd,
+                can_write: permission.is_workspace_writable(),
+            })
+            .await;
         let (login_sid, login_turn) = (session.id.clone(), turn_id.clone());
         let login_used = resolved_account_id.clone();
         let _ = run_db(&db, move |d| {
@@ -10252,20 +10287,34 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        err.code(),
-                        &err.message(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                let should_drain = {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        fail_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            err.code(),
+                            &err.message(),
+                            None,
+                            None,
+                        )
+                        .await;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                turn_results.finish().await;
+                drop(_write_lease);
+                if should_drain {
+                    let session_lock = state.session_lock(&session.id);
+                    let _drain_guard = session_lock.lock().await;
+                    if !has_active_turn(&state, &session.id) {
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
                 }
                 return;
             }
@@ -10280,6 +10329,8 @@ pub fn spawn_session_turn_with_provenance(
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
             }
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         }
         let heartbeat_interval = state.progress_heartbeat_interval();
@@ -10893,7 +10944,6 @@ pub fn spawn_session_turn_with_provenance(
                 };
             }
         }
-        drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
@@ -10914,55 +10964,59 @@ pub fn spawn_session_turn_with_provenance(
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(mut outcome) = maybe_outcome else {
             drop(slot_guard);
-            let lock = state.session_lock(&session.id);
-            let _guard = lock.lock().await;
-            persist_interrupted_files(&db, &realtime, &turn, files).await;
-            let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-            persist_session_turn_usage(
-                &db,
-                &session,
-                SessionTurnUsageMeta {
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    auth_generation: turn_auth_generation,
-                    thread_id: &thread_id,
-                    turn_id: &turn_id,
-                    parsed_resume_token: None,
-                    prefix_sha256: prefix_sha256.as_deref(),
-                    started_at: Some(turn_started_at_ms),
-                    executed_model: model_executed.as_deref(),
-                },
-                last_usage.as_ref(),
-            )
-            .await;
-            emit_session_usage_updated(
-                &db,
-                &realtime,
-                &session.id,
-                &thread_id,
-                &turn_id,
-                last_usage.as_ref(),
-            )
-            .await;
-            handle_non_success_compaction_boundary(
-                &db,
-                &data_dir,
-                &session.id,
-                last_usage.as_ref(),
-            )
-            .await;
-            if let Some(stop_err) = policy_stop_reason {
-                crate::held_queue::interrupt_preserving_held(
+            {
+                let lock = state.session_lock(&session.id);
+                let _guard = lock.lock().await;
+                persist_interrupted_files(&db, &realtime, &turn, files).await;
+                let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+                persist_session_turn_usage(
                     &db,
-                    &state,
-                    &realtime,
-                    &session.id,
-                    json!({
-                        "reason": stop_err.code("internal_error"),
-                        "message": stop_err.message(),
-                    }),
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    last_usage.as_ref(),
                 )
                 .await;
+                emit_session_usage_updated(
+                    &db,
+                    &realtime,
+                    &session.id,
+                    &thread_id,
+                    &turn_id,
+                    last_usage.as_ref(),
+                )
+                .await;
+                handle_non_success_compaction_boundary(
+                    &db,
+                    &data_dir,
+                    &session.id,
+                    last_usage.as_ref(),
+                )
+                .await;
+                if let Some(stop_err) = policy_stop_reason {
+                    crate::held_queue::interrupt_preserving_held(
+                        &db,
+                        &state,
+                        &realtime,
+                        &session.id,
+                        json!({
+                            "reason": stop_err.code("internal_error"),
+                            "message": stop_err.message(),
+                        }),
+                    )
+                    .await;
+                }
             }
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         };
         let mut failover_origin: Option<(
@@ -11149,6 +11203,9 @@ pub fn spawn_session_turn_with_provenance(
             .await;
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
+            drop(_session_guard);
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         }
         match outcome {
@@ -11762,7 +11819,14 @@ pub fn spawn_session_turn_with_provenance(
                 sync_db_events_and_notify(&db, &realtime).await;
             }
         }
-        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        drop(_session_guard);
+        turn_results.finish().await;
+        drop(_write_lease);
+        let session_lock = state.session_lock(&session.id);
+        let _drain_guard = session_lock.lock().await;
+        if !has_active_turn(&state, &session.id) {
+            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        }
     });
 }
 
@@ -23499,5 +23563,109 @@ sys.stdout.flush()
         .await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn drain_next_queued_turn_skips_when_active_turn_exists() {
+        let base = std::env::temp_dir().join(format!(
+            "af-drain-guard-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": base.to_string_lossy() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let t1 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "live turn" }),
+                TurnOrigin::Host,
+            )
+            .expect("t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        let t2 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "queued turn" }),
+                TurnOrigin::Host,
+            )
+            .expect("t2 queued");
+        assert_eq!(t2["status"], "queued");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+        let t2_thread_id = t2["threadId"].as_str().expect("t2 thread").to_string();
+        let env = std::sync::Arc::new(crate::runtime_state::ExecEnvState::default());
+        let bot = std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(env));
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(bot));
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        assert!(
+            crate::policy_shadow::enforce_stop_policy(&db, state.current_host_mode(), false, false)
+                .is_ok()
+        );
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut active = state.active_turns.lock().expect("lock active turns");
+            active.insert(
+                sess.id.clone(),
+                crate::runtime_state::ActiveTurnHandle {
+                    turn_id: t1_id.clone(),
+                    cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        }
+        super::drain_next_queued_turn(&db, &state, &realtime, &base, &sess.id).await;
+        assert!(cancel_rx.try_recv().is_err());
+        let still_live = state
+            .active_turns
+            .lock()
+            .expect("lock active turns")
+            .get(&sess.id)
+            .map(|h| h.turn_id.clone());
+        assert_eq!(still_live.as_deref(), Some(t1_id.as_str()));
+        let still_queued = db
+            .next_queued_session_turn_with_attachments(&sess.id)
+            .expect("query queued")
+            .map(|(_, tid, _, _)| tid);
+        assert_eq!(still_queued.as_deref(), Some(t2_id.as_str()));
+
+        super::spawn_session_turn_with_provenance(
+            super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&db),
+                state: std::sync::Arc::clone(&state),
+                realtime: std::sync::Arc::clone(&realtime),
+                data_dir: base.clone(),
+                session: sess.clone(),
+                thread_id: t2_thread_id,
+                turn_id: t2_id.clone(),
+                prompt: "queued turn".to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: true,
+                turn_wake: None,
+            },
+            crate::policy_shadow::TurnProvenance::narrowest(),
+        );
+        assert!(cancel_rx.try_recv().is_err());
+        let still_live_after_spawn = state
+            .active_turns
+            .lock()
+            .expect("lock active turns")
+            .get(&sess.id)
+            .map(|h| h.turn_id.clone());
+        assert_eq!(still_live_after_spawn.as_deref(), Some(t1_id.as_str()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

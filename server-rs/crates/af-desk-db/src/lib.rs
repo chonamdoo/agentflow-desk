@@ -89,6 +89,7 @@ pub mod telegram_receive;
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
+pub mod turn_results;
 pub use af_desk_db_core::types;
 pub use af_desk_db_core::validation;
 #[cfg(test)]
