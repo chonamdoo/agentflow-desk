@@ -691,6 +691,7 @@ fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
                 summary: None,
                 created_at: 1_700_000_000_000,
             }],
+            std::time::Instant::now(),
             cx,
         );
         pane.set_runs(
@@ -702,6 +703,7 @@ fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
                 summary: None,
                 created_at: 1_700_000_000_100,
             }],
+            std::time::Instant::now(),
             cx,
         );
         pane

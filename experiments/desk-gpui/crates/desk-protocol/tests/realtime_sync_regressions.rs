@@ -875,7 +875,7 @@ fn ws_events_frames_route_bot_browser_and_genui_block_with_server_shape() {
                             "independence": "cross_provider",
                             "outcome": "split",
                             "votes": [
-                                { "source": "provider:claude" },
+                                { "source": "provider:alpha" },
                                 { "source": "provider:future-provider-z" }
                             ]
                         }

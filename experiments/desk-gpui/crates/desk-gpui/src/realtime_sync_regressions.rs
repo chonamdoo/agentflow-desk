@@ -640,8 +640,12 @@ fn maps_server_bot_browser_and_genui_events_to_backend_msgs() {
         .collect();
     assert!(matches!(
         step_msgs.as_slice(),
-        [BackendMsg::BotBrowserStep(ev)]
-            if ev.bot_id == "bot-a" && ev.wall_kind.as_deref() == Some("sign_in")
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserStep(ev)
+                    if ev.bot_id == "bot-a" && ev.wall_kind.as_deref() == Some("sign_in")
+            )
     ));
 
     let shot_env = RawEventEnvelope {
@@ -710,11 +714,19 @@ fn maps_server_bot_browser_and_genui_events_to_backend_msgs() {
         .collect();
     assert!(matches!(
         wall_a_msgs.as_slice(),
-        [BackendMsg::BotBrowserWall(ev)] if ev.bot_id == "bot-a" && ev.wall_kind == "sign_in"
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserWall(ev) if ev.bot_id == "bot-a" && ev.wall_kind == "sign_in"
+            )
     ));
     assert!(matches!(
         wall_b_msgs.as_slice(),
-        [BackendMsg::BotBrowserWall(ev)] if ev.bot_id == "bot-b" && ev.wall_kind == "captcha"
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserWall(ev) if ev.bot_id == "bot-b" && ev.wall_kind == "captcha"
+            )
     ));
 
     let genui_env = RawEventEnvelope {
@@ -733,7 +745,7 @@ fn maps_server_bot_browser_and_genui_events_to_backend_msgs() {
                     "independence": "cross_provider",
                     "outcome": "split",
                     "votes": [
-                        { "source": "provider:claude" },
+                        { "source": "provider:alpha" },
                         { "source": "provider:future-provider-z" }
                     ]
                 }

@@ -1358,6 +1358,29 @@ pub struct BotBrowserViewState {
     pub steps: Vec<BotBrowserStepEvent>,
     pub latest_screenshot: Option<(BotBrowserScreenshotEvent, Option<Arc<gpui::Image>>)>,
     pub active_wall: Option<BotBrowserWallEvent>,
+    wall_updated_at: Option<Instant>,
+}
+
+fn normalize_run_id(run_id: Option<&str>) -> Option<&str> {
+    run_id.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn try_begin_busy(busy: &mut bool) -> bool {
+    if *busy {
+        return false;
+    }
+    *busy = true;
+    true
+}
+
+fn wall_run_matches_close_step(
+    active_wall: Option<&BotBrowserWallEvent>,
+    step_run_id: Option<&str>,
+) -> bool {
+    let Some(wall) = active_wall else {
+        return false;
+    };
+    normalize_run_id(wall.run_id.as_deref()) == normalize_run_id(step_run_id)
 }
 
 fn apply_browser_step_state(
@@ -1370,15 +1393,20 @@ fn apply_browser_step_state(
     }
     event.bot_id = bot_id.clone();
     let entry = browser_state_by_bot.entry(bot_id).or_default();
-    let cleared_wall =
-        event.kind == "close" && event.status == "succeeded" && entry.active_wall.take().is_some();
     if !event.step_id.trim().is_empty()
         && entry
             .steps
             .iter()
             .any(|existing| existing.step_id == event.step_id)
     {
-        return cleared_wall;
+        return false;
+    }
+    if event.kind == "close"
+        && event.status == "succeeded"
+        && wall_run_matches_close_step(entry.active_wall.as_ref(), event.run_id.as_deref())
+    {
+        entry.active_wall = None;
+        entry.wall_updated_at = None;
     }
     entry.steps.push(event);
     if entry.steps.len() > 8 {
@@ -1391,6 +1419,7 @@ fn apply_browser_step_state(
 fn apply_browser_wall_state(
     browser_state_by_bot: &mut HashMap<String, BotBrowserViewState>,
     mut event: BotBrowserWallEvent,
+    updated_at: Instant,
 ) -> bool {
     let bot_id = event.bot_id.trim().to_string();
     if bot_id.is_empty() {
@@ -1402,6 +1431,7 @@ fn apply_browser_wall_state(
         return false;
     }
     entry.active_wall = Some(event);
+    entry.wall_updated_at = Some(updated_at);
     true
 }
 
@@ -1415,35 +1445,42 @@ fn clear_browser_wall_state(
         return false;
     };
     let matches_run = match (
-        run_id.map(str::trim).filter(|s| !s.is_empty()),
+        normalize_run_id(run_id),
         entry
             .active_wall
             .as_ref()
-            .and_then(|wall| wall.run_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+            .and_then(|wall| normalize_run_id(wall.run_id.as_deref())),
     ) {
         (Some(resolved), Some(active)) => resolved == active,
-        _ => true,
+        (None, Some(_)) => false,
+        (_, None) => true,
     };
-    matches_run && entry.active_wall.take().is_some()
+    if matches_run && entry.active_wall.take().is_some() {
+        entry.wall_updated_at = None;
+        return true;
+    }
+    false
 }
 
 fn reconcile_browser_wall_with_runs(
     browser_state_by_bot: &mut HashMap<String, BotBrowserViewState>,
     bot_id: &str,
     runs: &[BotRunItemView],
+    requested_at: Instant,
 ) -> bool {
     let bot_id = bot_id.trim();
     let Some(entry) = browser_state_by_bot.get_mut(bot_id) else {
         return false;
     };
+    if let Some(wall_at) = entry.wall_updated_at
+        && requested_at < wall_at
+    {
+        return false;
+    }
     let Some(active_run_id) = entry
         .active_wall
         .as_ref()
-        .and_then(|wall| wall.run_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|wall| normalize_run_id(wall.run_id.as_deref()))
     else {
         return false;
     };
@@ -1452,6 +1489,7 @@ fn reconcile_browser_wall_with_runs(
         .any(|run| run.run_id == active_run_id && run.state != "WAITING_HUMAN_WALL")
     {
         entry.active_wall = None;
+        entry.wall_updated_at = None;
         return true;
     }
     false
@@ -3713,8 +3751,19 @@ impl BotsPane {
         }
     }
 
-    pub fn set_runs(&mut self, bot_id: &str, runs: Vec<BotRunItemView>, cx: &mut Context<Self>) {
-        reconcile_browser_wall_with_runs(&mut self.browser_state_by_bot, bot_id, &runs);
+    pub fn set_runs(
+        &mut self,
+        bot_id: &str,
+        runs: Vec<BotRunItemView>,
+        requested_at: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        reconcile_browser_wall_with_runs(
+            &mut self.browser_state_by_bot,
+            bot_id,
+            &runs,
+            requested_at,
+        );
         self.runs_by_bot.insert(bot_id.to_string(), runs);
         self.sync_liveness_watchers(cx);
         if self.selection.selected_bot_id() == Some(bot_id) {
@@ -6197,7 +6246,7 @@ impl BotsPane {
     }
 
     pub fn apply_browser_wall(&mut self, event: BotBrowserWallEvent, cx: &mut Context<Self>) {
-        if apply_browser_wall_state(&mut self.browser_state_by_bot, event) {
+        if apply_browser_wall_state(&mut self.browser_state_by_bot, event, Instant::now()) {
             cx.notify();
         }
     }
@@ -6211,16 +6260,6 @@ impl BotsPane {
         if clear_browser_wall_state(&mut self.browser_state_by_bot, bot_id, run_id) {
             cx.notify();
         }
-    }
-
-    pub(crate) fn active_browser_wall(&self, bot_id: &str) -> Option<&BotBrowserWallEvent> {
-        self.browser_state_by_bot
-            .get(bot_id.trim())
-            .and_then(|state| state.active_wall.as_ref())
-    }
-
-    pub(crate) fn is_busy(&self) -> bool {
-        self.busy
     }
 
     pub fn set_routines(
@@ -17706,7 +17745,15 @@ impl BotsPane {
                             .on_click({
                                 let pane_finish = pane_entity.clone();
                                 move |_, _, cx| {
-                                    if pane_finish.read(cx).busy {
+                                    let started = pane_finish.update(cx, |this, cx| {
+                                        if try_begin_busy(&mut this.busy) {
+                                            cx.notify();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if !started {
                                         return;
                                     }
                                     on_finish(
@@ -17738,7 +17785,15 @@ impl BotsPane {
                             .on_click({
                                 let pane_abort = pane_entity;
                                 move |_, _, cx| {
-                                    if pane_abort.read(cx).busy {
+                                    let started = pane_abort.update(cx, |this, cx| {
+                                        if try_begin_busy(&mut this.busy) {
+                                            cx.notify();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if !started {
                                         return;
                                     }
                                     on_abort(
@@ -27909,6 +27964,9 @@ mod bot_tone_picker_tests {
     #[test]
     fn browser_wall_state_dedups_and_clears_by_run_close_or_run_sync() {
         let mut states = HashMap::new();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
         let wall = BotBrowserWallEvent {
             bot_id: " bot-a ".to_string(),
             run_id: Some("run-1".to_string()),
@@ -27926,15 +27984,17 @@ mod bot_tone_picker_tests {
             BotBrowserWallEvent {
                 bot_id: "   ".to_string(),
                 ..wall.clone()
-            }
+            },
+            t1
         ));
-        assert!(apply_browser_wall_state(&mut states, wall.clone()));
+        assert!(apply_browser_wall_state(&mut states, wall.clone(), t1));
         assert!(!apply_browser_wall_state(
             &mut states,
             BotBrowserWallEvent {
                 bot_id: "bot-a".to_string(),
                 ..wall.clone()
-            }
+            },
+            t2
         ));
 
         assert!(!clear_browser_wall_state(
@@ -27942,6 +28002,7 @@ mod bot_tone_picker_tests {
             "bot-a",
             Some("run-other")
         ));
+        assert!(!clear_browser_wall_state(&mut states, "bot-a", None));
         assert!(states["bot-a"].active_wall.is_some());
 
         let waiting_runs = vec![BotRunItemView {
@@ -27954,7 +28015,8 @@ mod bot_tone_picker_tests {
         assert!(!reconcile_browser_wall_with_runs(
             &mut states,
             "bot-a",
-            &waiting_runs
+            &waiting_runs,
+            t2
         ));
         assert!(states["bot-a"].active_wall.is_some());
 
@@ -27962,20 +28024,63 @@ mod bot_tone_picker_tests {
             state: "DONE".to_string(),
             ..waiting_runs[0].clone()
         }];
+        assert!(!reconcile_browser_wall_with_runs(
+            &mut states,
+            "bot-a",
+            &done_runs,
+            t0
+        ));
+        assert!(states["bot-a"].active_wall.is_some());
         assert!(reconcile_browser_wall_with_runs(
             &mut states,
             "bot-a",
-            &done_runs
+            &done_runs,
+            t2
         ));
         assert!(states["bot-a"].active_wall.is_none());
 
-        assert!(apply_browser_wall_state(&mut states, wall.clone()));
+        assert!(apply_browser_wall_state(&mut states, wall.clone(), t1));
         assert!(clear_browser_wall_state(
             &mut states,
             " bot-a ",
             Some("run-1")
         ));
         assert!(states["bot-a"].active_wall.is_none());
+
+        let stale_close = BotBrowserStepEvent {
+            bot_id: " bot-a ".to_string(),
+            run_id: Some("run-old".to_string()),
+            step_id: "step-close-old".to_string(),
+            kind: "close".to_string(),
+            url: "https://example.com/".to_string(),
+            origin: "https://example.com".to_string(),
+            title: None,
+            status: "succeeded".to_string(),
+            summary: None,
+            artifact_id: None,
+            wall_kind: None,
+            at: "2026-12-22T00:00:01Z".to_string(),
+        };
+        assert!(apply_browser_wall_state(&mut states, wall.clone(), t1));
+        assert!(apply_browser_step_state(&mut states, stale_close));
+        assert!(states["bot-a"].active_wall.is_some());
+
+        let runless_close = BotBrowserStepEvent {
+            run_id: None,
+            step_id: "step-close-runless".to_string(),
+            kind: "close".to_string(),
+            status: "succeeded".to_string(),
+            bot_id: "bot-a".to_string(),
+            url: "https://example.com/".to_string(),
+            origin: "https://example.com".to_string(),
+            title: None,
+            summary: None,
+            artifact_id: None,
+            wall_kind: None,
+            at: "2026-12-22T00:00:01Z".to_string(),
+        };
+        assert!(apply_browser_step_state(&mut states, runless_close));
+        assert!(states["bot-a"].active_wall.is_some());
 
         let close_step = BotBrowserStepEvent {
             bot_id: " bot-a ".to_string(),
@@ -27999,10 +28104,16 @@ mod bot_tone_picker_tests {
             }
         ));
         assert!(apply_browser_step_state(&mut states, close_step.clone()));
-        assert!(!apply_browser_step_state(&mut states, close_step.clone()));
-        assert!(apply_browser_wall_state(&mut states, wall));
-        assert!(apply_browser_step_state(&mut states, close_step));
         assert!(states["bot-a"].active_wall.is_none());
-        assert_eq!(states["bot-a"].steps.len(), 1);
+        assert!(apply_browser_wall_state(&mut states, wall, t2));
+        assert!(!apply_browser_step_state(&mut states, close_step));
+        assert!(states["bot-a"].active_wall.is_some());
+        assert_eq!(states["bot-a"].steps.len(), 3);
+
+        let mut busy = false;
+        assert!(try_begin_busy(&mut busy));
+        assert!(!try_begin_busy(&mut busy));
+        busy = false;
+        assert!(try_begin_busy(&mut busy));
     }
 }

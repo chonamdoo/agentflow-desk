@@ -13136,7 +13136,7 @@ impl DeskApp {
                 let has_verified_settings =
                     allow_metadata_snapshot && detail_loaded && settings.is_some();
                 self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_runs(&bot_id, run_views, cx);
+                    pane.set_runs(&bot_id, run_views, requested_at, cx);
                     if allow_metadata_snapshot {
                         if let Some(settings) = settings {
                             pane.set_bot_settings(&bot_id, requested_at, settings, cx);
