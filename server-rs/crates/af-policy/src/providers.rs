@@ -127,6 +127,7 @@ pub struct ProviderRegistration {
     pub allowlist_enrollment: AllowlistEnrollment,
     pub managed_local_cli: bool,
     pub stores_account_failover: bool,
+    pub supports_isolated_bot_resume: bool,
     pub usage_mode: UsageMode,
     pub usage_tokens: UsageTokenOverlap,
     pub limit_scope: LimitScope,
@@ -182,6 +183,7 @@ provider_registry! {
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
         stores_account_failover: true,
+        supports_isolated_bot_resume: false,
         usage_mode: UsageMode::PerTurnDelta,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,
@@ -226,6 +228,7 @@ provider_registry! {
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
         stores_account_failover: true,
+        supports_isolated_bot_resume: false,
         usage_mode: UsageMode::CumulativeThread,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: true,
@@ -245,6 +248,7 @@ provider_registry! {
         allowlist_enrollment: AllowlistEnrollment::PredatesSeedRecord,
         managed_local_cli: true,
         stores_account_failover: true,
+        supports_isolated_bot_resume: true,
         usage_mode: UsageMode::DeduplicatedAcpSession,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,
@@ -265,6 +269,7 @@ provider_registry! {
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
         managed_local_cli: true,
         stores_account_failover: false,
+        supports_isolated_bot_resume: false,
         usage_mode: UsageMode::PerTurnDelta,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,
@@ -285,6 +290,7 @@ provider_registry! {
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
         managed_local_cli: false,
         stores_account_failover: false,
+        supports_isolated_bot_resume: false,
         usage_mode: UsageMode::PerTurnDelta,
         usage_tokens: UsageTokenOverlap {
             input_includes_cache_writes: false,

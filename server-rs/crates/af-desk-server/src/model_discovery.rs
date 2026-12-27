@@ -762,9 +762,10 @@ impl ModelDiscoveryCache {
                 };
                 let started = now_iso();
                 let key = account_id.clone();
-                let Ok(generation) =
-                    crate::http_primitives::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
-                        .await
+                let Ok(generation) = crate::http_primitives::run_db(&db, move |d| {
+                    d.begin_quota_probe(provider_id, &key)
+                })
+                .await
                 else {
                     return;
                 };
@@ -797,7 +798,13 @@ impl ModelDiscoveryCache {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
                 let _ = crate::http_primitives::run_db(&db, move |d| {
-                    d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
+                    d.apply_quota_probe_scoped(
+                        &scope.provider,
+                        &scope,
+                        generation,
+                        &started,
+                        windows,
+                    )
                 })
                 .await;
             });

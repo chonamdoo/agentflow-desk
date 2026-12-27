@@ -169,22 +169,40 @@ pub struct ProviderAccountFailoverPolicy {
     pub fallback_models: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct AccountFailoverSettingsData {
-    pub claude: ProviderAccountFailoverPolicy,
-    pub codex: ProviderAccountFailoverPolicy,
-    pub agy: ProviderAccountFailoverPolicy,
+    pub policies: BTreeMap<String, ProviderAccountFailoverPolicy>,
+}
+
+impl Default for AccountFailoverSettingsData {
+    fn default() -> Self {
+        let policies = ACCOUNT_FAILOVER_PROVIDERS
+            .iter()
+            .map(|&provider| {
+                (
+                    provider.to_string(),
+                    ProviderAccountFailoverPolicy::default(),
+                )
+            })
+            .collect();
+        Self { policies }
+    }
 }
 
 impl AccountFailoverSettingsData {
+    pub fn with_policy(provider: &str, policy: ProviderAccountFailoverPolicy) -> Self {
+        let mut settings = Self::default();
+        let lower = provider.to_ascii_lowercase();
+        let canonical = normalize_provider_id(&lower);
+        settings.policies.insert(canonical.to_string(), policy);
+        settings
+    }
+
     pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
-        match normalize_provider_id(&provider.to_ascii_lowercase()) {
-            "claude" => Some(&self.claude),
-            "codex" => Some(&self.codex),
-            "agy" => Some(&self.agy),
-            _ => None,
-        }
+        let lower = provider.to_ascii_lowercase();
+        let canonical = normalize_provider_id(&lower);
+        self.policies.get(canonical)
     }
 
     pub fn is_auto_switch_enabled(&self, provider: &str) -> bool {
@@ -345,11 +363,16 @@ pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettin
         .and_then(Value::as_object)
         .and_then(|providers| providers.get("accountFailover"))
         .and_then(Value::as_object);
-    AccountFailoverSettingsData {
-        claude: read_single_provider_account_failover(section, "claude"),
-        codex: read_single_provider_account_failover(section, "codex"),
-        agy: read_single_provider_account_failover(section, "agy"),
-    }
+    let policies = ACCOUNT_FAILOVER_PROVIDERS
+        .iter()
+        .map(|&provider| {
+            (
+                provider.to_string(),
+                read_single_provider_account_failover(section, provider),
+            )
+        })
+        .collect();
+    AccountFailoverSettingsData { policies }
 }
 
 pub fn read_account_failover_settings_from_dir(data_dir: &Path) -> AccountFailoverSettingsData {
@@ -3351,5 +3374,86 @@ mod tests {
         )
         .expect("resolve preserves configured default on db error");
         assert_eq!(resolved["accountId"], "acc-role-default");
+    }
+
+    #[test]
+    fn account_failover_settings_round_trips_legacy_and_unknown_providers() {
+        let legacy_json = json!({
+            "claude": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": ["acc-c1"],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": ["claude-sonnet-4-5"]
+            },
+            "codex": {
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            },
+            "agy": {
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": ["acc-a1"],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            }
+        });
+        let legacy: AccountFailoverSettingsData =
+            serde_json::from_value(legacy_json.clone()).expect("deserialize legacy failover");
+        assert_eq!(
+            serde_json::to_value(&legacy).expect("serialize legacy failover"),
+            legacy_json
+        );
+        assert!(legacy.is_auto_switch_enabled("claude"));
+        assert!(legacy.is_auto_switch_enabled("claude-code"));
+        assert_eq!(
+            legacy
+                .policy_for("agy")
+                .map(|p| p.backup_account_ids.as_slice()),
+            Some(&["acc-a1".to_string()][..])
+        );
+
+        let extended_json = json!({
+            "claude": {
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            },
+            "acme": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": ["acc-acme-1"],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": ["acme-mini"]
+            }
+        });
+        let extended: AccountFailoverSettingsData =
+            serde_json::from_value(extended_json.clone()).expect("deserialize 4th provider");
+        assert_eq!(
+            serde_json::to_value(&extended).expect("serialize 4th provider"),
+            extended_json
+        );
+        assert!(extended.is_auto_switch_enabled("acme"));
+        assert_eq!(
+            extended
+                .policy_for("acme")
+                .map(|p| p.fallback_models.as_slice()),
+            Some(&["acme-mini".to_string()][..])
+        );
+
+        let read = read_account_failover_settings(&json!({
+            "providers": {
+                "accountFailover": extended_json
+            }
+        }));
+        for &provider in ACCOUNT_FAILOVER_PROVIDERS {
+            assert!(read.policy_for(provider).is_some(), "{provider}");
+            assert!(!read.is_auto_switch_enabled(provider), "{provider}");
+        }
+        assert_eq!(
+            read.policy_for("claude")
+                .map(|p| p.backup_account_ids.is_empty()),
+            Some(true)
+        );
     }
 }

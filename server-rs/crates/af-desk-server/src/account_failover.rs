@@ -1102,101 +1102,142 @@ mod tests {
 
     #[test]
     fn bot_failover_gate_enforces_opt_in_allowlist_class_b_and_cross_hop_history() {
-        let settings_off = AccountFailoverSettingsData::default();
-        let default_off = BotFailoverGateQuery {
-            settings: &settings_off,
-            from_provider: "claude",
-            from_account_id: Some("acc-c1"),
-            effective_from_account_id: Some("acc-c1"),
-            candidate_provider: "claude",
-            candidate_account_id: Some("acc-c2"),
-            candidate_auth_mode: Some("subscription_cli"),
-            attempted_account_ids: &[],
-            attempted_subscription_providers: &[],
-            class_b_disabled: false,
-        };
-        assert!(!is_bot_failover_candidate_allowed(&default_off));
+        let providers: Vec<&str> = af_protocol::providers::ProviderId::ALL
+            .iter()
+            .map(|p| p.id())
+            .chain(["acme"])
+            .collect();
+        let peer_provider = providers.get(1).copied().unwrap_or("acme");
+        for &primary in &providers {
+            let other = if primary == peer_provider {
+                providers[0]
+            } else {
+                peer_provider
+            };
+            let settings_off = AccountFailoverSettingsData::default();
+            let default_off = BotFailoverGateQuery {
+                settings: &settings_off,
+                from_provider: primary,
+                from_account_id: Some("acc-1"),
+                effective_from_account_id: Some("acc-1"),
+                candidate_provider: primary,
+                candidate_account_id: Some("acc-2"),
+                candidate_auth_mode: Some("subscription_cli"),
+                attempted_account_ids: &[],
+                attempted_subscription_providers: &[],
+                class_b_disabled: false,
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&default_off),
+                "{primary}"
+            );
 
-        let cross_provider = BotFailoverGateQuery {
-            candidate_provider: "codex",
-            candidate_account_id: Some("acc-x1"),
-            class_b_disabled: true,
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(&cross_provider));
+            let cross_provider = BotFailoverGateQuery {
+                candidate_provider: other,
+                candidate_account_id: Some("acc-x1"),
+                class_b_disabled: true,
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&cross_provider),
+                "{primary}"
+            );
 
-        let attempted_providers = vec!["claude".to_string()];
-        let cross_hop_bounce_off = BotFailoverGateQuery {
-            from_provider: "codex",
-            from_account_id: Some("acc-x1"),
-            effective_from_account_id: Some("acc-x1"),
-            candidate_provider: "claude",
-            candidate_account_id: Some("acc-c2"),
-            attempted_subscription_providers: &attempted_providers,
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(&cross_hop_bounce_off));
+            let attempted_providers = vec![primary.to_string()];
+            let cross_hop_bounce_off = BotFailoverGateQuery {
+                from_provider: other,
+                from_account_id: Some("acc-x1"),
+                effective_from_account_id: Some("acc-x1"),
+                candidate_provider: primary,
+                candidate_account_id: Some("acc-2"),
+                attempted_subscription_providers: &attempted_providers,
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&cross_hop_bounce_off),
+                "{primary}"
+            );
 
-        let api_key_same_provider = BotFailoverGateQuery {
-            candidate_auth_mode: Some("api_key"),
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(&api_key_same_provider));
+            let api_key_same_provider = BotFailoverGateQuery {
+                candidate_auth_mode: Some("api_key"),
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&api_key_same_provider),
+                "{primary}"
+            );
 
-        let settings_on = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
-                auto_switch_on_limit: true,
-                backup_account_ids: vec!["acc-c3".to_string()],
-                ..ProviderAccountFailoverPolicy::default()
-            },
-            ..AccountFailoverSettingsData::default()
-        };
-        let opted_in_unlisted = BotFailoverGateQuery {
-            settings: &settings_on,
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(&opted_in_unlisted));
+            let settings_on = AccountFailoverSettingsData::with_policy(
+                primary,
+                ProviderAccountFailoverPolicy {
+                    auto_switch_on_limit: true,
+                    backup_account_ids: vec!["acc-3".to_string()],
+                    ..ProviderAccountFailoverPolicy::default()
+                },
+            );
+            let opted_in_unlisted = BotFailoverGateQuery {
+                settings: &settings_on,
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&opted_in_unlisted),
+                "{primary}"
+            );
 
-        let opted_in_listed = BotFailoverGateQuery {
-            settings: &settings_on,
-            candidate_account_id: Some("acc-c3"),
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(&opted_in_listed));
+            let opted_in_listed = BotFailoverGateQuery {
+                settings: &settings_on,
+                candidate_account_id: Some("acc-3"),
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&opted_in_listed),
+                "{primary}"
+            );
 
-        let opted_in_class_b_off = BotFailoverGateQuery {
-            class_b_disabled: true,
-            ..opted_in_listed
-        };
-        assert!(!is_bot_failover_candidate_allowed(&opted_in_class_b_off));
+            let opted_in_class_b_off = BotFailoverGateQuery {
+                class_b_disabled: true,
+                ..opted_in_listed
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&opted_in_class_b_off),
+                "{primary}"
+            );
 
-        let implicit_same_account = BotFailoverGateQuery {
-            from_account_id: None,
-            effective_from_account_id: Some("acc-c3"),
-            ..opted_in_listed
-        };
-        assert!(!is_bot_failover_candidate_allowed(&implicit_same_account));
+            let implicit_same_account = BotFailoverGateQuery {
+                from_account_id: None,
+                effective_from_account_id: Some("acc-3"),
+                ..opted_in_listed
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&implicit_same_account),
+                "{primary}"
+            );
 
-        let already_attempted = vec!["acc-c3".to_string()];
-        let re_attempted = BotFailoverGateQuery {
-            attempted_account_ids: &already_attempted,
-            ..opted_in_listed
-        };
-        assert!(!is_bot_failover_candidate_allowed(&re_attempted));
+            let already_attempted = vec!["acc-3".to_string()];
+            let re_attempted = BotFailoverGateQuery {
+                attempted_account_ids: &already_attempted,
+                ..opted_in_listed
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&re_attempted),
+                "{primary}"
+            );
 
-        let cross_hop_bounce_opted_in = BotFailoverGateQuery {
-            settings: &settings_on,
-            from_provider: "codex",
-            from_account_id: Some("acc-x1"),
-            effective_from_account_id: Some("acc-x1"),
-            candidate_provider: "claude",
-            candidate_account_id: Some("acc-c3"),
-            attempted_subscription_providers: &attempted_providers,
-            ..default_off
-        };
-        assert!(!is_bot_failover_candidate_allowed(
-            &cross_hop_bounce_opted_in
-        ));
+            let cross_hop_bounce_opted_in = BotFailoverGateQuery {
+                settings: &settings_on,
+                from_provider: other,
+                from_account_id: Some("acc-x1"),
+                effective_from_account_id: Some("acc-x1"),
+                candidate_provider: primary,
+                candidate_account_id: Some("acc-3"),
+                attempted_subscription_providers: &attempted_providers,
+                ..default_off
+            };
+            assert!(
+                !is_bot_failover_candidate_allowed(&cross_hop_bounce_opted_in),
+                "{primary}"
+            );
+        }
     }
 
     #[test]
@@ -1205,110 +1246,66 @@ mod tests {
             .unwrap()
             .timestamp_millis();
 
-        assert!(is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "5h",
-                "limited",
-                Some("2026-12-06T12:30:00Z"),
-                "2026-12-06T10:00:00Z",
-                false,
-            ),
-            now_ms
-        ));
-        assert!(!is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "account",
-                "limited",
-                Some("2026-12-06T11:59:59Z"),
-                "2026-12-06T11:59:00Z",
-                false,
-            ),
-            now_ms
-        ));
-        assert!(!is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "5h",
-                "limited",
-                Some("2026-12-06T13:00:00Z"),
-                "2026-12-06T11:55:00Z",
-                true,
-            ),
-            now_ms
-        ));
-        assert!(!is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "5h",
-                "ok",
-                Some("2026-12-06T13:00:00Z"),
-                "2026-12-06T11:55:00Z",
-                false,
-            ),
-            now_ms
-        ));
-        assert!(is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "account",
-                "limited",
-                None,
-                "2026-12-06T11:50:00Z",
-                false,
-            ),
-            now_ms
-        ));
-        assert!(!is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "account",
-                "limited",
-                None,
-                "2026-12-06T11:44:59Z",
-                false,
-            ),
-            now_ms
-        ));
-        assert!(!is_window_unexpired_limited(
-            &mk_window(
-                "claude",
-                "acc-c1",
-                "5h",
-                "limited",
-                None,
-                "2026-12-06T11:59:00Z",
-                false,
-            ),
-            now_ms
-        ));
-        for scoped_win in ["weekly-opus", "weekly-sonnet"] {
+        for provider in af_protocol::providers::ProviderId::ALL
+            .iter()
+            .map(|p| p.id())
+            .chain(["acme"])
+        {
             assert!(is_window_unexpired_limited(
                 &mk_window(
-                    "claude",
-                    "acc-c1",
-                    scoped_win,
+                    provider,
+                    "acc-1",
+                    "5h",
                     "limited",
-                    None,
-                    "2026-12-06T11:50:00Z",
+                    Some("2026-12-06T12:30:00Z"),
+                    "2026-12-06T10:00:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    provider,
+                    "acc-1",
+                    "account",
+                    "limited",
+                    Some("2026-12-06T11:59:59Z"),
+                    "2026-12-06T11:59:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    provider,
+                    "acc-1",
+                    "5h",
+                    "limited",
+                    Some("2026-12-06T13:00:00Z"),
+                    "2026-12-06T11:55:00Z",
+                    true,
+                ),
+                now_ms
+            ));
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    provider,
+                    "acc-1",
+                    "5h",
+                    "ok",
+                    Some("2026-12-06T13:00:00Z"),
+                    "2026-12-06T11:55:00Z",
                     false,
                 ),
                 now_ms
             ));
             assert!(is_window_unexpired_limited(
                 &mk_window(
-                    "claude",
-                    "acc-c1",
-                    scoped_win,
+                    provider,
+                    "acc-1",
+                    "account",
                     "limited",
-                    Some("next Monday"),
+                    None,
                     "2026-12-06T11:50:00Z",
                     false,
                 ),
@@ -1316,9 +1313,9 @@ mod tests {
             ));
             assert!(!is_window_unexpired_limited(
                 &mk_window(
-                    "claude",
-                    "acc-c1",
-                    scoped_win,
+                    provider,
+                    "acc-1",
+                    "account",
                     "limited",
                     None,
                     "2026-12-06T11:44:59Z",
@@ -1326,32 +1323,91 @@ mod tests {
                 ),
                 now_ms
             ));
-        }
+            assert!(!is_window_unexpired_limited(
+                &mk_window(
+                    provider,
+                    "acc-1",
+                    "5h",
+                    "limited",
+                    None,
+                    "2026-12-06T11:59:00Z",
+                    false,
+                ),
+                now_ms
+            ));
+            for scoped_win in ["weekly-opus", "weekly-sonnet"] {
+                let expect_scoped = provider_window_model_scope(provider, scoped_win).is_some();
+                assert_eq!(
+                    is_window_unexpired_limited(
+                        &mk_window(
+                            provider,
+                            "acc-1",
+                            scoped_win,
+                            "limited",
+                            None,
+                            "2026-12-06T11:50:00Z",
+                            false,
+                        ),
+                        now_ms
+                    ),
+                    expect_scoped,
+                    "{provider}/{scoped_win}"
+                );
+                assert_eq!(
+                    is_window_unexpired_limited(
+                        &mk_window(
+                            provider,
+                            "acc-1",
+                            scoped_win,
+                            "limited",
+                            Some("next Monday"),
+                            "2026-12-06T11:50:00Z",
+                            false,
+                        ),
+                        now_ms
+                    ),
+                    expect_scoped,
+                    "{provider}/{scoped_win}"
+                );
+                assert!(!is_window_unexpired_limited(
+                    &mk_window(
+                        provider,
+                        "acc-1",
+                        scoped_win,
+                        "limited",
+                        None,
+                        "2026-12-06T11:44:59Z",
+                        false,
+                    ),
+                    now_ms
+                ));
+            }
 
-        let windows = vec![
-            mk_window(
-                "claude",
-                "acc-c1",
-                "weekly",
-                "limited",
-                Some("2026-12-07T00:00:00Z"),
-                "2026-12-06T11:55:00Z",
-                false,
-            ),
-            mk_window(
-                "claude",
-                "acc-c1",
-                "5h",
-                "limited",
-                Some("2026-12-06T13:00:00Z"),
-                "2026-12-06T11:55:00Z",
-                false,
-            ),
-        ];
-        assert_eq!(
-            account_rate_limit_resets_at(&windows, "claude", Some("acc-c1"), now_ms).as_deref(),
-            Some("2026-12-06T13:00:00Z")
-        );
+            let windows = vec![
+                mk_window(
+                    provider,
+                    "acc-1",
+                    "weekly",
+                    "limited",
+                    Some("2026-12-07T00:00:00Z"),
+                    "2026-12-06T11:55:00Z",
+                    false,
+                ),
+                mk_window(
+                    provider,
+                    "acc-1",
+                    "5h",
+                    "limited",
+                    Some("2026-12-06T13:00:00Z"),
+                    "2026-12-06T11:55:00Z",
+                    false,
+                ),
+            ];
+            assert_eq!(
+                account_rate_limit_resets_at(&windows, provider, Some("acc-1"), now_ms).as_deref(),
+                Some("2026-12-06T13:00:00Z")
+            );
+        }
     }
 
     #[test]
@@ -1381,59 +1437,67 @@ mod tests {
 
     #[test]
     fn build_failover_event_payload_formats_same_provider_cross_provider_and_exhausted_copy() {
-        let from_claude = FailoverEndpointMeta {
-            provider: "claude".to_string(),
-            account_id: Some("acc-c1".to_string()),
-            account_label: Some("claude-1".to_string()),
-            model: Some("claude-sonnet-5-5".to_string()),
+        let providers: Vec<&str> = af_protocol::providers::ProviderId::ALL
+            .iter()
+            .map(|p| p.id())
+            .collect();
+        let primary = providers[0];
+        let secondary = providers[1];
+        let from_primary = FailoverEndpointMeta {
+            provider: primary.to_string(),
+            account_id: Some("acc-1".to_string()),
+            account_label: Some("acct-1".to_string()),
+            model: Some("model-a".to_string()),
         };
-        let to_claude = FailoverEndpointMeta {
-            provider: "claude".to_string(),
-            account_id: Some("acc-c2".to_string()),
-            account_label: Some("claude-2".to_string()),
-            model: Some("claude-sonnet-5-5".to_string()),
+        let to_same = FailoverEndpointMeta {
+            provider: primary.to_string(),
+            account_id: Some("acc-2".to_string()),
+            account_label: Some("acct-2".to_string()),
+            model: Some("model-a".to_string()),
         };
-        let to_codex = FailoverEndpointMeta {
-            provider: "codex".to_string(),
+        let to_other = FailoverEndpointMeta {
+            provider: secondary.to_string(),
             account_id: Some("acc-x1".to_string()),
-            account_label: Some("codex-1".to_string()),
-            model: Some("gpt-6.2".to_string()),
+            account_label: Some("acct-x1".to_string()),
+            model: Some("model-b".to_string()),
         };
 
         let same_payload = build_failover_event_payload(&FailoverEventInput {
             scope: "bot",
             reason: "usage_limit_reached",
-            from: &from_claude,
-            to: Some(&to_claude),
+            from: &from_primary,
+            to: Some(&to_same),
             resets_at: Some("2099-01-01T00:00:00Z"),
             target_id: "bot-1",
             project_id: None,
         });
         assert_eq!(same_payload["title"], FAILOVER_TOAST_TITLE);
         let same_body = same_payload["body"].as_str().unwrap();
-        assert!(same_body.contains(
-            "claude의 claude-1 계정이 사용 한도에 도달해 claude-2 계정으로 이어서 실행합니다."
-        ));
+        assert!(same_body.contains(&format!(
+            "{primary}의 acct-1 계정이 사용 한도에 도달해 acct-2 계정으로 이어서 실행합니다."
+        )));
         assert!(same_body.contains("2099-01-01T00:00:00Z"));
-        assert!(!same_body.contains("claude의 claude-2"));
+        assert!(!same_body.contains(&format!("{primary}의 acct-2")));
 
         let cross_payload = build_failover_event_payload(&FailoverEventInput {
             scope: "bot",
             reason: "usage_limit_reached",
-            from: &from_claude,
-            to: Some(&to_codex),
+            from: &from_primary,
+            to: Some(&to_other),
             resets_at: None,
             target_id: "bot-1",
             project_id: Some("proj-1"),
         });
         let cross_body = cross_payload["body"].as_str().unwrap();
-        assert!(cross_body.contains("claude의 claude-1 계정이 사용 한도에 도달해 codex의 codex-1 계정으로 이어서 실행합니다."));
+        assert!(cross_body.contains(&format!(
+            "{primary}의 acct-1 계정이 사용 한도에 도달해 {secondary}의 acct-x1 계정으로 이어서 실행합니다."
+        )));
         assert_eq!(cross_payload["projectId"], "proj-1");
 
         let exhausted_payload = build_failover_event_payload(&FailoverEventInput {
             scope: "bot",
             reason: "all_exhausted",
-            from: &from_claude,
+            from: &from_primary,
             to: None,
             resets_at: Some("2099-01-01T00:00:00Z"),
             target_id: "bot-exhaust",
@@ -1442,7 +1506,7 @@ mod tests {
         assert!(exhausted_payload["to"].is_null());
         assert_eq!(
             exhausted_payload["title"],
-            "claude 백업 계정이 모두 사용 한도에 도달했습니다"
+            format!("{primary} 백업 계정이 모두 사용 한도에 도달했습니다")
         );
         assert!(
             exhausted_payload["body"]
@@ -1490,14 +1554,14 @@ mod tests {
         );
         assert_eq!(recommend_manual_backup_account(&off_req), None);
 
-        let on_settings = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
+        let on_settings = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-c2".to_string(), "acc-c3".to_string()],
                 ..ProviderAccountFailoverPolicy::default()
             },
-            ..AccountFailoverSettingsData::default()
-        };
+        );
         let on_req = BackupSelectionRequest {
             settings: &on_settings,
             ..off_req
@@ -1585,14 +1649,14 @@ mod tests {
                 false,
             ),
         ];
-        let listed_off = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
+        let listed_off = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: false,
                 backup_account_ids: vec!["acc-c2".to_string()],
                 ..ProviderAccountFailoverPolicy::default()
             },
-            ..AccountFailoverSettingsData::default()
-        };
+        );
         let rec = recommend_manual_backup_account(&BackupSelectionRequest {
             provider: "claude",
             settings: &listed_off,
@@ -1605,14 +1669,14 @@ mod tests {
         });
         assert_eq!(rec, None);
 
-        let listed_on = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
+        let listed_on = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-c2".to_string()],
                 ..ProviderAccountFailoverPolicy::default()
             },
-            ..AccountFailoverSettingsData::default()
-        };
+        );
         assert_eq!(
             select_next_backup_account(&BackupSelectionRequest {
                 provider: "claude",
@@ -1863,8 +1927,9 @@ mod tests {
             ModelDowngradeOutcome::OptInDisabled
         );
 
-        let on_settings = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
+        let on_settings = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: false,
                 backup_account_ids: Vec::new(),
                 auto_downgrade_model_on_limit: true,
@@ -1874,8 +1939,7 @@ mod tests {
                     "claude-haiku-4-5".to_string(),
                 ],
             },
-            ..AccountFailoverSettingsData::default()
-        };
+        );
         let base = ModelDowngradeRequest {
             provider: "claude",
             settings: &on_settings,

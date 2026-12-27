@@ -71,19 +71,20 @@ impl DeskDb {
         )
     }
 
-    pub fn begin_codex_quota_probe(&self, account: &str) -> Result<i64, DbError> {
-        self.handle.begin_quota_probe("codex", account)
+    pub fn begin_quota_probe(&self, provider: &str, account: &str) -> Result<i64, DbError> {
+        self.handle.begin_quota_probe(provider, account)
     }
 
-    pub fn apply_codex_quota_probe(
+    pub fn apply_quota_probe(
         &self,
+        provider: &str,
         account: &str,
         generation: i64,
         started: &str,
         limits: Vec<RecordRateLimitWindowInput>,
     ) -> Result<bool, DbError> {
         self.handle.apply_quota_probe_with_source(
-            "codex",
+            provider,
             account,
             generation,
             started,
@@ -92,15 +93,16 @@ impl DeskDb {
         )
     }
 
-    pub fn apply_codex_quota_probe_scoped(
+    pub fn apply_quota_probe_scoped(
         &self,
+        provider: &str,
         scope: &RateLimitWriteScope,
         probe_generation: i64,
         started: &str,
         limits: Vec<RecordRateLimitWindowInput>,
     ) -> Result<bool, DbError> {
         self.handle.apply_quota_probe_scoped_with_source(
-            "codex",
+            provider,
             scope,
             probe_generation,
             started,

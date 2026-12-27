@@ -11,7 +11,8 @@ pub const DEFAULT_BOT_CONTEXT_WINDOW_TOKENS: i64 = 200_000;
 pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = DEFAULT_BOT_CONTEXT_WINDOW_TOKENS * 3 / 4;
 
 pub fn provider_supports_isolated_bot_resume(provider: &str) -> bool {
-    provider.trim().eq_ignore_ascii_case("agy")
+    crate::providers::ProviderId::resolve(provider)
+        .is_some_and(|id| id.registration().supports_isolated_bot_resume)
 }
 
 pub fn bot_compaction_token_threshold_for_window(context_window_tokens: i64) -> i64 {

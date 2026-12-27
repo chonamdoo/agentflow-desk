@@ -1690,7 +1690,9 @@ pub async fn handle(
                                         other.map(|(s, _, _)| s),
                                     )
                                     .await;
-                                    if should_mark_codex_stale {
+                                    if should_mark_codex_stale
+                                        && let Some(stale_provider) = resolved
+                                    {
                                         let gid = acc_id.clone();
                                         let gen_matches =
                                             run_db(ctx.db, move |db| db.get_provider_account(&gid))
@@ -1704,9 +1706,10 @@ pub async fn handle(
                                                 == Some(acc_gen);
                                         if gen_matches {
                                             ctx.state.usage_cache.invalidate_account(&acc_id);
+                                            let stale_provider_id = stale_provider.id();
                                             let begin_key = acc_id.clone();
                                             match run_db(ctx.db, move |db| {
-                                                db.begin_codex_quota_probe(&begin_key)
+                                                db.begin_quota_probe(stale_provider_id, &begin_key)
                                             })
                                             .await
                                             {
@@ -1714,15 +1717,14 @@ pub async fn handle(
                                                     let apply_key = acc_id.clone();
                                                     let stale_scope =
                                                         af_desk_db::RateLimitWriteScope {
-                                                            provider: SupportedProvider::Codex
-                                                                .id()
-                                                                .to_string(),
+                                                            provider: stale_provider_id.to_string(),
                                                             account_id: apply_key,
                                                             auth_generation: acc_gen,
                                                         };
                                                     let started = probe_started.clone();
                                                     if let Err(err) = run_db(ctx.db, move |db| {
-                                                        db.apply_codex_quota_probe_scoped(
+                                                        db.apply_quota_probe_scoped(
+                                                            stale_provider_id,
                                                             &stale_scope,
                                                             generation,
                                                             &started,
@@ -4774,8 +4776,12 @@ pub async fn probe_account_quota(
             let provider_id = captured_scope.provider.clone();
             let apply_scope = captured_scope.clone();
             let started = now_iso();
+            let begin_provider = provider_id.clone();
             let key = account_id.clone();
-            let generation = match run_db(ctx.db, move |db| db.begin_codex_quota_probe(&key)).await
+            let generation = match run_db(ctx.db, move |db| {
+                db.begin_quota_probe(&begin_provider, &key)
+            })
+            .await
             {
                 Ok(g) => g,
                 Err(err) => {
@@ -4815,7 +4821,13 @@ pub async fn probe_account_quota(
                 })
                 .collect();
             let applied = run_db(ctx.db, move |db| {
-                db.apply_codex_quota_probe_scoped(&apply_scope, generation, &started, windows)
+                db.apply_quota_probe_scoped(
+                    &apply_scope.provider,
+                    &apply_scope,
+                    generation,
+                    &started,
+                    windows,
+                )
             })
             .await;
             match applied {
