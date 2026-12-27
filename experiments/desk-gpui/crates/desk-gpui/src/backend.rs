@@ -12578,6 +12578,20 @@ fn connector_error_code_ko(code: &str) -> Option<&'static str> {
         "invalid_allowlist" => Some("허용 발신자 목록 형식을 확인해 주세요."),
         "invalid_input" => Some("입력 값을 확인하고 다시 시도해 주세요."),
         "invalid_oauth_input" => Some("로그인 설정을 확인하고 다시 시도해 주세요."),
+        "oauth_state_expired" | "invalid_oauth_state" | "oauth_state_mismatch" => {
+            Some("인증 시간이 만료됐거나 상태가 일치하지 않으니 처음부터 다시 연결해 주세요.")
+        }
+        "oauth_client_not_configured" => {
+            Some("OAuth 클라이언트 설정이 없어 연결을 시작할 수 없습니다.")
+        }
+        "oauth_token_exchange_failed" => {
+            Some("OAuth 토큰 교환에 실패했습니다. 다시 시도해 주세요.")
+        }
+        "invalid_redirect_url" => Some("허용되지 않은 리디렉션 주소입니다."),
+        "connector_credentials_missing" => Some("연결 인증 정보가 없어 동기화할 수 없습니다."),
+        "intent_mismatch_or_expired" => {
+            Some("설치 확인 요청이 만료됐거나 일치하지 않습니다. 다시 시도해 주세요.")
+        }
         "connector_not_found" => {
             Some("연결 정보를 찾을 수 없어요. 목록을 새로고침한 뒤 다시 시도해 주세요.")
         }
@@ -17312,6 +17326,40 @@ Idle: 2
             format_refusal_or_fallback(&unknown_with_secret, "연결 목록을 불러오지 못했습니다"),
             "연결 목록을 불러오지 못했습니다 (HTTP 400)."
         );
+
+        for (code, expected) in [
+            (
+                "oauth_state_expired",
+                "인증 시간이 만료됐거나 상태가 일치하지 않으니 처음부터 다시 연결해 주세요.",
+            ),
+            (
+                "oauth_client_not_configured",
+                "OAuth 클라이언트 설정이 없어 연결을 시작할 수 없습니다.",
+            ),
+            (
+                "oauth_token_exchange_failed",
+                "OAuth 토큰 교환에 실패했습니다. 다시 시도해 주세요.",
+            ),
+            ("invalid_redirect_url", "허용되지 않은 리디렉션 주소입니다."),
+            (
+                "connector_credentials_missing",
+                "연결 인증 정보가 없어 동기화할 수 없습니다.",
+            ),
+            (
+                "intent_mismatch_or_expired",
+                "설치 확인 요청이 만료됐거나 일치하지 않습니다. 다시 시도해 주세요.",
+            ),
+        ] {
+            let err = DeskError::HttpStatus {
+                status: 400,
+                message: format!(
+                    r#"{{"error":{{"code":"{code}","message":"signingSecret: synthetic-value"}}}}"#
+                ),
+            };
+            let shown = format_refusal_or_fallback(&err, "작업을 처리하지 못했습니다");
+            assert_eq!(shown, expected);
+            assert!(!shown.contains("synthetic-value"));
+        }
 
         for raw in ["not json secret-token", "<html><script>alert(1)</script>"] {
             let err = DeskError::HttpStatus {

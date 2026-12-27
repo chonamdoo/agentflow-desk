@@ -9492,6 +9492,8 @@ impl DeskApp {
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
             self.add_account_modal
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
+            self.show_mcp_install_modal = false;
+            self.pending_mcp_install_focus = false;
             self.mcp_install_modal.update(cx, |m, cx| {
                 m.state.reset();
                 m.state.set_registry(Default::default());

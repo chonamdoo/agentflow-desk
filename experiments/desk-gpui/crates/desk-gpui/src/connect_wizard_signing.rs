@@ -19,7 +19,7 @@ pub(super) fn field(kind: ExternalConnectorKind) -> Option<(&'static str, &'stat
 pub(super) fn next_field(state: &ConnectWizardState, from: WizardField) -> WizardField {
     let mut visible = Vec::with_capacity(6);
     if state.is_oauth_kind() {
-        if state.use_oauth_paste {
+        if state.use_oauth_paste && state.pending_authorize_url.is_some() {
             visible.push(WizardField::OAuthCode);
         }
         if state.show_advanced {
@@ -215,6 +215,24 @@ mod tests {
         assert_eq!(
             next_field(&slack, WizardField::Account),
             WizardField::PrimarySecret
+        );
+    }
+
+    #[test]
+    fn oauth_code_field_is_skipped_when_authorization_url_is_absent() {
+        let mut gmail = ConnectWizardState::default();
+        gmail.reset_for_kind(ExternalConnectorKind::Gmail, true);
+        gmail.show_advanced = true;
+        assert!(gmail.use_oauth_paste);
+        assert!(gmail.pending_authorize_url.is_none());
+        assert_eq!(
+            next_field(&gmail, WizardField::AllowlistSenders),
+            WizardField::Label
+        );
+        gmail.pending_authorize_url = Some("https://example.invalid/auth".to_owned());
+        assert_eq!(
+            next_field(&gmail, WizardField::AllowlistSenders),
+            WizardField::OAuthCode
         );
     }
 
