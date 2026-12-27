@@ -3099,8 +3099,12 @@ mod tests {
             )),
         );
         runtime_state.report_mcp_host = Some(std::sync::Arc::new(EphemeralTestStarter));
+        let desk_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock desk listener");
+        let desk_port = desk_listener.local_addr().expect("desk local addr").port();
+        let desk_url = format!("http://127.0.0.1:{desk_port}/mcp");
         let state = std::sync::Arc::new(runtime_state);
-        state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
+        state.set_local_mcp_endpoint(Some(desk_url.clone()));
         let instructions = TurnInstructions::empty();
         let account_env = AccountRuntimeEnv::default();
         let readonly_perm = ResolvedPermission::from_parts(
@@ -3127,7 +3131,7 @@ mod tests {
             .await
             .expect("side chat active mcp");
             assert_ne!(
-                active.attachment.url, "http://127.0.0.1:45123/mcp",
+                active.attachment.url, desk_url,
                 "side chat MCP must use dedicated ephemeral loopback port, not main desk port"
             );
             assert_eq!(
@@ -3215,6 +3219,7 @@ mod tests {
         std::fs::write(&stale, "{}").expect("write stale");
         assert_eq!(super::cleanup_stale_side_chat_deliver_mcp_files(&dir), 1);
         assert!(!stale.exists());
+        drop(desk_listener);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

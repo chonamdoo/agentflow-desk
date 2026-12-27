@@ -6339,7 +6339,14 @@ impl DeskDb {
             let Some((mut turn_id, mut kind)) = head else {
                 return Ok(None);
             };
-            for _ in 0..16 {
+            let mut visited = std::collections::HashSet::new();
+            for _ in 0..=16 {
+                if !visited.insert(turn_id.clone()) {
+                    return Err(DbError::Conflict {
+                        code: "recovery_chain_cycle",
+                        message: "Side chat resume recovery chain contains a cycle".to_string(),
+                    });
+                }
                 if kind != "resume_recovery" {
                     return Ok(Some(turn_id));
                 }
@@ -6347,16 +6354,28 @@ impl DeskDb {
                     crate::material_refs::load_recovery_source(conn, session_id, &turn_id)?
                     && !src.trim().is_empty()
                 {
-                    let src_kind: Option<String> = conn
+                    if visited.contains(&src) {
+                        return Err(DbError::Conflict {
+                            code: "recovery_chain_cycle",
+                            message: "Side chat resume recovery chain contains a cycle".to_string(),
+                        });
+                    }
+                    let Some(src_kind): Option<String> = conn
                         .query_row(
                             "SELECT COALESCE(kind, '') FROM turns \
                              WHERE session_id = ?1 AND id = ?2 LIMIT 1",
                             params![session_id, src],
                             |r| r.get(0),
                         )
-                        .optional()?;
+                        .optional()?
+                    else {
+                        return Err(DbError::Conflict {
+                            code: "recovery_source_missing",
+                            message: "Side chat resume recovery source turn is missing".to_string(),
+                        });
+                    };
                     turn_id = src;
-                    kind = src_kind.unwrap_or_default();
+                    kind = src_kind;
                     continue;
                 }
                 let fallback: Option<String> = conn
@@ -6370,9 +6389,15 @@ impl DeskDb {
                         |r| r.get(0),
                     )
                     .optional()?;
-                return Ok(fallback.or(Some(turn_id)));
+                return fallback.map(Some).ok_or_else(|| DbError::Conflict {
+                    code: "recovery_source_missing",
+                    message: "Side chat resume recovery source turn is missing".to_string(),
+                });
             }
-            Ok(Some(turn_id))
+            Err(DbError::Conflict {
+                code: "recovery_chain_too_deep",
+                message: "Side chat resume recovery chain exceeded maximum depth".to_string(),
+            })
         })
     }
 
@@ -9795,5 +9820,100 @@ mod tests {
             db.session_login_in_use(&sess.id, "claude").expect("read"),
             Some(Some("default:claude".to_string()))
         );
+    }
+
+    #[test]
+    fn resolve_side_chat_request_turn_id_fails_closed_on_missing_cycle_and_deep_chains() {
+        let db = DeskDb::open_in_memory(None).expect("db");
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "p-rec",
+                "path": "/tmp/p-rec-chain",
+            }))
+            .expect("project");
+        let (sess, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project.id,
+                    "provider": "claude",
+                    "title": "rec",
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let seed_recovery_turn = |id: &str, status: &str, src: Option<&str>| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-27T00:00:00Z')",
+                    rusqlite::params![sess.id, sess.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                     VALUES (?1, ?2, ?3, ?4, '2026-12-27T00:00:01Z', 'resume_recovery')",
+                    rusqlite::params![sess.id, id, sess.id, status],
+                )?;
+                if let Some(source) = src {
+                    crate::write::set_policy_flag_on_tx(
+                        conn,
+                        &format!("recovery_source_turn:{}:{id}", sess.id),
+                        source,
+                        0,
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed recovery turn");
+        };
+
+        seed_recovery_turn("rec-missing", "running", Some("does-not-exist"));
+        let missing_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("missing recovery source must fail closed");
+        assert!(matches!(
+            missing_err,
+            DbError::Conflict { code, .. } if code == "recovery_source_missing"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            Ok(())
+        })
+        .expect("clear turns");
+        seed_recovery_turn("rec-a", "completed", Some("rec-b"));
+        seed_recovery_turn("rec-b", "running", Some("rec-a"));
+        let cycle_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("cyclic recovery chain must fail closed");
+        assert!(matches!(
+            cycle_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_cycle"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                 VALUES (?1, 'orig-0', ?2, 'completed', '2026-12-27T00:00:00Z', 'messages')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed orig turn");
+        for idx in 1..=17 {
+            let prev = if idx == 1 {
+                "orig-0".to_string()
+            } else {
+                format!("deep-{}", idx - 1)
+            };
+            let status = if idx == 17 { "running" } else { "completed" };
+            seed_recovery_turn(&format!("deep-{idx}"), status, Some(&prev));
+        }
+        let deep_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("recovery chain exceeding 16 steps must fail closed");
+        assert!(matches!(
+            deep_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
+        ));
     }
 }
