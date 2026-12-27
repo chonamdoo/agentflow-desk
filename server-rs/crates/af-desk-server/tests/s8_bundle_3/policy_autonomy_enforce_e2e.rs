@@ -3487,3 +3487,599 @@ printf '{{"type":"result","subtype":"success","session_id":"claude-m1-sid","resu
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_session_events_enrich_effective_autonomy_live_and_preserve_replay() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "supervised" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "WS Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let port = fx.srv.as_ref().expect("running server").port();
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws request");
+    ws_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+    let _ = ws.next().await.expect("hello").expect("ok");
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": 0 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+    ws.send(Message::Text(
+        json!({ "type": "ping", "id": "sub-ready" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("ping");
+    let ready_deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        let remaining = ready_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("pong timeout")
+            .expect("ws open")
+            .expect("ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "pong"
+            && parsed["id"] == "sub-ready"
+        {
+            break;
+        }
+    }
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "WS Effective Autonomy",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "WS Effective Autonomy Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, archived) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+
+    let (st, plan_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "title": "WS Plan Mode Check",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{plan_created}");
+    let plan_sid = plan_created["session"]["id"]
+        .as_str()
+        .expect("plan session id")
+        .to_string();
+
+    let (st, plan_off) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "planMode": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{plan_off}");
+
+    let mut saw_live_created = false;
+    let mut saw_live_updated = false;
+    let mut saw_live_archived = false;
+    let mut saw_live_plan_created = false;
+    let mut saw_live_plan_updated = false;
+    let live_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < live_deadline
+        && !(saw_live_created
+            && saw_live_updated
+            && saw_live_archived
+            && saw_live_plan_created
+            && saw_live_plan_updated)
+    {
+        let remaining = live_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("live ws timeout")
+            .expect("live ws open")
+            .expect("live ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                let ev_type = ev["type"].as_str().unwrap_or_default();
+                let ev_sid = ev["payload"]["session"]["id"].as_str().unwrap_or_default();
+                if ev_type == "session.created" && ev_sid == sid {
+                    assert_eq!(ev["payload"]["session"]["autonomy"], "full", "{ev}");
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == sid
+                    && ev["payload"]["session"]["title"] == "WS Effective Autonomy Renamed"
+                {
+                    assert_eq!(ev["payload"]["session"]["autonomy"], "full", "{ev}");
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_updated = true;
+                } else if ev_type == "session.archived" && ev_sid == sid {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_archived = true;
+                } else if ev_type == "session.created" && ev_sid == plan_sid {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "read_only",
+                        "{ev}"
+                    );
+                    saw_live_plan_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["planMode"] == false
+                {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_plan_updated = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_live_created
+            && saw_live_updated
+            && saw_live_archived
+            && saw_live_plan_created
+            && saw_live_plan_updated,
+        "missing live events: created={saw_live_created} updated={saw_live_updated} archived={saw_live_archived} plan_created={saw_live_plan_created} plan_updated={saw_live_plan_updated}"
+    );
+
+    fs::write(fx.root.join("data/settings.json"), "{invalid").expect("corrupt settings");
+    let (st, fail_closed_patch) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "title": "WS Fail Closed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fail_closed_patch}");
+
+    let mut saw_fail_closed = false;
+    let fail_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < fail_deadline && !saw_fail_closed {
+        let remaining = fail_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("fail-closed ws timeout")
+            .expect("fail-closed ws open")
+            .expect("fail-closed ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                if ev["type"] == "session.updated"
+                    && ev["payload"]["session"]["id"] == plan_sid
+                    && ev["payload"]["session"]["title"] == "WS Fail Closed"
+                {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "read_only",
+                        "{ev}"
+                    );
+                    saw_fail_closed = true;
+                }
+            }
+        }
+    }
+    assert!(saw_fail_closed, "missing fail-closed live session.updated");
+
+    let mut replay_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("replay ws request");
+    replay_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("header"),
+    );
+    let (mut replay_ws, _) = tokio_tungstenite::connect_async(replay_req)
+        .await
+        .expect("replay ws connect");
+    let _ = replay_ws.next().await.expect("replay hello").expect("ok");
+    replay_ws
+        .send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("replay subscribe");
+
+    let mut saw_replay_created = false;
+    let mut saw_replay_updated = false;
+    let mut saw_replay_archived = false;
+    let mut saw_replay_plan_created = false;
+    let mut saw_replay_plan_updated = false;
+    let mut saw_replay_fail_closed = false;
+    let replay_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < replay_deadline
+        && !(saw_replay_created
+            && saw_replay_updated
+            && saw_replay_archived
+            && saw_replay_plan_created
+            && saw_replay_plan_updated
+            && saw_replay_fail_closed)
+    {
+        let remaining = replay_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, replay_ws.next())
+            .await
+            .expect("replay ws timeout")
+            .expect("replay ws open")
+            .expect("replay ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                let ev_type = ev["type"].as_str().unwrap_or_default();
+                let ev_sid = ev["payload"]["session"]["id"].as_str().unwrap_or_default();
+                if matches!(
+                    ev_type,
+                    "session.created" | "session.updated" | "session.archived"
+                ) && (ev_sid == sid || ev_sid == plan_sid)
+                {
+                    assert!(
+                        ev["payload"]["session"].get("effectiveAutonomy").is_none(),
+                        "replay must not fabricate effectiveAutonomy from current settings/start_meta: {ev}"
+                    );
+                }
+                if ev_type == "session.created" && ev_sid == sid {
+                    saw_replay_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == sid
+                    && ev["payload"]["session"]["title"] == "WS Effective Autonomy Renamed"
+                {
+                    saw_replay_updated = true;
+                } else if ev_type == "session.archived" && ev_sid == sid {
+                    saw_replay_archived = true;
+                } else if ev_type == "session.created" && ev_sid == plan_sid {
+                    saw_replay_plan_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["planMode"] == false
+                    && ev["payload"]["session"]["title"] == "WS Plan Mode Check"
+                {
+                    saw_replay_plan_updated = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["title"] == "WS Fail Closed"
+                {
+                    saw_replay_fail_closed = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_replay_created
+            && saw_replay_updated
+            && saw_replay_archived
+            && saw_replay_plan_created
+            && saw_replay_plan_updated
+            && saw_replay_fail_closed,
+        "missing replay events: created={saw_replay_created} updated={saw_replay_updated} archived={saw_replay_archived} plan_created={saw_replay_plan_created} plan_updated={saw_replay_plan_updated} fail_closed={saw_replay_fail_closed}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn atomic_turn_provenance_enriches_live_session_updated_without_window() {
+    use af_desk_db::write_sessions::{LastTurnProvenanceWrite, TurnEffortPatch, TurnOrigin};
+    use af_desk_server::policy_shadow::{
+        TurnProvenance, enrich_session_events_effective_autonomy, last_turn_provenance_key,
+        record_last_turn_provenance_db,
+    };
+    use af_protocol::policy::ElevationGrant;
+
+    let fx = AutonomyPolicyFx::start().await;
+    let data_dir = fx.root.join("data");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "full", "unattendedCap": "full" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Atomic Turn Provenance",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let db = fx.db();
+    let seq_before_new = db.head_seq().expect("head seq");
+    let (st, mobile_created) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "text": "ATOMIC_NEW_SESSION_TURN",
+            })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{mobile_created}");
+    let mobile_sid = mobile_created["session"]["id"]
+        .as_str()
+        .expect("mobile sid")
+        .to_string();
+    let head_after_new = db.head_seq().expect("head seq after new");
+    let mut new_events = db
+        .list_events_in_range(seq_before_new, head_after_new, 50)
+        .expect("new session events");
+    enrich_session_events_effective_autonomy(&db, &data_dir, &mut new_events, false);
+    let mobile_updated = new_events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "session.updated"
+                && ev.session_id.as_deref() == Some(&mobile_sid)
+                && ev.payload["session"]["status"] == "running"
+        })
+        .expect("mobile running session.updated");
+    assert_eq!(
+        mobile_updated.payload["session"]["effectiveAutonomy"], "supervised",
+        "{}",
+        mobile_updated.payload
+    );
+
+    let (st, owner_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Reused Automation Target",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_created}");
+    let reuse_sid = owner_created["session"]["id"]
+        .as_str()
+        .expect("reuse sid")
+        .to_string();
+    record_last_turn_provenance_db(
+        &db,
+        &reuse_sid,
+        TurnProvenance {
+            grant: ElevationGrant::Owner,
+            attended: true,
+        },
+    )
+    .expect("seed stale owner provenance");
+
+    let seq_before_auto = db.head_seq().expect("head seq before auto");
+    let auto_key = last_turn_provenance_key(&reuse_sid);
+    let auto_val = TurnProvenance::unattended(ElevationGrant::MobileStandard).encode();
+    let auto_prov = LastTurnProvenanceWrite {
+        key: &auto_key,
+        value: &auto_val,
+    };
+    let turn_res = db
+        .append_session_turn_with_model_and_provenance(
+            &reuse_sid,
+            "message",
+            &json!({ "text": "ATOMIC_AUTO_REUSE" }),
+            (None, &TurnEffortPatch::default()),
+            TurnOrigin::Host,
+            &auto_prov,
+        )
+        .expect("atomic automation turn");
+    assert_eq!(turn_res["status"], "running", "{turn_res}");
+    let head_after_auto = db.head_seq().expect("head seq after auto");
+    let mut auto_events = db
+        .list_events_in_range(seq_before_auto, head_after_auto, 50)
+        .expect("auto reuse events");
+    enrich_session_events_effective_autonomy(&db, &data_dir, &mut auto_events, false);
+    let auto_updated = auto_events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "session.updated"
+                && ev.session_id.as_deref() == Some(&reuse_sid)
+                && ev.payload["session"]["status"] == "running"
+        })
+        .expect("auto reuse running session.updated");
+    assert_eq!(
+        auto_updated.payload["session"]["effectiveAutonomy"], "supervised",
+        "{}",
+        auto_updated.payload
+    );
+
+    let (st, rollback_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Atomic Rollback Target",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{rollback_created}");
+    let rb_sid = rollback_created["session"]["id"]
+        .as_str()
+        .expect("rb sid")
+        .to_string();
+    let rb_key = last_turn_provenance_key(&rb_sid);
+    db.with_conn(|conn| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_rb_prov_insert
+             BEFORE INSERT ON desk_flags
+             WHEN NEW.key = '{rb_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated prov insert failure');
+             END;"
+        ))?;
+        Ok(())
+    })
+    .expect("install rollback trigger");
+    let rb_val = TurnProvenance::unattended(ElevationGrant::MobileStandard).encode();
+    let rb_prov = LastTurnProvenanceWrite {
+        key: &rb_key,
+        value: &rb_val,
+    };
+    let (turns_before_rb, events_before_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows before rb");
+    let err = db
+        .append_session_turn_message_with_provenance(
+            &rb_sid,
+            "messages",
+            &json!({ "text": "SHOULD_ROLL_BACK" }),
+            TurnOrigin::Host,
+            &rb_prov,
+        )
+        .expect_err("expected trigger failure to abort tx");
+    assert!(
+        err.to_string().contains("simulated prov insert failure"),
+        "unexpected rollback error: {err}"
+    );
+    let (turns_after_rb, events_after_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows after rb");
+    assert_eq!(turns_after_rb, turns_before_rb, "turn row must roll back");
+    assert_eq!(turns_after_rb, 0, "target session must have zero turns");
+    assert_eq!(
+        events_after_rb, events_before_rb,
+        "session events must roll back with failed provenance write"
+    );
+    assert_eq!(
+        db.get_session(&rb_sid).expect("rb session").status,
+        "idle",
+        "session status must remain idle after rollback"
+    );
+
+    fx.shutdown().await;
+}

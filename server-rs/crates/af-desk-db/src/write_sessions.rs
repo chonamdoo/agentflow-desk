@@ -915,6 +915,11 @@ pub struct QueuedTurnProvenanceMove<'a> {
     pub resolve_last: &'a dyn Fn(Option<&str>) -> String,
 }
 
+pub struct LastTurnProvenanceWrite<'a> {
+    pub key: &'a str,
+    pub value: &'a str,
+}
+
 pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
 
 pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
@@ -3720,6 +3725,24 @@ impl DeskDb {
         )
     }
 
+    pub fn append_session_turn_message_with_provenance(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        origin: TurnOrigin,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_with_model_and_provenance(
+            session_id,
+            action,
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            origin,
+            last_turn_prov,
+        )
+    }
+
     pub fn turn_subscription_model(
         &self,
         session_id: &str,
@@ -3766,6 +3789,29 @@ impl DeskDb {
         )
     }
 
+    pub fn append_session_turn_with_model_and_provenance(
+        &self,
+        session_id: &str,
+        action: &str,
+        body: &Value,
+        models: (Option<&ChatTurnModel>, &TurnEffortPatch),
+        origin: TurnOrigin,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            action,
+            body,
+            models,
+            (None, None, None, None, None, false, None),
+            (
+                (origin, origin == TurnOrigin::Owner, None),
+                Some(last_turn_prov),
+            ),
+        )
+        .map(|(val, _)| val)
+    }
+
     pub fn append_session_turn_guarded(
         &self,
         session_id: &str,
@@ -3781,7 +3827,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, None, None, None, None, false, None),
-            (origin, origin == TurnOrigin::Owner, None),
+            ((origin, origin == TurnOrigin::Owner, None), None),
         )
         .map(|(val, _)| val)
     }
@@ -3809,7 +3855,35 @@ impl DeskDb {
                 false,
                 None,
             ),
-            (TurnOrigin::Owner, true, None),
+            ((TurnOrigin::Owner, true, None), None),
+        )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_initial_session_turn_publishing_with_provenance(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        (force, owner): (Option<&conflicts::Force>, Option<&str>),
+        publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            (
+                role_guard,
+                None,
+                publish,
+                Some(InitialTurnConflict { force, owner }),
+                None,
+                false,
+                None,
+            ),
+            ((TurnOrigin::Owner, true, None), Some(last_turn_prov)),
         )
         .map(|(val, _)| val)
     }
@@ -3841,7 +3915,7 @@ impl DeskDb {
                 calls_bot,
                 None,
             ),
-            sender,
+            (sender, None),
         )
         .map(|(val, _)| val)
     }
@@ -3879,7 +3953,7 @@ impl DeskDb {
                 calls_bot,
                 Some(message_id),
             ),
-            sender,
+            (sender, None),
         )?;
         let (popped, remaining) = claimed.unwrap_or_default();
         Ok((val, popped, remaining))
@@ -3898,7 +3972,7 @@ impl DeskDb {
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, None, None, None, Some(failed_turn_id), false, None),
-            (origin, origin == TurnOrigin::Owner, None),
+            ((origin, origin == TurnOrigin::Owner, None), None),
         )
         .map(|(val, _)| val)
     }
@@ -3910,10 +3984,13 @@ impl DeskDb {
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
-        (origin, is_owner, sender_device): (
-            TurnOrigin,
-            bool,
-            Option<&crate::held_queue::VerifiedSenderDevice>,
+        ((origin, is_owner, sender_device), last_turn_prov): (
+            (
+                TurnOrigin,
+                bool,
+                Option<&crate::held_queue::VerifiedSenderDevice>,
+            ),
+            Option<&LastTurnProvenanceWrite<'_>>,
         ),
     ) -> Result<(Value, Option<ClaimedQueuedMessage>), DbError> {
         let (
@@ -4570,6 +4647,16 @@ impl DeskDb {
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                if !should_queue
+                    && let Some(prov) = last_turn_prov
+                {
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        prov.key,
+                        prov.value,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
+                }
                 if !should_queue {
                     let turn_json = json!({
                         "id": turn_id,

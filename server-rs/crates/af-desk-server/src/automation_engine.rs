@@ -3151,7 +3151,15 @@ async fn execute_automation_run_inner(
                 );
                 return Ok(Err(bound_run));
             }
-            let turn_val = match db_for_turn.append_session_turn_with_model(
+            let last_key = crate::policy_shadow::last_turn_provenance_key(&prepared_run.session.id);
+            let last_val =
+                crate::policy_shadow::TurnProvenance::unattended(prepared_run.elevation_grant)
+                    .encode();
+            let last_prov = af_desk_db::write_sessions::LastTurnProvenanceWrite {
+                key: &last_key,
+                value: &last_val,
+            };
+            let turn_val = match db_for_turn.append_session_turn_with_model_and_provenance(
                 &prepared_run.session.id,
                 "message",
                 &json!({
@@ -3159,9 +3167,12 @@ async fn execute_automation_run_inner(
                     "clientMessageId": format!("auto-run-{}", bound_run.id),
                     "backgroundTrigger": prepared_run.background_trigger,
                 }),
-                prepared_run.turn_model.as_ref(),
-                &TurnEffortPatch::default(),
+                (
+                    prepared_run.turn_model.as_ref(),
+                    &TurnEffortPatch::default(),
+                ),
                 TurnOrigin::Host,
+                &last_prov,
             ) {
                 Ok(val) => val,
                 Err(err) => {
@@ -3182,21 +3193,6 @@ async fn execute_automation_run_inner(
                     return Err(err.into());
                 }
             };
-            if let Err(err) = crate::policy_shadow::record_last_turn_provenance_db(
-                &db_for_turn,
-                &prepared_run.session.id,
-                crate::policy_shadow::TurnProvenance::unattended(prepared_run.elevation_grant),
-            ) {
-                release_failed_run_no_read(
-                    &db_for_turn,
-                    &bound_run.id,
-                    Some(&prepared_run.session.id),
-                    false,
-                    None,
-                    &err.to_string(),
-                );
-                return Err(err.into());
-            }
             let fresh_session = match db_for_turn.get_session(&prepared_run.session.id) {
                 Ok(s) => s,
                 Err(err) => {
