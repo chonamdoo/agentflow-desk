@@ -841,6 +841,7 @@ fn bot_attachment_encoding_cannot_outlive_connection_or_gate_cycle() {
                 "hi".into(),
                 None,
                 h.selection(),
+                None,
                 Some(h.ticket()),
                 move |files| {
                     entered.send(()).unwrap();

@@ -1527,6 +1527,8 @@ pub struct BotChatSendRequest {
     pub deep_drill: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_ref: Option<crate::parity::ProjectMaterialRef>,
 }
 
 /// Response payload for `POST /api/bots/:id/messages`.
@@ -2203,12 +2205,6 @@ impl DeskClient {
         attachments: &[MessageAttachment],
     ) -> Result<BotChatSendResponse, DeskError> {
         let trimmed = content.trim();
-        if trimmed.is_empty() && attachments.is_empty() {
-            return Err(DeskError::InvalidConfig(
-                "message content or attachments must not be empty".to_string(),
-            ));
-        }
-        let url = self.bot_scoped_url(bot_id, Some("messages"))?;
         let body = BotChatSendRequest {
             content: trimmed.to_string(),
             prompt: (!trimmed.is_empty()).then(|| trimmed.to_string()),
@@ -2223,8 +2219,23 @@ impl DeskClient {
                 .map(str::to_owned),
             deep_drill,
             attachments: attachments.to_vec(),
+            material_ref: None,
         };
-        self.bots_send_json(Method::POST, url, Some(&body)).await
+        self.send_bot_message_request(bot_id, &body).await
+    }
+
+    pub async fn send_bot_message_request(
+        &self,
+        bot_id: &str,
+        body: &BotChatSendRequest,
+    ) -> Result<BotChatSendResponse, DeskError> {
+        if body.content.trim().is_empty() && body.attachments.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "message content or attachments must not be empty".to_string(),
+            ));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("messages"))?;
+        self.bots_send_json(Method::POST, url, Some(body)).await
     }
 
     pub async fn stop_bot_conversation(
@@ -3705,6 +3716,7 @@ mod tests {
             client_message_id: Some("gpui-1".to_string()),
             deep_drill: None,
             attachments: Vec::new(),
+            material_ref: None,
         };
         let v = serde_json::to_value(&with_conv).expect("serialize with conv");
         assert_eq!(
@@ -3718,6 +3730,32 @@ mod tests {
         };
         let v_none = serde_json::to_value(&without_conv).expect("serialize without conv");
         assert!(v_none.get("conversationId").is_none());
+        assert!(v_none.get("materialRef").is_none());
+
+        let with_mat = BotChatSendRequest {
+            material_ref: Some(crate::parity::ProjectMaterialRef {
+                id: "mat-1".to_string(),
+                project_id: "proj-1".to_string(),
+                sha256: "a".repeat(64),
+                kind: "document".to_string(),
+            }),
+            ..without_conv
+        };
+        let v_mat = serde_json::to_value(&with_mat).expect("serialize with materialRef");
+        assert_eq!(
+            v_mat.pointer("/materialRef/id").and_then(Value::as_str),
+            Some("mat-1")
+        );
+        assert_eq!(
+            v_mat
+                .pointer("/materialRef/projectId")
+                .and_then(Value::as_str),
+            Some("proj-1")
+        );
+        assert_eq!(
+            v_mat.pointer("/materialRef/kind").and_then(Value::as_str),
+            Some("document")
+        );
     }
 
     #[test]

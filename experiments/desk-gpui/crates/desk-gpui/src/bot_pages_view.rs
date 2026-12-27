@@ -886,6 +886,7 @@ impl BotsPane {
                             ),
                         );
                         if can_send_mat {
+                            let item_attach = item.clone();
                             m_row = m_row.child(
                                 page_button(("mat-send-check", m_ix), "전송 재검증", p).on_click(
                                     cx.listener(move |this, _, _, cx| {
@@ -898,6 +899,20 @@ impl BotsPane {
                                     }),
                                 ),
                             );
+                            if self.selection.selected_bot_id_owned().is_some() {
+                                m_row = m_row.child(
+                                    page_button(("mat-attach", m_ix), "대화에 첨부", p).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.attach_project_material_to_active_bot(
+                                                item_attach.clone(),
+                                                cx,
+                                            );
+                                            this.page_viewer = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                );
+                            }
                         }
                         mat_card = mat_card.child(m_row);
                     }

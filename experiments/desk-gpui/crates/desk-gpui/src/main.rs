@@ -2556,6 +2556,27 @@ pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static st
     }
 }
 
+pub(crate) fn is_pm_blocking_inbox_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "question" | "approval")
+}
+
+pub(crate) fn start_fresh_pm_block_reason(
+    status: &str,
+    open_requests: usize,
+) -> Option<&'static str> {
+    let normalized = status.trim().to_ascii_lowercase();
+    if normalized == "waiting" || open_requests > 0 {
+        return Some("열려 있는 담당 PM 질문이나 승인을 먼저 처리해 주세요.");
+    }
+    if normalized == "running" {
+        return Some("담당 PM 응답이 끝난 뒤 다시 시도해 주세요.");
+    }
+    if matches!(normalized.as_str(), "created" | "queued" | "starting") {
+        return Some("담당 PM이 시작되는 중입니다. 잠시 뒤 다시 시도해 주세요.");
+    }
+    None
+}
+
 fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -2875,6 +2896,8 @@ pub struct DeskApp {
     pending_thread_focus: bool,
     new_task_draft_mode: bool,
     starting_fresh_home: bool,
+    starting_fresh_pm_project: Option<String>,
+    confirm_start_fresh_pm_session: Option<(String, String)>,
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
@@ -4786,7 +4809,6 @@ impl DeskApp {
         let backend_for_bot_genui = backend.clone();
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
-        let backend_for_bot_mcp = backend.ui_tx.clone();
         let bot_delete_tx = backend.ui_tx.clone();
         let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
@@ -4881,9 +4903,6 @@ impl DeskApp {
                     on_resolve_browser_wall: Arc::new(move |bot_id, action, run_id| {
                         backend_for_bot_browser_wall
                             .resolve_bot_browser_wall(bot_id, action, run_id);
-                    }),
-                    on_open_mcp_settings: Arc::new(move || {
-                        let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
                     }),
                     on_open_routine_modal: Arc::new(move |bot_id, routine| {
                         let _ = bot_routine_modal_tx.try_send(BackendMsg::OpenRoutineModal {
@@ -5199,6 +5218,31 @@ impl DeskApp {
                         for_send,
                     );
                 }));
+            let bot_mat_send_backend = backend.clone();
+            pane.on_run_prompt_with_material_ref = Some(Arc::new(
+                move |bot_id, prompt, deep_drill, attachments, material_ref, ticket| {
+                    bot_mat_send_backend.run_bot_prompt_with_material_ref(
+                        bot_id,
+                        prompt,
+                        deep_drill,
+                        attachments,
+                        material_ref,
+                        ticket,
+                    );
+                },
+            ));
+            let checklist_load_backend = backend.clone();
+            pane.on_load_result_checklist = Some(Arc::new(move |bot_id, block_id| {
+                checklist_load_backend.load_bot_result_checklist(bot_id, block_id);
+            }));
+            let checklist_patch_backend = backend.clone();
+            pane.on_toggle_result_checklist_item = Some(Arc::new(
+                move |bot_id, block_id, item_id, checked, conv_id| {
+                    checklist_patch_backend.patch_bot_result_checklist_item(
+                        bot_id, block_id, item_id, checked, conv_id,
+                    );
+                },
+            ));
             let harness_backend = backend.clone();
             pane.on_load_harness_progress = Some(Arc::new(move |project_id, serial| {
                 harness_backend.load_harness_progress(project_id, None, serial);
@@ -6274,6 +6318,8 @@ impl DeskApp {
             pending_thread_focus: false,
             new_task_draft_mode: false,
             starting_fresh_home: false,
+            starting_fresh_pm_project: None,
+            confirm_start_fresh_pm_session: None,
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
@@ -9527,6 +9573,76 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn pm_open_request_count(&self, session_id: &str, cx: &App) -> usize {
+        let inbox = self.inbox_pane.read(cx);
+        let items = inbox
+            .open_items
+            .iter()
+            .filter(|it| {
+                it.session_id.as_deref() == Some(session_id) && is_pm_blocking_inbox_kind(&it.kind)
+            })
+            .count();
+        let approvals = inbox
+            .tool_approvals
+            .iter()
+            .filter(|ap| ap.session_id == session_id)
+            .count();
+        let pending_q = self
+            .thread_pending_questions
+            .iter()
+            .filter(|q| q.session_id == session_id)
+            .count();
+        items + approvals + pending_q
+    }
+
+    fn start_fresh_project_pm(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting_fresh_pm_project.is_some() {
+            return;
+        }
+        if !self.surface_state.can_start_work() {
+            self.confirm_start_fresh_pm_session = None;
+            self.action_notice = Some((
+                if !self.surface_state.connection.connected {
+                    "연결이 끊겨 새 담당 PM 대화를 시작할 수 없습니다.".to_string()
+                } else {
+                    "지금은 새 담당 PM 대화를 시작할 수 없어요. 위쪽 알림을 먼저 확인해 주세요."
+                        .to_string()
+                },
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let status = self
+            .global_search_modal
+            .read(cx)
+            .session_status(&session_id)
+            .unwrap_or("idle");
+        let open_requests = self.pm_open_request_count(&session_id, cx);
+        if let Some(reason) = start_fresh_pm_block_reason(status, open_requests) {
+            self.confirm_start_fresh_pm_session = None;
+            self.action_notice = Some((reason.to_string(), true));
+            cx.notify();
+            return;
+        }
+        let target = (project_id.clone(), session_id.clone());
+        if self.confirm_start_fresh_pm_session.as_ref() != Some(&target) {
+            self.confirm_start_fresh_pm_session = Some(target);
+            cx.notify();
+            return;
+        }
+        self.confirm_start_fresh_pm_session = None;
+        self.starting_fresh_pm_project = Some(project_id.clone());
+        self.action_notice = None;
+        self.backend.start_fresh_project_pm(project_id, session_id);
+        cx.notify();
+    }
+
     fn recalculate_confirm_counts(&mut self, cx: &mut Context<Self>) {
         let (actionable_count, open_items, tool_approvals) =
             self.inbox_pane.read_with(cx, |pane, _| {
@@ -10144,6 +10260,8 @@ impl DeskApp {
             self.agent_config_pane
                 .update(cx, |pane, cx| pane.reset_connection(cx));
             self.backend.clear_all_bot_patch_state();
+            self.starting_fresh_pm_project = None;
+            self.confirm_start_fresh_pm_session = None;
             self.thread_pending_questions.clear();
             self.thread_transcript_user_questions.clear();
             self.thread_question_drafts =
@@ -15299,6 +15417,55 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::BotResultChecklistLoaded {
+                bot_id,
+                block_id,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_result_checklist_loaded(&bot_id, &block_id, result, cx);
+                });
+            }
+            BackendMsg::BotResultChecklistItemPatched {
+                bot_id,
+                block_id,
+                item_id,
+                checked,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_result_checklist_item_patched(
+                        &bot_id, &block_id, &item_id, checked, result, cx,
+                    );
+                });
+            }
+            BackendMsg::ProjectPmStartedFresh { project_id, result } => {
+                if self.starting_fresh_pm_project.as_deref() == Some(project_id.as_str()) {
+                    self.starting_fresh_pm_project = None;
+                }
+                self.confirm_start_fresh_pm_session = None;
+                match result {
+                    Ok(Some(new_sid)) => {
+                        self.action_notice = Some((
+                            "기존 담당 PM 대화를 보관하고 새 대화를 열었습니다.".to_string(),
+                            false,
+                        ));
+                        let _ = self
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectSession(new_sid));
+                    }
+                    Ok(None) => {
+                        self.action_notice =
+                            Some(("기존 담당 PM 대화를 보관했습니다.".to_string(), false));
+                    }
+                    Err(err) => {
+                        self.action_notice =
+                            Some((format!("담당 PM 새 대화 시작 실패: {err}"), true));
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::HarnessProgressLoaded { serial, result } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.harness_panel
@@ -17865,10 +18032,13 @@ impl DeskApp {
                     let factory = doc.factory.clone();
                     let self_improvement = doc.self_improvement.clone();
                     let followups_enabled = doc.followups.enabled;
+                    let followups_send_on_click = doc.followups.send_on_click;
                     self.provider_accounts_state
                         .sync_account_failover_from_settings_doc(&doc);
                     self.thread_pane.update(cx, |p, cx| {
-                        if p.set_followups_enabled(followups_enabled) {
+                        let changed_enabled = p.set_followups_enabled(followups_enabled);
+                        let changed_send = p.set_followups_send_on_click(followups_send_on_click);
+                        if changed_enabled || changed_send {
                             cx.notify();
                         }
                     });
@@ -23202,29 +23372,109 @@ impl DeskApp {
                             .child("진행 중인 담당 PM 대화가 없습니다."),
                     );
                 }
+                let starting_fresh_pm =
+                    self.starting_fresh_pm_project.as_deref() == Some(project.id.as_str());
+                let confirming_pm = self.confirm_start_fresh_pm_session.clone();
                 for session in sessions {
-                    body = body.child(
-                        ui_components::render_secondary_button_frame(
-                            SharedString::from(format!("overview-pm-{}", session.id)),
-                            palette,
-                        )
-                        .tab_index(0)
-                        .focus(|s| s.border_color(rgb(palette.ring)))
-                        .max_w_full()
+                    let project_id_fresh = project.id.clone();
+                    let session_id_fresh = session.id.clone();
+                    let session_id_cancel = session.id.clone();
+                    let session_status = self
+                        .global_search_modal
+                        .read(cx)
+                        .session_status(&session.id)
+                        .unwrap_or("idle");
+                    let open_requests = self.pm_open_request_count(&session.id, cx);
+                    let blocked_reason = start_fresh_pm_block_reason(session_status, open_requests);
+                    let is_confirming = confirming_pm.as_ref()
+                        == Some(&(project_id_fresh.clone(), session_id_fresh.clone()));
+                    let mut actions_row = div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
                         .child(
-                            div()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .truncate()
-                                .child(session.title),
+                            ui_components::render_secondary_button_frame(
+                                SharedString::from(format!("overview-pm-{}", session.id)),
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .max_w_full()
+                            .child(
+                                div()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                    .truncate()
+                                    .child(session.title),
+                            )
+                            .child(session.detail)
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this
+                                        .backend
+                                        .ui_tx
+                                        .try_send(BackendMsg::SelectSession(session.id.clone()));
+                                },
+                            )),
                         )
-                        .child(session.detail)
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this
-                                .backend
-                                .ui_tx
-                                .try_send(BackendMsg::SelectSession(session.id.clone()));
-                        })),
-                    );
+                        .child(
+                            ui_components::render_secondary_button(
+                                SharedString::from(format!(
+                                    "overview-pm-start-fresh-{}",
+                                    session_id_fresh
+                                )),
+                                if starting_fresh_pm {
+                                    "초기화 중…"
+                                } else if is_confirming {
+                                    "확인 후 보관"
+                                } else {
+                                    "보관하고 새 대화"
+                                },
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .when(
+                                !starting_fresh_pm && blocked_reason.is_none(),
+                                |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_fresh_project_pm(
+                                            project_id_fresh.clone(),
+                                            session_id_fresh.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                },
+                            ),
+                        );
+                    if is_confirming && !starting_fresh_pm {
+                        actions_row = actions_row.child(
+                            ui_components::render_secondary_button(
+                                SharedString::from(format!(
+                                    "overview-pm-start-fresh-cancel-{}",
+                                    session_id_cancel
+                                )),
+                                "취소",
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_start_fresh_pm_session = None;
+                                cx.notify();
+                            })),
+                        );
+                    }
+                    if let Some(reason) = blocked_reason {
+                        actions_row = actions_row.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(reason),
+                        );
+                    }
+                    body = body.child(actions_row);
                 }
                 body = body.child(
                     ui_components::render_secondary_button(
@@ -35681,5 +35931,23 @@ mod tests {
         state.reset_for_session(Some("s1".to_owned()), 2);
         assert!(!state.apply_surface_list("s1", 1, list()));
         assert!(state.surfaces.is_empty());
+    }
+
+    #[test]
+    fn start_fresh_pm_block_reason_guards_busy_and_open_requests() {
+        assert!(start_fresh_pm_block_reason("waiting", 0).is_some());
+        assert!(start_fresh_pm_block_reason("idle", 2).is_some());
+        assert!(start_fresh_pm_block_reason("running", 0).is_some());
+        assert!(start_fresh_pm_block_reason("created", 0).is_some());
+        assert!(start_fresh_pm_block_reason("queued", 0).is_some());
+        assert!(start_fresh_pm_block_reason("starting", 0).is_some());
+        assert!(start_fresh_pm_block_reason("idle", 0).is_none());
+        assert!(start_fresh_pm_block_reason("completed", 0).is_none());
+        assert!(is_pm_blocking_inbox_kind("question"));
+        assert!(is_pm_blocking_inbox_kind("approval"));
+        assert!(!is_pm_blocking_inbox_kind("message"));
+        assert!(!is_pm_blocking_inbox_kind("run_failed"));
+        assert!(!is_pm_blocking_inbox_kind("automation_result"));
+        assert!(!is_pm_blocking_inbox_kind("pr_review"));
     }
 }

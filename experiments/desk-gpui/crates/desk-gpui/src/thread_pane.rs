@@ -2353,6 +2353,10 @@ enum FollowupKeyAction {
     Cycle(isize),
 }
 
+fn should_send_followup_on_apply(is_click: bool, send_on_click: bool, can_send: bool) -> bool {
+    is_click && send_on_click && can_send
+}
+
 fn resolve_followup_key_action(key: &str, count: usize) -> Option<FollowupKeyAction> {
     if count == 0 {
         return None;
@@ -2735,6 +2739,7 @@ pub struct ThreadPane {
     on_load_work_item_history: Option<WorkItemHistoryHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     followups_enabled: bool,
+    followups_send_on_click: bool,
     has_pending_user_question: bool,
     followup_state: FollowupSuggestionState,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
@@ -3005,6 +3010,7 @@ impl ThreadPane {
             on_load_work_item_history: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             followups_enabled: true,
+            followups_send_on_click: false,
             has_pending_user_question: false,
             followup_state: FollowupSuggestionState::default(),
             layout_probe: None,
@@ -3023,6 +3029,14 @@ impl ThreadPane {
             return false;
         }
         self.followups_enabled = enabled;
+        true
+    }
+
+    pub fn set_followups_send_on_click(&mut self, enabled: bool) -> bool {
+        if self.followups_send_on_click == enabled {
+            return false;
+        }
+        self.followups_send_on_click = enabled;
         true
     }
 
@@ -3110,6 +3124,21 @@ impl ThreadPane {
         }
         self.focus_handle.focus(window);
         true
+    }
+
+    pub fn click_active_followup_suggestion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if should_send_followup_on_apply(true, self.followups_send_on_click, self.can_send())
+            && let Some(prompt) = self.visible_followup_suggestion().map(|s| s.prompt.clone())
+        {
+            self.submit_content(prompt, Vec::new(), cx);
+            self.focus_handle.focus(window);
+            return true;
+        }
+        self.apply_active_followup_suggestion(window, cx)
     }
 
     pub fn set_on_create_work_item(&mut self, handler: WorkItemCreateHandler) {
@@ -11306,7 +11335,7 @@ impl Render for ThreadPane {
                                 .flex()
                                 .items_center()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.apply_active_followup_suggestion(window, cx);
+                                    this.click_active_followup_suggestion(window, cx);
                                 }))
                                 .child(
                                     div()
@@ -21163,6 +21192,10 @@ mod tests {
 
     #[test]
     fn followup_key_action_maps_tab_escape_and_arrows_only_when_applicable() {
+        assert!(!super::should_send_followup_on_apply(false, true, true));
+        assert!(!super::should_send_followup_on_apply(true, false, true));
+        assert!(!super::should_send_followup_on_apply(true, true, false));
+        assert!(super::should_send_followup_on_apply(true, true, true));
         assert_eq!(resolve_followup_key_action("tab", 0), None);
         assert_eq!(
             resolve_followup_key_action("tab", 1),

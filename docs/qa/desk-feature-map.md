@@ -10,7 +10,7 @@
 2. `api:/api/health`와 `api:/api/host/status`가 정상 응답하고 `hostMode`가 `boot-hold`·`quarantine`·`adopting`이 아니어야 합니다.
 3. 상태를 바꾸는 검증은 GPUI의 격리 `--worktree` 또는 전용 임시 `--home`에서 수행합니다.
 4. 자동 검증에서 유료 LLM API를 호출하지 않으며, 모바일 기기는 명시적 `deviceId`(UDID·시리얼)로 지정합니다.
-5. GPUI 전역 단축키: `secondary-1`(홈), `secondary-2`(인박스), `secondary-4`(QA·작업), `secondary-5`(설정), `secondary-6`(봇), `secondary-k`(전역 검색).
+5. GPUI 전역 단축키: `secondary-1`(작업), `secondary-2`(대화), `secondary-3`(홈), `secondary-4`(Diff), `secondary-5`(인박스), `secondary-6`(봇), `secondary-k`(전역 검색), `secondary-p`(프로젝트 선택), `secondary-shift-p`(수신자 선택), `secondary-,`(설정), `secondary-\`(사이드바 토글), `secondary-shift-t`(테마 전환), `secondary-shift-w`(웹 UI 열기), `secondary-n`(새 세션), `secondary-shift-up`/`secondary-shift-down`(이전·다음 프로젝트), `secondary-w`(창 닫기), `secondary-q`(종료).
 
 ---
 

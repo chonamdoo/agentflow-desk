@@ -377,6 +377,10 @@ pub enum BackendMsg {
         bot_id: Option<String>,
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
+    ProjectPmStartedFresh {
+        project_id: String,
+        result: Result<Option<String>, String>,
+    },
     SlashCommandsLoaded {
         connection: u64,
         request_seq: u64,
@@ -1017,6 +1021,18 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<desk_protocol::parity::ProjectMaterialDetailView, String>,
     },
+    BotResultChecklistLoaded {
+        bot_id: String,
+        block_id: String,
+        result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
+    },
+    BotResultChecklistItemPatched {
+        bot_id: String,
+        block_id: String,
+        item_id: String,
+        checked: bool,
+        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+    },
     HarnessProgressLoaded {
         serial: u64,
         result: Result<desk_protocol::parity::HarnessProgressListView, String>,
@@ -1536,8 +1552,11 @@ impl BackendMsg {
                 | Self::BotDashboardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
                 | Self::BotMemoryMutationFailed { .. }
+                | Self::ProjectPmStartedFresh { .. }
                 | Self::ProjectMaterialsLoaded { .. }
                 | Self::ProjectMaterialDetailLoaded { .. }
+                | Self::BotResultChecklistLoaded { .. }
+                | Self::BotResultChecklistItemPatched { .. }
                 | Self::HarnessProgressLoaded { .. }
                 | Self::HarnessProgressDetailLoaded { .. }
                 | Self::BotSkillsLoaded { .. }
@@ -5135,6 +5154,34 @@ impl BackendController {
         });
     }
 
+    pub fn start_fresh_project_pm(&self, project_id: String, session_id: String) {
+        let (client, tx) = self.scoped_client();
+        let raw_tx = self.ui_tx.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ProjectPmStartedFresh {
+                project_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .start_fresh_project_pm(&project_id, &session_id)
+                .await
+            {
+                Ok(new_sid) => {
+                    refresh_snapshot_and_emit(&client, &rt_slot, &raw_tx).await;
+                    Ok(new_sid)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::ProjectPmStartedFresh { project_id, result })
+                .await;
+        });
+    }
+
     pub fn send_home_project_request(
         self: &Arc<Self>,
         generation: u64,
@@ -8577,6 +8624,7 @@ impl BackendController {
             deep_drill,
             Vec::new(),
             None,
+            None,
             crate::composer::build_protocol_attachments,
         );
     }
@@ -8594,6 +8642,27 @@ impl BackendController {
             prompt,
             deep_drill,
             attachments,
+            None,
+            Some(ticket),
+            crate::composer::build_protocol_attachments,
+        );
+    }
+
+    pub(crate) fn run_bot_prompt_with_material_ref(
+        self: &Arc<Self>,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+        material_ref: Option<desk_protocol::parity::ProjectMaterialRef>,
+        ticket: crate::bots_pane::BotPromptTicket,
+    ) {
+        self.run_bot_prompt_inner(
+            bot_id,
+            prompt,
+            deep_drill,
+            attachments,
+            material_ref,
             Some(ticket),
             crate::composer::build_protocol_attachments,
         );
@@ -8605,6 +8674,7 @@ impl BackendController {
             prompt,
             None,
             Vec::new(),
+            None,
             BotPromptRoute::Inline,
             crate::composer::build_protocol_attachments,
         );
@@ -8616,6 +8686,7 @@ impl BackendController {
         prompt: String,
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
+        material_ref: Option<desk_protocol::parity::ProjectMaterialRef>,
         ticket: Option<crate::bots_pane::BotPromptTicket>,
         prepare: impl FnOnce(
             &[crate::composer::ComposerAttachment],
@@ -8630,7 +8701,15 @@ impl BackendController {
             },
             None => BotPromptRoute::Action,
         };
-        self.spawn_bot_prompt(bot_id, prompt, deep_drill, attachments, route, prepare);
+        self.spawn_bot_prompt(
+            bot_id,
+            prompt,
+            deep_drill,
+            attachments,
+            material_ref,
+            route,
+            prepare,
+        );
     }
 
     fn spawn_bot_prompt(
@@ -8639,6 +8718,7 @@ impl BackendController {
         prompt: String,
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
+        material_ref: Option<desk_protocol::parity::ProjectMaterialRef>,
         route: BotPromptRoute,
         prepare: impl FnOnce(
             &[crate::composer::ComposerAttachment],
@@ -8703,19 +8783,31 @@ impl BackendController {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             );
-            let result = match client
-                .send_bot_message_with_attachments(
-                    &bot_id,
-                    &prompt,
-                    conv.as_deref(),
-                    Some(&client_msg_id),
-                    deep_drill,
-                    &protocol_attachments,
-                )
-                .await
-            {
+            let has_material_ref = material_ref.is_some();
+            let trimmed = prompt.trim();
+            let body = desk_protocol::BotChatSendRequest {
+                content: trimmed.to_string(),
+                prompt: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                text: None,
+                conversation_id: conv
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned),
+                client_message_id: Some(client_msg_id),
+                deep_drill,
+                attachments: protocol_attachments,
+                material_ref,
+            };
+            let result = match client.send_bot_message_request(&bot_id, &body).await {
                 Ok(_) if owned => Ok(()),
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
+                Err(DeskError::HttpStatus {
+                    status: 404 | 405, ..
+                }) if has_material_ref => Err(
+                    "이 서버는 자료가 연결된 봇 메시지 전송을 지원하지 않습니다. 초안과 자료는 유지됩니다."
+                        .to_string(),
+                ),
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
                 }) => {
@@ -9221,6 +9313,64 @@ impl BackendController {
             };
             let _ = tx
                 .send(BackendMsg::ProjectMaterialDetailLoaded { project_id, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_bot_result_checklist(&self, bot_id: String, block_id: String) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .get_bot_result_checklist(&bot_id, &block_id)
+                    .await
+                    .map_err(|err| {
+                        let not_found = matches!(err, DeskError::HttpStatus { status: 404, .. });
+                        (not_found, err.to_string())
+                    }),
+                None => Err((false, "Nara 서버에 연결되지 않았습니다.".to_string())),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistLoaded {
+                    bot_id,
+                    block_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn patch_bot_result_checklist_item(
+        &self,
+        bot_id: String,
+        block_id: String,
+        item_id: String,
+        checked: bool,
+        conversation_id: Option<String>,
+    ) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .patch_bot_result_checklist_item(
+                        &bot_id,
+                        &block_id,
+                        &item_id,
+                        checked,
+                        conversation_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::BotResultChecklistItemPatched {
+                    bot_id,
+                    block_id,
+                    item_id,
+                    checked,
+                    result,
+                })
                 .await;
         });
     }

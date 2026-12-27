@@ -1640,7 +1640,6 @@ pub struct BotsPaneCallbacks {
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
     pub on_set_browser_capabilities: Arc<dyn Fn(String, bool, bool) + Send + Sync>,
     pub on_resolve_browser_wall: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
-    pub on_open_mcp_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_open_routine_modal: Arc<dyn Fn(String, Option<BotRoutineSummary>) + Send + Sync>,
     pub on_toggle_routine_paused: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_delete_routine: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -1657,7 +1656,6 @@ pub struct BotsPaneCallbacks {
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
-    #[allow(dead_code)]
     pub on_update_execution_mode: Arc<dyn Fn(String, BotExecutionMode) + Send + Sync>,
     pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -2062,6 +2060,154 @@ fn is_default_deep_drill_bot(bot: &BotListItemView) -> bool {
     }
     let slug = bot.slug.trim();
     slug == "deep-drill" || slug.starts_with("deep-drill-")
+}
+
+pub(crate) fn genui_choice_submit_values(block: &GenUiBlock, option_id: &str) -> serde_json::Value {
+    let options = block.options();
+    let label = options
+        .iter()
+        .find(|opt| opt.id == option_id)
+        .map(|opt| opt.title.trim())
+        .filter(|t| !t.is_empty() && *t != option_id && !options.iter().any(|o| o.id == *t));
+    match label {
+        Some(title) => serde_json::json!({
+            "selected": option_id,
+            "label": title,
+        }),
+        None => serde_json::json!({
+            "selected": option_id,
+        }),
+    }
+}
+
+pub(crate) fn merge_checklist_item_update(
+    existing: Option<&desk_protocol::parity::BotResultChecklistView>,
+    incoming: desk_protocol::parity::BotResultChecklistView,
+    updated_item_id: &str,
+    pending_items: Option<&HashMap<String, bool>>,
+) -> desk_protocol::parity::BotResultChecklistView {
+    let Some(current) = existing else {
+        return incoming;
+    };
+    let mut items_by_id: HashMap<String, desk_protocol::parity::BotResultChecklistItemView> =
+        HashMap::new();
+    for item in &current.items {
+        items_by_id.insert(item.item_id.clone(), item.clone());
+    }
+    for item in incoming.items {
+        let is_target = item.item_id == updated_item_id;
+        let has_newer_pending =
+            !is_target && pending_items.is_some_and(|p| p.contains_key(&item.item_id));
+        let is_older = items_by_id.get(&item.item_id).is_some_and(|prev| {
+            !prev.updated_at.is_empty()
+                && !item.updated_at.is_empty()
+                && item.updated_at < prev.updated_at
+        });
+        if !has_newer_pending && !is_older {
+            items_by_id.insert(item.item_id.clone(), item);
+        }
+    }
+    let mut merged_items: Vec<_> = items_by_id.into_values().collect();
+    merged_items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    desk_protocol::parity::BotResultChecklistView {
+        bot_id: incoming.bot_id,
+        block_id: incoming.block_id,
+        conversation_id: incoming
+            .conversation_id
+            .or_else(|| current.conversation_id.clone()),
+        items: merged_items,
+        is_run_done_truth: incoming.is_run_done_truth,
+        creates_approval: incoming.creates_approval,
+    }
+}
+
+fn apply_checklist_loaded_state(
+    key: (String, String),
+    result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
+    checklists: &mut HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
+    errors: &mut HashMap<(String, String), (bool, String)>,
+    overrides: &mut HashMap<(String, String), HashMap<String, bool>>,
+    loaded_keys: &mut HashSet<(String, String)>,
+) {
+    match result {
+        Ok(view) => {
+            if !matches!(errors.get(&key), Some((true, _))) {
+                errors.remove(&key);
+            }
+            let pending_snapshot = overrides.get(&key).cloned();
+            let existing = checklists.get(&key);
+            let merged = merge_checklist_item_update(existing, view, "", pending_snapshot.as_ref());
+            if let Some(pending) = overrides.get_mut(&key) {
+                for item in &merged.items {
+                    if pending.get(&item.item_id) == Some(&item.checked) {
+                        pending.remove(&item.item_id);
+                    }
+                }
+                if pending.is_empty() {
+                    overrides.remove(&key);
+                }
+            }
+            checklists.insert(key, merged);
+        }
+        Err((not_found, err)) => {
+            loaded_keys.remove(&key);
+            if !not_found && !matches!(errors.get(&key), Some((true, _))) {
+                errors.insert(key, (false, err));
+            }
+        }
+    }
+}
+
+fn apply_checklist_patched_state(
+    key: (String, String),
+    item_id: &str,
+    checked: bool,
+    result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+    checklists: &mut HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
+    errors: &mut HashMap<(String, String), (bool, String)>,
+    overrides: &mut HashMap<(String, String), HashMap<String, bool>>,
+) -> bool {
+    if let Some(pending) = overrides.get_mut(&key) {
+        if pending.get(item_id) == Some(&checked) {
+            pending.remove(item_id);
+        }
+        if pending.is_empty() {
+            overrides.remove(&key);
+        }
+    }
+    match result {
+        Ok(view) => {
+            errors.remove(&key);
+            let pending_snapshot = overrides.get(&key).cloned();
+            let existing = checklists.get(&key);
+            let merged =
+                merge_checklist_item_update(existing, view, item_id, pending_snapshot.as_ref());
+            checklists.insert(key, merged);
+            true
+        }
+        Err(err) => {
+            errors.insert(key, (true, err));
+            false
+        }
+    }
+}
+
+pub(crate) fn merged_checklist_toggle_overrides(
+    server: Option<&desk_protocol::parity::BotResultChecklistView>,
+    pending: Option<&HashMap<String, bool>>,
+) -> HashMap<String, bool> {
+    let mut merged = HashMap::new();
+    if let Some(view) = server {
+        for item in &view.items {
+            merged.insert(item.item_id.clone(), item.checked);
+        }
+    }
+    if let Some(overrides) = pending {
+        for (item_id, checked) in overrides {
+            merged.insert(item_id.clone(), *checked);
+        }
+    }
+    merged
 }
 
 pub fn display_bot_title(bot: &BotListItemView) -> &str {
@@ -2785,6 +2931,12 @@ enum BotInlineA2UiAction {
         toggle_id: String,
         enabled: bool,
     },
+    ToggleResultChecklist {
+        bot_id: String,
+        block_id: String,
+        item_id: String,
+        enabled: bool,
+    },
     CommitRoomActionCard(RoomActionProposalClick),
     TriangulateBotGenUi {
         bot_id: String,
@@ -2817,6 +2969,20 @@ type RunBotPromptHandler = Arc<dyn Fn(String, String, Option<bool>) + Send + Syn
 type RunBotPromptWithAttachmentsHandler = Arc<
     dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>, BotPromptTicket) + Send + Sync,
 >;
+type RunBotPromptWithMaterialRefHandler = Arc<
+    dyn Fn(
+            String,
+            String,
+            Option<bool>,
+            Vec<ComposerAttachment>,
+            Option<desk_protocol::parity::ProjectMaterialRef>,
+            BotPromptTicket,
+        ) + Send
+        + Sync,
+>;
+type LoadResultChecklistHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+type ToggleResultChecklistItemHandler =
+    Arc<dyn Fn(String, String, String, bool, Option<String>) + Send + Sync>;
 type StopBotConversationHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 type UpgradeBotInstructionsHandler = Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>;
 type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
@@ -3106,6 +3272,19 @@ pub struct BotsPane {
     pub(crate) on_memory_action: Option<BotMemoryActionHandler>,
     pub(crate) on_load_project_materials: Option<BotIdSerialHandler>,
     pub(crate) on_load_project_material_detail: Option<ProjectMaterialDetailHandler>,
+    pub(crate) on_run_prompt_with_material_ref: Option<RunBotPromptWithMaterialRefHandler>,
+    pub(crate) on_load_result_checklist: Option<LoadResultChecklistHandler>,
+    pub(crate) on_toggle_result_checklist_item: Option<ToggleResultChecklistItemHandler>,
+    pub(crate) result_checklists_by_key:
+        HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
+    pub(crate) result_checklist_errors_by_key: HashMap<(String, String), (bool, String)>,
+    pub(crate) result_checklist_overrides: HashMap<(String, String), HashMap<String, bool>>,
+    result_checklist_loaded_keys: HashSet<(String, String)>,
+    pub(crate) pending_material_ref_by_bot:
+        HashMap<String, desk_protocol::parity::ProjectMaterialItemView>,
+    in_flight_material_ref_by_request:
+        HashMap<u64, (String, desk_protocol::parity::ProjectMaterialItemView)>,
+    pub(crate) material_ref_error_by_bot: HashMap<String, String>,
     pub(crate) on_load_harness_progress: Option<OptionalProjectSerialHandler>,
     pub(crate) on_load_harness_progress_detail: Option<HarnessProgressDetailHandler>,
     pub(crate) parity_capabilities: Option<desk_protocol::Capabilities>,
@@ -3342,6 +3521,16 @@ impl BotsPane {
             on_memory_action: None,
             on_load_project_materials: None,
             on_load_project_material_detail: None,
+            on_run_prompt_with_material_ref: None,
+            on_load_result_checklist: None,
+            on_toggle_result_checklist_item: None,
+            result_checklists_by_key: HashMap::new(),
+            result_checklist_errors_by_key: HashMap::new(),
+            result_checklist_overrides: HashMap::new(),
+            result_checklist_loaded_keys: HashSet::new(),
+            pending_material_ref_by_bot: HashMap::new(),
+            in_flight_material_ref_by_request: HashMap::new(),
+            material_ref_error_by_bot: HashMap::new(),
             on_load_harness_progress: None,
             on_load_harness_progress_detail: None,
             parity_capabilities: None,
@@ -3676,6 +3865,18 @@ impl BotsPane {
         self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
+        self.result_checklists_by_key
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_errors_by_key
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_overrides
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_loaded_keys
+            .retain(|(bid, _)| bid != bot_id);
+        self.pending_material_ref_by_bot.remove(bot_id);
+        self.in_flight_material_ref_by_request
+            .retain(|_, (bid, _)| bid != bot_id);
+        self.material_ref_error_by_bot.remove(bot_id);
         self.browser_state_by_bot.remove(bot_id);
         self.routines_by_bot.remove(bot_id);
         self.workflows_by_bot.remove(bot_id);
@@ -4746,6 +4947,9 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
+            self.result_checklist_loaded_keys
+                .retain(|(bid, _)| bid != bot_id.as_str());
+            self.sync_result_checklists_for_bot(&bot_id);
             if let Some(prev_id) = prev_selected.as_deref()
                 && prev_id != bot_id.as_str()
             {
@@ -5834,12 +6038,24 @@ impl BotsPane {
             self.memory_panel.clear();
             self.materials_panel.clear();
             self.harness_panel.clear();
+            self.result_checklists_by_key.clear();
+            self.result_checklist_errors_by_key.clear();
+            self.result_checklist_overrides.clear();
+            self.result_checklist_loaded_keys.clear();
+            self.pending_material_ref_by_bot.clear();
+            self.in_flight_material_ref_by_request.clear();
+            self.material_ref_error_by_bot.clear();
             cx.notify();
             return;
         }
         if project_changed || !crate::parity_panels::ProjectMaterialsPanelState::can_list(caps) {
             self.materials_panel.clear();
             self.harness_panel.clear();
+        }
+        if desk_protocol::parity::is_result_checklists_available(caps)
+            && let Some(bot_id) = self.selection.selected_bot_id_owned()
+        {
+            self.sync_result_checklists_for_bot(&bot_id);
         }
         cx.notify();
     }
@@ -6406,7 +6622,104 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.genui_blocks_by_bot.insert(bot_id.to_string(), blocks);
+        self.result_checklist_loaded_keys
+            .retain(|(bid, _)| bid != bot_id);
+        self.sync_result_checklists_for_bot(bot_id);
         cx.notify();
+    }
+
+    pub(crate) fn sync_result_checklists_for_bot(&mut self, bot_id: &str) {
+        if !desk_protocol::parity::is_result_checklists_available(self.parity_capabilities.as_ref())
+        {
+            return;
+        }
+        let Some(loader) = self.on_load_result_checklist.clone() else {
+            return;
+        };
+        let block_ids: Vec<String> = self
+            .genui_blocks_by_bot
+            .get(bot_id)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| matches!(b.kind, desk_protocol::GenUiKind::ToggleGroup))
+                    .map(|b| b.block_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for block_id in block_ids {
+            let key = (bot_id.to_string(), block_id.clone());
+            if self.result_checklist_loaded_keys.insert(key) {
+                loader(bot_id.to_string(), block_id);
+            }
+        }
+    }
+
+    pub(crate) fn apply_bot_result_checklist_loaded(
+        &mut self,
+        bot_id: &str,
+        block_id: &str,
+        result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (bot_id.to_string(), block_id.to_string());
+        apply_checklist_loaded_state(
+            key,
+            result,
+            &mut self.result_checklists_by_key,
+            &mut self.result_checklist_errors_by_key,
+            &mut self.result_checklist_overrides,
+            &mut self.result_checklist_loaded_keys,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn apply_bot_result_checklist_item_patched(
+        &mut self,
+        bot_id: &str,
+        block_id: &str,
+        item_id: &str,
+        checked: bool,
+        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (bot_id.to_string(), block_id.to_string());
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            item_id,
+            checked,
+            result,
+            &mut self.result_checklists_by_key,
+            &mut self.result_checklist_errors_by_key,
+            &mut self.result_checklist_overrides,
+        );
+        if !ok {
+            self.result_checklist_loaded_keys.remove(&key);
+            if let Some(loader) = self.on_load_result_checklist.clone()
+                && desk_protocol::parity::is_result_checklists_available(
+                    self.parity_capabilities.as_ref(),
+                )
+            {
+                self.result_checklist_loaded_keys.insert(key);
+                loader(bot_id.to_string(), block_id.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn attach_project_material_to_active_bot(
+        &mut self,
+        item: desk_protocol::parity::ProjectMaterialItemView,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(bot_id) = self.selection.selected_bot_id_owned() else {
+            return false;
+        };
+        self.pending_material_ref_by_bot
+            .insert(bot_id.clone(), item);
+        self.material_ref_error_by_bot.remove(&bot_id);
+        cx.notify();
+        true
     }
 
     pub fn set_browser_capabilities(
@@ -7029,6 +7342,34 @@ impl BotsPane {
                     .insert(toggle_id, enabled);
                 cx.notify();
             }
+            BotInlineA2UiAction::ToggleResultChecklist {
+                bot_id,
+                block_id,
+                item_id,
+                enabled,
+            } => {
+                if !desk_protocol::parity::is_result_checklists_available(
+                    self.parity_capabilities.as_ref(),
+                ) {
+                    return;
+                }
+                let Some(patcher) = self.on_toggle_result_checklist_item.clone() else {
+                    return;
+                };
+                let key = (bot_id.clone(), block_id.clone());
+                self.result_checklist_errors_by_key.remove(&key);
+                self.result_checklist_overrides
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(item_id.clone(), enabled);
+                let conv_id = self
+                    .result_checklists_by_key
+                    .get(&key)
+                    .and_then(|v| v.conversation_id.clone())
+                    .or_else(|| self.active_conversation_id(&bot_id).map(str::to_string));
+                patcher(bot_id, block_id, item_id, enabled, conv_id);
+                cx.notify();
+            }
             BotInlineA2UiAction::CommitRoomActionCard(click) => {
                 if !self.connected
                     || self.host_mode != HostMode::Normal
@@ -7170,6 +7511,13 @@ impl BotsPane {
         self.triangulating_genui_block_ids.clear();
         self.triangulating_room_card_ids.clear();
         self.optimistic_bot_models.clear();
+        self.result_checklists_by_key.clear();
+        self.result_checklist_errors_by_key.clear();
+        self.result_checklist_overrides.clear();
+        self.result_checklist_loaded_keys.clear();
+        self.pending_material_ref_by_bot.clear();
+        self.in_flight_material_ref_by_request.clear();
+        self.material_ref_error_by_bot.clear();
         for paging in self
             .bot_paging_by_bot
             .values_mut()
@@ -7283,7 +7631,43 @@ impl BotsPane {
         submission: SubmittedDraft,
         cx: &mut Context<Self>,
     ) {
-        if let Some(handler) = self.on_run_prompt_with_attachments.clone() {
+        let attached_item = self.pending_material_ref_by_bot.get(&bot_id).cloned();
+        if let Some(handler) = self.on_run_prompt_with_material_ref.clone()
+            && attached_item.is_some()
+        {
+            self.next_bot_prompt += 1;
+            let request = self.next_bot_prompt;
+            self.bot_turn_request.insert(bot_id.clone(), request);
+            record_bot_failure_ticket(&mut self.bot_failure_tickets, &submission.bot, request);
+            let bound = match &submission.bot.scope {
+                DraftConnectionScope::Bound(scope) => Some(scope.clone()),
+                _ => None,
+            };
+            let Some(scope) = bound else {
+                self.refuse_unverified_bot_prompt(bot_id, submission, cx);
+                return;
+            };
+            let material_ref = attached_item
+                .as_ref()
+                .map(desk_protocol::parity::ProjectMaterialRef::from_item);
+            if let Some(item) = attached_item {
+                self.in_flight_material_ref_by_request
+                    .insert(request, (bot_id.clone(), item));
+            }
+            self.pending_bot_prompts.insert(request, submission);
+            handler(
+                bot_id,
+                prompt,
+                deep_drill,
+                attachments,
+                material_ref,
+                BotPromptTicket {
+                    request,
+                    scope,
+                    generation: self.bot_prompt_generation,
+                },
+            );
+        } else if let Some(handler) = self.on_run_prompt_with_attachments.clone() {
             self.next_bot_prompt += 1;
             let request = self.next_bot_prompt;
             self.bot_turn_request.insert(bot_id.clone(), request);
@@ -7990,6 +8374,7 @@ impl BotsPane {
         let Some(submitted) = self.pending_bot_prompts.remove(&request) else {
             return;
         };
+        let sent_material = self.in_flight_material_ref_by_request.remove(&request);
         let current = bot_in_scope(
             Some(submitted.bot.clone()),
             self.composer_drafts.current_scope(),
@@ -8006,6 +8391,18 @@ impl BotsPane {
         );
         settle_bot_failure_ticket(&mut self.bot_failure_tickets, &submitted.bot, request);
         let Err(err_text) = result else {
+            if let Some((mat_bot_id, sent_item)) = sent_material {
+                let matches_pending = self
+                    .pending_material_ref_by_bot
+                    .get(&mat_bot_id)
+                    .is_some_and(|cur| {
+                        cur.material_id == sent_item.material_id && cur.sha256 == sent_item.sha256
+                    });
+                if matches_pending {
+                    self.pending_material_ref_by_bot.remove(&mat_bot_id);
+                }
+                self.material_ref_error_by_bot.remove(&mat_bot_id);
+            }
             cleanup_unreferenced_clipboard_attachments(
                 &submitted.attachments,
                 &self.pending_attachments,
@@ -8021,6 +8418,13 @@ impl BotsPane {
             }
             return;
         };
+        if let Some((mat_bot_id, sent_item)) = sent_material {
+            self.pending_material_ref_by_bot
+                .entry(mat_bot_id.clone())
+                .or_insert(sent_item);
+            self.material_ref_error_by_bot
+                .insert(mat_bot_id, err_text.clone());
+        }
         self.settle_failed_bot_prompt(submitted, latest, is_latest, err_text, cx);
     }
 
@@ -12521,19 +12925,74 @@ impl BotsPane {
             } else {
                 None
             };
-            let genui_callbacks = GenUiCallbacks {
-                on_submit_form,
-                on_select_choice: None,
-                on_toggle: None,
-            };
-            let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
-            genui_ctx.scope_key = Some(&bot.bot_id);
-            genui_ctx.on_submit_typed = on_submit_typed;
-            genui_ctx.accent_hex = accent_hex;
-            genui_ctx.provenance = BlockProvenance::HostStored;
-            genui_ctx.layout_probe = self.genui_layout_probe.clone();
-
+            let checklists_available = desk_protocol::parity::is_result_checklists_available(
+                self.parity_capabilities.as_ref(),
+            );
             for block in &visible_genui {
+                let is_toggle_group = matches!(block.kind, desk_protocol::GenUiKind::ToggleGroup);
+                let checklist_key = (bot.bot_id.clone(), block.block_id.clone());
+                let is_open_block = block.status.trim().eq_ignore_ascii_case("open");
+                let selected_choice_id = block
+                    .submitted_values
+                    .as_ref()
+                    .and_then(|v| v.get("selected"))
+                    .and_then(serde_json::Value::as_str);
+                let on_select_choice = if submit_enabled && is_open_block {
+                    let on_submit_genui = self.callbacks.on_submit_genui.clone();
+                    let bot_id_owned = bot.bot_id.clone();
+                    let block_clone = (*block).clone();
+                    Some(Arc::new(move |block_id: String, option_id: String| {
+                        let values = genui_choice_submit_values(&block_clone, &option_id);
+                        on_submit_genui(bot_id_owned.clone(), block_id, values);
+                    })
+                        as crate::genui_view::GenUiChoiceHandler)
+                } else {
+                    None
+                };
+                let on_toggle = if is_toggle_group
+                    && checklists_available
+                    && !self.estop_active
+                    && !is_bot_paused(bot)
+                    && self.on_toggle_result_checklist_item.is_some()
+                {
+                    let tx_toggle = self.inline_a2ui_tx.clone();
+                    let bot_id_owned = bot.bot_id.clone();
+                    Some(
+                        Arc::new(move |block_id: String, item_id: String, enabled: bool| {
+                            let _ =
+                                tx_toggle.try_send(BotInlineA2UiAction::ToggleResultChecklist {
+                                    bot_id: bot_id_owned.clone(),
+                                    block_id,
+                                    item_id,
+                                    enabled,
+                                });
+                        }) as crate::genui_view::GenUiToggleHandler,
+                    )
+                } else {
+                    None
+                };
+                let merged_toggles = if is_toggle_group && checklists_available {
+                    let server = self.result_checklists_by_key.get(&checklist_key);
+                    let pending = self.result_checklist_overrides.get(&checklist_key);
+                    Some(merged_checklist_toggle_overrides(server, pending))
+                } else {
+                    None
+                };
+                let genui_callbacks = GenUiCallbacks {
+                    on_submit_form: on_submit_form.clone(),
+                    on_select_choice,
+                    on_toggle,
+                };
+                let mut genui_ctx = GenUiRenderContext::new(bot_title, palette, &genui_callbacks);
+                genui_ctx.scope_key = Some(&bot.bot_id);
+                genui_ctx.on_submit_typed = on_submit_typed.clone();
+                genui_ctx.accent_hex = accent_hex;
+                genui_ctx.provenance = BlockProvenance::HostStored;
+                genui_ctx.selected_choice_id = selected_choice_id;
+                genui_ctx.layout_probe = self.genui_layout_probe.clone();
+                if let Some(ref map) = merged_toggles {
+                    genui_ctx.toggle_overrides = Some(map);
+                }
                 let is_tri = self.triangulating_genui_block_ids.contains(&block.block_id);
                 genui_ctx.triangulating = is_tri;
                 genui_ctx.on_triangulate =
@@ -12550,8 +13009,36 @@ impl BotsPane {
                     } else {
                         None
                     };
-                let block_el = render_genui_block(block, &genui_ctx);
-                col = col.child(div().w_full().flex_shrink_0().child(block_el));
+                let mut block_wrap = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(render_genui_block(block, &genui_ctx));
+                if is_toggle_group && !checklists_available {
+                    block_wrap = block_wrap.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("이 서버는 체크리스트 저장 기능을 지원하지 않습니다."),
+                    );
+                } else if let Some((is_save, err)) =
+                    self.result_checklist_errors_by_key.get(&checklist_key)
+                {
+                    let label = if *is_save {
+                        format!("체크리스트 저장 실패: {err}")
+                    } else {
+                        format!("체크리스트 조회 실패: {err}")
+                    };
+                    block_wrap = block_wrap.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.tone_hex(StatusTone::Failed)))
+                            .child(label),
+                    );
+                }
+                col = col.child(block_wrap);
             }
         }
         if let Some(browser_state) = self.browser_state_by_bot.get(&bot.bot_id) {
@@ -16223,6 +16710,64 @@ impl BotsPane {
             card = card.child(extra_tray);
         }
 
+        if let Some(mat) = self.pending_material_ref_by_bot.get(&bot.bot_id).cloned() {
+            let bot_id_clear = bot.bot_id.clone();
+            let err_note = self.material_ref_error_by_bot.get(&bot.bot_id).cloned();
+            let mut mat_row = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .px(px(space::S3U))
+                .pt(px(space::S2U))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(format!("자료: {} ({})", mat.title, mat.kind)),
+                        )
+                        .child(
+                            div()
+                                .id("bots-material-ref-clear")
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pending_material_ref_by_bot.remove(&bot_id_clear);
+                                    this.material_ref_error_by_bot.remove(&bot_id_clear);
+                                    cx.notify();
+                                }))
+                                .child("해제 ×"),
+                        ),
+                );
+            if let Some(err) = err_note {
+                mat_row = mat_row.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.tone_hex(StatusTone::Failed)))
+                        .child(err),
+                );
+            }
+            card = card.child(mat_row);
+        }
+
         if let Some(chips) = render_attachment_chips(
             "bots-attach",
             &self.pending_attachments,
@@ -16482,6 +17027,98 @@ impl BotsPane {
             card = card.child(buttons);
         }
         card
+    }
+
+    fn render_execution_mode_card(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let current_wire = self
+            .settings_by_bot
+            .get(&bot.bot_id)
+            .and_then(|(_, s)| s.execution_mode.as_deref())
+            .or(bot.execution_mode.as_deref());
+        let active_mode = crate::ui_components::BotExecutionMode::from_wire(current_wire);
+        let updating = self.updating_execution_modes.contains(&bot.bot_id);
+        let disabled = updating || !self.connected || self.estop_active;
+        let mut row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
+        for (id, label, mode) in [
+            (
+                "bot-exec-mode-single",
+                "단일 패스",
+                crate::ui_components::BotExecutionMode::SinglePass,
+            ),
+            (
+                "bot-exec-mode-rewrite",
+                "재작성 후 실행",
+                crate::ui_components::BotExecutionMode::RewriteAndExecute,
+            ),
+        ] {
+            let selected = active_mode == mode;
+            let bot_id = bot.bot_id.clone();
+            let mut btn = div()
+                .id(id)
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .border_1()
+                .border_color(if selected {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .bg(if selected {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .text_size(px(type_scale::XS2))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if disabled {
+                    rgb(palette.fg4)
+                } else if selected {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .child(label);
+            if !disabled && !selected {
+                btn = btn
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.updating_execution_modes.insert(bot_id.clone());
+                        (this.callbacks.on_update_execution_mode)(bot_id.clone(), mode);
+                        cx.notify();
+                    }));
+            }
+            row = row.child(btn);
+        }
+        render_sunk_section(palette)
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T12))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("실행 방식"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(if updating {
+                        "실행 방식을 저장하는 중…"
+                    } else {
+                        "단일 패스는 바로 답하고, 재작성 후 실행은 지침을 다듬은 뒤 실행합니다."
+                    }),
+            )
+            .child(row)
     }
 
     fn render_bot_tone_card(
@@ -17403,7 +18040,7 @@ impl BotsPane {
             );
         }
 
-        let on_open_mcp = self.callbacks.on_open_mcp_settings.clone();
+        let on_open_connections_mcp = self.callbacks.on_open_connections.clone();
         let mcp_link_card = div()
             .flex_shrink_0()
             .w_full()
@@ -17457,7 +18094,7 @@ impl BotsPane {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
-                        on_open_mcp();
+                        on_open_connections_mcp();
                     })
                     .child("연결 관리 →"),
             );
@@ -17473,6 +18110,7 @@ impl BotsPane {
         body_col = match self.inspector_tab {
             BotsInspectorTab::Overview => body_col
                 .child(self.render_bot_instructions_card(bot, palette, cx))
+                .child(self.render_execution_mode_card(bot, palette, cx))
                 .child(self.render_bot_tone_card(bot, palette, cx))
                 .child(self.render_bot_skills_card(bot, palette, cx))
                 .child(self.render_inspector_subagent_card(bot, palette, cx))
@@ -29002,6 +29640,266 @@ mod bot_tone_picker_tests {
         assert!(!states["bot-1"].wall_resolving);
         assert!(!states["bot-1"].wall_collapsed);
         assert!(states["bot-1"].active_wall.is_none());
+    }
+
+    #[test]
+    fn genui_choice_submit_values_uses_option_title_with_id_fallback() {
+        let block = GenUiBlock {
+            block_id: "blk-choice".to_string(),
+            bot_id: "bot-1".to_string(),
+            run_id: None,
+            message_id: None,
+            activity_type: None,
+            kind: desk_protocol::GenUiKind::ChoiceList,
+            title: "선택".to_string(),
+            subtitle: None,
+            submit_label: None,
+            status: "pending".to_string(),
+            fallback: None,
+            payload: serde_json::json!({
+                "options": [
+                    { "id": "opt-a", "title": "  초안 A  " },
+                    { "id": "opt-b", "title": "   " }
+                ]
+            }),
+            content: None,
+            created_at: Some(0),
+            updated_at: Some(0),
+            approval_id: None,
+            submitted_values: None,
+        };
+        let picked_a = genui_choice_submit_values(&block, "opt-a");
+        assert_eq!(picked_a["selected"], "opt-a");
+        assert_eq!(picked_a["label"], "초안 A");
+
+        let picked_b = genui_choice_submit_values(&block, "opt-b");
+        assert_eq!(picked_b["selected"], "opt-b");
+        assert!(picked_b.get("label").is_none());
+
+        let picked_missing = genui_choice_submit_values(&block, "opt-z");
+        assert_eq!(picked_missing["selected"], "opt-z");
+        assert!(picked_missing.get("label").is_none());
+    }
+
+    #[test]
+    fn merge_checklist_item_update_preserves_other_in_flight_toggles() {
+        let existing = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-1".to_string(),
+                    checked: false,
+                    updated_at: "t0".to_string(),
+                },
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-2".to_string(),
+                    checked: true,
+                    updated_at: "t0".to_string(),
+                },
+            ],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let stale_patch_resp = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: None,
+            items: vec![
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-1".to_string(),
+                    checked: true,
+                    updated_at: "t1".to_string(),
+                },
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-2".to_string(),
+                    checked: false,
+                    updated_at: "t0".to_string(),
+                },
+            ],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let mut pending = HashMap::new();
+        pending.insert("item-2".to_string(), true);
+
+        let merged = merge_checklist_item_update(
+            Some(&existing),
+            stale_patch_resp,
+            "item-1",
+            Some(&pending),
+        );
+        let item1 = merged.items.iter().find(|i| i.item_id == "item-1").unwrap();
+        let item2 = merged.items.iter().find(|i| i.item_id == "item-2").unwrap();
+        assert!(item1.checked);
+        assert!(item2.checked);
+        assert_eq!(merged.conversation_id.as_deref(), Some("conv-1"));
+    }
+
+    #[test]
+    fn checklist_save_error_survives_subsequent_get_ok_and_get_err() {
+        let key = ("bot-1".to_string(), "blk-1".to_string());
+        let mut checklists = HashMap::new();
+        let mut errors = HashMap::new();
+        let mut overrides: HashMap<(String, String), HashMap<String, bool>> = HashMap::new();
+        let mut loaded_keys = HashSet::new();
+        overrides
+            .entry(key.clone())
+            .or_default()
+            .insert("item-1".to_string(), true);
+
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            true,
+            Err("conflict".to_string()),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(!ok);
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        let view = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: false,
+                updated_at: "2026-01-01T00:00:01Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        apply_checklist_loaded_state(
+            key.clone(),
+            Ok(view.clone()),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+            &mut loaded_keys,
+        );
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        apply_checklist_loaded_state(
+            key.clone(),
+            Err((false, "network".to_string())),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+            &mut loaded_keys,
+        );
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        let ok_patch = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            false,
+            Ok(view),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(ok_patch);
+        assert!(!errors.contains_key(&key));
+    }
+
+    #[test]
+    fn checklist_patch_preserves_newer_pending_and_updated_at_snapshot() {
+        let key = ("bot-1".to_string(), "blk-1".to_string());
+        let mut checklists = HashMap::new();
+        let mut errors = HashMap::new();
+        let mut overrides: HashMap<(String, String), HashMap<String, bool>> = HashMap::new();
+        let newer_view = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: true,
+                updated_at: "2026-01-01T00:00:05Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        checklists.insert(key.clone(), newer_view);
+        overrides
+            .entry(key.clone())
+            .or_default()
+            .insert("item-1".to_string(), true);
+
+        let older_resp = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: false,
+                updated_at: "2026-01-01T00:00:02Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            false,
+            Ok(older_resp),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(ok);
+        assert_eq!(
+            overrides.get(&key).and_then(|m| m.get("item-1")),
+            Some(&true)
+        );
+        assert!(
+            checklists[&key]
+                .items
+                .iter()
+                .find(|i| i.item_id == "item-1")
+                .unwrap()
+                .checked
+        );
+    }
+
+    #[test]
+    fn merged_checklist_toggle_overrides_prefers_pending_over_server_state() {
+        let server = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-1".to_string(),
+                    checked: true,
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-2".to_string(),
+                    checked: false,
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+            ],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let mut pending = HashMap::new();
+        pending.insert("item-1".to_string(), false);
+        pending.insert("item-3".to_string(), true);
+
+        let merged = merged_checklist_toggle_overrides(Some(&server), Some(&pending));
+        assert_eq!(merged.get("item-1"), Some(&false));
+        assert_eq!(merged.get("item-2"), Some(&false));
+        assert_eq!(merged.get("item-3"), Some(&true));
+
+        let server_only = merged_checklist_toggle_overrides(Some(&server), None);
+        assert_eq!(server_only.get("item-1"), Some(&true));
+        assert_eq!(server_only.get("item-2"), Some(&false));
+        assert!(!server_only.contains_key("item-3"));
     }
 
     #[test]

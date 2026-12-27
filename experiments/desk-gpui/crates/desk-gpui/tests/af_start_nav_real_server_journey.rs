@@ -1257,6 +1257,236 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
     );
 }
 
+async fn verify_issue_2561_live_server(
+    client: &DeskClient,
+    base_url: &str,
+    token: &str,
+    repo_dir: &Path,
+) {
+    let created = client
+        .create_bot(&desk_protocol::CreateBotRequest {
+            slug: "bot-2561-wire".to_string(),
+            display_name: "Issue 2561 Wire Check".to_string(),
+            kind: "worker".to_string(),
+            role: "research_watch".to_string(),
+            autonomy_level: 1,
+            execution_mode: Some("single_pass".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create bot for #2561");
+    let bot_id = created.bot_id.clone();
+
+    let (genui_status, genui_created) = post_json(
+        base_url,
+        token,
+        &format!("/api/bots/{bot_id}/genui"),
+        &json!({
+            "blockId": "blk-choice-2561",
+            "kind": "choice_list",
+            "title": "선택 카드",
+            "payload": {
+                "options": [
+                    { "id": "opt-a", "title": "안 A" },
+                    { "id": "opt-b", "title": "   " }
+                ]
+            }
+        }),
+    );
+    assert!(
+        genui_status.contains("201") || genui_status.contains("200"),
+        "expected choice block create success, got {genui_status}: {genui_created}"
+    );
+    let choice_values = json!({ "selected": "opt-a", "label": "안 A" });
+    let submitted = client
+        .submit_bot_genui(&bot_id, "blk-choice-2561", choice_values)
+        .await
+        .expect("submit choice card");
+    assert_eq!(submitted.block_id, "blk-choice-2561");
+    let blocks = client.list_bot_genui(&bot_id).await.expect("list genui");
+    let saved_choice = blocks
+        .iter()
+        .find(|b| b.block_id == "blk-choice-2561")
+        .expect("saved choice block");
+    assert_eq!(saved_choice.status, "submitted");
+    assert_eq!(
+        saved_choice
+            .submitted_values
+            .as_ref()
+            .and_then(|v| v.get("selected"))
+            .and_then(Value::as_str),
+        Some("opt-a")
+    );
+    let dup_err = client
+        .submit_bot_genui(&bot_id, "blk-choice-2561", json!({ "selected": "opt-b" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            dup_err,
+            desk_protocol::DeskError::HttpStatus { status: 409, .. }
+        ),
+        "expected 409 on re-submitting choice card, got {dup_err:?}"
+    );
+
+    let patched = client
+        .patch_bot(
+            &bot_id,
+            &desk_protocol::BotPatchRequest {
+                execution_mode: Some("rewrite_and_execute".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("patch execution_mode");
+    assert_eq!(
+        patched.execution_mode.as_deref(),
+        Some("rewrite_and_execute")
+    );
+
+    let toggled_on = client
+        .patch_bot_result_checklist_item(&bot_id, "blk-2561", "item-1", true, None)
+        .await
+        .expect("patch checklist item true");
+    assert!(!toggled_on.is_run_done_truth);
+    assert!(!toggled_on.creates_approval);
+    assert!(
+        toggled_on
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && it.checked)
+    );
+
+    let loaded = client
+        .get_bot_result_checklist(&bot_id, "blk-2561")
+        .await
+        .expect("get persisted checklist");
+    assert!(!loaded.is_run_done_truth);
+    assert!(!loaded.creates_approval);
+    assert!(
+        loaded
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && it.checked)
+    );
+
+    let toggled_off = client
+        .patch_bot_result_checklist_item(&bot_id, "blk-2561", "item-1", false, None)
+        .await
+        .expect("patch checklist item false");
+    assert!(
+        toggled_off
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && !it.checked)
+    );
+
+    let docs_dir = repo_dir.join("docs");
+    std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+    std::fs::write(
+        docs_dir.join("note-2561.md"),
+        "# Event Note\nCheck agenda items before launch.\n",
+    )
+    .expect("write material file");
+    let materials = client
+        .list_project_materials("proj-nav-1", Some("note-2561"), Some(10))
+        .await
+        .expect("list real project material");
+    let item = materials
+        .items
+        .iter()
+        .find(|m| m.rel_path.ends_with("note-2561.md"))
+        .expect("find note-2561.md material");
+    let detail = client
+        .get_project_material("proj-nav-1", &item.material_id, true)
+        .await
+        .expect("validate material forSend");
+    assert_eq!(detail.item.sha256, item.sha256);
+
+    let forged_err = client
+        .send_bot_message_request(
+            &bot_id,
+            &desk_protocol::BotChatSendRequest {
+                content: "summarize note".to_string(),
+                prompt: Some("summarize note".to_string()),
+                text: None,
+                conversation_id: None,
+                client_message_id: Some("msg-2561-forged".to_string()),
+                deep_drill: None,
+                attachments: Vec::new(),
+                material_ref: Some(desk_protocol::parity::ProjectMaterialRef {
+                    id: item.material_id.clone(),
+                    project_id: "proj-nav-1".to_string(),
+                    sha256: item.sha256.clone(),
+                    kind: "code".to_string(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            forged_err,
+            desk_protocol::DeskError::HttpStatus { status: 409, .. }
+        ),
+        "expected 409 material_version_mismatch on forged kind, got {forged_err:?}"
+    );
+
+    let mat_err = client
+        .send_bot_message_request(
+            &bot_id,
+            &desk_protocol::BotChatSendRequest {
+                content: "check material".to_string(),
+                prompt: Some("check material".to_string()),
+                text: None,
+                conversation_id: None,
+                client_message_id: Some("msg-2561-mat".to_string()),
+                deep_drill: None,
+                attachments: Vec::new(),
+                material_ref: Some(desk_protocol::parity::ProjectMaterialRef {
+                    id: "nonexistent-material".to_string(),
+                    project_id: "proj-nav-1".to_string(),
+                    sha256: "0".repeat(64),
+                    kind: "document".to_string(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            mat_err,
+            desk_protocol::DeskError::HttpStatus {
+                status: 403 | 409 | 410 | 503,
+                ..
+            }
+        ),
+        "expected server material_ref rejection, got {mat_err:?}"
+    );
+
+    client
+        .ensure_project_pm("proj-nav-1")
+        .await
+        .expect("ensure_project_pm");
+    let snap = client.get_snapshot().await.expect("get_snapshot");
+    let pm_sid = snap
+        .sessions
+        .iter()
+        .find(|s| {
+            s.role == "pm"
+                && s.project_id.as_deref() == Some("proj-nav-1")
+                && s.archived_at.is_none()
+        })
+        .map(|s| s.id.clone())
+        .expect("find active PM session");
+    let new_pm_sid = client
+        .start_fresh_project_pm("proj-nav-1", &pm_sid)
+        .await
+        .expect("start_fresh_project_pm")
+        .expect("new PM session id");
+    assert_ne!(new_pm_sid, pm_sid);
+}
+
 #[path = "support/incident_values.rs"]
 pub(crate) mod incident_values;
 
@@ -1790,6 +2020,7 @@ pub fn run() {
                 runtime.block_on(verify_wave2_2368_live_server(&client, &oldest_archive));
                 automation_edit_journey::verify(cx, &app_entity, any_win, &client, &runtime).await;
                 runtime.block_on(verify_wave3_2373_live_server(&client));
+                runtime.block_on(verify_issue_2561_live_server(&client, &base_url, token, &repo_dir));
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
