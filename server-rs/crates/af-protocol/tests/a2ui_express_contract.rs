@@ -1879,6 +1879,16 @@ fn composable_v1_golden_fixture_bundle_and_synthetic_provider_parity() {
             fb.text,
             expected_text
         );
+        if let Some(expected_all) = card["expected"]["textContainsAll"].as_array() {
+            for needle in expected_all {
+                let needle = needle.as_str().expect("textContainsAll entry");
+                assert!(
+                    fb.text.contains(needle),
+                    "unknown card {id} text '{}' missing '{needle}'",
+                    fb.text
+                );
+            }
+        }
         assert_eq!(fb.actions_dropped, expected_actions_dropped, "{id}");
         assert!(fb.allow_composer_reply, "{id}");
         let surface = resolution.surface.expect("fallback surface");
@@ -2092,5 +2102,257 @@ root = Card(Button(Row([Text("확"), Text("인")]), action=Event("card.reply")))
     assert_eq!(
         fixture["allowedModelReplyActions"],
         json!(af_protocol::A2UI_ALLOWED_MODEL_REPLY_ACTIONS)
+    );
+}
+
+#[test]
+fn r3_option_a_structural_rule3_broken_json_and_wire_regressions() {
+    use af_protocol::{A2UiFallbackKind, resolve_a2ui_express_card};
+    let opts = A2UiCompileOptions::for_untrusted_model("r3-surface");
+
+    let two_hop_refused = concat!(
+        "<a2ui>\n",
+        "t = Text(\"승인\")\n",
+        "r = Row([t])\n",
+        "b = Button(r, action=Event(\"card.reply\"))\n",
+        "root = Card(MagicPanel(b))\n",
+        "</a2ui>"
+    );
+    let res = resolve_a2ui_express_card(two_hop_refused, &opts);
+    assert_eq!(res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    let two_hop_allowed = concat!(
+        "<a2ui>\n",
+        "t1 = Text(\"이메일 \")\n",
+        "t2 = Text(\"확인\")\n",
+        "t3 = Text(\" 후 진행\")\n",
+        "r = Row([t1, t2, t3])\n",
+        "b = Button(r, action=Event(\"card.reply\"))\n",
+        "root = Card(MagicPanel(b))\n",
+        "</a2ui>"
+    );
+    let res = resolve_a2ui_express_card(two_hop_allowed, &opts);
+    assert_eq!(res.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+    let fb = res.fallback.expect("unknown fallback");
+    assert!(fb.actions_dropped);
+    assert!(fb.text.contains("이메일"));
+
+    let malformed_with_event_payload = concat!(
+        "<a2ui>\n",
+        "$/env = \"staging\"\n",
+        "root = Card(Column([Button(Text(\"승인\"), action=Event(\"card.reply\", { env: $/env })), missingNode]))\n",
+        "</a2ui>"
+    );
+    let res = resolve_a2ui_express_card(malformed_with_event_payload, &opts);
+    assert_eq!(res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    let malformed_exact_with_event_payload = concat!(
+        "<a2ui>\n",
+        "$/env = \"staging\"\n",
+        "root = Card(Column([Button(Text(\"확인\"), action=Event(\"card.reply\", { env: $/env })), missingNode]))\n",
+        "</a2ui>"
+    );
+    let res = resolve_a2ui_express_card(malformed_exact_with_event_payload, &opts);
+    assert_eq!(res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    for (label, broken_json, expected_code) in [
+        (
+            "text before component",
+            "<a2ui-json>\n{\"text\":\"승인\",\"component\":\"Button\",",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+        (
+            "label before component",
+            "<a2ui-json>\n{\"label\":\"확인\",\"component\":\"Button\",",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+        (
+            "action whitespace after colon",
+            "<a2ui-json>\n{\"action\": \"pr.approve\",",
+            A2UiRejectionCode::PrivilegedActionForbidden,
+        ),
+        (
+            "broken json button child ref",
+            "<a2ui-json>\n[{\"id\":\"b\",\"component\":\"Button\",\"child\":\"t\"},{\"id\":\"t\",\"component\":\"Text\",\"text\":\"승인\"",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+        (
+            "broken json dynamic secret variant",
+            "<a2ui-json>\n{\"dataModel\":{\"mode\":\"password\"},\"components\":[{\"id\":\"f\",\"component\":\"TextField\",\"variant\":{\"@path\":\"/mode\"}",
+            A2UiRejectionCode::SecretFieldForbidden,
+        ),
+    ] {
+        let res = resolve_a2ui_express_card(broken_json, &opts);
+        assert_eq!(res.kind, A2UiFallbackKind::Refused, "{label}: got {res:?}");
+        assert_eq!(
+            res.fallback.and_then(|f| f.rejection_code),
+            Some(expected_code),
+            "{label}"
+        );
+    }
+
+    let wire_merge_and_explicit_list = vec![
+        json!({
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "r3-wire-1",
+                "catalogId": A2UI_CATALOG_ID,
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "mp" },
+                    {
+                        "id": "mp",
+                        "component": "MagicPanel",
+                        "title": { "@path": "/t" },
+                        "children": { "explicitList": ["c1", "b1"] }
+                    },
+                    { "id": "c1", "component": "Text", "text": { "@path": "/keep" } },
+                    {
+                        "id": "b1",
+                        "component": "Button",
+                        "text": "계속",
+                        "action": { "event": { "name": "card.reply" } }
+                    }
+                ],
+                "dataModel": { "keep": "유지됨" }
+            }
+        }),
+        json!({
+            "version": "1.0",
+            "updateDataModel": {
+                "surfaceId": "r3-wire-1",
+                "path": "",
+                "value": { "t": "병합 제목" }
+            }
+        }),
+    ];
+    let wire_res = af_protocol::resolve_a2ui_wire_card(
+        &wire_merge_and_explicit_list,
+        &opts,
+        A2UiReplayMode::Live,
+    );
+    assert_eq!(wire_res.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+    let fb = wire_res.fallback.expect("wire fallback");
+    assert!(fb.actions_dropped);
+    assert!(fb.text.contains("병합 제목"), "got: {}", fb.text);
+    assert!(fb.text.contains("유지됨"), "got: {}", fb.text);
+    let surface = wire_res.surface.expect("wire surface");
+    assert_eq!(surface.data_model["keep"], "유지됨");
+    assert_eq!(surface.data_model["t"], "병합 제목");
+    for node in &surface.components {
+        assert!(
+            !node.props.contains_key("action"),
+            "action survived on {}",
+            node.id
+        );
+    }
+
+    let mut dag_components = vec![
+        json!({ "id": "root", "component": "Card", "child": "btn" }),
+        json!({ "id": "btn", "component": "Button", "child": "n0" }),
+    ];
+    for level in 0..16usize {
+        dag_components.push(json!({
+            "id": format!("n{level}"),
+            "component": "Column",
+            "children": [format!("n{}", level + 1), format!("n{}", level + 1)]
+        }));
+    }
+    dag_components.push(json!({ "id": "n16", "component": "Text", "text": "x" }));
+    let dag_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "r3-dag",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": dag_components,
+            "dataModel": {}
+        }
+    })];
+    let dag_res = af_protocol::resolve_a2ui_wire_card(&dag_wire, &opts, A2UiReplayMode::Live);
+    assert_ne!(dag_res.kind, A2UiFallbackKind::Refused);
+
+    let replay_wire_non_allowlist = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "r3-replay",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "mp" },
+                { "id": "mp", "component": "MagicPanel", "child": "b1" },
+                {
+                    "id": "b1",
+                    "component": "Button",
+                    "text": "계속",
+                    "action": { "event": { "name": "widget.legacy_ok" } }
+                }
+            ],
+            "dataModel": {}
+        }
+    })];
+    let live_res = af_protocol::resolve_a2ui_wire_card(
+        &replay_wire_non_allowlist,
+        &opts,
+        A2UiReplayMode::Live,
+    );
+    assert_eq!(live_res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        live_res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::PrivilegedActionForbidden)
+    );
+    let replay_res = af_protocol::resolve_a2ui_wire_card(
+        &replay_wire_non_allowlist,
+        &opts,
+        A2UiReplayMode::ReadOnlyReplay,
+    );
+    assert_eq!(replay_res.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+    assert!(
+        replay_res
+            .fallback
+            .expect("replay fallback")
+            .actions_dropped
+    );
+
+    let replay_wire_privileged = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "r3-replay-priv",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "mp" },
+                { "id": "mp", "component": "MagicPanel", "child": "b1" },
+                {
+                    "id": "b1",
+                    "component": "Button",
+                    "text": "계속",
+                    "action": { "event": { "name": "pr.approve" } }
+                }
+            ],
+            "dataModel": {}
+        }
+    })];
+    let replay_priv_res = af_protocol::resolve_a2ui_wire_card(
+        &replay_wire_privileged,
+        &opts,
+        A2UiReplayMode::ReadOnlyReplay,
+    );
+    assert_eq!(replay_priv_res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        replay_priv_res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::PrivilegedActionForbidden)
     );
 }

@@ -1236,7 +1236,7 @@ pub fn has_target_fence_open(text: &str) -> bool {
             open_direct_json = true;
         }
     }
-    false
+    open_express || open_direct_json
 }
 
 pub async fn build_session_genui_blocks_in(
@@ -2702,12 +2702,12 @@ mod tests {
         assert!(!has_target_fence_open(
             "```rust\nlet j = \"<a2ui-json>[]</a2ui-json>\";\n```"
         ));
-        assert!(!has_target_fence_open(
+        assert!(has_target_fence_open(
             "<a2ui>\nroot = Card(Text(\"unclosed\"))"
         ));
-        assert!(!has_target_fence_open("<a2ui-json>\n[]"));
-        assert!(!has_target_fence_open("<a2ui>\n```rust\n</a2ui>\n```"));
-        assert!(!has_target_fence_open("</a2ui><a2ui>"));
+        assert!(has_target_fence_open("<a2ui-json>\n[]"));
+        assert!(has_target_fence_open("<a2ui>\n```rust\n</a2ui>\n```"));
+        assert!(has_target_fence_open("</a2ui><a2ui>"));
         assert!(has_target_fence_open(
             "요약\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
         ));
@@ -2718,6 +2718,60 @@ mod tests {
         assert!(has_target_fence_open(
             "```rust\nlet x = 1;\n```\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
         ));
+    }
+
+    #[tokio::test]
+    async fn real_session_path_emits_unclosed_tag_fallback_block() {
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let registered = af_protocol::providers::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .find(|id| af_desk_db::write_sessions::new_session_provider_id(id).is_ok())
+            .expect("at least one registered provider");
+        let sid = db
+            .create_session(
+                &json!({ "provider": registered, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create registered session")
+            .0
+            .id;
+
+        let unclosed_express = "<a2ui>\nroot = Card(Text(\"미닫힘 본문\"))";
+        assert!(has_target_fence_open(unclosed_express));
+        let blocks = build_session_genui_blocks_in(
+            unclosed_express,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["fallback"]["kind"], "malformed_plain_text");
+        assert_eq!(blocks[0]["fallback"]["rejectionCode"], "unclosed_tag");
+        assert_eq!(blocks[0]["block"]["kind"], "fallback");
+        assert!(
+            blocks[0]["fallback"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("미닫힘 본문")
+        );
+
+        let unclosed_json = "<a2ui-json>\n[{\"version\":\"1.0\"";
+        assert!(has_target_fence_open(unclosed_json));
+        let json_blocks = build_session_genui_blocks_in(
+            unclosed_json,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        assert_eq!(json_blocks.len(), 1);
+        assert_eq!(json_blocks[0]["fallback"]["kind"], "malformed_plain_text");
+        assert_eq!(json_blocks[0]["fallback"]["rejectionCode"], "unclosed_tag");
     }
 
     #[test]
@@ -3099,27 +3153,35 @@ root = Card(Column([
             serde_json::to_vec(&registered_blocks).expect("serialize registered"),
             serde_json::to_vec(&unregistered_blocks).expect("serialize unregistered")
         );
-        let direct_ref = resolve_a2ui_express_card(
+        let direct_res = resolve_a2ui_express_card(
             "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
             &A2UiCompileOptions::for_untrusted_model(unregistered_provider),
         );
-        let registered_ref = resolve_a2ui_express_card(
+        let registered_res = resolve_a2ui_express_card(
             "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
-            &A2UiCompileOptions::for_untrusted_model(unregistered_provider),
+            &A2UiCompileOptions::for_untrusted_model(registered),
         );
-        assert_eq!(direct_ref.kind, A2UiFallbackKind::Rendered);
-        assert_eq!(
-            direct_ref
+        assert_eq!(direct_res.kind, A2UiFallbackKind::Rendered);
+        assert_eq!(registered_res.kind, A2UiFallbackKind::Rendered);
+        let mut direct_json: Value = serde_json::from_str(
+            &direct_res
                 .surface
                 .expect("direct surface")
                 .to_deterministic_json()
                 .expect("json"),
-            registered_ref
+        )
+        .expect("parse direct");
+        let mut registered_json: Value = serde_json::from_str(
+            &registered_res
                 .surface
                 .expect("registered surface")
                 .to_deterministic_json()
-                .expect("json")
-        );
+                .expect("json"),
+        )
+        .expect("parse registered");
+        strip_ids(&mut direct_json);
+        strip_ids(&mut registered_json);
+        assert_eq!(direct_json, registered_json);
         assert!(unregistered_blocks[0].get("fallback").is_none());
         assert_eq!(
             unregistered_blocks[1]["fallback"]["kind"],

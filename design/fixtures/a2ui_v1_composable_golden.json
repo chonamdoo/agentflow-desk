@@ -1472,6 +1472,10 @@
         "MagicPanel"
       ],
       "expectedTextContains": "제목",
+      "expectedTextContainsAll": [
+        "제목",
+        "내용"
+      ],
       "expectedActionsDropped": false,
       "expected": {
         "kind": "unknown_component_text_only",
@@ -1479,6 +1483,10 @@
           "MagicPanel"
         ],
         "textContains": "제목",
+        "textContainsAll": [
+          "제목",
+          "내용"
+        ],
         "actionsDropped": false,
         "allowComposerReply": true
       }
