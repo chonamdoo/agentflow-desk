@@ -10802,9 +10802,9 @@ impl DeskApp {
                 request_project_id,
                 ok,
             } => {
-                let (was_hide, follow_up) =
-                    self.previous_problems
-                        .finish_save(epoch, seq, hiding_key, ok);
+                let (was_hide, follow_up) = self
+                    .previous_problems
+                    .finish_save(epoch, seq, hiding_key, ok);
                 let same_context = request_connection == Some(self.backend.connection_generation())
                     && request_project_id == self.active_project_id;
                 if was_hide && same_context {
@@ -20299,7 +20299,10 @@ impl DeskApp {
     fn hide_previous_problem(&mut self, key: String, cx: &mut Context<Self>) {
         let connection = self.backend.connection_generation();
         let project_id = self.active_project_id.clone();
-        match self.previous_problems.begin_hide(key, connection, project_id) {
+        match self
+            .previous_problems
+            .begin_hide(key, connection, project_id)
+        {
             previous_problem::HideOutcome::Save(save) => {
                 self.backend.save_hidden_problems(save);
                 cx.notify();

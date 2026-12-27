@@ -160,6 +160,25 @@ fn no_follow_flag() -> i32 {
 }
 
 #[cfg(unix)]
+fn non_block_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+}
+
+#[cfg(unix)]
 fn node_id(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
@@ -199,7 +218,7 @@ fn verify_same_dir(dir: &Path, expected: NodeId) -> std::io::Result<()> {
 fn check_not_symlink_file_if_present(path: &Path) -> std::io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     "hidden problems path is not a regular file",
@@ -212,10 +231,11 @@ fn check_not_symlink_file_if_present(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn remove_temp_if_same(tmp: &Path, expected: NodeId) {
-    if let Ok(meta) = fs::symlink_metadata(tmp)
+fn remove_temp_if_same(parent: &Path, parent_id: NodeId, tmp: &Path, expected: NodeId) {
+    if verify_same_dir(parent, parent_id).is_ok()
+        && let Ok(meta) = fs::symlink_metadata(tmp)
         && !meta.file_type().is_symlink()
-        && meta.is_file()
+        && meta.file_type().is_file()
         && node_id(&meta) == expected
     {
         let _ = fs::remove_file(tmp);
@@ -249,12 +269,15 @@ pub(crate) fn read_hidden_file(path: &Path) -> std::io::Result<Vec<String>> {
         },
         None => None,
     };
+    if !check_not_symlink_file_if_present(path)? {
+        return Ok(Vec::new());
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(no_follow_flag());
+        options.custom_flags(no_follow_flag() | non_block_flag());
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -262,7 +285,7 @@ pub(crate) fn read_hidden_file(path: &Path) -> std::io::Result<Vec<String>> {
         Err(err) => return Err(err),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "hidden problems path is not a regular file",
@@ -289,14 +312,28 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(parent)?;
-    let parent_id = check_regular_dir(parent)?;
+    let parent_id = match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "hidden problems parent is not a regular directory",
+                ));
+            }
+            node_id(&meta)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(parent)?;
+            check_regular_dir(parent)?
+        }
+        Err(err) => return Err(err),
+    };
     let _ = check_not_symlink_file_if_present(path)?;
     let payload = serde_json::to_vec(hidden)
         .map_err(|err| Error::new(ErrorKind::InvalidData, err.to_string()))?;
@@ -318,7 +355,7 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
     }
     let mut file = options.open(&tmp)?;
     let tmp_meta = file.metadata()?;
-    if !tmp_meta.is_file() {
+    if !tmp_meta.file_type().is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "hidden problems temp path is not a regular file",
@@ -332,7 +369,7 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
         verify_same_dir(parent, parent_id)?;
         let current_tmp = fs::symlink_metadata(&tmp)?;
         if current_tmp.file_type().is_symlink()
-            || !current_tmp.is_file()
+            || !current_tmp.file_type().is_file()
             || node_id(&current_tmp) != tmp_id
         {
             return Err(Error::new(
@@ -341,10 +378,22 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
             ));
         }
         let _ = check_not_symlink_file_if_present(path)?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        verify_same_dir(parent, parent_id)?;
+        let published = fs::symlink_metadata(path)?;
+        if published.file_type().is_symlink()
+            || !published.file_type().is_file()
+            || node_id(&published) != tmp_id
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "hidden problems published file changed after rename",
+            ));
+        }
+        Ok(())
     })();
     if result.is_err() {
-        remove_temp_if_same(&tmp, tmp_id);
+        remove_temp_if_same(parent, parent_id, &tmp, tmp_id);
     }
     result
 }
@@ -826,8 +875,7 @@ mod tests {
     }
 
     fn hide_sync(problems: &mut PreviousProblems, key: String) -> std::io::Result<()> {
-        let HideOutcome::Save(save) = problems.begin_hide(key, 1, Some(PROJECT.to_string()))
-        else {
+        let HideOutcome::Save(save) = problems.begin_hide(key, 1, Some(PROJECT.to_string())) else {
             return Ok(());
         };
         let written = write_hidden_file_atomic(&save.path, &save.hidden);
@@ -1018,7 +1066,8 @@ mod tests {
             problems.begin_hide("turn-1".to_string(), 1, Some(PROJECT.to_string())),
             HideOutcome::Ignored
         );
-        let (was_hide, follow_up) = problems.finish_save(save.epoch, save.seq, save.hiding_key, true);
+        let (was_hide, follow_up) =
+            problems.finish_save(save.epoch, save.seq, save.hiding_key, true);
         assert!(was_hide);
         assert!(follow_up.is_none());
         assert!(!problems.is_hiding());
@@ -1040,7 +1089,11 @@ mod tests {
         assert!(problems.is_hiding());
         assert!(
             problems
-                .remember([session("one", "running", 2)].iter().map(|s| (s, s.id.clone())))
+                .remember(
+                    [session("one", "running", 2)]
+                        .iter()
+                        .map(|s| (s, s.id.clone()))
+                )
                 .is_none()
         );
         write_hidden_file_atomic(&hide_save.path, &hide_save.hidden).expect("write stale hide");
@@ -1086,8 +1139,29 @@ mod tests {
         assert!(read_hidden_file(&link_file).is_err());
         assert!(write_hidden_file_atomic(&link_file, &["turn-1".to_string()]).is_err());
         assert!(read_hidden_file(&link_dir.join(HIDDEN_FILE)).is_err());
-        assert!(write_hidden_file_atomic(&link_dir.join(HIDDEN_FILE), &["turn-1".to_string()]).is_err());
+        assert!(
+            write_hidden_file_atomic(&link_dir.join(HIDDEN_FILE), &["turn-1".to_string()]).is_err()
+        );
         assert_eq!(fs::read_to_string(&target).expect("read target"), "[]");
+
+        fs::remove_dir_all(&root).expect("clean up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_path_is_rejected_without_blocking() {
+        let root = std::env::temp_dir().join(format!("af-hidden-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let fifo = root.join(HIDDEN_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        assert!(read_hidden_file(&fifo).is_err());
+        assert!(write_hidden_file_atomic(&fifo, &["turn-1".to_string()]).is_err());
 
         fs::remove_dir_all(&root).expect("clean up");
     }
