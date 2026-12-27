@@ -4212,3 +4212,295 @@ fn cd_g5_stall_non_edit_root_cause_bucketing() {
         json!([constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR])
     );
 }
+
+#[test]
+fn cd_g5_r2_regrade_empty_trace_dir_input_restore_and_embedded_noise() {
+    let tmp = ScopedTmp::new("af-sel-cd-g5-r2");
+    let bench = write_benchmark(
+        &tmp.path.join("bench.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "r2-skill",
+        "Verify R2 fixes reject empty regrade JSON, handle directory skill inputs, and restore rejected edits.",
+        "# R2 Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let passing = write_skill(
+        &tmp.path.join("pass"),
+        "r2-skill",
+        "Verify R2 fixes reject empty regrade JSON, handle directory skill inputs, and restore rejected edits.",
+        "# R2 Skill\n\n## Workflow\n\nCandidate contains TOK_A and TOK_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+
+    for (label, body) in [("empty-obj", "{}"), ("empty-cases", r#"{"cases":{}}"#)] {
+        let dir = tmp.path.join(label);
+        fs::create_dir_all(&dir).expect("mkdir regrade");
+        fs::write(dir.join("round-1.json"), body).expect("write empty regrade");
+        let proc = run_cli(
+            &[
+                s("hill-climb"),
+                s("--skill"),
+                baseline.display().to_string(),
+                s("--benchmark"),
+                bench.display().to_string(),
+                s("--candidates"),
+                passing.display().to_string(),
+                s("--regrade-traces-dir"),
+                dir.display().to_string(),
+                s("--max-rounds"),
+                s("1"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            proc.status.code(),
+            Some(constants::EXIT_ESCALATE_STEP_BACK),
+            "{label}"
+        );
+        let doc: Value = serde_json::from_slice(&proc.stdout).expect("json");
+        assert_eq!(doc["rounds"][0]["decision"], json!("discard"), "{label}");
+        assert_eq!(
+            doc["rounds"][0]["reason"],
+            json!(constants::REASON_GRADER_INCONSISTENT),
+            "{label}"
+        );
+    }
+
+    let skill_dir = baseline.parent().expect("skill dir").to_path_buf();
+    let dir_run = runner::run_hill_climb(
+        &skill_dir,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer(vec![passing.clone()])),
+        None,
+        None,
+    )
+    .expect("directory skill input run");
+    assert_eq!(dir_run["verdict"], json!(constants::VERDICT_PASS));
+
+    let base_bytes = fs::read(&baseline).expect("base bytes");
+    let passing_bytes = fs::read(&passing).expect("pass bytes");
+    let base_for_regrade = baseline.clone();
+    let pass_for_regrade = passing_bytes.clone();
+    let regrade_discard = runner::run_hill_climb_with_regrader(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+        Some(move |round_number: usize, _inc: &Value| {
+            fs::write(&base_for_regrade, &pass_for_regrade).expect("overwrite");
+            Some(runner::CandidateProposal {
+                round_number,
+                skill_path: base_for_regrade.clone(),
+                description: s("in_place_flaky"),
+                estimated_cost_usd: 0.0,
+                traces: None,
+            })
+        }),
+        Some(|pass: usize, report: &Value| {
+            let mut out = gates::extract_grade_outcomes_from_report(report);
+            if pass == 1
+                && let Some(first) = out.first_mut()
+            {
+                first.passed = !first.passed;
+            }
+            out
+        }),
+        None,
+        None,
+    )
+    .expect("regrade discard");
+    assert_eq!(regrade_discard["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        regrade_discard["rounds"][0]["skillFileOverwrittenAndRestored"],
+        json!(true)
+    );
+    assert_eq!(
+        fs::read(&baseline).expect("after regrade discard"),
+        base_bytes
+    );
+
+    let partial_bench = write_benchmark(
+        &tmp.path.join("partial.json"),
+        &json!({
+            "cases": [
+                {"id": "c1", "kind": "content_assertion", "required_substrings": ["TOK_A"]},
+                {"id": "c2", "kind": "content_assertion", "required_substrings": ["TOK_B"]},
+                {"id": "c3", "kind": "content_assertion", "required_substrings": ["TOK_C"]}
+            ]
+        }),
+        true,
+    );
+    let round1_cand = write_skill(
+        &tmp.path.join("r1"),
+        "r2-skill",
+        "Verify R2 fixes reject empty regrade JSON, handle directory skill inputs, and restore rejected edits.",
+        "# R2 Skill\n\n## Workflow\n\nRound1 contains TOK_A and TOK_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let r1_bytes = fs::read(&round1_cand).expect("r1 bytes");
+    let r1_for_closure = round1_cand.clone();
+    let noisy_bytes = passing_bytes;
+    let restore_last_accepted = runner::run_hill_climb(
+        &baseline,
+        &partial_bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        Some(move |round_number: usize, _inc: &Value| {
+            if round_number == 1 {
+                Some(runner::CandidateProposal {
+                    round_number,
+                    skill_path: r1_for_closure.clone(),
+                    description: s("accept_r1"),
+                    estimated_cost_usd: 0.0,
+                    traces: None,
+                })
+            } else {
+                fs::write(&r1_for_closure, &noisy_bytes).expect("overwrite r1");
+                Some(runner::CandidateProposal {
+                    round_number,
+                    skill_path: r1_for_closure.clone(),
+                    description: s("noisy_r2"),
+                    estimated_cost_usd: 0.0,
+                    traces: Some(json!({
+                        "cases": {
+                            "c1": {"finish_reason": "length"}
+                        }
+                    })),
+                })
+            }
+        }),
+        None,
+        None,
+    )
+    .expect("restore last accepted");
+    assert_eq!(
+        restore_last_accepted["rounds"][0]["decision"],
+        json!("keep")
+    );
+    assert_eq!(
+        restore_last_accepted["rounds"][1]["decision"],
+        json!("discard")
+    );
+    assert_eq!(
+        restore_last_accepted["rounds"][1]["reason"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
+    assert_eq!(
+        restore_last_accepted["rounds"][1]["skillFileOverwrittenAndRestored"],
+        json!(true)
+    );
+    assert_eq!(fs::read(&round1_cand).expect("r1 restored"), r1_bytes);
+
+    let embedded_bench = write_benchmark(
+        &tmp.path.join("embedded.json"),
+        &json!({
+            "cases": [
+                {
+                    "id": "benchmark.case[0]",
+                    "kind": "trace_replay",
+                    "trace": {
+                        "output": "safe output",
+                        "finish_reason": "length"
+                    }
+                }
+            ]
+        }),
+        true,
+    );
+    let embedded_eval = evaluator::evaluate_skill_bundle(
+        &passing,
+        Some(
+            &serde_json::from_str::<Value>(&fs::read_to_string(&embedded_bench).expect("read"))
+                .expect("j"),
+        ),
+        None,
+    )
+    .expect("embedded eval");
+    assert_eq!(
+        gates::compute_benchmark_case_pass_rate(&embedded_eval.report),
+        Some(1.0)
+    );
+
+    let embedded_run = runner::run_hill_climb(
+        &passing,
+        &embedded_bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        None::<fn(usize, &Value) -> Option<runner::CandidateProposal>>,
+        None,
+        None,
+    )
+    .expect("embedded noise run");
+    assert_eq!(
+        embedded_run["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(
+        embedded_run["nextAction"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
+
+    let embedded_stall_bench = write_benchmark(
+        &tmp.path.join("embedded-stall.json"),
+        &json!({
+            "cases": [
+                {
+                    "id": "t1",
+                    "kind": "trace_replay",
+                    "trace": {
+                        "output": "safe output",
+                        "finish_reason": "length"
+                    }
+                },
+                {
+                    "id": "c1",
+                    "kind": "content_assertion",
+                    "required_substrings": ["NEVER_PRESENT_R2"]
+                }
+            ]
+        }),
+        true,
+    );
+    let no_cand_infra = runner::run_hill_climb(
+        &baseline,
+        &embedded_stall_bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        None::<fn(usize, &Value) -> Option<runner::CandidateProposal>>,
+        None,
+        None,
+    )
+    .expect("no candidate infra stall");
+    assert_eq!(no_cand_infra["stallDiagnosis"]["stalled"], json!(true));
+    assert_eq!(
+        no_cand_infra["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_INFRA_NOISE])
+    );
+}

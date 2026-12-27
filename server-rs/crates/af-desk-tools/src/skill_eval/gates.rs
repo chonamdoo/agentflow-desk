@@ -901,6 +901,31 @@ pub fn load_regrade_outcomes_from_dir(
         }
         return Ok(outcomes);
     }
+    let unsealed_trace_case_ids: Vec<&str> = benchmark_doc
+        .get("cases")
+        .and_then(Value::as_array)
+        .map(|cases| {
+            cases
+                .iter()
+                .filter(|case| {
+                    case.get("kind").and_then(Value::as_str) == Some("trace_replay")
+                        && !case.get("trace").is_some_and(Value::is_object)
+                })
+                .filter_map(|case| case.get("id").and_then(Value::as_str))
+                .filter(|id| !id.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if unsealed_trace_case_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trace_map = extract_trace_cases_map(&doc);
+    if !unsealed_trace_case_ids
+        .iter()
+        .all(|cid| trace_map.get(*cid).is_some_and(Value::is_object))
+    {
+        return Ok(Vec::new());
+    }
     let outcome = evaluate_skill_bundle(skill_path, Some(benchmark_doc), Some(&doc))?;
     Ok(extract_grade_outcomes_from_report(&outcome.report))
 }
@@ -1064,30 +1089,9 @@ fn detect_case_status(case_obj: &Value) -> Option<String> {
     fallback
 }
 
-pub fn classify_trace_outcomes(traces: Option<&Value>) -> InfraNoiseSummary {
-    let mut classifications = Vec::new();
-    if let Some(doc) = traces {
-        let cases_map = extract_trace_cases_map(doc);
-        for (case_id, case_val) in &cases_map {
-            if let Some(status) = detect_case_status(case_val) {
-                classifications.push(classify_outcome_status(case_id, &status));
-            }
-        }
-        if let Some(outcomes) = doc.get("outcomes").and_then(Value::as_array) {
-            for (idx, item) in outcomes.iter().enumerate() {
-                let fallback_id = format!("outcome-{idx}");
-                let case_id = item
-                    .get("caseId")
-                    .or_else(|| item.get("case_id"))
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&fallback_id);
-                if let Some(status) = detect_case_status(item) {
-                    classifications.push(classify_outcome_status(case_id, &status));
-                }
-            }
-        }
-    }
+fn summarize_outcome_classifications(
+    classifications: Vec<OutcomeClassification>,
+) -> InfraNoiseSummary {
     let mut timeout_count = 0usize;
     let mut truncated_count = 0usize;
     let mut infra_noise_case_set = BTreeSet::new();
@@ -1122,6 +1126,61 @@ pub fn classify_trace_outcomes(traces: Option<&Value>) -> InfraNoiseSummary {
     }
 }
 
+pub fn classify_trace_outcomes(traces: Option<&Value>) -> InfraNoiseSummary {
+    let mut classifications = Vec::new();
+    if let Some(doc) = traces {
+        let cases_map = extract_trace_cases_map(doc);
+        for (case_id, case_val) in &cases_map {
+            if let Some(status) = detect_case_status(case_val) {
+                classifications.push(classify_outcome_status(case_id, &status));
+            }
+        }
+        if let Some(outcomes) = doc.get("outcomes").and_then(Value::as_array) {
+            for (idx, item) in outcomes.iter().enumerate() {
+                let fallback_id = format!("outcome-{idx}");
+                let case_id = item
+                    .get("caseId")
+                    .or_else(|| item.get("case_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&fallback_id);
+                if let Some(status) = detect_case_status(item) {
+                    classifications.push(classify_outcome_status(case_id, &status));
+                }
+            }
+        }
+    }
+    summarize_outcome_classifications(classifications)
+}
+
+pub fn classify_effective_eval_outcomes(
+    benchmark_doc: Option<&Value>,
+    traces: Option<&Value>,
+) -> InfraNoiseSummary {
+    let mut classifications = classify_trace_outcomes(traces).classifications;
+    if let Some(cases) = benchmark_doc
+        .and_then(|doc| doc.get("cases"))
+        .and_then(Value::as_array)
+    {
+        for case in cases {
+            if case.get("kind").and_then(Value::as_str) != Some("trace_replay") {
+                continue;
+            }
+            let Some(case_id) = case.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(sealed_trace) = case.get("trace").filter(|v| v.is_object()) else {
+                continue;
+            };
+            classifications.retain(|c| c.case_id != case_id);
+            if let Some(status) = detect_case_status(sealed_trace) {
+                classifications.push(classify_outcome_status(case_id, &status));
+            }
+        }
+    }
+    summarize_outcome_classifications(classifications)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SaturationVerdict {
     pub valid: bool,
@@ -1152,11 +1211,15 @@ pub fn compute_benchmark_case_pass_rate(report: &Value) -> Option<f64> {
         let Some(case_id) = entry.get("caseId").and_then(Value::as_str) else {
             continue;
         };
-        if case_id.is_empty()
-            || case_id == "layer0.static"
-            || case_id == "benchmark.schema"
-            || case_id.starts_with("benchmark.case[")
-        {
+        if case_id.is_empty() {
+            continue;
+        }
+        let is_case = match entry.get("checkKind").and_then(Value::as_str) {
+            Some("case") => true,
+            Some(_) => false,
+            None => case_id != "layer0.static" && case_id != "benchmark.schema",
+        };
+        if !is_case {
             continue;
         }
         let passed = entry

@@ -895,10 +895,28 @@ pub fn evaluate_skill_bundle(
 
     if let Some(bench) = benchmark
         && validate_benchmark_rubric(bench, &mut checks, &mut failures)
-        && let Some(cases) = bench.get("cases").and_then(Value::as_array)
     {
-        for case in cases {
-            evaluate_benchmark_case(&bundle, case, &traces_by_case, &mut checks, &mut failures);
+        for entry in &mut checks {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("meta"));
+            }
+        }
+        let meta_end = checks.len();
+        if let Some(cases) = bench.get("cases").and_then(Value::as_array) {
+            for case in cases {
+                evaluate_benchmark_case(&bundle, case, &traces_by_case, &mut checks, &mut failures);
+            }
+        }
+        for entry in checks.iter_mut().skip(meta_end) {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("case"));
+            }
+        }
+    } else {
+        for entry in &mut checks {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("checkKind".to_string(), json!("meta"));
+            }
         }
     }
 

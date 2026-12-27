@@ -19,7 +19,7 @@ use super::constants::{
 use super::evaluator::evaluate_skill_bundle;
 use super::gates::{
     EvalCostMetrics, ExtractedCostMetrics, GradeOutcome, OverfitVerdict, RegradeConsistencyVerdict,
-    StallSignals, classify_stall_root_causes, classify_trace_outcomes,
+    StallSignals, classify_effective_eval_outcomes, classify_stall_root_causes,
     compute_benchmark_case_pass_rate, evaluate_cost_parity_with_cases, evaluate_noise_floor,
     evaluate_overfit, evaluate_saturation, extract_cost_metrics_with_cases_mode,
     extract_grade_outcomes_from_report, extract_stale_model_prior_flag, extract_trial_scores_mode,
@@ -32,7 +32,7 @@ use super::sealed::{
     capture_benchmark_seal, capture_external_holdout_dir, holdout_verdict_from_dir_seal,
     holdout_verdict_from_error, verify_benchmark_seal, verify_external_holdout_dir_seal,
 };
-use super::skill_bundle::load_skill_bundle;
+use super::skill_bundle::{load_skill_bundle, resolve_skill_md_path};
 use super::taxonomy::{EvalFailure, build_promote_to_rule_ticket};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -852,8 +852,12 @@ where
         }
     };
 
-    let mut incumbent_outcome =
-        evaluate_skill_bundle(skill_path, Some(&seal.benchmark_doc), baseline_traces)?;
+    let resolved_skill_path = resolve_skill_md_path(skill_path)?;
+    let mut incumbent_outcome = evaluate_skill_bundle(
+        &resolved_skill_path,
+        Some(&seal.benchmark_doc),
+        baseline_traces,
+    )?;
     let baseline_cost = if cost_parity_required {
         extract_cost_metrics_with_cases_mode(baseline_traces, true)?
     } else {
@@ -863,10 +867,11 @@ where
         extract_trial_scores_mode(baseline_traces, noise_floor_requested)?;
     let mut incumbent_path = skill_path.to_path_buf();
     let initial_incumbent_path = skill_path.to_path_buf();
-    let original_skill_bytes = fs::read(skill_path).map_err(|err| {
+    let initial_skill_md_path = resolved_skill_path;
+    let original_skill_bytes = fs::read(&initial_skill_md_path).map_err(|err| {
         format!(
             "Failed to read original skill {}: {err}",
-            skill_path.display()
+            initial_skill_md_path.display()
         )
     })?;
     let original_bundle_sha256 = incumbent_outcome
@@ -875,8 +880,12 @@ where
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let mut last_accepted_skill_path = initial_skill_md_path.clone();
+    let mut last_accepted_skill_bytes = original_skill_bytes.clone();
+    let mut last_accepted_bundle_sha256 = original_bundle_sha256.clone();
     let initial_incumbent_report = incumbent_outcome.report.clone();
-    let baseline_infra_noise = classify_trace_outcomes(baseline_traces);
+    let baseline_infra_noise =
+        classify_effective_eval_outcomes(Some(&seal.benchmark_doc), baseline_traces);
     let baseline_has_infra_noise = baseline_infra_noise.infra_noise_count > 0;
     let mut baseline_holdout_score: Option<f64> = None;
     if let Some(ref hseal) = holdout_seal {
@@ -938,7 +947,7 @@ where
         )?;
         if baseline_regrade.enforced && !baseline_regrade.passed {
             let restored = restore_original_skill(
-                &initial_incumbent_path,
+                &initial_skill_md_path,
                 &original_skill_bytes,
                 &original_bundle_sha256,
             )?;
@@ -1251,6 +1260,7 @@ where
 
         let Some(proposal) = proposal else {
             consecutive_stalls += 1;
+            saw_infra_noise_in_stall |= baseline_has_infra_noise;
             rounds_history.push(json!({
                 "round": round_number,
                 "cumulativeRound": prior_rounds_used + round_number,
@@ -1285,7 +1295,7 @@ where
                     Ok((hv, _ok, ov)) => {
                         if ov.should_revert {
                             let restored = restore_original_skill(
-                                &initial_incumbent_path,
+                                &initial_skill_md_path,
                                 &original_skill_bytes,
                                 &original_bundle_sha256,
                             )?;
@@ -1345,6 +1355,11 @@ where
                     }
                 }
             }
+            let restored_last = restore_original_skill(
+                &last_accepted_skill_path,
+                &last_accepted_skill_bytes,
+                &last_accepted_bundle_sha256,
+            )?;
             let cumulative_now = prior_rounds_used + rounds_history.len();
             write_ledger_rounds_used(
                 config.ledger_path.as_deref(),
@@ -1371,6 +1386,7 @@ where
                 "baselineScore": baseline_score,
                 "finalScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
                 "incumbentSkillPath": incumbent_path.display().to_string(),
+                "skillFileOverwrittenAndRestored": restored_last,
                 "incumbent": incumbent_outcome.report,
                 "rounds": rounds_history,
             });
@@ -1452,6 +1468,11 @@ where
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if cand_arch_gap {
+            let restored_last = restore_original_skill(
+                &last_accepted_skill_path,
+                &last_accepted_skill_bytes,
+                &last_accepted_bundle_sha256,
+            )?;
             rounds_history.push(json!({
                 "round": round_number,
                 "cumulativeRound": prior_rounds_used + round_number,
@@ -1459,7 +1480,9 @@ where
                 "candidateScore": candidate_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
                 "incumbentScore": incumbent_outcome.report.get("score").cloned().unwrap_or(json!(0.0)),
                 "decision": "discard_and_halt",
+                "accepted": false,
                 "reason": "candidate_triggered_arch_or_ci_gap",
+                "skillFileOverwrittenAndRestored": restored_last,
             }));
             write_ledger_rounds_used(
                 config.ledger_path.as_deref(),
@@ -1565,7 +1588,8 @@ where
             reason = regrade_verdict.reason.to_string();
         }
 
-        let infra_noise = classify_trace_outcomes(candidate_traces);
+        let infra_noise =
+            classify_effective_eval_outcomes(Some(&seal.benchmark_doc), candidate_traces);
         let cand_has_infra_noise = infra_noise.infra_noise_count > 0;
         let has_infra_noise = cand_has_infra_noise || baseline_has_infra_noise;
         let stale_prior_flag = extract_stale_model_prior_flag(candidate_traces);
@@ -1573,6 +1597,15 @@ where
             improved = false;
             reason = BUCKET_INFRA_NOISE.to_string();
         }
+        let restored_last = if !improved {
+            restore_original_skill(
+                &last_accepted_skill_path,
+                &last_accepted_skill_bytes,
+                &last_accepted_bundle_sha256,
+            )?
+        } else {
+            false
+        };
 
         let mut round_entry = json!({
             "round": round_number,
@@ -1592,6 +1625,9 @@ where
         });
         let cand_saturated = attach_saturation(&mut round_entry, &candidate_outcome.report);
         if let Some(obj) = round_entry.as_object_mut() {
+            if restored_last {
+                obj.insert("skillFileOverwrittenAndRestored".to_string(), json!(true));
+            }
             if !improved {
                 let failure_bucket = if has_infra_noise {
                     BUCKET_INFRA_NOISE
@@ -1635,6 +1671,20 @@ where
         rounds_history.push(round_entry);
 
         if improved {
+            let cand_md_path = resolve_skill_md_path(&proposal.skill_path)?;
+            last_accepted_skill_bytes = fs::read(&cand_md_path).map_err(|err| {
+                format!(
+                    "Failed to snapshot accepted skill {}: {err}",
+                    cand_md_path.display()
+                )
+            })?;
+            last_accepted_bundle_sha256 = candidate_outcome
+                .report
+                .get("bundleSha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            last_accepted_skill_path = cand_md_path;
             incumbent_outcome = candidate_outcome;
             incumbent_path = proposal.skill_path;
             if candidate_trial_scores.len() >= 2 {
@@ -1693,7 +1743,7 @@ where
                     && ov.should_revert
                 {
                     let restored = restore_original_skill(
-                        &initial_incumbent_path,
+                        &initial_skill_md_path,
                         &original_skill_bytes,
                         &original_bundle_sha256,
                     )?;
@@ -1804,7 +1854,7 @@ where
             Ok((hv, _ok, ov)) => {
                 if ov.should_revert {
                     let restored = restore_original_skill(
-                        &initial_incumbent_path,
+                        &initial_skill_md_path,
                         &original_skill_bytes,
                         &original_bundle_sha256,
                     )?;
