@@ -296,7 +296,8 @@ jobs:
               const flags = flagsRaw ? flagsRaw.split("+") : [];
               if (pkg === "af-adr-lint" || pkg === "af-desk-server") continue;
               if (pkg === "af-journey-runner" && flags.includes("j09_fake_cost")) continue;
-              const canBatch = flags.length === 0 || (flags.length === 1 && flags[0] === "--lib");
+              const isolatedDefaultPkgs = new Set(["af-policy", "af-protocol"]);
+              const canBatch = !isolatedDefaultPkgs.has(pkg) && (flags.length === 0 || (flags.length === 1 && flags[0] === "--lib"));
               const key = canBatch ? `BATCH:${flagsRaw}` : `SINGLE:${pkg}:${flagsRaw}`;
               if (!groups.has(key)) groups.set(key, { flags, pkgs: [] });
               groups.get(key).pkgs.push(pkg);

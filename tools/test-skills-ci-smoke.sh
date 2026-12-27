@@ -11,6 +11,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "==> [skip-build negative 1/2] AF_SKILLS_CI_SKIP_BUILD=invalid must fail with exit 2"
+set +e
+BAD_ENV_OUT="$(AF_SKILLS_CI_SKIP_BUILD=invalid bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --skip-cargo-tests --no-base 2>&1)"
+BAD_ENV_EC=$?
+set -e
+if [[ "${BAD_ENV_EC}" -ne 2 ]]; then
+  echo "ERROR: expected exit code 2 for AF_SKILLS_CI_SKIP_BUILD=invalid, got ${BAD_ENV_EC}" >&2
+  printf '%s\n' "${BAD_ENV_OUT}" >&2
+  exit 1
+fi
+grep -q "AF_SKILLS_CI_SKIP_BUILD must be 0 or 1" <<< "${BAD_ENV_OUT}" || {
+  echo "ERROR: missing AF_SKILLS_CI_SKIP_BUILD diagnostic" >&2
+  printf '%s\n' "${BAD_ENV_OUT}" >&2
+  exit 1
+}
+
+echo "==> [skip-build negative 2/2] --skip-build with empty CARGO_TARGET_DIR must fail with exit 1"
+EMPTY_TARGET_DIR="${TMP_DIR}/empty-target"
+mkdir -p "${EMPTY_TARGET_DIR}"
+set +e
+MISSING_BIN_OUT="$(CARGO_TARGET_DIR="${EMPTY_TARGET_DIR}" bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --skip-build --skip-cargo-tests --no-base 2>&1)"
+MISSING_BIN_EC=$?
+set -e
+if [[ "${MISSING_BIN_EC}" -ne 1 ]]; then
+  echo "ERROR: expected exit code 1 for --skip-build with empty CARGO_TARGET_DIR, got ${MISSING_BIN_EC}" >&2
+  printf '%s\n' "${MISSING_BIN_OUT}" >&2
+  exit 1
+fi
+grep -q "desk-skills binary not found" <<< "${MISSING_BIN_OUT}" || {
+  echo "ERROR: missing desk-skills binary not found diagnostic" >&2
+  printf '%s\n' "${MISSING_BIN_OUT}" >&2
+  exit 1
+}
+
 CARGO_MANIFEST="${REPO_ROOT}/server-rs/Cargo.toml"
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
 cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
@@ -19,7 +53,7 @@ cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
   -p af-skill-bundle --bin af-skills
 cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
   -p af-desk-server --features test-support \
-  --bin dump-mcp-catalog
+  --bin dump-mcp-catalog --test skill_mcp_bridge_e2e
 SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
 for required_bin in desk-skills dump-mcp-catalog af-skills-ci-helper af-feature-map-check af-skills; do
   if [[ ! -x "${TARGET_DIR}/debug/${required_bin}" ]]; then

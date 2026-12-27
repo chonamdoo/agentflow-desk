@@ -1977,4 +1977,60 @@ for ok_jobs in "1" "2" "99"; do
   esac
 done
 
+RC_MISSING_BOX="$TMP_DIR/stage12-rc-missing"
+copy_tree "$POS_BOX" "$RC_MISSING_BOX"
+sed 's|printf '\''%s\\n'\'' "$rc" >"$pool_dir/$i.rc"|true|' "$POS_BOX/tools/check-adr-ci.sh" > "$RC_MISSING_BOX/tools/check-adr-ci.sh"
+set +e
+MISS_RC_OUT="$(
+  PATH="$RC_MISSING_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$TMP_DIR/stage12-rc-missing.log" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$RC_MISSING_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+)"
+MISS_RC_EC=$?
+set -e
+if [ "$MISS_RC_EC" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for missing Stage 12 rc file, got ${MISS_RC_EC}" >&2
+  printf '%s\n' "$MISS_RC_OUT" >&2
+  exit 1
+fi
+case "$MISS_RC_OUT" in
+  *"[journey FAIL rc=missing (harness-error)]"*"journey harness error count="*) ;;
+  *)
+    echo "FAIL: missing diagnostic for missing Stage 12 rc file" >&2
+    printf '%s\n' "$MISS_RC_OUT" >&2
+    exit 1
+    ;;
+esac
+
+RC_CORRUPT_BOX="$TMP_DIR/stage12-rc-corrupt"
+copy_tree "$POS_BOX" "$RC_CORRUPT_BOX"
+sed 's|printf '\''%s\\n'\'' "$rc" >"$pool_dir/$i.rc"|printf '\''corrupt\\n'\'' >"$pool_dir/$i.rc"|' "$POS_BOX/tools/check-adr-ci.sh" > "$RC_CORRUPT_BOX/tools/check-adr-ci.sh"
+set +e
+BAD_RC_OUT="$(
+  PATH="$RC_CORRUPT_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$TMP_DIR/stage12-rc-corrupt.log" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$RC_CORRUPT_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+)"
+BAD_RC_EC=$?
+set -e
+if [ "$BAD_RC_EC" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for corrupt Stage 12 rc file, got ${BAD_RC_EC}" >&2
+  printf '%s\n' "$BAD_RC_OUT" >&2
+  exit 1
+fi
+case "$BAD_RC_OUT" in
+  *"[journey FAIL rc=invalid (harness-error)]"*"journey harness error count="*) ;;
+  *)
+    echo "FAIL: missing diagnostic for corrupt Stage 12 rc file" >&2
+    printf '%s\n' "$BAD_RC_OUT" >&2
+    exit 1
+    ;;
+esac
+
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"
