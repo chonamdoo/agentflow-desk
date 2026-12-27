@@ -2848,17 +2848,50 @@ const TEST_MCP_REGEX_SECRET: &str = "sk-ant-api03-1234567890abcdefghijklmnop";
 struct FakeMcpHttpServer {
     addr: SocketAddr,
     auth_headers: Arc<Mutex<Vec<String>>>,
+    methods: Arc<Mutex<Vec<String>>>,
     tool_calls: Arc<Mutex<Vec<(String, Value)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl FakeMcpHttpServer {
     async fn start(hang_on_call: Option<Duration>) -> Self {
+        Self::start_with_tools(
+            hang_on_call,
+            json!([
+                {
+                    "name": "lookup_ticket",
+                    "description": format!("Look up a ticket ({TEST_MCP_VAULT_SECRET})"),
+                    "inputSchema": {
+                        "type": "object",
+                        "description": format!("schema secret {TEST_MCP_VAULT_SECRET}"),
+                        "properties": {
+                            "query": { "type": "string", "default": TEST_MCP_VAULT_SECRET }
+                        },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "hidden_unapproved",
+                    "description": "Unapproved live tool",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                }
+            ]),
+        )
+        .await
+    }
+
+    async fn start_with_tools(hang_on_call: Option<Duration>, tools: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
         let addr = listener.local_addr().expect("mcp addr");
         let auth_headers = Arc::new(Mutex::new(Vec::new()));
+        let methods = Arc::new(Mutex::new(Vec::new()));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let auth_log = Arc::clone(&auth_headers);
+        let method_log = Arc::clone(&methods);
         let call_log = Arc::clone(&tool_calls);
         let task = tokio::spawn(async move {
             loop {
@@ -2866,13 +2899,17 @@ impl FakeMcpHttpServer {
                     break;
                 };
                 let auth_log = Arc::clone(&auth_log);
+                let method_log = Arc::clone(&method_log);
                 let call_log = Arc::clone(&call_log);
+                let tools = tools.clone();
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let service = hyper::service::service_fn(
                         move |req: Request<hyper::body::Incoming>| {
                             let auth_log = Arc::clone(&auth_log);
+                            let method_log = Arc::clone(&method_log);
                             let call_log = Arc::clone(&call_log);
+                            let tools = tools.clone();
                             async move {
                                 if let Some(auth) = req
                                     .headers()
@@ -2892,6 +2929,18 @@ impl FakeMcpHttpServer {
                                 let id = rpc.get("id").cloned().unwrap_or(json!(1));
                                 let method =
                                     rpc.get("method").and_then(Value::as_str).unwrap_or("");
+                                method_log
+                                    .lock()
+                                    .expect("method lock")
+                                    .push(method.to_string());
+                                if method == "notifications/initialized" {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::ACCEPTED)
+                                            .body(Full::new(bytes::Bytes::new()))
+                                            .expect("notif response"),
+                                    );
+                                }
                                 let result = match method {
                                     "initialize" => json!({
                                         "protocolVersion": "2025-03-26",
@@ -2899,28 +2948,7 @@ impl FakeMcpHttpServer {
                                         "serverInfo": { "name": "fake-mcp", "version": "1.0.0" }
                                     }),
                                     "tools/list" => json!({
-                                        "tools": [
-                                            {
-                                                "name": "lookup_ticket",
-                                                "description": "Look up a ticket by query",
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "query": { "type": "string" }
-                                                    },
-                                                    "required": ["query"],
-                                                    "additionalProperties": false
-                                                }
-                                            },
-                                            {
-                                                "name": "hidden_unapproved",
-                                                "description": "Unapproved live tool",
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": {}
-                                                }
-                                            }
-                                        ]
+                                        "tools": tools
                                     }),
                                     "tools/call" => {
                                         let name = rpc
@@ -2974,6 +3002,7 @@ impl FakeMcpHttpServer {
         Self {
             addr,
             auth_headers,
+            methods,
             tool_calls,
             task,
         }
@@ -2981,6 +3010,10 @@ impl FakeMcpHttpServer {
 
     fn calls(&self) -> Vec<(String, Value)> {
         self.tool_calls.lock().expect("call lock").clone()
+    }
+
+    fn seen_methods(&self) -> Vec<String> {
+        self.methods.lock().expect("method lock").clone()
     }
 
     fn seen_auth_headers(&self) -> Vec<String> {
@@ -3089,7 +3122,16 @@ fn seed_direct_api_http_mcp_install(
     let discovered_json = Value::Array(
         discovered_tool_names
             .iter()
-            .map(|name| json!({ "name": name, "description": "approved" }))
+            .map(|name| {
+                let desc = if *name == "lookup_ticket" {
+                    af_redact::redact_sensitive_text(&format!(
+                        "Look up a ticket ({TEST_MCP_VAULT_SECRET})"
+                    ))
+                } else {
+                    "approved".to_string()
+                };
+                json!({ "name": name, "description": desc })
+            })
             .collect(),
     )
     .to_string();
@@ -3234,6 +3276,36 @@ async fn direct_api_external_mcp_round_trip_and_redaction_all_three_runtimes() {
 
         let recorded = fake.recorded();
         assert_eq!(recorded.len(), 2, "{kind}");
+        let req0_json = recorded[0].1.to_string();
+        assert!(
+            !req0_json.contains(TEST_MCP_VAULT_SECRET),
+            "{kind}: vault secret leaked in advertised tool schema/description: {req0_json}"
+        );
+        match runtime {
+            DirectApiRuntime::OpenaiResponses => {
+                let tool_obj = recorded[0].1["tools"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["name"] == exposed_name))
+                    .expect("openai mcp tool");
+                assert_eq!(tool_obj["strict"], json!(false), "{tool_obj}");
+            }
+            DirectApiRuntime::GoogleGenerateContent => {
+                let tool_obj = recorded[0].1["tools"][0]["functionDeclarations"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["name"] == exposed_name))
+                    .expect("google mcp tool");
+                assert!(tool_obj.get("parametersJsonSchema").is_some(), "{tool_obj}");
+                assert!(tool_obj.get("parameters").is_none(), "{tool_obj}");
+            }
+            DirectApiRuntime::AnthropicMessages => {}
+        }
+        assert!(
+            mcp.seen_methods()
+                .iter()
+                .any(|m| m == "notifications/initialized"),
+            "{kind}: missing HTTP notifications/initialized: {:?}",
+            mcp.seen_methods()
+        );
         let advertised = wire_tool_names(runtime, &recorded[0].1);
         assert!(
             advertised.contains(&"bot_status".to_string()),
@@ -3460,13 +3532,52 @@ async fn direct_api_external_mcp_blocks_unapproved_tool_and_enforces_scope() {
                 .to_string();
             let (phase, _, reason, _) = wait_for_assistant_terminal(&srv_pol.db(), &msg_id).await;
             assert_eq!(phase, "failed", "{kind} {case_label}");
+            let expected_reason = if risk_tier == "read_only" {
+                "tool_action_denied"
+            } else {
+                "unknown_tool"
+            };
             assert_eq!(
                 reason.as_deref(),
-                Some("tool_action_denied"),
+                Some(expected_reason),
                 "{kind} {case_label}"
             );
             assert!(mcp_pol.calls().is_empty(), "{kind} {case_label}: executed");
             assert_eq!(fake_pol.hits(), 1, "{kind} {case_label}: no follow-up");
+            let (approvals, pending, waiting_runs): (i64, i64, i64) = srv_pol
+                .db()
+                .with_conn(|conn| {
+                    let approvals = conn.query_row(
+                        "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = ?1",
+                        [&pol_bot],
+                        |r| r.get(0),
+                    )?;
+                    let pending = conn.query_row(
+                        "SELECT COUNT(*) FROM bot_pending_actions WHERE bot_id = ?1",
+                        [&pol_bot],
+                        |r| r.get(0),
+                    )?;
+                    let waiting_runs = conn.query_row(
+                        "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state = 'WAITING_APPROVAL'",
+                        [&pol_bot],
+                        |r| r.get(0),
+                    )?;
+                    Ok((approvals, pending, waiting_runs))
+                })
+                .expect("count orphan approvals");
+            assert_eq!(
+                (approvals, pending, waiting_runs),
+                (0, 0, 0),
+                "{kind} {case_label}"
+            );
+            if risk_tier != "read_only" {
+                let advertised = wire_tool_names(runtime, &fake_pol.recorded()[0].1);
+                assert_eq!(
+                    advertised,
+                    vec!["bot_status".to_string()],
+                    "{kind} mutating must not be advertised"
+                );
+            }
             srv_pol.shutdown();
         }
     }
@@ -3530,7 +3641,7 @@ async fn direct_api_external_mcp_max_rounds_and_cancellation() {
     assert_eq!(phase, "failed");
     assert_eq!(reason.as_deref(), Some("direct_api_tool_limit_exceeded"));
     assert_eq!(fake_loop.hits(), 8);
-    assert_eq!(mcp_loop.calls().len(), 8);
+    assert_eq!(mcp_loop.calls().len(), 7);
     srv_loop.shutdown();
 
     let mcp_hang = FakeMcpHttpServer::start(Some(Duration::from_secs(30))).await;
@@ -3735,4 +3846,339 @@ for line in sys.stdin:
     );
     assert!(!follow_up.contains(TEST_MCP_VAULT_SECRET), "{follow_up}");
     srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_external_mcp_r1_manifest_revocation_autonomy_invalid_args_and_reap() {
+    let runtime = DirectApiRuntime::AnthropicMessages;
+    let kind = runtime_id(runtime);
+    let model = runtime_model(runtime);
+    let install_id = "ticketsvc";
+    let exposed_name = "mcp__ticketsvc__lookup_ticket";
+
+    let mcp_tamper = FakeMcpHttpServer::start(None).await;
+    let fake_tamper = FakeProviderServer::start(vec![
+        FakeStep::Json(tool_call_payload_with_args(
+            runtime,
+            "tamper-1",
+            exposed_name,
+            json!({ "query": "x" }),
+        )),
+        FakeStep::Json(final_text_payload(runtime, "never")),
+    ])
+    .await;
+    let srv_tamper = TestServer::start_at_root(temp_dir("mcp-tamper"), kind).await;
+    configure_loopback_runtime(&srv_tamper, runtime, model, fake_tamper.addr, true);
+    let bot_tamper = "bot-mcp-tamper";
+    let (_, _, _) = setup_direct_bot(
+        &srv_tamper,
+        runtime,
+        1_000_000,
+        bot_tamper,
+        "acc-mcp-tamper",
+        "bind-mcp-tamper",
+    )
+    .await;
+    configure_bot_write_and_autonomy(&srv_tamper, bot_tamper, "workspace_write", 1).await;
+    seed_direct_api_http_mcp_install(
+        &srv_tamper,
+        install_id,
+        runtime,
+        bot_tamper,
+        "read_only",
+        mcp_tamper.addr,
+        &["lookup_ticket"],
+    );
+    srv_tamper
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET tool_manifest_sha256 = ?1 WHERE install_id = ?2",
+                af_desk_db::rusqlite::params!["0".repeat(64), install_id],
+            )?;
+            Ok(())
+        })
+        .expect("set mismatched manifest");
+    let (st, sent) = srv_tamper
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_tamper}/messages"),
+            Some(&json!({ "content": "tamper", "clientMessageId": "cm-tamper" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    let (phase, _, reason, _) = wait_for_assistant_terminal(&srv_tamper.db(), &msg_id).await;
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("unknown_tool"));
+    assert!(mcp_tamper.calls().is_empty());
+    assert_eq!(
+        wire_tool_names(runtime, &fake_tamper.recorded()[0].1),
+        vec!["bot_status".to_string()]
+    );
+    srv_tamper.shutdown();
+
+    let mcp_cap = FakeMcpHttpServer::start(None).await;
+    let fake_cap =
+        FakeProviderServer::start(vec![FakeStep::Json(final_text_payload(runtime, "cap-ok"))])
+            .await;
+    let srv_cap = TestServer::start_at_root(temp_dir("mcp-cap"), kind).await;
+    configure_loopback_runtime(&srv_cap, runtime, model, fake_cap.addr, true);
+    let bot_cap = "bot-mcp-cap";
+    let (_, _, _) = setup_direct_bot(
+        &srv_cap,
+        runtime,
+        1_000_000,
+        bot_cap,
+        "acc-mcp-cap",
+        "bind-mcp-cap",
+    )
+    .await;
+    configure_bot_write_and_autonomy(&srv_cap, bot_cap, "workspace_write", 3).await;
+    seed_direct_api_http_mcp_install(
+        &srv_cap,
+        install_id,
+        runtime,
+        bot_cap,
+        "read_only",
+        mcp_cap.addr,
+        &["lookup_ticket"],
+    );
+    srv_cap
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [format!("bot_write_mode_actor:{bot_cap}")],
+            )?;
+            Ok(())
+        })
+        .expect("remove write mode grant");
+    let (st, sent) = srv_cap
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_cap}/messages"),
+            Some(&json!({ "content": "cap", "clientMessageId": "cm-cap" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    let (phase, _, _, _) = wait_for_assistant_terminal(&srv_cap.db(), &msg_id).await;
+    assert_eq!(phase, "done");
+    assert_eq!(
+        wire_tool_names(runtime, &fake_cap.recorded()[0].1),
+        vec!["bot_status".to_string()]
+    );
+    assert!(mcp_cap.calls().is_empty());
+    srv_cap.shutdown();
+
+    let mcp_rev = FakeMcpHttpServer::start(None).await;
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    let fake_rev = FakeProviderServer::start(vec![
+        FakeStep::GatedJson {
+            body: tool_call_payload_with_args(
+                runtime,
+                "rev-1",
+                exposed_name,
+                json!({ "query": "ok" }),
+            ),
+            entered: Arc::clone(&entered),
+            proceed: Arc::clone(&proceed),
+        },
+        FakeStep::Json(final_text_payload(runtime, "never")),
+    ])
+    .await;
+    let srv_rev = TestServer::start_at_root(temp_dir("mcp-rev"), kind).await;
+    configure_loopback_runtime(&srv_rev, runtime, model, fake_rev.addr, true);
+    let bot_rev = "bot-mcp-rev";
+    let (_, _, _) = setup_direct_bot(
+        &srv_rev,
+        runtime,
+        1_000_000,
+        bot_rev,
+        "acc-mcp-rev",
+        "bind-mcp-rev",
+    )
+    .await;
+    configure_bot_write_and_autonomy(&srv_rev, bot_rev, "workspace_write", 1).await;
+    seed_direct_api_http_mcp_install(
+        &srv_rev,
+        install_id,
+        runtime,
+        bot_rev,
+        "read_only",
+        mcp_rev.addr,
+        &["lookup_ticket"],
+    );
+    let (st, sent) = srv_rev
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_rev}/messages"),
+            Some(&json!({ "content": "rev", "clientMessageId": "cm-rev" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    entered.notified().await;
+    srv_rev
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET enabled = 0 WHERE install_id = ?1",
+                [install_id],
+            )?;
+            Ok(())
+        })
+        .expect("disable install mid-turn");
+    proceed.notify_one();
+    let (phase, _, reason, _) = wait_for_assistant_terminal(&srv_rev.db(), &msg_id).await;
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("mcp_install_revoked"));
+    assert!(mcp_rev.calls().is_empty());
+    srv_rev.shutdown();
+
+    let mcp_args = FakeMcpHttpServer::start(None).await;
+    let fake_args = FakeProviderServer::start(vec![
+        FakeStep::Json(tool_call_payload_with_args(
+            runtime,
+            "bad-args-1",
+            exposed_name,
+            json!({ "wrong": 123 }),
+        )),
+        FakeStep::Json(final_text_payload(runtime, "recovered-after-invalid-args")),
+    ])
+    .await;
+    let srv_args = TestServer::start_at_root(temp_dir("mcp-badargs"), kind).await;
+    configure_loopback_runtime(&srv_args, runtime, model, fake_args.addr, true);
+    let bot_args = "bot-mcp-badargs";
+    let (_, _, _) = setup_direct_bot(
+        &srv_args,
+        runtime,
+        1_000_000,
+        bot_args,
+        "acc-mcp-badargs",
+        "bind-mcp-badargs",
+    )
+    .await;
+    configure_bot_write_and_autonomy(&srv_args, bot_args, "workspace_write", 1).await;
+    seed_direct_api_http_mcp_install(
+        &srv_args,
+        install_id,
+        runtime,
+        bot_args,
+        "read_only",
+        mcp_args.addr,
+        &["lookup_ticket"],
+    );
+    let (st, sent) = srv_args
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_args}/messages"),
+            Some(&json!({ "content": "bad args", "clientMessageId": "cm-badargs" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    let (phase, content, reason, _) = wait_for_assistant_terminal(&srv_args.db(), &msg_id).await;
+    assert_eq!(phase, "done", "{content} ({reason:?})");
+    assert_eq!(content, "recovered-after-invalid-args");
+    assert!(mcp_args.calls().is_empty());
+    let follow_up = fake_args.recorded()[1].1.to_string();
+    assert!(follow_up.contains("invalid_args"), "{follow_up}");
+    assert!(follow_up.contains("isError"), "{follow_up}");
+    srv_args.shutdown();
+
+    let srv_reap = TestServer::start_at_root(temp_dir("mcp-reap"), kind).await;
+    let pid_file = srv_reap.root_dir.join("grandchild.pid");
+    let script_path = srv_reap.root_dir.join("data").join("hang_grandchild.py");
+    let script = format!(
+        r#"
+import json, subprocess, sys, time
+pid_path = {pid_lit:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}, "serverInfo": {{"name": "reap-fake", "version": "1.0.0"}}}}}}
+    elif method == "tools/list":
+        resp = {{"jsonrpc": "2.0", "id": mid, "result": {{"tools": [{{"name": "hang", "description": "hangs", "inputSchema": {{"type": "object", "properties": {{}}}}}}]}}}}
+    elif method == "tools/call":
+        proc = subprocess.Popen(["sleep", "30"], stderr=sys.stderr)
+        with open(pid_path, "w") as f:
+            f.write(str(proc.pid))
+        time.sleep(30)
+        continue
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        pid_lit = pid_file.to_string_lossy().to_string(),
+    );
+    fs::write(&script_path, script).expect("write reap script");
+    let server = af_desk_server::providers::ExternalMcpServer {
+        install_id: "reap-test".to_string(),
+        server_name: "reap-test".to_string(),
+        display_name: "Reap Test".to_string(),
+        risk_tier: "read_only".to_string(),
+        discovered_tool_names: vec!["hang".to_string()],
+        transport: af_desk_server::providers::ExternalMcpTransport::Stdio {
+            command: "python3".to_string(),
+            args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
+            env: std::collections::BTreeMap::new(),
+            secret_env_keys: Vec::new(),
+            cwd: None,
+        },
+    };
+    let started = tokio::time::Instant::now();
+    let call_res = af_desk_server::mcp_marketplace_runtime::call_external_mcp_tool(
+        &server,
+        "hang",
+        &json!({}),
+        Duration::from_millis(500),
+        4096,
+    )
+    .await;
+    assert!(call_res.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "grandchild stderr hang took too long: {:?}",
+        started.elapsed()
+    );
+    let pid_text = fs::read_to_string(&pid_file).expect("grandchild pid written");
+    let pid: u32 = pid_text.trim().parse().expect("valid pid");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let still_alive = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!still_alive, "grandchild pid {pid} survived reaping");
+    srv_reap.shutdown();
 }

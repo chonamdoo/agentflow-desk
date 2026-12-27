@@ -605,6 +605,7 @@ const DIRECT_API_TURN_DEADLINE: Duration = Duration::from_secs(120);
 const DIRECT_API_MCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_API_MCP_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_API_MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const DIRECT_API_MAX_EXTERNAL_TOOLS: usize = 64;
 
 pub use crate::bot_shared::binding_selection_conflict_error;
 use crate::bot_shared::direct_api_runtime_from_harness;
@@ -6167,28 +6168,52 @@ fn validate_direct_api_tool_args(args: &Value) -> Result<(), CliTurnError> {
     Ok(())
 }
 
-fn redact_direct_api_text(raw: &str) -> String {
-    match inspect_chat_markdown_for_persistence(raw) {
+fn scrub_direct_api_text(raw: &str, extra_secrets: &[String]) -> String {
+    let base = match inspect_chat_markdown_for_persistence(raw) {
         SecretVerdict::Clean => raw.to_string(),
         SecretVerdict::Sensitive { .. } | SecretVerdict::Indeterminate { .. } => {
             redact_sensitive_text_untruncated(raw)
         }
-    }
+    };
+    crate::mcp_marketplace_runtime::scrub_text_with_secrets(&base, extra_secrets)
 }
 
-fn scrub_direct_api_text(raw: &str, extra_secrets: &[String]) -> String {
-    let mut out = redact_direct_api_text(raw);
-    for secret in extra_secrets {
-        if secret.len() >= 6 && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "[REDACTED]");
+fn format_bounded_tool_error_json(raw_error: &str, max_bytes: usize) -> String {
+    let encoded = json!({ "isError": true, "error": raw_error }).to_string();
+    if encoded.len() <= max_bytes {
+        return encoded;
+    }
+    const TRUNCATED_SUFFIX: &str = "...[truncated]";
+    let shell_len = json!({ "isError": true, "error": "" }).to_string().len();
+    let max_msg_bytes = max_bytes.saturating_sub(shell_len + TRUNCATED_SUFFIX.len());
+    let mut end = max_msg_bytes.min(raw_error.len());
+    while end > 0 && !raw_error.is_char_boundary(end) {
+        end -= 1;
+    }
+    loop {
+        let candidate = json!({
+            "isError": true,
+            "error": format!("{}{TRUNCATED_SUFFIX}", &raw_error[..end]),
+        })
+        .to_string();
+        if candidate.len() <= max_bytes || end == 0 {
+            return if candidate.len() <= max_bytes {
+                candidate
+            } else {
+                r#"{"isError":true}"#.to_string()
+            };
+        }
+        end -= 1;
+        while end > 0 && !raw_error.is_char_boundary(end) {
+            end -= 1;
         }
     }
-    out
 }
 
 struct PreparedDirectApiMcpTool {
     descriptor: crate::mcp_marketplace_runtime::ExternalMcpToolDescriptor,
     server: crate::providers::ExternalMcpServer,
+    approved_manifest_sha256: Option<String>,
 }
 
 struct PreparedDirectApiTools {
@@ -6256,7 +6281,7 @@ where
 async fn prepare_direct_api_tools(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    target_runtime: crate::direct_api::DirectApiRuntime,
+    target: &DirectApiTarget,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     deadline: tokio::time::Instant,
     cancel_watch_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -6278,12 +6303,40 @@ async fn prepare_direct_api_tools(
             context: BotTurnContext::Direct,
             cwd_kind,
         });
-    let servers = match await_with_turn_cancel(
+    let bot_settings = af_desk_db::read_settings_json(&runtime.data_dir);
+    let policy_bot_id = turn.bot_id().to_owned();
+    let policy_provider = target.runtime.as_str();
+    let policy_model = target.model.clone();
+    let initial_policy = turn_perm.permission.policy();
+    let caller_grant = turn.elevation_grant;
+    let effective_permission = run_db(&runtime.db, move |db| {
+        let autonomy_input = crate::policy_shadow::build_bot_or_room_autonomy_input(
+            crate::policy_shadow::BotRoomAutonomyParams {
+                db,
+                settings: &bot_settings,
+                bot_id: &policy_bot_id,
+                provider: policy_provider,
+                model: Some(policy_model.as_str()),
+                permission_policy: initial_policy,
+                parent_policy: None,
+                attended: true,
+                caller_grant,
+            },
+        );
+        let (enforced_autonomy, enforced_ask) =
+            af_protocol::policy::effective_autonomy(&autonomy_input);
+        Ok(turn_perm
+            .permission
+            .clamp_bot_turn_with_policy(enforced_autonomy, enforced_ask))
+    })
+    .await
+    .map_err(bot_db_error)?;
+    let entries = match await_with_turn_cancel(
         crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs_for_direct_api(
             &runtime.db,
             runtime.state.vault(),
-            target_runtime,
-            turn_perm.permission,
+            target.runtime,
+            effective_permission,
             turn.bot_id(),
         ),
         cancel.as_deref_mut(),
@@ -6307,9 +6360,15 @@ async fn prepare_direct_api_tools(
             ));
         }
     };
+    let servers: Vec<crate::providers::ExternalMcpServer> =
+        entries.iter().map(|e| e.server.clone()).collect();
     let extra_secrets =
         crate::mcp_marketplace_runtime::collect_external_mcp_secret_values(&servers);
-    for server in servers {
+    for entry in entries {
+        let remaining_tools = DIRECT_API_MAX_EXTERNAL_TOOLS.saturating_sub(mcp_tools.len());
+        if remaining_tools == 0 {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(CliTurnError::new(
@@ -6319,10 +6378,11 @@ async fn prepare_direct_api_tools(
         }
         let discover_timeout = DIRECT_API_MCP_DISCOVER_TIMEOUT.min(remaining);
         let discovered = match await_with_turn_cancel(
-            crate::mcp_marketplace_runtime::discover_external_mcp_tools(
-                &server,
+            crate::mcp_marketplace_runtime::discover_direct_api_mcp_tools(
+                &entry,
                 discover_timeout,
                 &mut seen_names,
+                remaining_tools,
             ),
             cancel.as_deref_mut(),
             deadline,
@@ -6357,7 +6417,8 @@ async fn prepare_direct_api_tools(
                         descriptor.exposed_name.clone(),
                         PreparedDirectApiMcpTool {
                             descriptor,
-                            server: server.clone(),
+                            server: entry.server.clone(),
+                            approved_manifest_sha256: entry.approved_manifest_sha256.clone(),
                         },
                     );
                 }
@@ -6365,7 +6426,7 @@ async fn prepare_direct_api_tools(
             Err(err) => {
                 eprintln!(
                     "direct_api: external MCP discovery skipped for {}: {}",
-                    server.install_id,
+                    entry.server.install_id,
                     scrub_direct_api_text(&err, &extra_secrets)
                 );
             }
@@ -6555,6 +6616,7 @@ async fn verify_direct_api_turn_pin_unchanged(
     turn: &BotChatTurn,
     target: &DirectApiTarget,
     pin: &crate::direct_api::DirectApiTurnPin,
+    mcp_install: Option<(&str, Option<&str>)>,
 ) -> Result<(), CliTurnError> {
     check_bot_active(runtime, turn).await?;
     let bot_id = turn.bot_id().to_owned();
@@ -6562,8 +6624,10 @@ async fn verify_direct_api_turn_pin_unchanged(
     let expected_key_gen = target.key_generation.max(pin.key_generation);
     let expected_account = pin.account_id.clone();
     let expected_model = pin.model.clone();
+    let expected_runtime_enum = target.runtime;
     let expected_runtime = target.runtime.as_str();
     let expected_estop_epoch = pin.estop_epoch;
+    let mcp_check = mcp_install.map(|(id, sha)| (id.to_string(), sha.map(ToString::to_string)));
     run_db(&runtime.db, move |db| {
         let (_, _, estop_epoch) = db.get_estop_state()?;
         if estop_epoch != expected_estop_epoch {
@@ -6600,6 +6664,23 @@ async fn verify_direct_api_turn_pin_unchanged(
                 code: af_desk_db::DIRECT_API_BINDING_CHANGED,
                 message: "Direct API binding changed during tool execution".to_string(),
             });
+        }
+        if let Some((install_id, expected_manifest_sha)) = mcp_check.as_ref() {
+            let install = db.get_mcp_install(install_id).map_err(|_| DbError::Conflict {
+                code: "mcp_install_revoked",
+                message: "External MCP install was removed during turn".to_string(),
+            })?;
+            if !crate::mcp_marketplace_runtime::direct_api_mcp_install_still_authorized(
+                &install,
+                expected_runtime_enum,
+                &bot_id,
+                expected_manifest_sha.as_deref(),
+            ) {
+                return Err(DbError::Conflict {
+                    code: "mcp_install_revoked",
+                    message: "External MCP install is no longer authorized for this bot".to_string(),
+                });
+            }
         }
         Ok(())
     })
@@ -6668,7 +6749,7 @@ async fn run_direct_api_turn(
     let prepared_tools = prepare_direct_api_tools(
         runtime,
         turn,
-        target.runtime,
+        &target,
         cancel.as_deref_mut(),
         deadline,
         &mut cancel_watch_rx,
@@ -6677,6 +6758,7 @@ async fn run_direct_api_turn(
     let tools = prepared_tools.defs;
     let mcp_tools = prepared_tools.mcp_tools;
     let extra_secrets = prepared_tools.extra_secrets;
+    let mut context_tainted = false;
     let user_text = prompt_with_material(
         &runtime.db,
         &runtime.data_dir,
@@ -6794,6 +6876,12 @@ async fn run_direct_api_turn(
                 resume_rotation: None,
             }));
         }
+        if call_index + 1 >= DIRECT_API_MAX_ROUNDS {
+            return Err(CliTurnError::new(
+                "direct_api_tool_limit_exceeded",
+                "Direct API turn exceeded maximum call rounds",
+            ));
+        }
         messages.push(DirectApiMessage::Assistant {
             text: response.text.clone(),
             tool_calls: response.tool_calls.clone(),
@@ -6893,7 +6981,7 @@ async fn run_direct_api_turn(
                     None,
                 )
             };
-            let gate_result = run_db(&runtime.db, move |db| {
+            let gate_result = match run_db(&runtime.db, move |db| {
                 let registered_tools = [af_desk_db::bot_policy::RegisteredTool {
                     tool: tool_name.clone(),
                     class: action_class,
@@ -6903,7 +6991,7 @@ async fn run_direct_api_turn(
                     connector_id,
                     guard_key: None,
                 }];
-                db.evaluate_and_gate_bot_tool_action_with_schema(
+                db.evaluate_non_interactive_bot_tool_action_with_schema(
                     af_desk_db::write_bots::ProposeBotToolInput {
                         bot_id: &bot_id,
                         run_id: None,
@@ -6925,7 +7013,7 @@ async fn run_direct_api_turn(
                         tool_manifest_sha256: manifest_sha256.as_deref(),
                         credential_id: None,
                         amount: None,
-                        tainted: false,
+                        tainted: context_tainted,
                         in_room_handoff: Some(false),
                         registered_tools: &registered_tools,
                         known_recipients: &[],
@@ -6940,7 +7028,28 @@ async fn run_direct_api_turn(
                 )
             })
             .await
-            .map_err(bot_db_error)?;
+            {
+                Ok(val) => val,
+                Err(DbError::InvalidInput {
+                    code: "invalid_args",
+                    message,
+                }) if maybe_mcp.is_some() => {
+                    let safe = scrub_direct_api_text(&message, &extra_secrets);
+                    let content = format_bounded_tool_error_json(
+                        &format!("invalid_args: {safe}"),
+                        DIRECT_API_MAX_TOOL_OUTPUT_BYTES,
+                    );
+                    push_activity_event(tool_events, "tool", &tc.name, call_id);
+                    results.push(DirectApiToolResult {
+                        call_id: call_id.to_string(),
+                        wire_id: tc.wire_id.clone(),
+                        name: tc.name.clone(),
+                        content,
+                    });
+                    continue;
+                }
+                Err(err) => return Err(bot_db_error(err)),
+            };
             let effect = gate_result
                 .get("effect")
                 .and_then(Value::as_str)
@@ -6955,7 +7064,19 @@ async fn run_direct_api_turn(
                     format!("Direct API tool call denied: {reason}"),
                 ));
             }
-            verify_direct_api_turn_pin_unchanged(runtime, turn, &target, &pin).await?;
+            verify_direct_api_turn_pin_unchanged(
+                runtime,
+                turn,
+                &target,
+                &pin,
+                maybe_mcp.map(|m| {
+                    (
+                        m.descriptor.install_id.as_str(),
+                        m.approved_manifest_sha256.as_deref(),
+                    )
+                }),
+            )
+            .await?;
             let raw_output = if let Some(mcp_tool) = maybe_mcp {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
@@ -6980,15 +7101,18 @@ async fn run_direct_api_turn(
                 .await
                 {
                     TurnWaitOutcome::Completed(Ok(outcome)) => {
+                        context_tainted = true;
                         if outcome.is_error {
-                            json!({ "isError": true, "error": outcome.output }).to_string()
+                            let safe = scrub_direct_api_text(&outcome.output, &extra_secrets);
+                            format_bounded_tool_error_json(&safe, DIRECT_API_MAX_TOOL_OUTPUT_BYTES)
                         } else {
                             outcome.output
                         }
                     }
                     TurnWaitOutcome::Completed(Err(err)) => {
+                        context_tainted = true;
                         let safe = scrub_direct_api_text(&err, &extra_secrets);
-                        json!({ "isError": true, "error": safe }).to_string()
+                        format_bounded_tool_error_json(&safe, DIRECT_API_MAX_TOOL_OUTPUT_BYTES)
                     }
                     TurnWaitOutcome::Cancelled => {
                         check_bot_active(runtime, turn).await?;
@@ -7018,7 +7142,15 @@ async fn run_direct_api_turn(
                 .await
                 .map_err(bot_db_error)?
             };
-            let redacted_output = scrub_direct_api_text(&raw_output, &extra_secrets);
+            let mut redacted_output = scrub_direct_api_text(&raw_output, &extra_secrets);
+            if maybe_mcp.is_some() && redacted_output.len() > DIRECT_API_MAX_TOOL_OUTPUT_BYTES {
+                let mut end = DIRECT_API_MAX_TOOL_OUTPUT_BYTES.saturating_sub(12);
+                while end > 0 && !redacted_output.is_char_boundary(end) {
+                    end -= 1;
+                }
+                redacted_output.truncate(end);
+                redacted_output.push_str("\n[truncated]");
+            }
             push_activity_event(tool_events, "tool", &tc.name, call_id);
             results.push(DirectApiToolResult {
                 call_id: call_id.to_string(),

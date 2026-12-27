@@ -29,6 +29,9 @@ const MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_STDIO_MAX_LINE_BYTES: usize = 1024 * 1024;
 const MCP_STDIO_MAX_SKIP_LINES: usize = 64;
 const MCP_STDERR_TAIL_BYTES: usize = 4096;
+const MCP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const MCP_PROCESS_REAP_GRACE: Duration = Duration::from_millis(300);
+const MCP_HTTPS_MAX_TIME_SECS: u64 = 15;
 const MCP_MAX_TOOL_PAGES: usize = 5;
 const MCP_MAX_TOOLS: usize = 256;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -801,13 +804,20 @@ async fn spawn_stdio_mcp_child(
     args: &[String],
     env: &BTreeMap<String, String>,
     cwd: Option<&str>,
+    capture_stderr: bool,
 ) -> Result<tokio::process::Child, String> {
     let mut cmd = Command::new(command);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(args)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
     for safe_key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
         if let Some(val) = std::env::var_os(safe_key) {
@@ -953,6 +963,40 @@ async fn list_stdio_raw_tools(
     Ok((tools, more_pages))
 }
 
+async fn reap_stdio_mcp_child(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut crate::process_group::ProcessGroupGuard,
+) {
+    if let Some(pgid) = child.id() {
+        crate::process_group::reap_held_process_group(child, pgid, MCP_PROCESS_REAP_GRACE).await;
+    } else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    pg_guard.disarm();
+}
+
+async fn drain_stderr_tail_bounded(
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    secrets: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut handle = stderr_task?;
+    let collected = match timeout(MCP_STDERR_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            handle.abort();
+            return None;
+        }
+    };
+    let trimmed = collected.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(scrub_secret_output(trimmed, secrets))
+    }
+}
+
 async fn probe_stdio_mcp(
     spec: &Value,
     secrets: &BTreeMap<String, String>,
@@ -1008,7 +1052,7 @@ async fn probe_stdio_mcp(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut child = match spawn_stdio_mcp_child(command, &args, &env, cwd).await {
+    let mut child = match spawn_stdio_mcp_child(command, &args, &env, cwd, true).await {
         Ok(c) => c,
         Err(msg) => {
             return McpProbeOutcome {
@@ -1020,9 +1064,11 @@ async fn probe_stdio_mcp(
             };
         }
     };
+    let mut pg_guard =
+        crate::process_group::ProcessGroupGuard::new(child.id(), MCP_PROCESS_REAP_GRACE);
 
     let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
+        reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
         let msg = "MCP server stdin pipe unavailable".to_string();
         return McpProbeOutcome {
             ok: false,
@@ -1033,7 +1079,8 @@ async fn probe_stdio_mcp(
         };
     };
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
+        drop(stdin);
+        reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
         let msg = "MCP server stdout pipe unavailable".to_string();
         return McpProbeOutcome {
             ok: false,
@@ -1064,17 +1111,10 @@ async fn probe_stdio_mcp(
 
     let outcome = timeout(MCP_PROBE_TIMEOUT, probe_fut).await;
     drop(stdin);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    drop(reader);
+    reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
 
-    let stderr_tail = match stderr_task {
-        Some(handle) => handle
-            .await
-            .ok()
-            .map(|s| scrub_secret_output(s.trim(), secrets))
-            .filter(|s| !s.is_empty()),
-        None => None,
-    };
+    let stderr_tail = drain_stderr_tail_bounded(stderr_task, secrets).await;
     let duration_ms = elapsed_ms(started);
 
     match outcome {
@@ -1151,6 +1191,38 @@ type HttpMcpInitInfo = (
     Vec<(String, String)>,
 );
 
+fn verify_jsonrpc_reply_id(reply: &Value, expected_id: u64) -> Result<(), String> {
+    if reply.get("id").and_then(Value::as_u64) == Some(expected_id) {
+        Ok(())
+    } else {
+        Err(format!(
+            "JSON-RPC reply id mismatch (expected {expected_id})"
+        ))
+    }
+}
+
+async fn post_mcp_jsonrpc_notification(url: &Url, headers: &[(String, String)], body: &Value) {
+    let _ = match url.scheme() {
+        "http" => post_http_jsonrpc_raw(url, headers, body).await.map(|_| ()),
+        "https" => {
+            let Ok(body_json) = serde_json::to_string(body) else {
+                return;
+            };
+            let mut full_headers = Vec::with_capacity(headers.len() + 2);
+            full_headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            full_headers.push((
+                "Accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ));
+            full_headers.extend_from_slice(headers);
+            exec_hardened_https_curl(url, "POST", &full_headers, Some(&body_json), None)
+                .await
+                .map(|_| ())
+        }
+        _ => Ok(()),
+    };
+}
+
 async fn initialize_http_mcp_session(
     parsed: &Url,
     headers: &[(String, String)],
@@ -1168,6 +1240,7 @@ async fn initialize_http_mcp_session(
     let (init_reply, session_id) = post_mcp_jsonrpc(parsed, headers, &init_req)
         .await
         .map_err(|e| ("initialize", e))?;
+    verify_jsonrpc_reply_id(&init_reply, 1).map_err(|e| ("initialize", e))?;
     let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
     let protocol_version = init_result
         .get("protocolVersion")
@@ -1195,6 +1268,12 @@ async fn initialize_http_mcp_session(
     if let Some(sid) = session_id {
         session_headers.push(("Mcp-Session-Id".to_string(), sid));
     }
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    post_mcp_jsonrpc_notification(parsed, &session_headers, &notif).await;
     Ok((
         server_name,
         server_version,
@@ -1225,6 +1304,7 @@ async fn list_http_raw_tools(
         let (list_reply, _) = post_mcp_jsonrpc(parsed, session_headers, &list_req)
             .await
             .map_err(|e| ("tools_list", e))?;
+        verify_jsonrpc_reply_id(&list_reply, next_id).map_err(|e| ("tools_list", e))?;
         let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
         if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
             let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
@@ -1567,7 +1647,7 @@ fn build_hardened_https_curl_args(pinned_dns: Option<&(String, u16, IpAddr)>) ->
         "--connect-timeout".to_string(),
         "5".to_string(),
         "--max-time".to_string(),
-        "10".to_string(),
+        MCP_HTTPS_MAX_TIME_SECS.to_string(),
         "--max-filesize".to_string(),
         MCP_STDIO_MAX_LINE_BYTES.to_string(),
         "-w".to_string(),
@@ -2233,11 +2313,11 @@ pub async fn refresh_remote_catalog(
     }))
 }
 
-async fn post_http_jsonrpc(
+async fn post_http_jsonrpc_raw(
     url: &Url,
     headers: &[(String, String)],
     body: &Value,
-) -> Result<(Value, Option<String>), String> {
+) -> Result<(Vec<u8>, Option<String>), String> {
     let host = url.host_str().ok_or("URL missing host")?;
     let port = url.port_or_known_default().ok_or("URL missing port")?;
     let addr = format!("{host}:{port}");
@@ -2286,6 +2366,15 @@ async fn post_http_jsonrpc(
     if !status.is_success() {
         return Err(format!("HTTP status {status}"));
     }
+    Ok((bytes.to_vec(), session_id))
+}
+
+async fn post_http_jsonrpc(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let (bytes, session_id) = post_http_jsonrpc_raw(url, headers, body).await?;
     let parsed = parse_mcp_http_response_body(&bytes)?;
     Ok((parsed, session_id))
 }
@@ -2373,24 +2462,65 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-fn scrub_secret_output(raw: &str, secrets: &BTreeMap<String, String>) -> String {
-    let mut out = redact_sensitive_text(raw);
-    for value in secrets.values() {
-        if value.len() >= 6 && out.contains(value.as_str()) {
-            out = out.replace(value.as_str(), "[REDACTED]");
+fn redact_exact_secrets(mut text: String, secrets: &[String]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    ordered.dedup();
+    for value in ordered {
+        if text.contains(value) {
+            text = text.replace(value, "[REDACTED]");
         }
     }
-    out
+    text
+}
+
+pub fn scrub_text_with_secrets(raw: &str, secrets: &[String]) -> String {
+    redact_exact_secrets(redact_sensitive_text_untruncated(raw), secrets)
+}
+
+fn scrub_secret_output(raw: &str, secrets: &BTreeMap<String, String>) -> String {
+    let values: Vec<String> = secrets.values().cloned().collect();
+    redact_exact_secrets(redact_sensitive_text(raw), &values)
 }
 
 fn scrub_secret_output_untruncated(raw: &str, secrets: &BTreeMap<String, String>) -> String {
-    let mut out = redact_sensitive_text_untruncated(raw);
-    for value in secrets.values() {
-        if value.len() >= 6 && out.contains(value.as_str()) {
-            out = out.replace(value.as_str(), "[REDACTED]");
+    let values: Vec<String> = secrets.values().cloned().collect();
+    scrub_text_with_secrets(raw, &values)
+}
+
+fn scrub_secret_value_recursive(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(s) => {
+            *s = scrub_text_with_secrets(s, secrets);
         }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_secret_value_recursive(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            for (k, mut v) in entries {
+                let clean_key = scrub_text_with_secrets(&k, secrets);
+                scrub_secret_value_recursive(&mut v, secrets);
+                map.insert(clean_key, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
-    out
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = raw.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        raw.get(prefix.len()..)
+    } else {
+        None
+    }
 }
 
 fn truncate_utf8_with_marker(text: &str, max_bytes: usize) -> String {
@@ -2438,10 +2568,8 @@ fn collect_server_secret_values(
                 {
                     secrets.insert(key.clone(), val.clone());
                     for prefix in ["Bearer ", "Basic "] {
-                        if val.len() > prefix.len()
-                            && val[..prefix.len()].eq_ignore_ascii_case(prefix)
-                        {
-                            let token = val[prefix.len()..].trim();
+                        if let Some(rest) = strip_ascii_prefix_ignore_case(val, prefix) {
+                            let token = rest.trim();
                             if !token.is_empty() {
                                 secrets.insert(format!("{key}#token"), token.to_string());
                             }
@@ -2460,11 +2588,12 @@ pub fn collect_external_mcp_secret_values(
     let mut values = Vec::new();
     for server in servers {
         for val in collect_server_secret_values(server).into_values() {
-            if val.len() >= 6 && !values.contains(&val) {
+            if !val.is_empty() && !values.contains(&val) {
                 values.push(val);
             }
         }
     }
+    values.sort_by_key(|s| std::cmp::Reverse(s.len()));
     values
 }
 
@@ -2484,22 +2613,49 @@ async fn write_jsonrpc_line(
         .map_err(|e| format!("Failed to flush JSON-RPC request: {e}"))
 }
 
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("Failed to read MCP stdout: {e}"))?;
+        if buf.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(line))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if line.len().saturating_add(take_len) > max_bytes {
+                return Err("MCP server response line exceeded safety cap".to_string());
+            }
+            line.extend_from_slice(&buf[..take_len]);
+            reader.consume(take_len);
+            return Ok(Some(line));
+        }
+        let avail = buf.len();
+        if line.len().saturating_add(avail) > max_bytes {
+            return Err("MCP server response line exceeded safety cap".to_string());
+        }
+        line.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
 async fn read_jsonrpc_reply(
     reader: &mut BufReader<tokio::process::ChildStdout>,
     expected_id: u64,
 ) -> Result<Value, String> {
     for _ in 0..MCP_STDIO_MAX_SKIP_LINES {
-        let mut line = Vec::new();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|e| format!("Failed to read MCP stdout: {e}"))?;
-        if n == 0 {
+        let Some(line) = read_bounded_line(reader, MCP_STDIO_MAX_LINE_BYTES).await? else {
             return Err("MCP server closed stdout before replying".to_string());
-        }
-        if line.len() > MCP_STDIO_MAX_LINE_BYTES {
-            return Err("MCP server response line exceeded safety cap".to_string());
-        }
+        };
         let text = String::from_utf8_lossy(&line);
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -3291,13 +3447,8 @@ impl ExternalMcpTarget {
                 permission.allows_external_mcp_server(provider, isolation, risk_tier)
             }
             Self::DirectApi(_) => {
-                if !permission.allows_external_mcp_installs(isolation) {
-                    return false;
-                }
-                if risk_tier.trim().eq_ignore_ascii_case("read_only") {
-                    return true;
-                }
-                permission.allows_mutating_external_mcp()
+                permission.allows_external_mcp_installs(isolation)
+                    && risk_tier.trim().eq_ignore_ascii_case("read_only")
             }
         }
     }
@@ -3776,19 +3927,124 @@ fn format_mcp_tool_call_output(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedMcpToolSnapshot {
+    pub description: Option<String>,
+    pub input_schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApiExternalMcpServer {
+    pub server: crate::providers::ExternalMcpServer,
+    pub approved_manifest_sha256: Option<String>,
+    pub approved_tools: BTreeMap<String, ApprovedMcpToolSnapshot>,
+}
+
+fn build_approved_tools_from_install(install: &Value) -> BTreeMap<String, ApprovedMcpToolSnapshot> {
+    let mut out = BTreeMap::new();
+    let Some(list) = install.get("discoveredTools").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in list {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let input_schema = item.get("inputSchema").filter(|v| v.is_object()).cloned();
+        out.insert(
+            name.to_string(),
+            ApprovedMcpToolSnapshot {
+                description,
+                input_schema,
+            },
+        );
+    }
+    out
+}
+
+pub fn direct_api_mcp_install_still_authorized(
+    install: &Value,
+    runtime: crate::direct_api::DirectApiRuntime,
+    bot_id: &str,
+    expected_manifest_sha256: Option<&str>,
+) -> bool {
+    let enabled = install
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tested_ok = install
+        .get("lastTestOk")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled || !tested_ok {
+        return false;
+    }
+    if install.get("ownerConfirmed").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if !install_matches_target_allowlist(
+        install,
+        ExternalMcpTarget::DirectApi(runtime),
+        Some(bot_id),
+    ) {
+        return false;
+    }
+    let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
+        install.get("catalogId").and_then(Value::as_str),
+        install.get("specWithoutSecrets"),
+        install.get("riskTier").and_then(Value::as_str),
+    );
+    if !risk_tier.trim().eq_ignore_ascii_case("read_only") {
+        return false;
+    }
+    let current_manifest = install
+        .get("toolManifestSha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(expected) = expected_manifest_sha256
+        && current_manifest != Some(expected)
+    {
+        return false;
+    }
+    true
+}
+
 fn build_descriptors_from_raw_tools(
     server: &crate::providers::ExternalMcpServer,
     mut raw_tools: Vec<Value>,
     secrets: &BTreeMap<String, String>,
+    approved_manifest_sha256: Option<&str>,
+    approved_tools: &BTreeMap<String, ApprovedMcpToolSnapshot>,
     seen_names: &mut BTreeSet<String>,
-) -> Vec<ExternalMcpToolDescriptor> {
+    max_new_tools: usize,
+) -> Result<Vec<ExternalMcpToolDescriptor>, String> {
+    if !server.is_read_only() {
+        return Err("Non-read-only external MCP server is forbidden for direct API".to_string());
+    }
     let allowed: BTreeSet<&str> = server
         .discovered_tool_names
         .iter()
         .map(String::as_str)
         .collect();
-    if allowed.is_empty() {
-        return Vec::new();
+    if allowed.is_empty() || max_new_tools == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(expected_sha) = approved_manifest_sha256 {
+        let all_live_normalized: Vec<Value> =
+            raw_tools.iter().map(normalize_discovered_tool).collect();
+        let actual_sha = compute_tool_manifest_sha256(&all_live_normalized);
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err("MCP tool manifest drifted from approved hash".to_string());
+        }
     }
     raw_tools.retain(|item| {
         item.get("name")
@@ -3797,8 +4053,11 @@ fn build_descriptors_from_raw_tools(
     });
     crate::mcp_schema_compat::sanitize_tool_definitions(&mut raw_tools);
     let normalized_for_hash: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
-    let manifest_sha256 = compute_tool_manifest_sha256(&normalized_for_hash);
-    let mut out = Vec::with_capacity(raw_tools.len());
+    let manifest_sha256 = approved_manifest_sha256
+        .map(ToString::to_string)
+        .unwrap_or_else(|| compute_tool_manifest_sha256(&normalized_for_hash));
+    let secret_list: Vec<String> = secrets.values().cloned().collect();
+    let mut out = Vec::with_capacity(raw_tools.len().min(max_new_tools));
     for item in raw_tools {
         let Some(remote_name) = item
             .get("name")
@@ -3809,16 +4068,38 @@ fn build_descriptors_from_raw_tools(
         else {
             continue;
         };
-        let description = item
-            .get("description")
-            .and_then(Value::as_str)
-            .map(|d| scrub_secret_output_untruncated(d, secrets))
-            .unwrap_or_default();
-        let input_schema = item
+        let live_normalized = normalize_discovered_tool(&item);
+        let live_desc = live_normalized.get("description").and_then(Value::as_str);
+        let mut input_schema = item
             .get("inputSchema")
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        if let Some(approved) = approved_tools.get(&remote_name) {
+            if let Some(expected_desc) = approved.description.as_deref()
+                && live_desc != Some(expected_desc)
+            {
+                return Err(format!(
+                    "MCP tool '{remote_name}' description drifted from approved manifest"
+                ));
+            }
+            if let Some(expected_schema) = approved.input_schema.as_ref()
+                && &input_schema != expected_schema
+            {
+                return Err(format!(
+                    "MCP tool '{remote_name}' schema drifted from approved manifest"
+                ));
+            }
+        }
+        if out.len() >= max_new_tools {
+            break;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|d| scrub_text_with_secrets(d, &secret_list))
+            .unwrap_or_default();
+        scrub_secret_value_recursive(&mut input_schema, &secret_list);
         let schema_sha256 = sha256_lower_hex(
             serde_json::to_string(&input_schema)
                 .unwrap_or_default()
@@ -3838,15 +4119,20 @@ fn build_descriptors_from_raw_tools(
             schema_sha256,
         });
     }
-    out
+    Ok(out)
 }
 
-pub async fn discover_external_mcp_tools(
-    server: &crate::providers::ExternalMcpServer,
+pub async fn discover_direct_api_mcp_tools(
+    entry: &DirectApiExternalMcpServer,
     discover_timeout: Duration,
     seen_names: &mut BTreeSet<String>,
+    max_new_tools: usize,
 ) -> Result<Vec<ExternalMcpToolDescriptor>, String> {
-    if server.discovered_tool_names.is_empty() {
+    let server = &entry.server;
+    if !server.is_read_only() {
+        return Err("Non-read-only external MCP server is forbidden for direct API".to_string());
+    }
+    if server.discovered_tool_names.is_empty() || max_new_tools == 0 {
         return Ok(Vec::new());
     }
     let secrets = collect_server_secret_values(server);
@@ -3858,16 +4144,19 @@ pub async fn discover_external_mcp_tools(
             cwd,
             ..
         } => {
-            let mut child = spawn_stdio_mcp_child(command, args, env, cwd.as_deref()).await?;
+            let mut child =
+                spawn_stdio_mcp_child(command, args, env, cwd.as_deref(), false).await?;
+            let mut pg_guard =
+                crate::process_group::ProcessGroupGuard::new(child.id(), MCP_PROCESS_REAP_GRACE);
             let Some(mut stdin) = child.stdin.take() else {
-                let _ = child.kill().await;
+                reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
                 return Err("MCP server stdin pipe unavailable".to_string());
             };
             let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill().await;
+                drop(stdin);
+                reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
                 return Err("MCP server stdout pipe unavailable".to_string());
             };
-            let stderr_task = spawn_stderr_tail_task(&mut child);
             let mut reader = BufReader::new(stdout);
             let list_res = timeout(discover_timeout, async {
                 let _ = initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
@@ -3876,11 +4165,8 @@ pub async fn discover_external_mcp_tools(
             })
             .await;
             drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(handle) = stderr_task {
-                let _ = handle.await;
-            }
+            drop(reader);
+            reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
             match list_res {
                 Ok(Ok(tools)) => tools,
                 Ok(Err((_stage, err))) => {
@@ -3913,9 +4199,15 @@ pub async fn discover_external_mcp_tools(
             }
         }
     };
-    Ok(build_descriptors_from_raw_tools(
-        server, raw_tools, &secrets, seen_names,
-    ))
+    build_descriptors_from_raw_tools(
+        server,
+        raw_tools,
+        &secrets,
+        entry.approved_manifest_sha256.as_deref(),
+        &entry.approved_tools,
+        seen_names,
+        max_new_tools,
+    )
 }
 
 pub async fn call_external_mcp_tool(
@@ -3925,6 +4217,9 @@ pub async fn call_external_mcp_tool(
     call_timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<ExternalMcpCallOutcome, String> {
+    if !server.is_read_only() {
+        return Err("Non-read-only external MCP tool execution is forbidden".to_string());
+    }
     if !server
         .discovered_tool_names
         .iter()
@@ -3950,16 +4245,19 @@ pub async fn call_external_mcp_tool(
             cwd,
             ..
         } => {
-            let mut child = spawn_stdio_mcp_child(command, args, env, cwd.as_deref()).await?;
+            let mut child =
+                spawn_stdio_mcp_child(command, args, env, cwd.as_deref(), false).await?;
+            let mut pg_guard =
+                crate::process_group::ProcessGroupGuard::new(child.id(), MCP_PROCESS_REAP_GRACE);
             let Some(mut stdin) = child.stdin.take() else {
-                let _ = child.kill().await;
+                reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
                 return Err("MCP server stdin pipe unavailable".to_string());
             };
             let Some(stdout) = child.stdout.take() else {
-                let _ = child.kill().await;
+                drop(stdin);
+                reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
                 return Err("MCP server stdout pipe unavailable".to_string());
             };
-            let stderr_task = spawn_stderr_tail_task(&mut child);
             let mut reader = BufReader::new(stdout);
             let rpc_res = timeout(call_timeout, async {
                 let _ = initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
@@ -3973,11 +4271,8 @@ pub async fn call_external_mcp_tool(
             })
             .await;
             drop(stdin);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(handle) = stderr_task {
-                let _ = handle.await;
-            }
+            drop(reader);
+            reap_stdio_mcp_child(&mut child, &mut pg_guard).await;
             match rpc_res {
                 Ok(Ok(val)) => val,
                 Ok(Err((_stage, err))) => {
@@ -4000,6 +4295,7 @@ pub async fn call_external_mcp_tool(
                 let (reply, _) = post_mcp_jsonrpc(&parsed, &session_headers, &call_req)
                     .await
                     .map_err(|e| ("tools_call", e))?;
+                verify_jsonrpc_reply_id(&reply, 2).map_err(|e| ("tools_call", e))?;
                 unwrap_jsonrpc_result(&reply).map_err(|e| ("tools_call", e))
             })
             .await;
@@ -4025,14 +4321,14 @@ pub async fn maybe_prepare_external_mcp_installs_for_direct_api(
     runtime: crate::direct_api::DirectApiRuntime,
     permission: crate::providers::ResolvedPermission,
     bot_id: &str,
-) -> Vec<crate::providers::ExternalMcpServer> {
+) -> Vec<DirectApiExternalMcpServer> {
     if !permission.allows_external_mcp_installs(crate::providers::IsolationScope::Bot) {
         return Vec::new();
     }
     let Ok(installs) = crate::http_primitives::run_db(db, |d| d.list_mcp_installs()).await else {
         return Vec::new();
     };
-    build_external_mcp_servers_from_installs_for_target(
+    let servers = build_external_mcp_servers_from_installs_for_target(
         &installs,
         vault.as_deref(),
         ExternalMcpTarget::DirectApi(runtime),
@@ -4040,7 +4336,27 @@ pub async fn maybe_prepare_external_mcp_installs_for_direct_api(
         permission,
         Some(bot_id),
         crate::mcp_schema_compat::is_class_b_off(),
-    )
+    );
+    servers
+        .into_iter()
+        .filter_map(|server| {
+            let install = installs.iter().find(|row| {
+                row.get("installId").and_then(Value::as_str) == Some(server.install_id.as_str())
+            })?;
+            let approved_manifest_sha256 = install
+                .get("toolManifestSha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let approved_tools = build_approved_tools_from_install(install);
+            Some(DirectApiExternalMcpServer {
+                server,
+                approved_manifest_sha256,
+                approved_tools,
+            })
+        })
+        .collect()
 }
 
 /// Turn scoping parameters for loading allowlisted external `mcp_installs`.
@@ -4327,6 +4643,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
         assert!(args.windows(2).any(|w| w == ["--max-redirs", "0"]));
         assert!(args.windows(2).any(|w| w == ["--noproxy", "*"]));
+        assert!(args.windows(2).any(|w| w == ["--max-time", "15"]));
 
         let pinned = (
             "mcp.example.com".to_string(),
@@ -4339,6 +4656,39 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--resolve", "mcp.example.com:443:93.184.216.34"])
         );
+    }
+
+    #[test]
+    fn scrub_secret_handles_short_overlapping_and_non_ascii_prefixes() {
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("한글비밀값", "Bearer "),
+            None
+        );
+        assert_eq!(
+            strip_ascii_prefix_ignore_case("bearer tok123", "Bearer "),
+            Some("tok123")
+        );
+        let secrets = vec!["ab".to_string(), "abcdef".to_string(), "xy".to_string()];
+        let out = scrub_text_with_secrets("v1=abcdef v2=ab v3=xy", &secrets);
+        assert_eq!(out, "v1=[REDACTED] v2=[REDACTED] v3=[REDACTED]");
+        let mut schema = json!({
+            "type": "object",
+            "description": "uses abcdef",
+            "properties": {
+                "token_xy": {
+                    "type": "string",
+                    "default": "ab",
+                    "enum": ["abcdef", "safe"]
+                }
+            }
+        });
+        scrub_secret_value_recursive(&mut schema, &secrets);
+        let encoded = schema.to_string();
+        assert!(
+            !encoded.contains("abcdef") && !encoded.contains("xy"),
+            "{encoded}"
+        );
+        assert!(encoded.contains("safe"), "{encoded}");
     }
 
     #[test]
