@@ -259,7 +259,7 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("revoked-permission and unauthorized states execute 0 writes and rejected Express renders 0 cards", async ({
+  test("revoked-permission and unauthorized states execute 0 writes and rejected Express keeps no controls", async ({
     browser,
     page,
   }) => {
@@ -328,7 +328,11 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
 
     await page.goto(`${server.url}/sessions/${rejectedSession.sessionId}`);
     await expect(page.getByText("거부 테스트 끝")).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("session-inline-decision")).toHaveCount(0);
+    const rejected = page.getByTestId("session-inline-decision");
+    await expect(rejected.locator('[data-slot="a2ui-refused"]')).toHaveText(
+      "보여 줄 수 없는 카드예요",
+    );
+    await expect(rejected.locator("button, input")).toHaveCount(0);
 
     const rejectedSnap = await api<{
       items?: { item?: { kind?: string; genuiBlocks?: unknown[] } }[];
@@ -336,7 +340,11 @@ test.describe("A2UI Express session renderer on a real server (#1201)", () => {
     const rejectedAssistant = (rejectedSnap.items ?? []).find(
       (entry) => entry.item?.kind === "assistant_message",
     );
-    expect(rejectedAssistant?.item?.genuiBlocks ?? []).toHaveLength(0);
+    expect(
+      (rejectedAssistant?.item?.genuiBlocks ?? []).map(
+        (entry) => (entry as { block: { kind?: string } }).block.kind,
+      ),
+    ).toEqual(["fallback", "fallback"]);
 
     expect(pageErrors).toEqual([]);
   });
