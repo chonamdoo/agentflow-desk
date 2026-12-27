@@ -303,7 +303,7 @@ pub fn validate_project_config_str(raw: &str, rel_path: &str) -> ProjectConfigDi
         config.setup = validate_setup(val, &mut errors);
     }
     if let Some(val) = obj.get("setupFiles") {
-        config.setup_files = validate_setup_files(val, &mut errors);
+        config.setup_files = validate_setup_files(val, &mut warnings);
     }
     if let Some(val) = obj.get("devServer") {
         config.dev_server = validate_dev_server(val, &mut errors, &mut warnings);
@@ -535,6 +535,7 @@ fn validate_setup_files(val: &Value, errors: &mut Vec<ProjectConfigDiagnostic>) 
             continue;
         };
         let invalid = raw.is_empty()
+            || !raw.is_ascii()
             || raw != raw.trim()
             || raw.starts_with('/')
             || raw.starts_with('\\')

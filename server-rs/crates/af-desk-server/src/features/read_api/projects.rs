@@ -323,7 +323,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             };
             let project_root = PathBuf::from(&project.path);
             let default_branch = project.default_branch.clone();
-            let include_worktree_paths = !is_restricted;
+            let include_worktree_paths = !is_restricted
+                && !ctx.actor.starts_with("mobile:")
+                && ctx.grant == af_policy::ElevationGrant::Owner;
             let report = tokio::task::spawn_blocking(move || {
                 crate::worktree_conflict::detect_project_worktree_conflicts(
                     &public_id,
@@ -2196,18 +2198,30 @@ mod tests {
         insert_wt_session(&p2_id, "wt-sess-p2", all_providers[0].id(), &p2_dir, None);
 
         let mobile_token = "cds_d28c5_p1_ro";
+        let mobile_unrestricted_token = "cds_d28c5_unrestricted_std";
         fs::write(
             data_dir.join("remote-access.json"),
             json!({
-                "devices": [{
-                    "id": "dev-d28c5-ro",
-                    "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_token.as_bytes()),
-                    "label": "Phone RO",
-                    "scope": "mobile:readonly",
-                    "boundHost": format!("127.0.0.1:{port}"),
-                    "expiresAt": "2099-01-01T00:00:00Z",
-                    "projectIds": [p1_id]
-                }]
+                "devices": [
+                    {
+                        "id": "dev-d28c5-ro",
+                        "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_token.as_bytes()),
+                        "label": "Phone RO",
+                        "scope": "mobile:readonly",
+                        "boundHost": format!("127.0.0.1:{port}"),
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "projectIds": [p1_id]
+                    },
+                    {
+                        "id": "dev-d28c5-unrestricted",
+                        "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_unrestricted_token.as_bytes()),
+                        "label": "Phone Unrestricted",
+                        "scope": "mobile:standard",
+                        "boundHost": format!("127.0.0.1:{port}"),
+                        "expiresAt": "2099-01-01T00:00:00Z",
+                        "projectIds": []
+                    }
+                ]
             })
             .to_string(),
         )
@@ -2252,6 +2266,26 @@ mod tests {
                 .is_none()
         );
         assert!(!ro_body.to_string().contains("wt-sess-p2"));
+
+        let (std_st, std_body) = req_json_with_token(
+            port,
+            "GET",
+            &format!("/api/projects/{p1_id}/worktree-conflicts"),
+            mobile_unrestricted_token,
+            None,
+        )
+        .await;
+        assert_eq!(std_st, StatusCode::OK, "{std_body}");
+        assert!(
+            std_body["conflicts"][0]["sessionA"]
+                .get("worktreePath")
+                .is_none()
+        );
+        assert!(
+            std_body["conflicts"][0]["sessionB"]
+                .get("worktreePath")
+                .is_none()
+        );
 
         let (foreign_st, foreign_body) = req_json_with_token(
             port,
