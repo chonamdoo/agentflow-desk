@@ -1336,15 +1336,20 @@ async fn dispatch_session_turn_action_locked_inner(
                 )
                 && (db.session_has_client_message(&sid_c, &body)?
                     || crate::session_runner::calls_a_bot(db, &body)?);
+            let actor_is_strict_owner = is_owner
+                && crate::policy_shadow::elevation_grant_for_actor(&actor_for_db)
+                    == af_protocol::policy::ElevationGrant::Owner;
+            let mut pending_rotation_commit: Option<(String, i64, bool)> = None;
             if chat_account_unavailable
                 && !skip_chat_account_readiness
-                && is_owner
+                && actor_is_strict_owner
                 && crate::account_failover::is_owner_rotation_enabled_for(
                     &data_dir_for_db,
                     req_provider,
                     true,
                 )
             {
+                let expected_ver = db.get_session_account_version(&sid_c)?;
                 let mut accounts = db.list_provider_accounts().unwrap_or_default();
                 let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
                 crate::account_failover::merge_probe_snapshots_into_accounts(
@@ -1356,49 +1361,28 @@ async fn dispatch_session_turn_action_locked_inner(
                     af_desk_db::settings::read_account_failover_settings_from_dir(&data_dir_for_db);
                 let caps = crate::account_failover::provider_account_capabilities_for(req_provider);
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                let next_outcome = crate::account_failover::select_next_backup_account(
-                    &crate::account_failover::BackupSelectionRequest {
-                        provider: req_provider,
-                        provider_capabilities: caps,
-                        settings: &settings,
-                        accounts: &accounts,
-                        windows: &windows,
-                        current_account_id: effective_account.as_deref(),
-                        attempted_account_ids: &[],
-                        now_ms,
-                        class_b_disabled: false,
-                    },
-                );
-                let fallback_id = match next_outcome {
-                    crate::account_failover::BackupSelectionOutcome::Selected(cand) => Some(cand.id),
-                    _ => crate::account_selection::select_active_account_for_provider_with_fallback(
-                        &accounts,
-                        req_provider,
-                        effective_account.as_deref(),
-                        true,
-                        caps,
+                if let crate::account_failover::BackupSelectionOutcome::Selected(cand) =
+                    crate::account_failover::select_next_backup_account(
+                        &crate::account_failover::BackupSelectionRequest {
+                            provider: req_provider,
+                            provider_capabilities: caps,
+                            settings: &settings,
+                            accounts: &accounts,
+                            windows: &windows,
+                            current_account_id: effective_account.as_deref(),
+                            attempted_account_ids: &[],
+                            now_ms,
+                            class_b_disabled: false,
+                        },
                     )
-                    .and_then(|fb| {
-                        fb.get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                    }),
-                };
-                if let Some(fallback_id) = fallback_id {
+                {
                     let has_prior_turns = db
                         .latest_prior_session_turn_outcome(&sid_c, "")
                         .ok()
                         .flatten()
                         .is_some();
-                    let _ = db.set_session_account_for_rotation(
-                        &sid_c,
-                        &fallback_id,
-                        has_prior_turns.then_some("pending"),
-                    );
-                    let _ = db.bump_session_account_version(&sid_c);
-                    fallback_req_account = Some(fallback_id);
+                    pending_rotation_commit = Some((cand.id.clone(), expected_ver, has_prior_turns));
+                    fallback_req_account = Some(cand.id);
                     chat_account_unavailable = false;
                 }
             }
@@ -1462,6 +1446,20 @@ async fn dispatch_session_turn_action_locked_inner(
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
                 });
+            }
+            if let Some((fallback_id, expected_ver, has_prior_turns)) = pending_rotation_commit {
+                let swapped = db.compare_and_swap_session_account_for_rotation(
+                    &sid_c,
+                    expected_ver,
+                    &fallback_id,
+                    has_prior_turns.then_some("pending"),
+                )?;
+                if swapped.is_none() {
+                    return Err(DbError::Conflict {
+                        code: "account_switch_conflict",
+                        message: "Session account changed concurrently".to_string(),
+                    });
+                }
             }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
@@ -3525,26 +3523,29 @@ pub async fn handle(
                             )
                         } else if owner_rotate_on_create
                             && chosen_explicit_is_default
-                            && let Some(fallback) =
-                                crate::account_selection::select_active_account_for_provider_with_fallback(
-                                    &all_accounts,
-                                    &norm_prov,
-                                    Some(specified.as_str()),
-                                    true,
-                                    crate::account_failover::provider_account_capabilities_for(
-                                        &norm_prov,
-                                    ),
-                                )
-                        {
-                            let is_sub = fallback.get("authMode").and_then(Value::as_str)
-                                == Some("subscription_cli");
-                            (
-                                fallback
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string),
-                                is_sub,
+                            && let crate::account_failover::BackupSelectionOutcome::Selected(
+                                fallback,
+                            ) = crate::account_failover::select_next_backup_account(
+                                &crate::account_failover::BackupSelectionRequest {
+                                    provider: &norm_prov,
+                                    provider_capabilities:
+                                        crate::account_failover::provider_account_capabilities_for(
+                                            &norm_prov,
+                                        ),
+                                    settings:
+                                        &af_desk_db::settings::read_account_failover_settings_from_dir(
+                                            &data_dir,
+                                        ),
+                                    accounts: &all_accounts,
+                                    windows: &db.usage_limits().map(|r| r.windows).unwrap_or_default(),
+                                    current_account_id: Some(specified.as_str()),
+                                    attempted_account_ids: &[],
+                                    now_ms: chrono::Utc::now().timestamp_millis(),
+                                    class_b_disabled: false,
+                                },
                             )
+                        {
+                            (Some(fallback.id), true)
                         } else {
                             explicit_account_missing = true;
                             (Some(specified.clone()), true)

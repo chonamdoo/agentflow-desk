@@ -4479,7 +4479,6 @@ struct FailoverOriginEndpoint {
 #[derive(Clone, Debug, Default)]
 struct SubagentPoolResolution {
     slots: Vec<ResolvedSubagentSlot>,
-    account_failover: af_desk_db::AccountFailoverSettingsData,
     class_b_disabled: bool,
     account_labels: BTreeMap<String, String>,
     host_default_account_auth_generations: BTreeMap<String, i64>,
@@ -4805,7 +4804,6 @@ fn resolve_subagent_pool_on_db(
     }
 
     let disabled = read_disabled_providers(data_dir);
-    let account_failover = af_desk_db::read_account_failover_settings_from_dir(data_dir);
     let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
     let accounts = db.list_provider_accounts().unwrap_or_default();
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
@@ -4898,7 +4896,6 @@ fn resolve_subagent_pool_on_db(
 
     Ok(SubagentPoolResolution {
         slots,
-        account_failover,
         class_b_disabled,
         account_labels,
         host_default_account_auth_generations,
@@ -5762,18 +5759,16 @@ async fn run_pass_with_failover_and_evidence(
         normalize_provider_id(&primary_cli.provider.to_ascii_lowercase()).to_string();
     let provider_caps =
         crate::account_failover::provider_account_capabilities_for(&norm_primary_provider);
+    let live_settings =
+        af_desk_db::settings::read_account_failover_settings_from_dir(&runtime.data_dir);
+    let live_class_b_disabled =
+        pool.class_b_disabled || crate::account_failover::is_class_b_account_failover_disabled();
     let owner_rotation_eligible = turn.initiator_kind == UsageInitiatorKind::Owner
-        && !pool.class_b_disabled
+        && turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
+        && !live_class_b_disabled
         && crate::account_failover::provider_supports_owner_auto_rotation(provider_caps)
-        && pool
-            .account_failover
-            .is_owner_auto_rotate_enabled(&norm_primary_provider);
-    let evidence_zero_side_effects = |ev: &TurnExecutionEvidence| {
-        ev.tool_use_count == 0
-            && ev.unknown_tool_or_block_count == 0
-            && ev.permission_requests == 0
-            && ev.output_text_bytes == 0
-    };
+        && live_settings.is_owner_auto_rotate_enabled(&norm_primary_provider);
+    let evidence_zero_side_effects = |ev: &TurnExecutionEvidence| ev.is_side_effect_free();
     let mut attempted_account_ids: Vec<String> = Vec::new();
     if let Some(ref fid) = effective_failed_account {
         attempted_account_ids.push(fid.clone());
@@ -5790,7 +5785,7 @@ async fn run_pass_with_failover_and_evidence(
     if owner_rotation_eligible && evidence_zero_side_effects(&last_evidence) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let data_dir_for_db = runtime.data_dir.clone();
-        let (mut accounts, windows) = run_db(&runtime.db, move |db| {
+        let (accounts, windows) = run_db(&runtime.db, move |db| {
             let mut accounts = db.list_provider_accounts().unwrap_or_default();
             let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
             crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
@@ -5799,60 +5794,60 @@ async fn run_pass_with_failover_and_evidence(
         })
         .await
         .unwrap_or_default();
-        let configured_backups: &[String] = pool
-            .account_failover
-            .policy_for(&norm_primary_provider)
-            .map(|p| p.backup_account_ids.as_slice())
-            .unwrap_or(&[]);
-        let mut ordered_accounts: Vec<(String, Option<String>)> = Vec::new();
-        if !configured_backups.is_empty() {
-            for bid in configured_backups {
-                let id = bid.trim();
-                if let Some(acc) = accounts
-                    .iter()
-                    .find(|a| a.get("id").and_then(Value::as_str) == Some(id))
-                {
-                    ordered_accounts.push((
-                        id.to_string(),
-                        acc.get("profileDir")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                    ));
-                }
-            }
-        } else {
-            accounts.sort_by(|a, b| {
-                a.get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
-            });
-            for acc in &accounts {
-                if let Some(id) = acc.get("id").and_then(Value::as_str) {
-                    ordered_accounts.push((
-                        id.to_string(),
-                        acc.get("profileDir")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                    ));
-                }
-            }
-        }
-        let max_attempts = ordered_accounts.len().min(16);
+        let max_attempts = accounts.len().min(16);
         let mut attempts_done = 0usize;
-        for (cand_id, cand_profile_dir) in ordered_accounts {
+        let mut current_cursor_account = effective_failed_account
+            .clone()
+            .or_else(|| primary_cli.account_id.clone());
+        loop {
             if attempts_done >= max_attempts {
                 break;
             }
             if cancel_opt.as_ref().is_some_and(|rx| !rx.is_empty()) {
                 break;
             }
-            let Some(acc) = accounts
+            let live_settings_iter =
+                af_desk_db::settings::read_account_failover_settings_from_dir(&runtime.data_dir);
+            if crate::account_failover::is_class_b_account_failover_disabled()
+                || !live_settings_iter.is_owner_auto_rotate_enabled(&norm_primary_provider)
+            {
+                break;
+            }
+            let data_dir_iter = runtime.data_dir.clone();
+            let (iter_accounts, iter_windows) = run_db(&runtime.db, move |db| {
+                let mut accounts = db.list_provider_accounts().unwrap_or_default();
+                let probes = crate::provider_secrets_store::read_probes_map(&data_dir_iter);
+                crate::account_failover::merge_probe_snapshots_into_accounts(
+                    &mut accounts,
+                    &probes,
+                );
+                let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+                Ok((accounts, windows))
+            })
+            .await
+            .unwrap_or_else(|_| (accounts.clone(), windows.clone()));
+            let candidates = crate::account_failover::ordered_rotation_candidates_for_provider(
+                &iter_accounts,
+                &norm_primary_provider,
+                &live_settings_iter,
+                current_cursor_account.as_deref(),
+                &attempted_account_ids,
+            );
+            let Some(next_cand) = candidates.into_iter().next() else {
+                break;
+            };
+            let cand_id = next_cand.id;
+            let Some(acc) = iter_accounts
                 .iter()
                 .find(|a| a.get("id").and_then(Value::as_str) == Some(cand_id.as_str()))
             else {
+                attempted_account_ids.push(cand_id);
                 continue;
             };
+            let cand_profile_dir = acc
+                .get("profileDir")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let cand_prov = acc
                 .get("providerKind")
                 .and_then(Value::as_str)
@@ -5873,7 +5868,7 @@ async fn run_pass_with_failover_and_evidence(
                 .and_then(Value::as_str);
             if !crate::account_failover::is_bot_failover_candidate_allowed(
                 &crate::account_failover::BotFailoverGateQuery {
-                    settings: &pool.account_failover,
+                    settings: &live_settings_iter,
                     provider_capabilities: provider_caps,
                     from_provider: &norm_primary_provider,
                     from_account_id: primary_cli.account_id.as_deref(),
@@ -5887,19 +5882,20 @@ async fn run_pass_with_failover_and_evidence(
                     candidate_failure_class: cand_fc,
                     attempted_account_ids: &attempted_account_ids,
                     attempted_subscription_providers: &[],
-                    class_b_disabled: pool.class_b_disabled,
+                    class_b_disabled: live_class_b_disabled,
                 },
             ) {
+                attempted_account_ids.push(cand_id);
                 continue;
             }
             if crate::account_failover::is_account_rate_limited(
-                &windows,
+                &iter_windows,
                 &norm_primary_provider,
                 Some(&cand_id),
                 now_ms,
             ) {
                 let r = crate::account_failover::account_rate_limit_resets_at(
-                    &windows,
+                    &iter_windows,
                     &norm_primary_provider,
                     Some(&cand_id),
                     now_ms,
@@ -5979,10 +5975,11 @@ async fn run_pass_with_failover_and_evidence(
                 extra_readable_dirs: primary_cli.extra_readable_dirs.clone(),
                 cwd_kind: primary_cli.cwd_kind,
                 project_read_dir: primary_cli.project_read_dir.clone(),
-                file_sink: None,
+                file_sink: primary_cli.file_sink.clone(),
                 elevation_grant: primary_cli.elevation_grant,
             };
             attempted_account_ids.push(cand_id.clone());
+            current_cursor_account = Some(cand_id);
             attempts_done += 1;
             any_backup_attempted = true;
             let backup_res = backup_cli

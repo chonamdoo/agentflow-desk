@@ -962,6 +962,27 @@ fn ordered_rotation_candidates(
         .collect()
 }
 
+pub fn ordered_rotation_candidates_for_provider(
+    accounts: &[Value],
+    provider: &str,
+    settings: &AccountFailoverSettingsData,
+    current_account_id: Option<&str>,
+    attempted_account_ids: &[String],
+) -> Vec<BackupAccountCandidate> {
+    let norm = norm_provider(provider);
+    let pool = eligible_rotation_pool(accounts, &norm);
+    let configured_backups = settings
+        .policy_for(&norm)
+        .map(|p| p.backup_account_ids.as_slice())
+        .unwrap_or(&[]);
+    ordered_rotation_candidates(
+        &pool,
+        configured_backups,
+        current_account_id,
+        attempted_account_ids,
+    )
+}
+
 pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSelectionOutcome {
     if req.class_b_disabled {
         return BackupSelectionOutcome::ClassBDisabled;

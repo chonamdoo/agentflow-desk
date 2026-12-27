@@ -6608,7 +6608,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
                     "UPDATE desk_flags SET value = 'offered', updated_at = ?2 \
-                     WHERE key = ?1 AND value IN ('1', 'pending')",
+                     WHERE key = ?1 AND value IN ('1', 'pending', 'offered')",
                     params![key, now],
                 )?;
                 Ok(changed > 0)
@@ -6674,6 +6674,80 @@ impl DeskDb {
                     )?;
                 }
                 get_session_on_conn(tx, session_id)
+            })
+        })
+    }
+
+    pub fn compare_and_swap_session_account_for_rotation(
+        &self,
+        session_id: &str,
+        expected_version: i64,
+        account_id: &str,
+        reseed_state: Option<&str>,
+    ) -> Result<Option<(SessionRecord, i64)>, DbError> {
+        let now = now_iso();
+        let reseed_norm = match reseed_state {
+            Some("offered") => Some("offered"),
+            Some("pending" | "1") => Some("pending"),
+            Some(other) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_reseed_state",
+                    message: format!("Unsupported session reseed state: {other}"),
+                });
+            }
+            None => None,
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let has_versions_table: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_account_versions')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let current_version = if has_versions_table {
+                    tx.query_row(
+                        "SELECT version FROM session_account_versions WHERE session_id = ?1",
+                        params![session_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(1)
+                    .max(1)
+                } else {
+                    1
+                };
+                if current_version != expected_version {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "UPDATE sessions SET account_id = ?2, resume_token = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![session_id, account_id, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                    params![
+                        format!("session_resume_anchor:{session_id}"),
+                        format!("session_resume_account:{session_id}"),
+                        format!("agy_session_identity:{session_id}"),
+                    ],
+                )?;
+                if let Some(state) = reseed_norm {
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![format!("session_account_reseed:{session_id}"), state, now],
+                    )?;
+                }
+                let next_version = current_version.saturating_add(1).max(2);
+                if has_versions_table {
+                    tx.execute(
+                        "INSERT INTO session_account_versions (session_id, version) \
+                         VALUES (?1, ?2) \
+                         ON CONFLICT(session_id) DO UPDATE SET version = excluded.version",
+                        params![session_id, next_version],
+                    )?;
+                }
+                Ok(Some((get_session_on_conn(tx, session_id)?, next_version)))
             })
         })
     }

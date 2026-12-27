@@ -1233,13 +1233,14 @@ printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}
         )
         .await;
     if mst.is_success() {
+        let mut saw_final = false;
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             let (cst, chat) = fx
                 .api(Method::GET, "/api/bots/bot-mob-no-rot/messages", None)
                 .await;
-            if cst == StatusCode::OK
-                && chat["messages"].as_array().is_some_and(|m| m.len() >= 2)
+            assert_eq!(cst, StatusCode::OK, "{chat}");
+            if chat["messages"].as_array().is_some_and(|m| m.len() >= 2)
                 && chat["messages"]
                     .as_array()
                     .and_then(|m| m.last())
@@ -1249,10 +1250,12 @@ printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}
                     last_content(&chat).starts_with("실행 실패"),
                     "mobile non-owner must not rotate: {chat}"
                 );
+                saw_final = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+        assert!(saw_final, "timed out waiting for mobile bot final reply");
         assert_eq!(
             fx.log_hits("claude-acc-c2.log"),
             1,
@@ -1261,4 +1264,15 @@ printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}
     } else {
         assert_eq!(mst, StatusCode::FORBIDDEN, "{mbody}");
     }
+
+    fx.create_account("acc-c3", "claude", "acc-c3", false).await;
+    fx.seed_verified_probe("acc-c3", 1);
+    fs::write(fx.sub("limit-acc-c2"), b"1").unwrap();
+    fx.create_bot("bot-rr-bc", "claude", "acc-c2").await;
+    let rr_chat = fx.send_bot("bot-rr-bc", "round robin b to c", 2).await;
+    assert!(
+        last_content(&rr_chat).contains("bot-acc-c3-ok"),
+        "{rr_chat}"
+    );
+    assert_eq!(fx.log_hits("claude-acc-c3.log"), 1);
 }

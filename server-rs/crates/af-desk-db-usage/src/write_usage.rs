@@ -773,10 +773,10 @@ fn upsert_rate_limit_window_on_conn(
         && stored_ms > obs_ms
     {
         match next_resets_at.as_deref() {
-            Some(next) if same_reset(stored, next) => Some(stored.to_string()),
             Some(next) => match parse_rfc3339_millis(next) {
-                Some(next_ms) if next_ms <= stored_ms => Some(stored.to_string()),
-                _ => next_resets_at,
+                Some(next_ms) if next_ms > stored_ms => Some(next.to_string()),
+                Some(_) => Some(stored.to_string()),
+                None => Some(stored.to_string()),
             },
             None => Some(stored.to_string()),
         }
@@ -1510,6 +1510,27 @@ mod tests {
             (
                 "limited".to_string(),
                 Some("2026-12-27T18:00:00Z".to_string())
+            )
+        );
+
+        let extended_90s = RecordRateLimitWindowInput {
+            resets_at: Some("2026-12-27T18:01:30Z".to_string()),
+            observed_at: Some("2026-12-27T12:06:30Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &extended_90s,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert 90s extension");
+        assert_eq!(
+            read_window(&conn, "account"),
+            (
+                "limited".to_string(),
+                Some("2026-12-27T18:01:30Z".to_string())
             )
         );
 
