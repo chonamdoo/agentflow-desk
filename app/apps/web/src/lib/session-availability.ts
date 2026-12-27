@@ -57,8 +57,6 @@ export function forkBlocked(session: Session, project?: ProjectFacts): string | 
   if (session.status === "waiting") return "Answer what it's waiting on first";
   if (canStop(session)) return "Wait for the running turn to finish";
   if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
-  if (!session.resumeToken) return "No conversation to fork yet";
-  if (!session.branch) return "Only sessions on a git branch can be forked";
   return null;
 }
 

@@ -2,6 +2,7 @@ import type { Session } from "@codeden/contracts";
 import { GitFork } from "lucide-react";
 import { useId } from "react";
 import { toast } from "sonner";
+import { t } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
 import { useForkSession } from "@/lib/session-actions";
 import type { TimelineRow } from "@/lib/transcript/timeline";
@@ -46,9 +47,7 @@ function ForkButton({ session, turnId }: { session: Session; turnId: string }) {
         type="button"
         aria-disabled={blocked !== null}
         aria-describedby={blocked ? reasonId : undefined}
-        title={
-          blocked ?? "A new session with the conversation and the code as they were after this turn"
-        }
+        title={blocked ?? t("thread.forkFromHereHint")}
         onClick={() => {
           if (blocked === null) fork.fork(turnId);
           // Already forking: its "Forking the session…" toast says so.

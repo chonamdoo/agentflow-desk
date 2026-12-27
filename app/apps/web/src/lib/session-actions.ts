@@ -96,6 +96,17 @@ export const sessionLink = (sessionId: string, origin = window.location.origin) 
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+const FORK_ERROR_KEYS = {
+  worktree_identity_mismatch: "thread.forkError.identity",
+  worktree_setup_failed: "thread.forkError.setup",
+  checkpoint_not_found: "thread.forkError.checkpoint",
+} as const;
+
+const forkErrorMessage = (error: unknown) =>
+  error instanceof ApiRequestError && Object.hasOwn(FORK_ERROR_KEYS, error.code)
+    ? t(FORK_ERROR_KEYS[error.code as keyof typeof FORK_ERROR_KEYS])
+    : message(error);
+
 const brief = (text: string | null) =>
   text && text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : (text ?? undefined);
 
@@ -208,17 +219,16 @@ export function useForkSession(session: Session) {
   const fork = useMutation({
     mutationFn: (turnId: string | undefined) =>
       turnId ? client.forkSession(session.id, { turnId }) : client.forkSession(session.id),
-    onMutate: () => ({ toastId: toast.loading("Forking the session…") }),
+    onMutate: () => ({ toastId: toast.loading(t("thread.forking")) }),
     onSuccess: ({ sessionId }, turnId, context) => {
-      toast.success("Forked into a new session", {
+      toast.success(t("thread.forked"), {
         id: context?.toastId,
-        description: turnId
-          ? "It has the conversation and the code as they were after that turn. The original is unchanged."
-          : "It has the conversation and the code so far. The original is unchanged.",
+        description: t(turnId ? "thread.forkedFromTurn" : "thread.forkedNow"),
       });
       void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
     },
-    onError: (error, _vars, context) => toast.error(message(error), { id: context?.toastId }),
+    onError: (error, _vars, context) =>
+      toast.error(forkErrorMessage(error), { id: context?.toastId }),
   });
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
