@@ -90,10 +90,16 @@ public enum GenUiActivityMapper {
         guard case .ready(let surface, let replayed) = read, let submissionId,
               let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: session && !replayed)
         else {
+            if let refused = refusal(of: content, blockId: blockId, agentName: agentName) {
+                return (.valid(refused), false)
+            }
             let unreadable = A2UiValidationResult.rejected(
                 code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
             )
             return (unreadable, false)
+        }
+        if case .rejected = result, let refused = refusal(of: content, blockId: blockId, agentName: agentName) {
+            return (.valid(refused), replayed)
         }
         guard !replayed, case .valid(let flat) = result else { return (result, replayed) }
         if session && !flat.isSubmitted { return (result, false) }
@@ -101,6 +107,12 @@ public enum GenUiActivityMapper {
             flat, title: string(content["title"]), submitLabel: string(content["submitLabel"])
         )
         return (labeled, false)
+    }
+
+    private static func refusal(of content: [String: JsonValue], blockId: String, agentName: String) -> GenUiBlock? {
+        A2UiSurfaceReader.refusedSurface(content, blockId: blockId).map {
+            A2UiSurfaceValidator.compiledCard($0, id: blockId, agentName: agentName)
+        }
     }
 
     private static func messageBlockId(_ messageId: String) -> String {
@@ -222,8 +234,9 @@ public enum GenUiActivityMapper {
     private static func compiledBlock(
         _ content: [String: JsonValue], fenceIndex: Int, blockId: String, agentName: String
     ) -> CoreGenUiBlock {
-        guard case .ready(let surface, _) = A2UiSurfaceReader.read(content, blockId: blockId) else {
-            let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: content, agentName: agentName)
+        guard case .ready(let surface, let replayed) = A2UiSurfaceReader.read(content, blockId: blockId) else {
+            let block = refusal(of: content, blockId: blockId, agentName: agentName)
+                ?? rejectedStoredBlock(id: blockId, code: "invalid_surface", content: content, agentName: agentName)
             return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
         }
         let bound = A2UiSurface(
@@ -231,7 +244,7 @@ public enum GenUiActivityMapper {
         )
         let block = A2UiSurfaceValidator.compiledCard(bound, id: blockId, agentName: agentName)
         let closed = content["status"] != nil && string(content["status"])?.lowercased() != "open"
-        return CoreGenUiBlock(fenceIndex: fenceIndex, block: block, isReplayed: closed)
+        return CoreGenUiBlock(fenceIndex: fenceIndex, block: block, isReplayed: replayed || closed)
     }
 
     private static func rejectedStoredBlock(

@@ -18,8 +18,18 @@ private struct WorktreeConflictsDTO: Decodable, Sendable {
     let conflicts: [WorktreeConflictPairDTO]?
 }
 
+extension WorktreeConflictPair {
+    package static func isLostAccess(_ error: Error) -> Bool {
+        switch error {
+        case DomainError.unauthorized: return true
+        case DomainError.serverRefused(let code, _): return AgentFlowAPIClient.authLossForbiddenCodes.contains(code)
+        default: return false
+        }
+    }
+}
+
 extension WorkspaceClient {
-    package func worktreeConflicts(projectId: String) async throws -> [WorktreeConflictPair] {
+    package func worktreeConflicts(projectId: String) async throws -> [WorktreeConflictPair]? {
         guard let project = RemoteHostProfile.encodePathSegment(projectId) else {
             throw DomainError.invalidInput("대상을 확인하세요.")
         }
@@ -42,9 +52,9 @@ extension WorkspaceClient {
                 }
             } catch DomainError.serverRefused(let code, _)
                 where ["http_404", "not_found", "project_not_found"].contains(code) {
-                return []
+                return nil
             } catch DomainError.networkFailure("HTTP 404") {
-                return []
+                return nil
             }
         }
     }

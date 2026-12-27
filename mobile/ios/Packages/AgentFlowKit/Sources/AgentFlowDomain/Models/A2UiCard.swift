@@ -118,6 +118,7 @@ public indirect enum A2UiCardElement: Identifiable, Equatable, Sendable {
 
 public enum A2UiCardDocument {
     public static let replyActions: Set<String> = ["choice.submit", "form.submit", "card.reply"]
+    public static let blockedButtonLabel = "보낼 수 없는 말이에요"
     private static let depthLimit = 16
 
     public static func model(of surface: A2UiSurface, edits: [String: A2UiValue]) -> [String: A2UiValue] {
@@ -216,7 +217,8 @@ public enum A2UiCardDocument {
             let time = A2UiExpression.flag(node.props["enableTime"], model: model) ?? false
             return input(.dateTime(date: date || !time, time: time))
         case "Button":
-            let label = buttonLabel(node, nodes: nodes, model: model)
+            let texts = buttonTexts(node, nodes: nodes, model: model)
+            let isBlocked = isBlockedButton(texts)
             var enabled = A2UiExpression.flag(node.props["enabled"], model: model) ?? (node.props["enabled"] == nil)
             if case .array(let checks)? = node.props["checks"] {
                 for case .object(let check) in checks where A2UiExpression.flag(check["condition"], model: model) != true {
@@ -224,23 +226,41 @@ public enum A2UiCardDocument {
                 }
             }
             return .button(A2UiCardButton(
-                id: id, label: label, isEnabled: enabled && actionName(node) != nil, isPrimary: text("variant") == "primary"
+                id: id, label: isBlocked ? blockedButtonLabel : texts.joined(separator: " "),
+                isEnabled: enabled && !isBlocked && actionName(node) != nil, isPrimary: text("variant") == "primary"
             ))
         default:
             return nil
         }
     }
 
-    static func buttonLabel(_ node: A2UiComponentNode, nodes: [String: A2UiComponentNode], model: [String: A2UiValue]) -> String {
-        let own = A2UiExpression.text(node.props["text"] ?? node.props["label"], model: model)
-        let nested = node.childIds.compactMap { nodes[$0] }.map { A2UiExpression.text($0.props["text"], model: model) }
-        return ([own] + nested).filter { !$0.isEmpty }.joined(separator: " ")
+    static func buttonTexts(_ node: A2UiComponentNode, nodes: [String: A2UiComponentNode], model: [String: A2UiValue]) -> [String] {
+        var texts: [String] = []
+        var visited: Set<String> = []
+        var pending = [node]
+        while let current = pending.popLast() {
+            guard visited.insert(current.id).inserted else { continue }
+            let text = A2UiExpression.text(current.props["text"] ?? current.props["label"], model: model)
+            if !text.isEmpty { texts.append(text) }
+            pending += current.childIds.reversed().compactMap { nodes[$0] }
+        }
+        return texts
+    }
+
+    static func isBlockedButton(_ texts: [String]) -> Bool {
+        (texts + [texts.joined(separator: " "), texts.joined()]).contains(where: A2UiButtonCopy.isBlocked)
     }
 
     static func actionName(_ node: A2UiComponentNode) -> String? {
         guard case .object(let action)? = node.props["action"], case .object(let event)? = action["event"],
               case .string(let name)? = event["name"] else { return nil }
         return name
+    }
+
+    public static func reply(buttonId: String, surface: A2UiSurface, edits: [String: A2UiValue]) -> String? {
+        let current = elements(of: surface, edits: edits)
+        guard let button = current.flatMap(\.buttons).first(where: { $0.id == buttonId }), button.isEnabled else { return nil }
+        return reply(button: button, elements: current)
     }
 
     public static func reply(button: A2UiCardButton, elements: [A2UiCardElement]) -> String {
@@ -264,7 +284,8 @@ public struct A2UiCardPaging: Equatable, Sendable {
     public let pages: [[A2UiCardElement]]
 
     public init(elements: [A2UiCardElement]) {
-        let flat = elements.flatMap(Self.split)
+        var flat = elements.flatMap(Self.split)
+        if Self.needsPages(flat) { flat = flat.flatMap(Self.splitInputStacks) }
         let firstInput = flat.firstIndex { !$0.inputs.isEmpty }
         var preamble = firstInput.map { Array(flat[..<$0]) } ?? []
         var body = firstInput.map { Array(flat[$0...]) } ?? flat
@@ -275,8 +296,9 @@ public struct A2UiCardPaging: Equatable, Sendable {
                 preamble.removeFirst()
             }
             heading = trailingLead
-            folded = preamble
-            foldLabel = Self.label(for: preamble)
+            folded = preamble.filter { $0.buttons.isEmpty }
+            body = preamble.filter { !$0.buttons.isEmpty } + body
+            foldLabel = Self.label(for: folded)
         } else {
             body = preamble + body
             heading = []
@@ -293,10 +315,21 @@ public struct A2UiCardPaging: Equatable, Sendable {
         return [element]
     }
 
-    private static func paginate(_ elements: [A2UiCardElement]) -> [[A2UiCardElement]] {
+    private static func splitInputStacks(_ element: A2UiCardElement) -> [A2UiCardElement] {
+        if case .stack(_, _, let children) = element, !element.inputs.isEmpty {
+            return children.flatMap(splitInputStacks)
+        }
+        return [element]
+    }
+
+    private static func needsPages(_ elements: [A2UiCardElement]) -> Bool {
         let inputs = elements.flatMap(\.inputs)
         let pickers = inputs.filter { if case .choice = $0.kind { return true } else { return false } }
-        guard pickers.count > 1 || inputs.reduce(0, { $0 + $1.rows }) > pageRows else { return [elements] }
+        return pickers.count > 1 || inputs.reduce(0, { $0 + $1.rows }) > pageRows
+    }
+
+    private static func paginate(_ elements: [A2UiCardElement]) -> [[A2UiCardElement]] {
+        guard needsPages(elements) else { return [elements] }
         let buttons = elements.filter { !$0.buttons.isEmpty && $0.inputs.isEmpty }
         var pages: [[A2UiCardElement]] = []
         var page: [A2UiCardElement] = []
@@ -351,6 +384,7 @@ public enum A2UiCardVerdict: Equatable, Sendable {
 
 public enum A2UiCardPolicy {
     public static let refusalText = "보여 줄 수 없는 카드예요"
+    private static let inputComponents: Set<String> = ["TextField", "ChoicePicker", "CheckBox", "Slider", "DateTimeInput"]
 
     public static func verdict(_ surface: A2UiSurface) -> A2UiCardVerdict {
         let nodes = Dictionary(surface.components.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
@@ -358,15 +392,17 @@ public enum A2UiCardPolicy {
         for node in surface.components {
             if A2UiSpec.rejectedCatalogComponents.contains(node.component) { return .refused }
             if node.component == "Button" {
-                if A2UiButtonCopy.isBlocked(A2UiCardDocument.buttonLabel(node, nodes: nodes, model: model)) { return .refused }
+                if A2UiCardDocument.isBlockedButton(A2UiCardDocument.buttonTexts(node, nodes: nodes, model: model)) { return .refused }
                 if node.props["action"] != nil {
                     guard let name = A2UiCardDocument.actionName(node), A2UiCardDocument.replyActions.contains(name) else { return .refused }
                 }
             }
-            if ["TextField", "ChoicePicker", "CheckBox"].contains(node.component),
-               A2UiSurfaceValidator.asksSecret(A2UiExpression.text(node.props["label"], model: model))
-                || ["password", "obscured"].contains(A2UiExpression.text(node.props["variant"], model: model).lowercased()) {
-                return .refused
+            if inputComponents.contains(node.component) {
+                let hints = [node.id] + ["label", "placeholder", "name", "hint"].map { A2UiExpression.text(node.props[$0], model: model) }
+                let variant = A2UiExpression.text(node.props["variant"], model: model).lowercased()
+                if hints.contains(where: A2UiSurfaceValidator.asksSecret) || ["password", "obscured"].contains(variant) {
+                    return .refused
+                }
             }
             if node.component == "Text",
                A2UiSurfaceValidator.mimicsSummary(A2UiExpression.text(node.props["text"], model: model)) {

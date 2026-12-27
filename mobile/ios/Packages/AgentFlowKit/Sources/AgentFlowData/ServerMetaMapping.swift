@@ -14,7 +14,7 @@ enum ServerMetaMapper {
         guard let object = value?.objectValue,
               let state = object["state"]?.stringValue, state == "scheduled" || state == "not_scheduled",
               let failedTurnId = trimmed(object["failedTurnId"]?.stringValue) else { return nil }
-        let failed = turns.first { $0.id == failedTurnId } ?? turns.last
+        let failed = turns.first { $0.id == failedTurnId }
         return SessionLimitResume(
             isScheduled: state == "scheduled",
             failedTurnId: failedTurnId,
@@ -49,16 +49,17 @@ enum ServerMetaMapper {
         let paths = items("hardestToUndoPaths").compactMap { $0["path"]?.stringValue }
         var total = paths.count
         if case .int(let declared)? = object["hardestToUndoTotalCount"] { total = max(total, Int(clamping: declared)) }
-        let verified = items("verifiedScope")
+        let unverified = items("unverifiedScope")
+        let failed = unverified.filter {
+            $0["status"]?.stringValue == "failed" && $0["reason"]?.stringValue != "superseded_by_retry"
+        }.count
         return DiffRiskBriefing(
             tier: tier,
             hardestPaths: paths,
             hardestTotal: total,
-            failedChecks: verified.filter {
-                $0["status"]?.stringValue == "failed" && $0["reason"]?.stringValue != "superseded_by_retry"
-            }.count,
-            passedChecks: verified.filter { $0["status"]?.stringValue == "passed" }.count,
-            unverifiedChecks: items("unverifiedScope").count,
+            failedChecks: failed,
+            passedChecks: items("verifiedScope").filter { $0["status"]?.stringValue == "passed" }.count,
+            unverifiedChecks: unverified.count - failed,
             passedTruncated: object["verifiedTruncated"] == .bool(true),
             unverifiedTruncated: object["unverifiedTruncated"] == .bool(true),
             isIncomplete: object["diffIncomplete"] == .bool(true)

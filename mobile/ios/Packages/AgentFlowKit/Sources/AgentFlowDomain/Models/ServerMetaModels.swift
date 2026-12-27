@@ -58,7 +58,7 @@ public struct SessionLimitResume: Codable, Sendable, Equatable, Hashable {
         isScheduled ? "한도 대기 중" : "한도에 닿아 멈췄어요"
     }
 
-    public func detail(now: Date, isArchived: Bool, timeZone: TimeZone = .current) -> String {
+    public func detail(now: Date, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")
         formatter.timeZone = timeZone
@@ -71,17 +71,18 @@ public struct SessionLimitResume: Codable, Sendable, Equatable, Hashable {
         } else {
             lines.append("초기화 시각 미확인")
         }
-        if isScheduled && !isArchived {
+        if isScheduled {
             lines.append(resumeAt.map { "\(formatter.string(from: $0))에 저절로 이어서 해요." } ?? "저절로 이어서 해요.")
         } else {
-            lines.append(isArchived ? Self.reasonText("stopped") : Self.reasonText(reason))
-            if !isArchived { lines.append("직접 다시 보내 주세요.") }
+            lines.append(Self.reasonText(reason))
+            lines.append("직접 다시 보내 주세요.")
         }
         return lines.joined(separator: "\n")
     }
 
     public static func span(minutes: Int) -> String {
-        minutes < 60 ? "\(minutes)분" : "\(minutes / 60)시간 \(minutes % 60)분"
+        if minutes < 60 { return "\(minutes)분" }
+        return minutes % 60 == 0 ? "\(minutes / 60)시간" : "\(minutes / 60)시간 \(minutes % 60)분"
     }
 
     private static func reasonText(_ reason: String?) -> String {

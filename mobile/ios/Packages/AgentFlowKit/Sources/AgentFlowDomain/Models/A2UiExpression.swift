@@ -126,6 +126,13 @@ public enum A2UiExpression {
             let minimum = number(of: arg("min")) ?? 0
             let maximum = number(of: arg("max")) ?? .greatestFiniteMagnitude
             return .bool(Double(count) >= minimum && Double(count) <= maximum)
+        case "regex":
+            guard args["value"] != nil, case .string(let pattern)? = arg("pattern") else { return nil }
+            let input = arg("value")
+            switch input {
+            case .array?, .object?: return nil
+            default: return A2UiRegex.matches(pattern, input: string(input)).map(A2UiValue.bool)
+            }
         case "email":
             let text = string(arg("value")).trimmingCharacters(in: .whitespacesAndNewlines)
             return .bool(text.wholeMatch(of: /[^@\s]+@[^@\s]+\.[^@\s]+/) != nil)

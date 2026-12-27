@@ -36,11 +36,11 @@ struct SessionMetaNotes: View {
                         }
                     }
                 }
-                if !isTurnInFlight, let limit = supplements?.limitResume {
+                if !isTurnInFlight, !isArchived, let limit = supplements?.limitResume {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         NaraNote(
                             message: limit.title,
-                            reason: limit.detail(now: context.date, isArchived: isArchived),
+                            reason: limit.detail(now: context.date),
                             tone: .neutral
                         )
                         .accessibilityIdentifier("session-limit-resume")

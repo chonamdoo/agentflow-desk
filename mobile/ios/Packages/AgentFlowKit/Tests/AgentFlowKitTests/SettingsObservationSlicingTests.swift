@@ -200,9 +200,7 @@ final class SettingsObservationSlicingTests: XCTestCase {
             pumpRunLoop(controller: host, window: window)
             return counter.value(for: "header")
         }
-        for _ in 0..<20 where headerEvaluations(tab: "accounts", focused: true) != 1 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        }
+        _ = headerEvaluations(tab: "accounts", focused: true)
         for tab in ["accounts", "cli-updates"] {
             for focused in [true, false] {
                 let expected = focused && tab == "cli-updates" ? 0 : 1

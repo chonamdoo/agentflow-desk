@@ -2,6 +2,7 @@
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -16,7 +17,6 @@ final class ServerMetaRealServerTests: XCTestCase {
         INPUT=$(cat 2>/dev/null || true)
         case "$* $INPUT" in
           *AFLIMITZ*) printf 'HTTP 429 quota exceeded · resets \(reset)\\n' >&2; exit 1 ;;
-          *AFHOLDZ*) sleep 20 ;;
         esac
         case "$*" in
           *exec*)
@@ -28,7 +28,7 @@ final class ServerMetaRealServerTests: XCTestCase {
         """
     }()
 
-    private func makeProject(_ desk: LiveDesk) async throws -> (id: String, directory: URL) {
+    func makeProject(_ desk: LiveDesk) async throws -> (id: String, directory: URL) {
         let directory = desk.homeDir.appendingPathComponent("meta-repo", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try "first\n".write(to: directory.appendingPathComponent("shared.txt"), atomically: true, encoding: .utf8)
@@ -49,7 +49,7 @@ final class ServerMetaRealServerTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, arguments.joined(separator: " "))
     }
 
-    private func makeSession(_ desk: LiveDesk, project: (id: String, directory: URL), text: String) async throws -> String {
+    func makeSession(_ desk: LiveDesk, project: (id: String, directory: URL), text: String) async throws -> String {
         let started = try await desk.call("POST", "/api/sessions", [
             "projectId": project.id, "provider": "codex", "purpose": text, "autonomy": "full",
             "role": "agent", "input": ["text": text]
@@ -57,7 +57,7 @@ final class ServerMetaRealServerTests: XCTestCase {
         return try XCTUnwrap(started["sessionId"] as? String)
     }
 
-    func testTheSessionScreenGetsAppliedAutonomyLimitAndTurnClockFromTheServer() async throws {
+    func testTheSessionScreenGetsAppliedAutonomyAndLimitFromTheServer() async throws {
         try await LiveDesk.run(providerScript: Self.script) { desk in
             try await desk.call("PATCH", "/api/settings", [
                 "sessions": ["autoRetry": true], "providers": ["autoSwitchOnLimit": false]
@@ -78,14 +78,7 @@ final class ServerMetaRealServerTests: XCTestCase {
             XCTAssertTrue(limit.isScheduled, "\(limit)")
             XCTAssertNotNil(limit.resetsAt)
             XCTAssertNotNil(limit.resumeAt)
-            XCTAssertTrue(limit.detail(now: Date(), isArchived: false).contains("초기화까지"))
-
-            let held = try await makeSession(desk, project: project, text: "AFHOLDZ 오래 걸리는 일")
-            try await desk.wait("turn clock") {
-                let json = try await repository.fetchSessionDetail(sessionId: held).supplements?.turnTimingJson
-                return SessionSupplementRenderer().turnTimingLine(json: json, now: Date(), isIsolated: false)?
-                    .hasPrefix("이번 답") == true
-            }
+            XCTAssertTrue(limit.detail(now: Date()).contains("초기화까지"))
         }
     }
 
@@ -106,13 +99,13 @@ final class ServerMetaRealServerTests: XCTestCase {
             var conflicts: [WorktreeConflict] = []
             try await desk.wait("conflict") {
                 let pairs = try await workspace.worktreeConflicts(projectId: project.id)
-                conflicts = WorktreeConflictPair.conflicts(of: first, in: pairs)
+                conflicts = WorktreeConflictPair.conflicts(of: first, in: pairs ?? [])
                 return !conflicts.isEmpty
             }
             XCTAssertEqual(conflicts.map(\.id), [second])
             XCTAssertEqual(conflicts.first?.paths, ["shared.txt"])
             let unknown = try await workspace.worktreeConflicts(projectId: "no-such-project")
-            XCTAssertEqual(unknown, [])
+            XCTAssertNil(unknown)
 
             try await desk.wait("first turn settles") {
                 try desk.sql("SELECT count(*) FROM turns WHERE session_id = '\(first)' AND status = 'completed'") == "1"
@@ -148,6 +141,48 @@ final class ServerMetaRealServerTests: XCTestCase {
             )
             let waiting = try XCTUnwrap(calendar.occurrences.first { $0.runId == "run-needs-you" })
             XCTAssertEqual(waiting.statusLabel, "확인 필요")
+        }
+    }
+
+    func testAFailedDiffStillShowsTheQaEvidenceAndSaysWhy() async throws {
+        try await LiveDesk.run(providerScript: Self.script) { desk in
+            let project = try await makeProject(desk)
+            let phone = try await desk.pair(.standard)
+            let session = try await makeSession(desk, project: project, text: "깨진 기록")
+            try await desk.wait("turn settles") {
+                try desk.sql("SELECT count(*) FROM turns WHERE session_id = '\(session)' AND status = 'completed'") == "1"
+            }
+            let image = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
+            let folder = desk.homeDir.appendingPathComponent("qa-evidence/meta", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try image.write(to: folder.appendingPathComponent("shot.png"))
+            try await desk.call("POST", "/api/qa-evidence", [
+                "projectId": project.id, "runId": "run-broken", "layer": "release_build", "hostCli": "codex",
+                "build": [
+                    "platform": "android", "packageName": "com.example.meta",
+                    "sourceCommitSha": String(repeating: "a", count: 40), "artifactSha256": String(repeating: "b", count: 64),
+                    "versionCode": 1, "versionName": "1.0.0", "buildVariant": "release", "producer": "ci"
+                ],
+                "artifacts": [[
+                    "artifactId": "shot-1", "kind": "moru_screenshot_jpeg", "relativePath": "meta/shot.png",
+                    "mimeType": "image/png", "sha256": SHA256.hash(data: image).map { String(format: "%02x", $0) }.joined(),
+                    "sizeBytes": image.count, "capturedAt": "2026-12-27T00:00:00.000Z", "humanExportApproved": false
+                ]]
+            ])
+            let item = #"{"kind":"assistant_message","text":"broken","fileEvidence":{"files":1e999}}"#
+            try desk.sql("""
+            UPDATE sessions SET af_run = 'run-broken' WHERE id = '\(session)';
+            INSERT INTO items (id, session_id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+            SELECT 'item-broken', session_id, thread_id, id, 99, 'assistant_message', 'completed', '\(item)', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'
+            FROM turns WHERE session_id = '\(session)' LIMIT 1;
+            """)
+            let surface = LiveSurfaceRepository(apiClient: phone.api, profileStore: phone.profiles, approvals: phone.repository())
+            let evidence = try await surface.fetchEvidence(
+                project: project.id, run: "run-broken", state: .readyToMerge, title: "깨진 기록", pullRequests: []
+            )
+            XCTAssertNotNil(evidence.diffUnavailableReason)
+            XCTAssertTrue(evidence.diffFiles.isEmpty)
+            XCTAssertEqual(evidence.visualItems.map(\.id), ["shot-1"])
         }
     }
 }

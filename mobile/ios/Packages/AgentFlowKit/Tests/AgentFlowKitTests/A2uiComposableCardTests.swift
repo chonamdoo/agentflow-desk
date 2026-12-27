@@ -42,14 +42,119 @@ final class A2uiComposableCardTests: XCTestCase {
             XCTAssertNil(block.card, card.id)
             XCTAssertTrue(block.plainTextFallback.contains(card.expected["textContains"]?.stringValue ?? "?"), block.plainTextFallback)
         }
-        for card in try wireBlocks("wireRefusedCards") {
-            guard let block = card.block else {
-                XCTAssertTrue(card.id.hasSuffix("dangling-ref"), card.id)
-                continue
+    }
+
+    func testEveryRefusedWireCardShowsOnlyTheRefusalThroughTheAppMapper() throws {
+        let cards = try XCTUnwrap(golden()["wireRefusedCards"]?.arrayValue)
+        XCTAssertEqual(cards.count, 5)
+        for card in cards {
+            let id = try XCTUnwrap(card.objectValue?["id"]?.stringValue)
+            let messages = try XCTUnwrap(card.objectValue?["messages"])
+            let refusal = try XCTUnwrap(card.objectValue?["expected"]?.objectValue?["text"]?.stringValue)
+            let item = AgUiActivityItem(
+                id: "genui:wire", activityType: GenUiActivityMapper.activityType,
+                content: ["messages": messages], timestamp: 0
+            )
+            let live = try XCTUnwrap(GenUiActivityMapper.block(from: item, agentName: "어시스턴트"), id)
+            let data = try JSONEncoder().encode(JsonValue.array([.object([
+                "fenceIndex": .int(0), "blockId": .string("wire"), "block": .object(["messages": messages])
+            ])]))
+            let stored = GenUiActivityMapper.blocks(
+                fromCoreGenuiBlocksJson: String(decoding: data, as: UTF8.self), agentName: "어시스턴트"
+            )
+            XCTAssertEqual(stored.count, 1, id)
+            for block in [live] + stored.map(\.block) {
+                XCTAssertNil(block.card, id)
+                XCTAssertTrue(block.options.isEmpty, id)
+                XCTAssertEqual(block.plainTextFallback, refusal, id)
             }
-            XCTAssertNil(block.card, card.id)
-            XCTAssertEqual(block.plainTextFallback, card.expected["text"]?.stringValue, card.id)
         }
+    }
+
+    func testARowOfTwoPickersAndASendButtonPagesAndSendsOnTheLastPage() throws {
+        func picker(_ id: String) -> A2UiComponentNode {
+            A2UiComponentNode(id: id, component: "ChoicePicker", props: [
+                "label": .string(id), "value": .object(["@path": .string("/\(id)")]),
+                "options": .array([.object(["id": .string("a"), "label": .string("가")])])
+            ])
+        }
+        let surface = A2UiSurface(surfaceId: "row", root: "root", components: [
+            A2UiComponentNode(id: "root", component: "Column", children: ["line"]),
+            A2UiComponentNode(id: "line", component: "Row", children: ["send", "first", "second"]),
+            A2UiComponentNode(id: "send", component: "Button", props: [
+                "text": .string("보내기"), "action": .object(["event": .object(["name": .string("card.reply")])])
+            ]),
+            picker("first"), picker("second")
+        ])
+        let paging = A2UiCardPaging(elements: A2UiCardDocument.elements(of: surface))
+        XCTAssertEqual(paging.pages.map { $0.flatMap(\.inputs).map(\.id) }, [["first"], ["second"]])
+        XCTAssertEqual(paging.pages.map { $0.flatMap(\.buttons).map(\.id) }, [[], ["send"]])
+        XCTAssertTrue(paging.folded.isEmpty)
+    }
+
+    func testAButtonWhoseTextBecomesForbiddenAfterTypingCannotBeSent() {
+        let surface = A2UiSurface(surfaceId: "live", root: "root", components: [
+            A2UiComponentNode(id: "root", component: "Column", children: ["field", "send"]),
+            A2UiComponentNode(id: "field", component: "TextField", props: [
+                "label": .string("답"), "value": .object(["@path": .string("/answer")])
+            ]),
+            A2UiComponentNode(id: "send", component: "Button", children: ["row"], props: [
+                "action": .object(["event": .object(["name": .string("card.reply")])])
+            ]),
+            A2UiComponentNode(id: "row", component: "Row", children: ["label"]),
+            A2UiComponentNode(id: "label", component: "Text", props: ["text": .object(["@path": .string("/answer")])])
+        ], dataModel: ["answer": .string("계속")])
+        XCTAssertEqual(A2UiCardDocument.reply(buttonId: "send", surface: surface, edits: [:]), "계속\n답: 계속")
+        for word in ["승인", "확인", "Approve"] {
+            let edits: [String: A2UiValue] = ["/answer": .string(word)]
+            let button = A2UiCardDocument.elements(of: surface, edits: edits).flatMap(\.buttons).first
+            XCTAssertEqual(button?.isEnabled, false, word)
+            XCTAssertEqual(button?.label, A2UiCardDocument.blockedButtonLabel, word)
+            XCTAssertNil(A2UiCardDocument.reply(buttonId: "send", surface: surface, edits: edits), word)
+        }
+    }
+
+    func testAnInputThatAsksForASecretByNameOrHintIsRefused() {
+        func verdict(_ id: String, _ props: [String: A2UiValue]) -> A2UiCardVerdict {
+            A2UiCardPolicy.verdict(A2UiSurface(surfaceId: "s", root: id, components: [
+                A2UiComponentNode(id: id, component: "TextField", props: props)
+            ]))
+        }
+        XCTAssertEqual(verdict("userPassword", ["label": .string("값")]), .refused)
+        XCTAssertEqual(verdict("field", ["label": .string("값"), "placeholder": .string("OTP 6자리")]), .refused)
+        XCTAssertEqual(verdict("pin_code", ["label": .string("값")]), .refused)
+        XCTAssertEqual(verdict("shipping_address", ["label": .string("배송 주소"), "placeholder": .string("shipping")]), .render)
+    }
+
+    func testRegexChecksMatchSafePatternsAndNeverRunUnsafeOnes() {
+        func regex(_ pattern: String, _ value: String) -> Bool? {
+            A2UiExpression.flag(.object(["@call": .string("regex"), "args": .object([
+                "value": .string(value), "pattern": .string(pattern)
+            ])]), model: [:])
+        }
+        XCTAssertEqual(regex("^[0-9]{3}-[0-9]{4}$", "010-1234"), true)
+        XCTAssertEqual(regex("^[0-9]{3}-[0-9]{4}$", "0101234"), false)
+        for unsafe in ["(a+)+$", "(a|b)*c", "(.)\\1", "a{1,100}", "(?=a)a", "[", "(", ""] {
+            XCTAssertNil(regex(unsafe, "aaaaaaaaaaaaaaaaaaaaaaaa!"), unsafe)
+        }
+        XCTAssertNil(regex("a", String(repeating: "a", count: 513)))
+    }
+
+    func testAReplayedCompiledCardCannotBeSubmittedAgain() throws {
+        let surface = #"{"surfaceId":"express-0","catalogId":"agentflow.a2ui.v1","root":"send","components":[{"id":"send","component":"Button","text":"보내기","action":{"event":{"name":"card.reply"}}}]}"#
+        let flat = surface.dropFirst().dropLast()
+        func stored(_ block: String) throws -> CoreGenUiBlock {
+            try XCTUnwrap(GenUiActivityMapper.blocks(
+                fromCoreGenuiBlocksJson: #"[{"fenceIndex":0,"blockId":"turn:0","block":\#(block)}]"#, agentName: "어시스턴트"
+            ).first)
+        }
+        let open = try stored("{\(flat)}")
+        XCTAssertFalse(open.isReplayed)
+        XCTAssertTrue(open.canSubmitCard)
+        let replayed = try stored(#"{\#(flat),"messages":[{"version":"1.0","createSurface":\#(surface)}]}"#)
+        XCTAssertNotNil(replayed.block.card)
+        XCTAssertTrue(replayed.isReplayed)
+        XCTAssertFalse(replayed.canSubmitCard)
     }
 
     func testStoredCompiledCardEvaluatesExpressionsAndPagesInOneReply() throws {

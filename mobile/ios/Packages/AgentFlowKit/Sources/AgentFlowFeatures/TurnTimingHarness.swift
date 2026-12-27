@@ -15,7 +15,8 @@ extension SessionSupplementRenderer {
               let timing = try? JSONDecoder().decode(TurnTimingPayload.self, from: data),
               !timing.turnId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               timing.startedAtMs > 0 else { return nil }
-        guard let budget = timing.budgetMs, budget > 0 else { return "차례를 기다리는 중 · 아직 시작 전" }
+        if timing.budgetSource == "queued_not_started" { return "차례를 기다리는 중 · 아직 시작 전" }
+        guard let budget = timing.budgetMs, budget > 0 else { return nil }
         let elapsed = max(0, Int(now.timeIntervalSince1970 * 1000) - timing.startedAtMs)
         let elapsedMinutes = elapsed / 60_000
         let remainingMinutes = max(0, budget - elapsed) / 60_000
@@ -27,4 +28,5 @@ private struct TurnTimingPayload: Decodable {
     let turnId: String
     let startedAtMs: Int
     let budgetMs: Int?
+    let budgetSource: String?
 }

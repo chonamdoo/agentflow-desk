@@ -353,9 +353,10 @@ public enum A2UiSurfaceValidator {
     private static let secretHints: [String] = [
         "password", "passcode", "passwd", "비밀번호", "비밀 번호", "암호", "패스워드",
         "card number", "card no", "카드번호", "카드 번호", "cvv", "cvc",
-        "secret", "api key", "api_key", "api-key", "token", "private key",
-        "seed phrase", "주민등록", "인증번호", "보안코드", "otp", "pin", "ssn"
+        "secret", "api key", "api_key", "api-key", "token", "private key", "private_key",
+        "seed phrase", "주민등록", "인증번호", "인증 번호", "보안코드", "보안 코드", "otpcode", "pincode"
     ]
+    private static let secretWords: Set<String> = ["otp", "pin", "ssn"]
 
     public static func validate(
         _ surface: A2UiSurface,
@@ -539,8 +540,11 @@ public enum A2UiSurfaceValidator {
     }
 
     static func asksSecret(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return secretHints.contains { lower.contains($0) }
+        let visible = text.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spaced = visible.replacing(/([a-z0-9])([A-Z])/) { "\($0.output.1) \($0.output.2)" }.lowercased()
+        let lower = visible.lowercased()
+        if secretHints.contains(where: { lower.contains($0) || spaced.contains($0) }) { return true }
+        return spaced.split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }.contains { secretWords.contains(String($0)) }
     }
 
     private static func sessionInput(

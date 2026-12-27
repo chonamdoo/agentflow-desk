@@ -5,7 +5,7 @@ import SwiftUI
 
 struct WorktreeConflictSource {
     let scope: ProviderDirectoryScope
-    let fetch: @MainActor (String) async throws -> [WorktreeConflictPair]
+    let fetch: @MainActor (String) async throws -> [WorktreeConflictPair]?
 }
 
 private struct WorktreeConflictSourceKey: EnvironmentKey {
@@ -36,7 +36,7 @@ enum WorktreeConflictPolling {
     @MainActor
     static func run(
         key: WorktreeConflictKey,
-        fetch: @MainActor (String) async throws -> [WorktreeConflictPair],
+        fetch: @MainActor (String) async throws -> [WorktreeConflictPair]?,
         pause: @MainActor () async throws -> Void = { try await Task.sleep(for: interval) },
         apply: @MainActor (WorktreeConflictSnapshot) -> Void
     ) async {
@@ -46,10 +46,14 @@ enum WorktreeConflictPolling {
                 guard !Task.isCancelled else { return }
                 apply(WorktreeConflictSnapshot(
                     key: key,
-                    conflicts: WorktreeConflictPair.conflicts(of: key.sessionId, in: pairs)
+                    conflicts: WorktreeConflictPair.conflicts(of: key.sessionId, in: pairs ?? [])
                 ))
+                if pairs == nil { return }
             } catch {
-                if case DomainError.unauthorized = error { return }
+                if WorktreeConflictPair.isLostAccess(error) {
+                    apply(WorktreeConflictSnapshot(key: key, conflicts: []))
+                    return
+                }
             }
             do { try await pause() } catch { return }
         }
@@ -99,7 +103,9 @@ struct WorktreeConflictNote: View {
 
     static func detail(_ conflicts: [WorktreeConflict]) -> String {
         var lines = conflicts.prefix(shownConflicts).flatMap { conflict in
-            [conflict.summary] + conflict.paths.prefix(shownPaths).map { "  \($0)" }
+            let paths = conflict.paths.prefix(shownPaths).map { "  \($0)" }
+            let hidden = conflict.overlappingCount - paths.count
+            return [conflict.summary] + paths + (hidden > 0 ? ["  외 \(hidden)개"] : [])
         }
         if conflicts.count > shownConflicts {
             lines.append("외 \(conflicts.count - shownConflicts)건")

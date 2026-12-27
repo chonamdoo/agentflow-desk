@@ -27,7 +27,7 @@ extension ProviderDirectory {
     public init(descriptors: [ProviderDescriptorDTO]?, runner: RunnerSnapshotDTO? = nil) {
         let streams = Dictionary(
             (runner?.providers ?? []).compactMap { provider in
-                provider.id.map { ($0, provider.capabilities) }
+                provider.id.map { ($0.lowercased(), provider.capabilities) }
             },
             uniquingKeysWith: { first, _ in first }
         )
@@ -37,14 +37,18 @@ extension ProviderDirectory {
             }
             let name = descriptor.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let login = descriptor.loginCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let live = streams[id.lowercased()] ?? nil
+            func merged(_ listed: Bool?, _ running: Bool?) -> Bool? {
+                listed == false || running == false ? false : listed ?? running
+            }
             return ProviderEntry(
                 id: ProviderId(id),
                 displayName: name.isEmpty ? id : name,
                 aliases: descriptor.aliases ?? [],
                 usesLogin: !login.isEmpty,
                 supportsReadOnly: descriptor.capabilities?.readOnly,
-                liveTodoStream: streams[id]??.liveTodoStream,
-                liveSubagentStream: streams[id]??.liveSubagentStream
+                liveTodoStream: merged(descriptor.capabilities?.liveTodoStream, live?.liveTodoStream),
+                liveSubagentStream: merged(descriptor.capabilities?.liveSubagentStream, live?.liveSubagentStream)
             )
         }
         self.init(entries, isReceived: true)

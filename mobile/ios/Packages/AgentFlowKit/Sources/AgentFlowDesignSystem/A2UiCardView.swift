@@ -41,7 +41,7 @@ public struct A2UiCardView: View {
                     .accessibilityIdentifier("a2ui-page")
             }
             if current == 0 {
-                ForEach(paging.heading) { element($0, all: elements) }
+                ForEach(paging.heading) { element($0) }
                 if let label = paging.foldLabel {
                     Button {
                         isUnfolded.toggle()
@@ -60,12 +60,12 @@ public struct A2UiCardView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("a2ui-fold")
                     if isUnfolded {
-                        ForEach(paging.folded) { element($0, all: elements) }
+                        ForEach(paging.folded) { element($0) }
                     }
                 }
             }
             if paging.pages.indices.contains(current) {
-                ForEach(paging.pages[current]) { element($0, all: elements) }
+                ForEach(paging.pages[current]) { element($0) }
             }
             if paging.pages.count > 1 {
                 HStack(spacing: AgentFlowSpace.u2) {
@@ -93,7 +93,7 @@ public struct A2UiCardView: View {
         .accessibilityIdentifier("a2ui-card")
     }
 
-    private func element(_ element: A2UiCardElement, all: [A2UiCardElement]) -> AnyView {
+    private func element(_ element: A2UiCardElement) -> AnyView {
         switch element {
         case .text(_, let value, let variant):
             return AnyView(
@@ -136,17 +136,17 @@ public struct A2UiCardView: View {
         case .input(let input):
             return AnyView(control(input))
         case .button(let button):
-            return AnyView(replyButton(button, all: all))
+            return AnyView(replyButton(button))
         case .stack(_, let horizontal, let children):
             let column = VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                ForEach(children) { self.element($0, all: all) }
+                ForEach(children) { self.element($0) }
             }
             guard horizontal else { return AnyView(column) }
             return AnyView(
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                         ForEach(children) { child in
-                            self.element(child, all: all)
+                            self.element(child)
                                 .fixedSize(horizontal: child.isCompact, vertical: false)
                         }
                     }
@@ -305,11 +305,12 @@ public struct A2UiCardView: View {
     }
 
     @ViewBuilder
-    private func replyButton(_ button: A2UiCardButton, all: [A2UiCardElement]) -> some View {
+    private func replyButton(_ button: A2UiCardButton) -> some View {
         let action = Button {
-            guard !isLocked, button.isEnabled else { return }
+            guard !isLocked,
+                  let message = A2UiCardDocument.reply(buttonId: button.id, surface: surface, edits: edits) else { return }
             focusedInput = nil
-            onReply?(A2UiCardDocument.reply(button: button, elements: all))
+            onReply?(message)
         } label: {
             Text(button.label)
                 .multilineTextAlignment(.center)

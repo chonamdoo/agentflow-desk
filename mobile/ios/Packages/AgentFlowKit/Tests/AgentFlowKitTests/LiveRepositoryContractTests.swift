@@ -1433,6 +1433,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             case "/api/snapshot":
                 return (try self.response(url), Data(#"{"sessions":[{"id":"sess-no-files","projectId":"proj-1","title":"s","status":"idle","afRun":"run-no-files","af_run":"run-no-files"}]}"#.utf8))
             case "/api/sessions/sess-no-files/diff":
+                if diffStatus == 0 { throw URLError(.timedOut) }
                 if diffStatus == 409 {
                     return (
                         try self.response(url, 409),
@@ -1483,6 +1484,13 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(failed.diffUnavailableReason, DomainError.serverRefused(code: "internal", message: "서버 오류").userFacingMessageKo)
         XCTAssertEqual(failed.visualItems.map(\.id), ["art-2"])
         XCTAssertEqual(failed.sessionId, "sess-no-files")
+
+        diffStatus = 0
+        let timedOut = try await surface.fetchEvidence(
+            project: "proj-1", run: "run-no-files", state: .readyToMerge, title: "Timed out", pullRequests: []
+        )
+        XCTAssertEqual(timedOut.diffUnavailableReason, DomainError.transportFailure(.timedOut, "").userFacingMessageKo)
+        XCTAssertEqual(timedOut.visualItems.map(\.id), ["art-2"])
 
         diffStatus = 200
         let briefed = try await surface.fetchEvidence(

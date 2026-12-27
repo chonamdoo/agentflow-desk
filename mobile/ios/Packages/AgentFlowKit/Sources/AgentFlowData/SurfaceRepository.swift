@@ -223,6 +223,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                     diffFiles = DtoMapper.mapDiffFiles(diff)
                     riskBriefing = ServerMetaMapper.riskBriefing(diff.riskBriefing)
                 } catch {
+                    try Task.checkCancellation()
                     try await profileStore.verifyContextActive(context)
                     diffUnavailableReason = try Self.diffFailureReason(error)
                 }
@@ -277,7 +278,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             throw error
         case let refusal as DomainError:
             switch refusal {
-            case .serverRefused, .networkFailure:
+            case .serverRefused, .networkFailure, .transportFailure:
                 return refusal.userFacingMessageKo
             default:
                 throw error
