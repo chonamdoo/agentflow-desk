@@ -42,27 +42,7 @@ const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
     "**/policy.*",
 ];
 
-const SECRET_CLI_FLAGS: [&str; 17] = [
-    "--password",
-    "--passwd",
-    "--pwd",
-    "--token",
-    "--access-token",
-    "--auth-token",
-    "--refresh-token",
-    "--id-token",
-    "--api-key",
-    "--apikey",
-    "--secret",
-    "--client-secret",
-    "--private-key",
-    "--bearer",
-    "--authorization",
-    "--credentials",
-    "--cookie",
-];
-
-const SECRET_ENV_SUBSTRINGS: [&str; 10] = [
+const SECRET_ENV_SUBSTRINGS: [&str; 12] = [
     "PASSWORD",
     "PASSWD",
     "SECRET",
@@ -73,7 +53,15 @@ const SECRET_ENV_SUBSTRINGS: [&str; 10] = [
     "CREDENTIAL",
     "AUTHORIZATION",
     "AUTH_HEADER",
+    "BEARER",
+    "COOKIE",
 ];
+
+const SHELL_WRAPPERS: [&str; 9] = [
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh",
+];
+
+const MAX_SHELL_WRAPPER_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,7 +186,7 @@ pub fn latest_non_check_turn_id(
 
 pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
     let policy = briefing_policy();
-    let manifest =
+    let (manifest, has_external_path) =
         manifest_from_diff_files(input.files, input.repo_root, input.diff_incomplete, &policy);
     let outcome = classify_tier(&manifest, &policy);
 
@@ -214,7 +202,7 @@ pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
         hardest_to_undo_paths,
         hardest_to_undo_total_count,
         hardest_to_undo_truncated,
-        diff_incomplete: input.diff_incomplete,
+        diff_incomplete: input.diff_incomplete || has_external_path,
         verified_scope,
         unverified_scope,
         verified_truncated,
@@ -232,19 +220,37 @@ fn briefing_policy() -> GatePolicy {
     policy
 }
 
+fn strip_root_prefix(normalized: &str, root: &Path) -> Option<String> {
+    let root_norm = normalize_posix_path(&root.to_string_lossy());
+    if root_norm.is_empty() || !normalized.starts_with(&root_norm) {
+        return None;
+    }
+    let rest = &normalized[root_norm.len()..];
+    if let Some(rel) = rest.strip_prefix('/') {
+        return Some(normalize_posix_path(rel));
+    }
+    rest.is_empty().then(String::new)
+}
+
 fn sanitize_repo_path(raw: &str, repo_root: Option<&Path>) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     let normalized = normalize_posix_path(cleaned.trim());
     if let Some(root) = repo_root {
+        if let Some(rel) = strip_root_prefix(&normalized, root) {
+            return rel;
+        }
+        if let Ok(canon) = std::fs::canonicalize(root)
+            && let Some(rel) = strip_root_prefix(&normalized, &canon)
+        {
+            return rel;
+        }
         let root_norm = normalize_posix_path(&root.to_string_lossy());
-        if !root_norm.is_empty() && normalized.starts_with(&root_norm) {
-            let rest = &normalized[root_norm.len()..];
-            if let Some(rel) = rest.strip_prefix('/') {
-                return normalize_posix_path(rel);
-            }
-            if rest.is_empty() {
-                return String::new();
-            }
+        if let Some(without_private) = root_norm.strip_prefix("/private")
+            && without_private.starts_with('/')
+            && std::fs::canonicalize(without_private).ok().as_deref() == Some(root)
+            && let Some(rel) = strip_root_prefix(&normalized, Path::new(without_private))
+        {
+            return rel;
         }
     }
     normalized
@@ -258,9 +264,28 @@ fn is_secret_path(path: &str) -> bool {
     is_forbidden_secret_filename(file_name)
 }
 
+fn is_unresolved_external_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path == ".."
+        || path.starts_with("../")
+        || (path.len() >= 3 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'/')
+}
+
+fn normalize_command_whitespace(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.trim().to_string()
+}
+
 fn redact_display_text(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-    redact_sensitive_text_untruncated(cleaned.trim())
+    let cleaned = normalize_command_whitespace(raw);
+    redact_sensitive_text_untruncated(&cleaned)
 }
 
 fn split_shell_tokens_checked(input: &str) -> Option<Vec<String>> {
@@ -328,53 +353,156 @@ fn is_secret_env_key(key: &str) -> bool {
     {
         return false;
     }
-    let upper = key.to_ascii_uppercase();
+    let norm = key.replace('-', "_");
+    if af_redact::spans::is_sensitive_key(&norm) || af_redact::is_sensitive_header_name(key) {
+        return true;
+    }
+    let upper = norm.to_ascii_uppercase();
     SECRET_ENV_SUBSTRINGS.iter().any(|sub| upper.contains(sub))
 }
 
+fn is_sensitive_cli_flag(raw_flag: &str) -> bool {
+    if !raw_flag.starts_with('-') {
+        return false;
+    }
+    let trimmed = raw_flag.trim_start_matches('-');
+    if trimmed.len() <= 1 {
+        return false;
+    }
+    let norm = trimmed.replace('-', "_");
+    if af_redact::spans::is_sensitive_key(&norm) || af_redact::is_sensitive_header_name(trimmed) {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    if matches!(lower.as_str(), "pwd" | "passwd" | "auth" | "bearer") {
+        return true;
+    }
+    let upper = norm.to_ascii_uppercase();
+    SECRET_ENV_SUBSTRINGS.iter().any(|sub| upper.contains(sub))
+}
+
+fn is_sensitive_header_label(tok: &str) -> bool {
+    let Some(name) = strip_matching_quotes(tok).strip_suffix(':') else {
+        return false;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    af_redact::is_sensitive_header_name(name) || is_secret_env_key(name)
+}
+
+fn is_shell_wrapper_bin(tok: &str) -> bool {
+    let unquoted = strip_matching_quotes(tok);
+    let base = Path::new(unquoted)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase();
+    SHELL_WRAPPERS.contains(&base.as_str())
+}
+
+fn is_shell_command_flag(tok: &str) -> bool {
+    let unquoted = strip_matching_quotes(tok);
+    let Some(flags) = unquoted.strip_prefix('-') else {
+        return false;
+    };
+    !flags.is_empty()
+        && !flags.starts_with('-')
+        && flags.bytes().all(|b| b.is_ascii_alphabetic())
+        && flags.bytes().any(|b| b == b'c')
+}
+
+fn has_unsafe_nested_shell_syntax(script: &str) -> bool {
+    script.contains("$(")
+        || script.contains('`')
+        || script.contains(';')
+        || script.contains("&&")
+        || script.contains("||")
+        || script.contains('|')
+        || script.contains('\n')
+        || script.contains('\r')
+}
+
 fn redact_header_token(tok: &str) -> Option<String> {
-    let lower = tok.to_ascii_lowercase();
-    for marker in [
-        "bearer ",
-        "authorization:",
-        "proxy-authorization:",
-        "cookie:",
-    ] {
-        if let Some(pos) = lower.find(marker) {
-            let prefix_end = pos + marker.len();
-            let suffix = &tok[prefix_end..];
-            let quote = tok
-                .chars()
-                .next()
-                .filter(|c| *c == '"' || *c == '\'')
-                .filter(|q| tok.ends_with(*q) && tok.len() >= 2);
-            let inner = if quote.is_some() {
-                suffix.trim_end_matches(['"', '\''])
-            } else {
-                suffix
-            };
-            if inner.trim().is_empty() {
-                return Some(tok.to_string());
-            }
-            let lead = &tok[..prefix_end];
-            let sep = if lead.ends_with(' ') { "" } else { " " };
-            let tail_q = quote.map(|q| q.to_string()).unwrap_or_default();
-            return Some(format!("{lead}{sep}[REDACTED]{tail_q}"));
+    let quote = tok
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')
+        .filter(|q| tok.ends_with(*q) && tok.len() >= 2);
+    let inner = if quote.is_some() {
+        &tok[1..tok.len() - 1]
+    } else {
+        tok
+    };
+    let lower = inner.to_ascii_lowercase();
+    let tail_q = quote.map(|q| q.to_string()).unwrap_or_default();
+    let lead_q = quote.map(|q| q.to_string()).unwrap_or_default();
+
+    if let Some(pos) = lower.find("bearer ") {
+        let prefix_end = pos + "bearer ".len();
+        let rest = inner[prefix_end..].trim();
+        if !rest.is_empty() {
+            return Some(format!(
+                "{lead_q}{}[REDACTED]{tail_q}",
+                &inner[..prefix_end]
+            ));
         }
     }
+
+    if let Some(colon) = inner.find(':') {
+        let name = inner[..colon].trim();
+        let value = inner[colon + 1..].trim();
+        if !value.is_empty()
+            && (af_redact::is_sensitive_header_name(name) || is_secret_env_key(name))
+        {
+            return Some(format!("{lead_q}{}: [REDACTED]{tail_q}", &inner[..colon]));
+        }
+    }
+
     None
 }
 
 pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
-    let base = redact_display_text(raw);
+    let sanitized = sanitize_command_for_display_depth(raw, 0)?;
+    Some(redact_sensitive_text_untruncated(&sanitized))
+}
+
+fn sanitize_command_for_display_depth(raw: &str, depth: usize) -> Option<String> {
+    if depth > MAX_SHELL_WRAPPER_DEPTH {
+        return None;
+    }
+    let base = normalize_command_whitespace(raw);
     if base.is_empty() {
         return None;
     }
     let tokens = split_shell_tokens_checked(&base)?;
     let mut out = Vec::with_capacity(tokens.len());
     let mut redact_next = false;
+    let mut saw_shell_wrapper = false;
+    let mut expect_shell_script = false;
 
     for tok in tokens {
+        if expect_shell_script {
+            expect_shell_script = false;
+            saw_shell_wrapper = false;
+            let quote = tok
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'')
+                .filter(|q| tok.ends_with(*q) && tok.len() >= 2);
+            let inner = strip_matching_quotes(&tok);
+            if has_unsafe_nested_shell_syntax(inner) {
+                return None;
+            }
+            let sanitized = sanitize_command_for_display_depth(inner, depth + 1)?;
+            if let Some(q) = quote {
+                out.push(format!("{q}{sanitized}{q}"));
+            } else {
+                out.push(sanitized);
+            }
+            continue;
+        }
         if redact_next {
             out.push("[REDACTED]".to_string());
             redact_next = false;
@@ -383,20 +511,41 @@ pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
         let unquoted = strip_matching_quotes(&tok);
         let lower = unquoted.to_ascii_lowercase();
 
+        if lower == "eval" {
+            return None;
+        }
+
+        if saw_shell_wrapper && is_shell_command_flag(&tok) {
+            out.push(tok);
+            expect_shell_script = true;
+            continue;
+        }
+
+        if out.is_empty() && is_shell_wrapper_bin(&tok) {
+            saw_shell_wrapper = true;
+            out.push(tok);
+            continue;
+        }
+
         if let Some(redacted_header) = redact_header_token(&tok) {
             out.push(redacted_header);
             continue;
         }
 
-        if let Some((key, _val)) = unquoted.split_once('=') {
-            let key_lower = key.to_ascii_lowercase();
-            if SECRET_CLI_FLAGS.contains(&key_lower.as_str()) || is_secret_env_key(key) {
-                out.push(format!("{key}=[REDACTED]"));
-                continue;
-            }
+        if is_sensitive_header_label(&tok) {
+            out.push(tok);
+            redact_next = true;
+            continue;
         }
 
-        if SECRET_CLI_FLAGS.contains(&lower.as_str()) || lower == "bearer" {
+        if let Some((key, _val)) = unquoted.split_once('=')
+            && (is_sensitive_cli_flag(key) || is_secret_env_key(key))
+        {
+            out.push(format!("{key}=[REDACTED]"));
+            continue;
+        }
+
+        if is_sensitive_cli_flag(&tok) || lower == "bearer" {
             out.push(tok);
             redact_next = true;
             continue;
@@ -422,9 +571,10 @@ fn manifest_from_diff_files(
     repo_root: Option<&Path>,
     diff_incomplete: bool,
     policy: &GatePolicy,
-) -> ReviewManifest {
+) -> (ReviewManifest, bool) {
     let mut items = Vec::with_capacity(files.len());
     let mut policy_paths_touched = BTreeSet::new();
+    let mut has_external_path = false;
 
     for entry in files {
         let Some(raw_path) = entry.get("path").and_then(Value::as_str) else {
@@ -434,12 +584,18 @@ fn manifest_from_diff_files(
         if path.is_empty() {
             continue;
         }
+        if is_unresolved_external_path(&path) {
+            has_external_path = true;
+        }
         let old_path = entry
             .get("previousPath")
             .or_else(|| entry.get("oldPath"))
             .and_then(Value::as_str)
             .map(|raw| sanitize_repo_path(raw, repo_root))
             .filter(|old| !old.is_empty() && old != &path);
+        if old_path.as_deref().is_some_and(is_unresolved_external_path) {
+            has_external_path = true;
+        }
 
         if policy.is_policy_path(&path) {
             policy_paths_touched.insert(path.clone());
@@ -480,24 +636,27 @@ fn manifest_from_diff_files(
             .then_with(|| a.old_path.cmp(&b.old_path))
     });
 
-    let integrity = if diff_incomplete {
+    let integrity = if diff_incomplete || has_external_path {
         DiffIntegrity::Truncated
     } else {
         DiffIntegrity::Complete
     };
 
-    ReviewManifest {
-        schema: MANIFEST_SCHEMA.to_string(),
-        base_sha: "diff-base".to_string(),
-        head_sha: "diff-head".to_string(),
-        range_base_sha: "diff-base".to_string(),
-        round: 1,
-        policy_sha256: policy.canonical_sha256(),
-        diff_sha256: String::new(),
-        integrity,
-        items,
-        policy_paths_touched: policy_paths_touched.into_iter().collect(),
-    }
+    (
+        ReviewManifest {
+            schema: MANIFEST_SCHEMA.to_string(),
+            base_sha: "diff-base".to_string(),
+            head_sha: "diff-head".to_string(),
+            range_base_sha: "diff-base".to_string(),
+            round: 1,
+            policy_sha256: policy.canonical_sha256(),
+            diff_sha256: String::new(),
+            integrity,
+            items,
+            policy_paths_touched: policy_paths_touched.into_iter().collect(),
+        },
+        has_external_path,
+    )
 }
 
 fn reason_priority(reason: &str) -> u8 {
@@ -1220,8 +1379,13 @@ mod tests {
             Some("cargo test")
         );
         assert_eq!(failed.unverified_scope.len(), 1);
+        assert_eq!(
+            failed.unverified_scope[0].command.as_deref(),
+            Some("cargo clippy")
+        );
         assert_eq!(failed.unverified_scope[0].status, STATUS_FAILED);
         assert_eq!(failed.unverified_scope[0].exit_code, Some(1));
+        assert_eq!(failed.unverified_scope[0].timed_out, Some(false));
 
         let failed_code_changed = build_risk_briefing(&RiskBriefingInput {
             configured_hash: Some("hash-1"),
@@ -1254,6 +1418,7 @@ mod tests {
             ..base_input(&[], &cmds)
         });
         assert!(stopped.verified_scope.is_empty());
+        assert_eq!(stopped.unverified_scope.len(), 2);
         assert_eq!(
             stopped.unverified_scope[0].reason.as_deref(),
             Some("approval_changed")
@@ -1271,6 +1436,48 @@ mod tests {
         assert_eq!(
             running.unverified_scope[0].reason.as_deref(),
             Some(REASON_CHECK_IN_PROGRESS)
+        );
+
+        let config_stale = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-2"),
+            latest_chain: Some(&passed_chain),
+            latest_non_check_turn_id: Some("t1"),
+            ..base_input(&[], &cmds)
+        });
+        assert!(config_stale.verified_scope.is_empty());
+        assert_eq!(config_stale.unverified_scope[0].status, STATUS_STALE);
+        assert_eq!(
+            config_stale.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CONFIG_CHANGED)
+        );
+
+        let turn_stale = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&passed_chain),
+            latest_non_check_turn_id: Some("t2"),
+            ..base_input(&[], &cmds)
+        });
+        assert!(turn_stale.verified_scope.is_empty());
+        assert_eq!(turn_stale.unverified_scope[0].status, STATUS_STALE);
+        assert_eq!(
+            turn_stale.unverified_scope[0].reason.as_deref(),
+            Some(REASON_NEWER_TURN)
+        );
+
+        let passed_without_config = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: None,
+            latest_chain: Some(&passed_chain),
+            latest_non_check_turn_id: Some("t1"),
+            ..base_input(&[], &[])
+        });
+        assert!(passed_without_config.verified_scope.is_empty());
+        assert_eq!(
+            passed_without_config.unverified_scope[0].status,
+            STATUS_STALE
+        );
+        assert_eq!(
+            passed_without_config.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CONFIG_CHANGED)
         );
 
         let lookup_err = build_risk_briefing(&RiskBriefingInput {
@@ -1359,6 +1566,44 @@ mod tests {
             sanitize_command_for_display("cargo test --password \"unclosed"),
             None
         );
+        assert_eq!(
+            sanitize_command_for_display("sh -c 'tool --password sample123'").as_deref(),
+            Some("sh -c 'tool --password [REDACTED]'")
+        );
+        assert_eq!(
+            sanitize_command_for_display("bash -lc \"deploy --token abc123\"").as_deref(),
+            Some("bash -lc \"deploy --token [REDACTED]\"")
+        );
+        assert_eq!(
+            sanitize_command_for_display("curl -H \"X-Api-Key: abc123\" https://x").as_deref(),
+            Some("curl -H \"X-Api-Key: [REDACTED]\" https://x")
+        );
+        let auth_next =
+            sanitize_command_for_display("curl -H Authorization: secret_next_tok https://x")
+                .expect("sanitized auth header");
+        assert!(!auth_next.contains("secret_next_tok"), "{auth_next}");
+        assert!(auth_next.contains("[REDACTED"), "{auth_next}");
+        assert_eq!(
+            sanitize_command_for_display("x\n--token abc123").as_deref(),
+            Some("x --token [REDACTED]")
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool\t--password\tabc123").as_deref(),
+            Some("tool --password [REDACTED]")
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool --github-token abc123").as_deref(),
+            Some("tool --github-token [REDACTED]")
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool --db-password hunter2").as_deref(),
+            Some("tool --db-password [REDACTED]")
+        );
+        assert_eq!(
+            sanitize_command_for_display("sh -c 'echo $(cat .env); curl https://x'"),
+            None
+        );
+        assert_eq!(sanitize_command_for_display("eval 'curl --token x'"), None);
 
         let failed_json = r#"{"failures":[{"index":0,"command":"deploy --token leakme","exitCode":1,"timedOut":false,"logTailBytes":10}]}"#;
         let failed_chain = sample_chain(

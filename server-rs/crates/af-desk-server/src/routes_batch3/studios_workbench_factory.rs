@@ -2926,6 +2926,7 @@ async fn append_untracked_files_to_diff(
                 let Some((mut file, meta)) =
                     open_regular_under_root_no_follow(&root_handle, rel_path)
                 else {
+                    listing_incomplete = true;
                     continue;
                 };
                 if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64 {
@@ -3001,7 +3002,10 @@ async fn append_untracked_files_to_diff(
                                 )
                             }
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            listing_incomplete = true;
+                            continue;
+                        }
                     }
                 };
                 if !patch_buf.is_empty() && !patch_buf.ends_with('\n') {
@@ -3311,6 +3315,13 @@ async fn historical_diff(
         crate::comment_policy::check_historical_diff(&files, input_truncated).await
     } else {
         None
+    };
+    let risk_repo_root = match risk_repo_root {
+        Some(root) => crate::git_checkpoint::git_top_level(&root)
+            .await
+            .ok()
+            .or(Some(root)),
+        None => None,
     };
     let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
     let risk_briefing = crate::diff_risk_briefing::compute_risk_briefing_async(
@@ -4625,7 +4636,7 @@ async fn reconcile_compare_untracked_files_checked(
     if !untracked_out.status.success() {
         return Ok((false, true));
     }
-    let listing_incomplete = untracked_out
+    let mut listing_incomplete = untracked_out
         .stdout
         .split(|b| *b == 0)
         .any(|part| !part.is_empty() && std::str::from_utf8(part).is_err());
@@ -4706,9 +4717,11 @@ async fn reconcile_compare_untracked_files_checked(
     let tmp_dir = crate::git_checkpoint::TempIndexDir::create("wb-compare").ok();
     for (repo_rel, local_rel) in reconcile_entries {
         let Some((cp_oid, cp_size)) = tree_blobs.get(&repo_rel) else {
+            listing_incomplete = true;
             continue;
         };
         let Ok(root_clone) = root_handle.try_clone_cloexec() else {
+            listing_incomplete = true;
             continue;
         };
         let cp_size_val = *cp_size;
@@ -4738,6 +4751,7 @@ async fn reconcile_compare_untracked_files_checked(
         .ok()
         .flatten();
         let Some(local_read) = opened else {
+            listing_incomplete = true;
             continue;
         };
         let is_policy_lang =
@@ -4809,7 +4823,10 @@ async fn reconcile_compare_untracked_files_checked(
                 );
                 continue;
             }
-            BlobReadOutcome::Failed => continue,
+            BlobReadOutcome::Failed => {
+                listing_incomplete = true;
+                continue;
+            }
         };
         if old_bytes == new_bytes {
             updates.insert(repo_rel, None);
@@ -4841,6 +4858,7 @@ async fn reconcile_compare_untracked_files_checked(
             continue;
         }
         let Some(ref tmp) = tmp_dir else {
+            listing_incomplete = true;
             continue;
         };
         let old_tmp = tmp.0.join(format!("old-{}", new_uuid()));
@@ -4850,6 +4868,7 @@ async fn reconcile_compare_untracked_files_checked(
         {
             let _ = tokio::fs::remove_file(&old_tmp).await;
             let _ = tokio::fs::remove_file(&new_tmp).await;
+            listing_incomplete = true;
             continue;
         }
         let old_s = old_tmp.to_string_lossy().into_owned();
@@ -4889,13 +4908,17 @@ async fn reconcile_compare_untracked_files_checked(
         let diff_out = match diff_res {
             Ok(out) => out,
             Err(err @ PinnedGitError::Changed(_)) => return Err(err),
-            Err(PinnedGitError::CommandFailed(_)) => continue,
+            Err(PinnedGitError::CommandFailed(_)) => {
+                listing_incomplete = true;
+                continue;
+            }
         };
         if diff_out.status.success() {
             updates.insert(repo_rel, None);
             continue;
         }
         if diff_out.status.code() != Some(1) {
+            listing_incomplete = true;
             continue;
         }
         if can_build_patch {
@@ -4930,6 +4953,8 @@ async fn reconcile_compare_untracked_files_checked(
                         "patch": "",
                     })),
                 );
+            } else {
+                listing_incomplete = true;
             }
         }
     }
@@ -5201,6 +5226,69 @@ async fn handle_workbench(
             {
                 return Some(refusal);
             }
+            let sid_for_diff = session.id.clone();
+            let pid_for_diff = session.project_id.clone();
+            let (
+                no_comment_policy,
+                turns,
+                risk_project,
+                latest_chain,
+                latest_non_check_turn_id,
+                risk_lookup_error,
+            ) = match run_db(ctx.db, move |db| {
+                let mut lookup_error = false;
+                let project = match pid_for_diff.as_deref() {
+                    Some(pid) => match db.get_project(pid) {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            lookup_error = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
+                let turns = load_diff_turns(db, &sid_for_diff).unwrap_or_default();
+                let latest_chain =
+                    match db.get_latest_completion_check_chain_for_session(&sid_for_diff, None) {
+                        Ok(chain) => chain,
+                        Err(_) => {
+                            lookup_error = true;
+                            None
+                        }
+                    };
+                let excluded = latest_chain
+                    .as_ref()
+                    .map(|c| c.auto_turn_ids())
+                    .unwrap_or_default();
+                let latest_non_check_turn_id = match db.list_turns(&sid_for_diff) {
+                    Ok(all) => crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded),
+                    Err(_) => {
+                        lookup_error = true;
+                        None
+                    }
+                };
+                Ok((
+                    policy_on,
+                    turns,
+                    project,
+                    latest_chain,
+                    latest_non_check_turn_id,
+                    lookup_error,
+                ))
+            })
+            .await
+            {
+                Ok(tuple) => tuple,
+                Err(_) => (false, Vec::new(), None, None, None, true),
+            };
+            let pre_diff_code_fingerprint = if latest_chain.is_some() {
+                crate::completion_checks::compute_code_fingerprint(&git_boundary.workdir)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let mut diff_args = vec![
                 "-c",
                 "core.quotepath=false",
@@ -5306,62 +5394,6 @@ async fn handle_workbench(
                 }
             };
             let compare_truncated = diff_truncated || stat_truncated;
-            let sid_for_diff = session.id.clone();
-            let pid_for_diff = session.project_id.clone();
-            let (
-                no_comment_policy,
-                turns,
-                risk_project,
-                latest_chain,
-                latest_non_check_turn_id,
-                risk_lookup_error,
-            ) = match run_db(ctx.db, move |db| {
-                let mut lookup_error = false;
-                let project = match pid_for_diff.as_deref() {
-                    Some(pid) => match db.get_project(pid) {
-                        Ok(p) => Some(p),
-                        Err(_) => {
-                            lookup_error = true;
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
-                let turns = load_diff_turns(db, &sid_for_diff).unwrap_or_default();
-                let latest_chain =
-                    match db.get_latest_completion_check_chain_for_session(&sid_for_diff, None) {
-                        Ok(chain) => chain,
-                        Err(_) => {
-                            lookup_error = true;
-                            None
-                        }
-                    };
-                let excluded = latest_chain
-                    .as_ref()
-                    .map(|c| c.auto_turn_ids())
-                    .unwrap_or_default();
-                let latest_non_check_turn_id = match db.list_turns(&sid_for_diff) {
-                    Ok(all) => crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded),
-                    Err(_) => {
-                        lookup_error = true;
-                        None
-                    }
-                };
-                Ok((
-                    policy_on,
-                    turns,
-                    project,
-                    latest_chain,
-                    latest_non_check_turn_id,
-                    lookup_error,
-                ))
-            })
-            .await
-            {
-                Ok(tuple) => tuple,
-                Err(_) => (false, Vec::new(), None, None, None, true),
-            };
             let mut untracked_patch_count = 0usize;
             let use_toplevel = !scope_to_workdir && !repo_prefix.is_empty();
             let (untracked_truncated, untracked_any_truncated, untracked_incomplete) =
@@ -5421,13 +5453,18 @@ async fn handle_workbench(
             } else {
                 None
             };
-            let current_code_fingerprint = if latest_chain.is_some() {
+            let post_diff_code_fingerprint = if latest_chain.is_some() {
                 crate::completion_checks::compute_code_fingerprint(&git_boundary.workdir)
                     .await
                     .ok()
             } else {
                 None
             };
+            let current_code_fingerprint =
+                match (pre_diff_code_fingerprint, post_diff_code_fingerprint) {
+                    (Some(before), Some(after)) if before == after => Some(before),
+                    _ => None,
+                };
             let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let risk_briefing = crate::diff_risk_briefing::compute_risk_briefing_async(
                 crate::diff_risk_briefing::RiskBriefingRequest {
@@ -11516,6 +11553,7 @@ mod workbench_conflict_commit_tests {
                 chain_id: &chain.id,
                 expected_returned_count: 0,
                 code_fingerprint: "fp-0",
+                stable_code_fingerprint: Some("fp-0"),
                 failure_signature: "sig-0",
                 failures: &failures,
                 prompt: "fix failure",
@@ -11526,6 +11564,80 @@ mod workbench_conflict_commit_tests {
         else {
             panic!("expected retry turn enqueued");
         };
+        let unchanged_chain = db
+            .create_completion_check_chain(CreateCompletionCheckChainInput {
+                project_id: &proj.id,
+                session_id: &session.id,
+                origin_turn_id: "turn-unchanged",
+                origin_thread_id: &thread_id,
+                commands_hash: "hash-1",
+                code_fingerprint: Some("fp-u"),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "full",
+                initial_close: None,
+            })
+            .expect("create unchanged chain")
+            .expect("unchanged chain");
+        db.try_start_completion_check(&unchanged_chain.id, None)
+            .expect("start unchanged chain");
+        let EnqueueRetryTurnOutcome::Enqueued {
+            auto_turn_id: unchanged_auto_id,
+            ..
+        } = db
+            .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+                chain_id: &unchanged_chain.id,
+                expected_returned_count: 0,
+                code_fingerprint: "fp-u",
+                stable_code_fingerprint: Some("fp-u"),
+                failure_signature: "sig-u",
+                failures: &failures,
+                prompt: "fix failure",
+                origin_thread_id: &thread_id,
+                origin_elevation_grant: "owner",
+            })
+            .expect("enqueue unchanged retry")
+        else {
+            panic!("expected unchanged retry enqueued");
+        };
+        db.try_start_completion_check_auto_turn(
+            &unchanged_chain.id,
+            &unchanged_auto_id,
+            af_desk_db::completion_checks::AutoTurnGate::Allow,
+        )
+        .expect("start unchanged auto turn");
+        let unchanged_closed = db
+            .finish_completion_check_auto_turn(
+                &unchanged_chain.id,
+                af_desk_db::completion_checks::AutoTurnEnd::Unchanged,
+                None,
+                &thread_id,
+            )
+            .expect("finish unchanged auto turn")
+            .expect("unchanged closed record");
+        let cmds = vec!["cargo test".to_string()];
+        let unchanged_briefing = crate::diff_risk_briefing::build_risk_briefing(
+            &crate::diff_risk_briefing::RiskBriefingInput {
+                files: &[],
+                repo_root: None,
+                diff_incomplete: false,
+                configured_commands: &cmds,
+                configured_hash: Some("hash-1"),
+                hide_commands: false,
+                latest_chain: Some(&unchanged_closed),
+                latest_non_check_turn_id: Some("turn-unchanged"),
+                target_turn_id: None,
+                current_code_fingerprint: Some("fp-u"),
+                enforce_code_fingerprint: true,
+                lookup_error: false,
+            },
+        );
+        assert!(unchanged_briefing.verified_scope.is_empty());
+        assert_eq!(unchanged_briefing.unverified_scope[0].status, "failed");
+        assert_eq!(unchanged_briefing.unverified_scope[0].exit_code, Some(1));
+        assert_eq!(
+            unchanged_briefing.unverified_scope[0].reason.as_deref(),
+            Some(af_desk_db::completion_checks::REASON_NO_PROGRESS)
+        );
         db.try_start_completion_check_auto_turn(
             &chain.id,
             &auto_turn_id,
@@ -11560,7 +11672,6 @@ mod workbench_conflict_commit_tests {
             .expect("chain for auto");
         assert_eq!(for_origin.id, for_auto.id);
 
-        let cmds = vec!["cargo test".to_string()];
         let origin_briefing = crate::diff_risk_briefing::build_risk_briefing(
             &crate::diff_risk_briefing::RiskBriefingInput {
                 files: &[],
@@ -11602,6 +11713,287 @@ mod workbench_conflict_commit_tests {
         assert_eq!(auto_briefing.verified_scope.len(), 1);
         assert_eq!(auto_briefing.verified_scope[0].status, "passed");
         assert!(auto_briefing.unverified_scope.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untracked_symlink_marks_diff_incomplete_and_human_required() {
+        use af_desk_db::{DeskDb, UsageInitiatorKind};
+        use http::Method;
+        use http_body_util::BodyExt;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-risk-briefing-symlink-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "init\n").expect("write readme");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+        symlink(repo.join("README.md"), repo.join("link.md")).expect("symlink");
+
+        let db = Arc::new(
+            DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-sym",
+                "name": "p-sym",
+                "path": repo.to_string_lossy(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "startedBy": { "kind": "user" },
+                    "purpose": "symlink incomplete test",
+                    "provider": "codex",
+                    "cwd": repo.to_string_lossy(),
+                    "baseBranch": "main",
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let route = format!("/api/sessions/{}/diff", session.id);
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: br#"{}"#,
+        };
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("diff response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(body["riskBriefing"]["diffIncomplete"], true, "{body}");
+        assert_eq!(body["riskBriefing"]["riskTier"], "human_required", "{body}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn historical_diff_subdir_session_normalizes_against_git_toplevel_and_flags_external() {
+        use af_desk_db::write_sessions::TurnOrigin;
+        use af_desk_db::{DeskDb, UsageInitiatorKind};
+        use http::Method;
+        use http_body_util::BodyExt;
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-risk-briefing-hist-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let mono = base.join("mono");
+        let app = mono.join("app");
+        fs::create_dir_all(&app).expect("mkdir app");
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&mono)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        fs::write(app.join("index.ts"), "export const x = 1;\n").expect("write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let db = Arc::new(
+            DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-mono",
+                "name": "p-mono",
+                "path": app.to_string_lossy(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "startedBy": { "kind": "user" },
+                    "purpose": "subdir historical diff",
+                    "provider": "codex",
+                    "cwd": app.to_string_lossy(),
+                    "baseBranch": "main",
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let turn = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "edit workflow" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let turn_id = turn["turnId"].as_str().expect("turnId").to_string();
+        let thread_id = turn["threadId"].as_str().expect("threadId").to_string();
+        let wf_abs = mono
+            .join(".github/workflows/release.yml")
+            .to_string_lossy()
+            .into_owned();
+        let item_data = json!({
+            "kind": "assistant_message",
+            "text": "updated release workflow",
+            "fileEvidence": {
+                "truncated": false,
+                "files": [
+                    {
+                        "state": "applied",
+                        "action": "edit",
+                        "path": wf_abs,
+                        "patch": "@@ -1 +1 @@\n-a\n+b\n"
+                    }
+                ]
+            }
+        });
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO items (id, session_id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES ('item-evidence-1', ?1, ?2, ?3, 99, 'assistant_message', 'completed', ?4, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                af_desk_db::rusqlite::params![
+                    session.id,
+                    thread_id,
+                    turn_id,
+                    serde_json::to_string(&item_data).expect("item json")
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("insert evidence item");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let route = format!("/api/sessions/{}/diff", session.id);
+        let payload = serde_json::to_vec(&json!({ "kind": "turn", "turnId": turn_id }))
+            .expect("payload json");
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: &payload,
+        };
+        let resp = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("historical diff response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(body["riskBriefing"]["riskTier"], "human_required", "{body}");
+        assert_eq!(body["riskBriefing"]["diffIncomplete"], false, "{body}");
+        assert_eq!(
+            body["riskBriefing"]["hardestToUndoPaths"][0]["path"], ".github/workflows/release.yml",
+            "{body}"
+        );
+
+        let ext = crate::diff_risk_briefing::build_risk_briefing(
+            &crate::diff_risk_briefing::RiskBriefingInput {
+                files: &[json!({ "path": "../outside.rs", "change": "modify", "binary": false })],
+                repo_root: Some(&mono),
+                diff_incomplete: false,
+                configured_commands: &[],
+                configured_hash: None,
+                hide_commands: false,
+                latest_chain: None,
+                latest_non_check_turn_id: None,
+                target_turn_id: None,
+                current_code_fingerprint: None,
+                enforce_code_fingerprint: false,
+                lookup_error: false,
+            },
+        );
+        assert!(ext.diff_incomplete);
+        assert_eq!(ext.risk_tier, af_review_gate::tier::RiskTier::HumanRequired);
 
         let _ = fs::remove_dir_all(&base);
     }

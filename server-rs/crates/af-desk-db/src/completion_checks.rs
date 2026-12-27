@@ -192,6 +192,7 @@ pub struct EnqueueRetryTurnInput<'a> {
     pub chain_id: &'a str,
     pub expected_returned_count: i64,
     pub code_fingerprint: &'a str,
+    pub stable_code_fingerprint: Option<&'a str>,
     pub failure_signature: &'a str,
     pub failures: &'a [CompletionCheckFailureSummary],
     pub prompt: &'a str,
@@ -1999,7 +2000,7 @@ impl DeskDb {
                 let auto_ids_json = serde_json::to_string(&auto_ids)?;
                 let last_json = serde_json::to_string(&CompletionCheckLastResult {
                     failures: input.failures.to_vec(),
-                    code_fingerprint: None,
+                    code_fingerprint: input.stable_code_fingerprint.map(ToString::to_string),
                 })?;
                 let updated = tx.execute(
                     "UPDATE completion_check_chains \
