@@ -1749,6 +1749,16 @@ fn apply_work_items_error_update(
     }
 }
 
+fn apply_work_item_transition_start(
+    pending_ids: &mut HashSet<String>,
+    current_error: &mut Option<String>,
+    current_item_id: &mut Option<String>,
+    item_id: String,
+) {
+    pending_ids.insert(item_id);
+    apply_work_items_error_update(current_error, current_item_id, WorkItemsErrorUpdate::Keep);
+}
+
 struct WorkItemsUpdateEffect {
     needs_conflict_refresh: bool,
     applied: bool,
@@ -3303,13 +3313,12 @@ impl ThreadPane {
             return;
         };
         if let Some(cb) = &self.on_transition_work_item {
-            self.work_item_pending_ids.insert(item_id.clone());
-            if self.work_items_error_item_id.is_none()
-                || self.work_items_error_item_id.as_deref() == Some(item_id.as_str())
-            {
-                self.work_items_error = None;
-                self.work_items_error_item_id = None;
-            }
+            apply_work_item_transition_start(
+                &mut self.work_item_pending_ids,
+                &mut self.work_items_error,
+                &mut self.work_items_error_item_id,
+                item_id.clone(),
+            );
             cb(
                 sid,
                 item_id,
@@ -16449,6 +16458,17 @@ mod tests {
         });
         apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_create.work_items_error);
         assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+
+        let mut pending_ids = HashSet::new();
+        apply_work_item_transition_start(
+            &mut pending_ids,
+            &mut cur_err,
+            &mut cur_item,
+            "wi-a".to_string(),
+        );
+        assert!(pending_ids.contains("wi-a"));
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
 
         let (ok_a, _) = evaluate_work_items_update(WorkItemsUpdateInput {
             order: Some(WorkItemsOrderMarker {
