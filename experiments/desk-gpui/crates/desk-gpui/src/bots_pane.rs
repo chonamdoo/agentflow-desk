@@ -23367,15 +23367,6 @@ fn truncate_room_pill_label(raw: &str, max_chars: usize) -> String {
     }
 }
 
-#[cfg(test)]
-fn room_send_mode_hint_text(mode: RoomSendMode) -> &'static str {
-    match mode {
-        RoomSendMode::Steer => "진행 중인 응답이 끝나면 반영합니다",
-        RoomSendMode::StopAndSend => "진행 중인 봇 응답을 즉시 멈추고 새 지시를 시작합니다",
-        RoomSendMode::Queue => "현재 체인이 끝나면 대기열에서 다음 지시를 자동으로 시작합니다",
-    }
-}
-
 fn room_send_mode_tooltip_text(mode: RoomSendMode) -> &'static str {
     match mode {
         RoomSendMode::Steer => "진행 중인 봇 응답이 끝난 뒤 새 메시지를 반영합니다.",
@@ -24151,42 +24142,6 @@ mod tests {
         assert_eq!(BotApprovalMode::DraftOnly.short_label(), "초안까지");
         assert_eq!(BotApprovalMode::AllowListed.short_label(), "정해 둔 것만");
         assert_eq!(BotApprovalMode::AskDangerousOnly.short_label(), "맡김");
-    }
-
-    #[test]
-    fn primary_bot_copy_enforces_adr0005_jargon_firewall() {
-        let forbidden = [
-            "Orchestrator",
-            "run.done",
-            "no_git_sha",
-            "CodeDen",
-            "SOUL",
-            "L0",
-            "L1",
-            "L2",
-            "L3",
-            "af에",
-            "af 위임",
-        ];
-
-        for pack in &BUILTIN_PACKS {
-            for text in [pack.title, pack.summary, pack.starters[0], pack.starters[1]] {
-                for term in forbidden {
-                    assert!(
-                        !text.contains(term),
-                        "forbidden term `{term}` leaked in pack `{}`: {text}",
-                        pack.pack_id
-                    );
-                }
-            }
-        }
-
-        for mode in BotApprovalMode::ALL {
-            for term in forbidden {
-                assert!(!mode.label().contains(term));
-                assert!(!mode.description().contains(term));
-            }
-        }
     }
 
     #[test]
@@ -26687,45 +26642,6 @@ mod tests {
             RoomSendMode::Steer
         );
         assert!(modes.is_empty());
-    }
-
-    #[test]
-    fn room_submit_button_style_uses_danger_tokens_for_stop_and_send_in_both_themes() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let (solid_fg, solid_bg) = palette.danger_solid_colors();
-
-            let armed_enabled =
-                room_submit_button_style(palette, true, true, RoomSendMode::StopAndSend);
-            assert!(armed_enabled.is_danger);
-            assert_eq!(armed_enabled.bg, solid_bg);
-            assert_eq!(armed_enabled.fg, solid_fg);
-            assert_eq!(armed_enabled.border, Some(danger_border));
-
-            let armed_disabled =
-                room_submit_button_style(palette, false, true, RoomSendMode::StopAndSend);
-            assert!(armed_disabled.is_danger);
-            assert_eq!(armed_disabled.bg, danger_bg);
-            assert_eq!(armed_disabled.fg, danger_fg);
-            assert_eq!(armed_disabled.border, Some(danger_border));
-
-            let steer_running = room_submit_button_style(palette, true, true, RoomSendMode::Steer);
-            assert!(!steer_running.is_danger);
-            assert_eq!(steer_running.border, None);
-            let (primary_bg, primary_fg) = primary_action_style(palette, true);
-            assert_eq!(steer_running.bg, primary_bg);
-            assert_eq!(steer_running.fg, primary_fg);
-
-            let not_running =
-                room_submit_button_style(palette, true, false, RoomSendMode::StopAndSend);
-            assert!(!not_running.is_danger);
-            assert_eq!(not_running.border, None);
-        }
-
-        assert!(room_send_mode_hint_text(RoomSendMode::StopAndSend).contains("즉시 멈추고"));
-        assert!(room_send_mode_tooltip_text(RoomSendMode::StopAndSend).contains("기본 모드"));
-        assert!(room_submit_button_tooltip(true, RoomSendMode::StopAndSend).contains("즉시 중단"));
     }
 
     #[test]

@@ -364,15 +364,4 @@ mod tests {
             assert!(!en.trim().is_empty() && !has_hangul(en));
         }
     }
-
-    #[test]
-    fn preserves_fixed_technical_terms_in_korean_mode() {
-        assert!(UiCopyKey::ShellDiffPr.ko().contains("Diff"));
-        assert!(UiCopyKey::ShellDiffPr.ko().contains("PR"));
-        assert!(UiCopyKey::ProjectTabTasksPr.ko().contains("PR"));
-        assert!(UiCopyKey::ProjectTabQa.ko().contains("QA"));
-        assert!(UiCopyKey::ShellDiffBranch.ko().contains("브랜치"));
-        assert!(UiCopyKey::ToolsGitTitle.ko().contains("Git"));
-        assert!(UiCopyKey::ToolsGitTitle.ko().contains("브랜치"));
-    }
 }

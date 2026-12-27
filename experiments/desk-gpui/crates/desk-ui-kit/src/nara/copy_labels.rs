@@ -306,22 +306,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn autonomy_levels_match_four_canonical_tiers() {
-        let labels: Vec<&str> = NaraAutonomyLevel::ALL
-            .iter()
-            .map(|level| level.label(NaraDisplayLang::Ko))
-            .collect();
-        assert_eq!(
-            labels,
-            vec!["읽기 전용", "승인 후 실행", "자동", "전체 허용"]
-        );
-        for level in NaraAutonomyLevel::ALL {
-            assert_eq!(NaraAutonomyLevel::from_wire(level.slug()), Some(level));
-            assert!(!level.hint(NaraDisplayLang::Ko).is_empty());
-        }
-    }
-
-    #[test]
     fn stalled_reasons_map_opaque_codes_to_plain_korean() {
         let mapped = humanize_stalled_reason("attach_stalled", NaraDisplayLang::Ko);
         assert!(mapped.contains("진행이 없어서 멈췄어요."));

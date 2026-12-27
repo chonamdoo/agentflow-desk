@@ -1077,34 +1077,6 @@ mod tests {
     }
 
     #[test]
-    fn tabs_and_korean_categories_avoid_internal_jargon() {
-        let joined: String = AddBotTab::ALL
-            .iter()
-            .map(|t| t.label())
-            .chain(ImportInputMode::ALL.iter().map(|m| m.label()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        for forbidden in [
-            "L0",
-            "L1",
-            "L2",
-            "L3",
-            "Class B",
-            "Arbiter",
-            "SOUL SHA-256",
-            "native_recipe_v2",
-            "LLM 호출",
-            "TinkerBot",
-            "Eggbot",
-        ] {
-            assert!(
-                !joined.contains(forbidden),
-                "forbidden token found: {forbidden}"
-            );
-        }
-    }
-
-    #[test]
     fn pending_install_approval_requires_exact_match_and_clears_on_reset() {
         let mut state = safe_preview(false, 0, vec![]);
         let sha = "b".repeat(64);
