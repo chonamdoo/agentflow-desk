@@ -3537,6 +3537,7 @@ mod tests {
                     queued_runs: 0,
                     live_run_refs: live_refs(live_runs),
                     exceptions: Vec::new(),
+                    run_identities: BTreeMap::new(),
                 }),
                 Instant::now(),
             );
@@ -3653,6 +3654,7 @@ mod tests {
                 })
                 .collect(),
             exceptions: Vec::new(),
+            run_identities: BTreeMap::new(),
         }
     }
 
@@ -3745,6 +3747,7 @@ mod tests {
                             waiting,
                         }],
                         exceptions: Vec::new(),
+                        run_identities: BTreeMap::new(),
                     }),
                     Instant::now(),
                 );

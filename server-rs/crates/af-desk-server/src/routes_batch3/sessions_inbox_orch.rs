@@ -1710,6 +1710,16 @@ struct RouteRoleWakePort<'a, 'b> {
 impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     type Error = SessionTurnDispatchError;
 
+    fn is_role_session_archived_error(err: &Self::Error) -> bool {
+        matches!(
+            err,
+            SessionTurnDispatchError::Db(DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            })
+        )
+    }
+
     fn ensure_role_session(
         &self,
         target: &RoleTarget,
@@ -1864,6 +1874,16 @@ pub fn start_boxed_pm_turn<'a>(
 
 impl RoleWakePort for EnvRoleWakePort {
     type Error = SessionTurnDispatchError;
+
+    fn is_role_session_archived_error(err: &Self::Error) -> bool {
+        matches!(
+            err,
+            SessionTurnDispatchError::Db(DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            })
+        )
+    }
 
     fn host_mode(&self) -> af_protocol::host_mode::HostMode {
         self.state.current_host_mode()

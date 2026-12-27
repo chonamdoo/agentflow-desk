@@ -89,7 +89,7 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
         )
     } else if af_desk_db::parse_work_run_failed_inbox_id(id).is_some() {
         format!(
-            "Inbox item {id} is computed from an archived parent conversation's failed work task; dismiss it with POST /api/inbox/dismiss or unarchive the parent conversation to check the task."
+            "Inbox item {id} is computed from an archived parent conversation's failed work task; dismiss it with POST /api/inbox/dismiss and review the task in that conversation's work-task list."
         )
     } else {
         format!("Inbox item {id} is computed from af and is read-only.")
@@ -565,9 +565,9 @@ fn computed_work_run_failed_items(db: &DeskDb, data_dir: &Path) -> Vec<InboxItem
                 format!("작업 실패: {}", entry.title)
             };
             let body = if entry.reason == "run_blocked" {
-                "보관된 부모 대화의 작업 실행이 막혔어요. 알림을 닫거나 부모 대화의 보관을 풀고 작업을 확인해 주세요."
+                "보관된 부모 대화의 작업 실행이 막혔어요. 알림을 닫거나 보관된 대화의 작업 목록에서 상태를 확인해 주세요."
             } else {
-                "보관된 부모 대화의 작업이 실패했어요. 알림을 닫거나 부모 대화의 보관을 풀고 작업을 확인해 주세요."
+                "보관된 부모 대화의 작업이 실패했어요. 알림을 닫거나 보관된 대화의 작업 목록에서 상태를 확인해 주세요."
             };
             InboxItemRecord {
                 id: af_desk_db::work_run_failed_inbox_id(&project_id, &entry.task_id),
@@ -684,6 +684,8 @@ impl AfAttachReadView for AfAttachRead {
     }
 }
 
+const DB_NOTIFY_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
 pub fn spawn_af_inbox_broadcaster(
     supervisor: &Arc<AfAttachSupervisor>,
     data_dir: PathBuf,
@@ -713,8 +715,25 @@ pub fn spawn_af_inbox_broadcaster(
                     if matches!(db_changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         break;
                     }
+                    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir)) {
+                        db_changes = db_changes.resubscribe();
+                        continue;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(DB_NOTIFY_SETTLE_DELAY) => {}
+                        stopped = shutdown_rx.changed() => {
+                            if stopped.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    db_changes = db_changes.resubscribe();
                 }
-                _ = shutdown_rx.wait_for(|v| *v) => break,
+                stopped = shutdown_rx.changed() => {
+                    if stopped.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
             }
             let Some(supervisor) = weak.upgrade() else {
                 break;

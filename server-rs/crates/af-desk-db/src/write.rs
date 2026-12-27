@@ -761,10 +761,44 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 crate::held_queue::ensure_project_archivable_no_held_on_tx(tx, &pid)?;
+                let already_archived: bool = tx.query_row(
+                    "SELECT archived_at IS NOT NULL FROM projects WHERE id = ?1",
+                    [&pid],
+                    |r| r.get(0),
+                )?;
                 tx.execute(
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 )?;
+                if !already_archived {
+                    let parents =
+                        af_desk_db_sessions::pm_swarm::work::pm_work_archived_parents_for_project_on_conn(
+                            tx, &pid,
+                        )?;
+                    if !parents.is_empty() {
+                        let need_board = parents.iter().any(|sid| {
+                            af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(
+                                tx, sid,
+                            )
+                            .unwrap_or(false)
+                        });
+                        let board_json = if need_board {
+                            self.data_dir().and_then(|dir| {
+                                crate::ProjectionReader::for_data_dir(dir)
+                                    .work_board_snapshot_json()
+                            })
+                        } else {
+                            None
+                        };
+                        for parent_sid in parents {
+                            af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                                tx,
+                                &parent_sid,
+                                board_json.as_ref(),
+                            )?;
+                        }
+                    }
+                }
                 let payload = json!({ "projectId": pid, "archivedAt": now });
                 let _ = append_event_on_conn(tx, None, "project.archived", &payload)?;
                 let _ = append_event_on_conn(tx, None, "project.removed", &payload)?;

@@ -376,7 +376,7 @@ impl ProjectionReader {
         let cards_raw = read_projection_cards(&conn);
         let runs_raw = read_projection_runs(&conn);
         let mut projects_json = Vec::with_capacity(projects_raw.len());
-        for (id, _path, _kit_json) in projects_raw {
+        for (id, path, _kit_json) in projects_raw {
             let board_meta = read_meta(&conn, &format!("project_board:{id}"))
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let requests = board_meta
@@ -397,6 +397,7 @@ impl ProjectionReader {
                 .collect();
             projects_json.push(json!({
                 "id": id,
+                "path": path,
                 "cards": proj_cards,
                 "runs": proj_runs,
                 "requests": requests,

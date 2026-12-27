@@ -54,9 +54,11 @@ impl DeskDb {
     pub fn pm_work_parent_for_run(
         &self,
         project_id: &str,
-        run_or_request_id: &str,
+        run_id: &str,
+        origin: Option<&str>,
+        request_id: Option<&str>,
     ) -> Result<Option<PmWorkParentTarget>, DbError> {
-        SessionsDb(&self.handle).pm_work_parent_for_run(project_id, run_or_request_id)
+        SessionsDb(&self.handle).pm_work_parent_for_run(project_id, run_id, origin, request_id)
     }
 
     pub fn list_archived_parent_run_failed(

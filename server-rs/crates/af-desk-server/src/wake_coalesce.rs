@@ -46,6 +46,10 @@ pub struct TransitionEvent {
     pub detail: String,
     /// Monotonic timestamp when this event was observed.
     pub observed_at: Instant,
+    /// Optional board origin (e.g. `card:<slice_id>`) for resolving parents when `af_run_id` is missing.
+    pub origin: Option<String>,
+    /// Optional board request ID for resolving parents when `af_run_id` is missing.
+    pub request_id: Option<String>,
 }
 
 /// Incoming wake request submitted to the coalescer.
@@ -77,6 +81,7 @@ pub struct CoalescedWake {
     pub latest_events: Vec<TransitionEvent>,
     pub overflow_runs: Vec<String>,
     pub run_event_counts: BTreeMap<String, usize>,
+    pub run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Deterministic bounded UTF-8 summary of merged transitions.
     pub summary: String,
     /// Monotonic timestamp of the earliest event in this wake.
@@ -165,6 +170,7 @@ struct ProjectWakeBucket {
     latest_by_run: BTreeMap<String, TransitionEvent>,
     overflow_runs: BTreeSet<String>,
     run_event_counts: BTreeMap<String, usize>,
+    run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     overflow_runs_capped: bool,
 }
 
@@ -277,6 +283,8 @@ impl WakeCoalescer {
             to_state: "changed".to_string(),
             detail: String::new(),
             observed_at: request.received_at,
+            origin: None,
+            request_id: None,
         });
         let max_retained = self.config.max_retained_events.max(1);
         let window = self.config.window;
@@ -296,6 +304,12 @@ impl WakeCoalescer {
                 if existing.latest_by_run.contains_key(&event.run_id)
                     || existing.latest_by_run.len() < max_retained
                 {
+                    if event.origin.is_some() || event.request_id.is_some() {
+                        existing.run_identities.insert(
+                            event.run_id.clone(),
+                            (event.origin.clone(), event.request_id.clone()),
+                        );
+                    }
                     existing
                         .latest_by_run
                         .insert(event.run_id.clone(), event.clone());
@@ -305,12 +319,24 @@ impl WakeCoalescer {
                         .and_modify(|count| *count = count.saturating_add(1))
                         .or_insert(1);
                 } else if existing.overflow_runs.contains(&event.run_id) {
+                    if event.origin.is_some() || event.request_id.is_some() {
+                        existing.run_identities.insert(
+                            event.run_id.clone(),
+                            (event.origin.clone(), event.request_id.clone()),
+                        );
+                    }
                     existing
                         .run_event_counts
                         .entry(event.run_id.clone())
                         .and_modify(|count| *count = count.saturating_add(1))
                         .or_insert(1);
                 } else if existing.overflow_runs.len() < max_retained {
+                    if event.origin.is_some() || event.request_id.is_some() {
+                        existing.run_identities.insert(
+                            event.run_id.clone(),
+                            (event.origin.clone(), event.request_id.clone()),
+                        );
+                    }
                     existing.overflow_runs.insert(event.run_id.clone());
                     existing
                         .run_event_counts
@@ -331,6 +357,13 @@ impl WakeCoalescer {
                 latest_by_run.insert(event.run_id.clone(), event.clone());
                 let mut run_event_counts = BTreeMap::new();
                 run_event_counts.insert(event.run_id.clone(), 1);
+                let mut run_identities = BTreeMap::new();
+                if event.origin.is_some() || event.request_id.is_some() {
+                    run_identities.insert(
+                        event.run_id.clone(),
+                        (event.origin.clone(), event.request_id.clone()),
+                    );
+                }
                 ProjectWakeBucket {
                     first_observed_at: request.received_at,
                     last_observed_at: request.received_at,
@@ -340,6 +373,7 @@ impl WakeCoalescer {
                     latest_by_run,
                     overflow_runs: BTreeSet::new(),
                     run_event_counts,
+                    run_identities,
                     overflow_runs_capped: false,
                 }
             });
@@ -435,11 +469,18 @@ fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> Coale
 
     let latest_events = events.clone();
     let mut run_event_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut run_identities: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for ev in &latest_events {
         run_event_counts
             .entry(ev.run_id.clone())
             .and_modify(|count| *count = count.saturating_add(1))
             .or_insert(1);
+        if ev.origin.is_some() || ev.request_id.is_some() {
+            run_identities.insert(
+                ev.run_id.clone(),
+                (ev.origin.clone(), ev.request_id.clone()),
+            );
+        }
     }
     CoalescedWake {
         project_id: request.project_id,
@@ -449,6 +490,7 @@ fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> Coale
         latest_events,
         overflow_runs: Vec::new(),
         run_event_counts,
+        run_identities,
         summary,
         first_observed_at: request.received_at,
         last_observed_at: request.received_at,
@@ -479,6 +521,7 @@ fn finalize_bucket(
         latest_events,
         overflow_runs,
         run_event_counts: bucket.run_event_counts,
+        run_identities: bucket.run_identities,
         summary,
         first_observed_at: bucket.first_observed_at,
         last_observed_at: bucket.last_observed_at,
@@ -564,6 +607,8 @@ mod tests {
                 to_state: to.to_string(),
                 detail: format!("{run_id} moved to {to}"),
                 observed_at: at,
+                origin: None,
+                request_id: None,
             }),
             user_message_id: None,
             received_at: at,

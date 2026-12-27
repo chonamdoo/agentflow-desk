@@ -1134,8 +1134,33 @@ enum WorkRunOutcome {
 struct BoardRunFacts {
     outcome: WorkRunOutcome,
     run_id: Option<String>,
+    attempt_n: u64,
     ended_at: Option<String>,
     paused: bool,
+}
+
+fn canonical_path(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn project_path_for_id(conn: &Connection, project_id: &str) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT path FROM projects WHERE id = ?1 LIMIT 1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn board_attempt_n(run: Option<&Value>) -> u64 {
+    run.and_then(|r| r.get("attempt"))
+        .and_then(|a| a.get("n"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 struct PmWorkFailure {
@@ -1222,7 +1247,12 @@ fn board_request_refused(project: &Value, slice: &PmSwarmSlice) -> bool {
         })
 }
 
-fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -> BoardRunFacts {
+fn board_run_facts_for_slice(
+    board_json: Option<&Value>,
+    slice: &PmSwarmSlice,
+    project_path: Option<&str>,
+) -> BoardRunFacts {
+    let target_path = project_path.map(canonical_path);
     let Some(project) = board_json
         .and_then(|root| root.get("projects"))
         .and_then(Value::as_array)
@@ -1230,6 +1260,14 @@ fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -
             projects
                 .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(slice.project_id.as_str()))
+                .or_else(|| {
+                    let target = target_path.as_deref()?;
+                    projects.iter().find(|p| {
+                        p.get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|path| canonical_path(path) == target)
+                    })
+                })
         })
     else {
         return BoardRunFacts {
@@ -1239,6 +1277,7 @@ fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -
                 WorkRunOutcome::Running
             },
             run_id: slice.af_run_id.clone(),
+            attempt_n: 0,
             ended_at: None,
             paused: false,
         };
@@ -1365,9 +1404,11 @@ fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -
     } else {
         WorkRunOutcome::Running
     };
+    let attempt_n = board_attempt_n(run);
     BoardRunFacts {
         outcome,
         run_id,
+        attempt_n,
         ended_at,
         paused,
     }
@@ -1376,11 +1417,12 @@ fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -
 fn failure_token_for_run(
     slice: &PmSwarmSlice,
     attempt: u32,
+    board_attempt_n: u64,
     run_id: Option<&str>,
     reason: &str,
 ) -> String {
     match run_id {
-        Some(id) => format!("run:{id}:{attempt}:{reason}"),
+        Some(id) => format!("run:{id}:{attempt}:{board_attempt_n}:{reason}"),
         None => format!("req:{}:{attempt}:{reason}", slice.request_id),
     }
 }
@@ -1388,35 +1430,28 @@ fn failure_token_for_run(
 fn compute_pm_work_failure(
     task: &PmWorkTask,
     board_json: Option<&Value>,
+    project_path: Option<&str>,
     estop: Option<(bool, i64)>,
 ) -> Option<PmWorkFailure> {
     if task.is_accepted() {
         return None;
     }
     if task.slice.state == SliceState::Withdrawn {
-        let (reason, token) = if task.failure_code.as_deref() == Some(COMPOSITION_CHANGED) {
-            (
-                START_FAILED,
-                format!(
+        if task.failure_code.as_deref() == Some(COMPOSITION_CHANGED) {
+            return Some(PmWorkFailure {
+                reason: START_FAILED.to_string(),
+                token: format!(
                     "req:{}:{}:{START_FAILED}",
                     task.slice.request_id, task.attempt
                 ),
-            )
-        } else {
-            (
-                "withdrawn",
-                format!("withdrawn:{}:{}", task.slice.slice_id, task.attempt),
-            )
-        };
-        return Some(PmWorkFailure {
-            reason: reason.to_string(),
-            token,
-            run_id: task.slice.af_run_id.clone(),
-            at: task.slice.updated_at.clone(),
-        });
+                run_id: task.slice.af_run_id.clone(),
+                at: task.slice.updated_at.clone(),
+            });
+        }
+        return None;
     }
     if !task.runs_in_session() {
-        let facts = board_run_facts_for_slice(board_json, &task.slice);
+        let facts = board_run_facts_for_slice(board_json, &task.slice, project_path);
         let at = facts
             .ended_at
             .or_else(|| task.started_at.clone())
@@ -1429,6 +1464,7 @@ fn compute_pm_work_failure(
                     token: failure_token_for_run(
                         &task.slice,
                         task.attempt,
+                        facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
                     ),
@@ -1467,6 +1503,7 @@ fn compute_pm_work_failure(
                     token: failure_token_for_run(
                         &task.slice,
                         task.attempt,
+                        facts.attempt_n,
                         facts.run_id.as_deref(),
                         reason,
                     ),
@@ -1543,15 +1580,45 @@ pub fn has_unfinished_checks_for_parent_on_conn(
     )?)
 }
 
+pub fn pm_work_archived_parents_for_project_on_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT s.parent_session_id FROM pm_swarm_slices s \
+         WHERE s.project_id = ?1 AND s.parent_session_id IS NOT NULL AND s.accepted_at IS NULL \
+         AND EXISTS(SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id \
+           AND p.deleted_at IS NULL AND (p.archived_at IS NOT NULL OR p.status = 'archived')) \
+         ORDER BY s.parent_session_id",
+    )?;
+    Ok(stmt
+        .query_map([project_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn mark_archived_parent_failures_seen_on_conn(
     conn: &Connection,
     parent_session_id: &str,
     board_json: Option<&Value>,
 ) -> Result<usize, DbError> {
     let tasks = list_on_conn(conn, parent_session_id)?;
+    let mut paths: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     let mut marked = 0usize;
     for task in &tasks {
-        if let Some(failure) = compute_pm_work_failure(task, board_json, None)
+        let project_path = if !task.runs_in_session() && board_json.is_some() {
+            paths
+                .entry(task.slice.project_id.clone())
+                .or_insert_with(|| {
+                    project_path_for_id(conn, &task.slice.project_id)
+                        .ok()
+                        .flatten()
+                })
+                .as_deref()
+        } else {
+            None
+        };
+        if let Some(failure) = compute_pm_work_failure(task, board_json, project_path, None)
             && task.failure_seen.as_deref() != Some(failure.token.as_str())
         {
             conn.execute(
@@ -1565,8 +1632,32 @@ pub fn mark_archived_parent_failures_seen_on_conn(
 }
 
 fn list_archived_parent_tasks_on_conn(conn: &Connection) -> Result<Vec<PmWorkTask>, DbError> {
+    let mut accepted_stmt = conn.prepare(
+        "SELECT s.parent_session_id, s.plan_id, s.request_id FROM pm_swarm_slices s \
+         JOIN pm_swarm_notes n ON n.kind = 'plan' AND n.plan_id = s.plan_id \
+           AND n.project_id = s.project_id AND n.plan_sha = s.plan_sha \
+         WHERE s.parent_session_id IS NOT NULL AND s.accepted_at IS NOT NULL \
+         AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
+         AND EXISTS(SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id \
+           AND p.deleted_at IS NULL AND (p.archived_at IS NOT NULL OR p.status = 'archived')) \
+         AND EXISTS(SELECT 1 FROM projects pr WHERE pr.id = s.project_id AND pr.archived_at IS NULL)",
+    )?;
+    let accepted_keys: HashSet<(String, Option<String>, String)> = accepted_stmt
+        .query_map([], |r| {
+            let parent: String = r.get(0)?;
+            let plan_id: Option<String> = r.get(1)?;
+            let request_id: String = r.get(2)?;
+            let slice_ref = plan_id
+                .as_deref()
+                .and_then(|pid| slice_ref_for_plan(pid, &request_id))
+                .unwrap_or(&request_id)
+                .to_string();
+            Ok((parent, plan_id, slice_ref))
+        })?
+        .collect::<Result<HashSet<_>, _>>()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT {} {WORK_FROM} \
+         AND s.accepted_at IS NULL \
          AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
          AND EXISTS(SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id \
            AND p.deleted_at IS NULL AND (p.archived_at IS NOT NULL OR p.status = 'archived')) \
@@ -1579,6 +1670,14 @@ fn list_archived_parent_tasks_on_conn(conn: &Connection) -> Result<Vec<PmWorkTas
         .collect::<Result<Vec<_>, _>>()?;
     let mut tasks: Vec<PmWorkTask> = Vec::with_capacity(rows.len());
     for row in rows {
+        let key = (
+            row.parent_session_id.clone(),
+            row.slice.plan_id.clone(),
+            row.slice_ref.clone(),
+        );
+        if accepted_keys.contains(&key) {
+            continue;
+        }
         match tasks.iter_mut().find(|task| {
             task.parent_session_id == row.parent_session_id
                 && task.slice.plan_id == row.slice.plan_id
@@ -1757,8 +1856,15 @@ impl SessionsDb<'_> {
     pub fn pm_work_parent_for_run(
         &self,
         project_id: &str,
-        run_or_request_id: &str,
+        run_id: &str,
+        origin: Option<&str>,
+        request_id: Option<&str>,
     ) -> Result<Option<PmWorkParentTarget>, DbError> {
+        let origin_key = origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("card:").unwrap_or(s));
+        let request_key = request_id.map(str::trim).filter(|s| !s.is_empty());
         self.with_conn(|conn| {
             let row: Option<(String, i64)> = conn
                 .query_row(
@@ -1774,10 +1880,19 @@ impl SessionsDb<'_> {
                      LEFT JOIN sessions p ON p.id = s.parent_session_id \
                      WHERE s.project_id = ?1 \
                      AND s.parent_session_id IS NOT NULL \
-                     AND (s.af_run_id = ?2 OR s.slice_id = ?2 OR s.request_id = ?2) \
-                     ORDER BY CASE WHEN s.af_run_id = ?2 THEN 0 ELSE 1 END, s.rowid DESC \
+                     AND (s.af_run_id = ?2 \
+                       OR s.slice_id = ?2 \
+                       OR s.request_id = ?2 \
+                       OR (?3 IS NOT NULL AND (s.slice_id = ?3 OR s.request_id = ?3)) \
+                       OR (?4 IS NOT NULL AND (s.request_id = ?4 OR s.slice_id = ?4))) \
+                     ORDER BY CASE \
+                       WHEN s.af_run_id = ?2 THEN 0 \
+                       WHEN ?3 IS NOT NULL AND s.slice_id = ?3 THEN 1 \
+                       WHEN ?4 IS NOT NULL AND s.request_id = ?4 THEN 2 \
+                       ELSE 3 \
+                     END, s.rowid DESC \
                      LIMIT 1",
-                    params![project_id, run_or_request_id],
+                    params![project_id, run_id, origin_key, request_key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -1798,9 +1913,25 @@ impl SessionsDb<'_> {
         self.with_conn(|conn| {
             let estop = (is_estop_on_conn(conn)?, estop_epoch_on_conn(conn)?);
             let tasks = list_archived_parent_tasks_on_conn(conn)?;
+            let mut paths: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
             let mut items = Vec::new();
             for task in tasks {
-                let Some(failure) = compute_pm_work_failure(&task, board_json, Some(estop)) else {
+                let project_path = if !task.runs_in_session() && board_json.is_some() {
+                    paths
+                        .entry(task.slice.project_id.clone())
+                        .or_insert_with(|| {
+                            project_path_for_id(conn, &task.slice.project_id)
+                                .ok()
+                                .flatten()
+                        })
+                        .as_deref()
+                } else {
+                    None
+                };
+                let Some(failure) =
+                    compute_pm_work_failure(&task, board_json, project_path, Some(estop))
+                else {
                     continue;
                 };
                 if task.failure_seen.as_deref() == Some(failure.token.as_str()) {
@@ -1834,6 +1965,8 @@ impl SessionsDb<'_> {
         }
         self.with_write_tx(|conn| {
             let estop = (is_estop_on_conn(conn)?, estop_epoch_on_conn(conn)?);
+            let mut paths: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
             let mut updated = 0usize;
             let mut skipped = Vec::new();
             for target in targets {
@@ -1843,17 +1976,38 @@ impl SessionsDb<'_> {
                     skipped.push(target.raw_id.clone());
                     continue;
                 }
-                let Some(task) = load_work_task(conn, "slice_id", &target.task_id)? else {
+                let Some(loaded) = load_work_task(conn, "slice_id", &target.task_id)? else {
                     skipped.push(target.raw_id.clone());
                     continue;
                 };
-                if task.slice.project_id != target.project_id
-                    || !task_is_archived_parent_active(conn, &task)?
+                if loaded.slice.project_id != target.project_id
+                    || !task_is_archived_parent_active(conn, &loaded)?
                 {
                     skipped.push(target.raw_id.clone());
                     continue;
                 }
-                let Some(failure) = compute_pm_work_failure(&task, board_json, Some(estop)) else {
+                let Some(task) = list_on_conn(conn, &loaded.parent_session_id)?
+                    .into_iter()
+                    .find(|candidate| candidate.slice.slice_id == loaded.slice.slice_id)
+                else {
+                    skipped.push(target.raw_id.clone());
+                    continue;
+                };
+                let project_path = if !task.runs_in_session() && board_json.is_some() {
+                    paths
+                        .entry(task.slice.project_id.clone())
+                        .or_insert_with(|| {
+                            project_path_for_id(conn, &task.slice.project_id)
+                                .ok()
+                                .flatten()
+                        })
+                        .as_deref()
+                } else {
+                    None
+                };
+                let Some(failure) =
+                    compute_pm_work_failure(&task, board_json, project_path, Some(estop))
+                else {
                     skipped.push(target.raw_id.clone());
                     continue;
                 };
@@ -2155,7 +2309,7 @@ impl SessionsDb<'_> {
             let now = now_iso();
             conn.execute(
                 "UPDATE pm_swarm_slices SET stopped_at = NULL, stop_reason = NULL, \
-                 failure_code = NULL, authorized_estop_epoch = ?2, updated_at = ?3 \
+                 failure_code = NULL, failure_seen = NULL, authorized_estop_epoch = ?2, updated_at = ?3 \
                  WHERE slice_id = ?1",
                 params![task_id, epoch, now],
             )?;
