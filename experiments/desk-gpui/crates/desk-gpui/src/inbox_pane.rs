@@ -10,7 +10,9 @@ use crate::ui_components::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{AfAttachRetryRequest, BotApprovalCard, SessionToolApprovalRecord, ToolApprovalStatus};
+use desk_protocol::{
+    AfAttachRetryRequest, BotApprovalCard, SessionToolApprovalRecord, ToolApprovalStatus,
+};
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div, prelude::*,
@@ -400,14 +402,17 @@ fn render_tool_approval_inbox_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(reject_fg)
                         .when(!busy, |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy_tool_approval_id.is_some() || this.actions_blocked() {
-                                    return;
-                                }
-                                this.busy_tool_approval_id = Some(aid_busy_deny.clone());
-                                (this.on_decide_tool_approval)(deny_record.clone(), false);
-                                cx.notify();
-                            }))
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.busy_tool_approval_id.is_some()
+                                        || this.actions_blocked()
+                                    {
+                                        return;
+                                    }
+                                    this.busy_tool_approval_id = Some(aid_busy_deny.clone());
+                                    (this.on_decide_tool_approval)(deny_record.clone(), false);
+                                    cx.notify();
+                                }))
                         })
                         .when(busy, |d| d.opacity(opacity::DISABLED))
                         .child("거절"),
@@ -423,14 +428,17 @@ fn render_tool_approval_inbox_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(approve_fg)
                         .when(!busy, |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy_tool_approval_id.is_some() || this.actions_blocked() {
-                                    return;
-                                }
-                                this.busy_tool_approval_id = Some(aid_busy_allow.clone());
-                                (this.on_decide_tool_approval)(allow_record.clone(), true);
-                                cx.notify();
-                            }))
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.busy_tool_approval_id.is_some()
+                                        || this.actions_blocked()
+                                    {
+                                        return;
+                                    }
+                                    this.busy_tool_approval_id = Some(aid_busy_allow.clone());
+                                    (this.on_decide_tool_approval)(allow_record.clone(), true);
+                                    cx.notify();
+                                }))
                         })
                         .when(busy, |d| d.opacity(opacity::DISABLED))
                         .child("승인"),
@@ -580,10 +588,7 @@ impl InboxPane {
         self
     }
 
-    pub fn with_tool_approval_decide_handler(
-        mut self,
-        handler: ToolApprovalDecideHandler,
-    ) -> Self {
+    pub fn with_tool_approval_decide_handler(mut self, handler: ToolApprovalDecideHandler) -> Self {
         self.on_decide_tool_approval = handler;
         self
     }
@@ -2378,39 +2383,33 @@ fn render_inbox_row(
                                                     .child("대화"),
                                             )
                                         })
-                                        .when(
-                                            has_question_meta && !is_busy && !blocked,
-                                            |d| {
-                                                d.child(
-                                                    div()
-                                                        .id(("inbox-question-open", ix))
-                                                        .flex_shrink_0()
-                                                        .whitespace_nowrap()
-                                                        .px(px(space::S2_5U))
-                                                        .py(px(space::S0_5U))
-                                                        .rounded(px(radius::SM))
-                                                        .bg(action_bg)
-                                                        .text_color(action_fg)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .shadow(palette.lift_1())
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.selected_item_id = Some(
-                                                                    item_for_open_question.clone(),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(if is_selected {
-                                                            "답변 중"
-                                                        } else {
-                                                            "답변하기"
-                                                        }),
-                                                )
-                                            },
-                                        )
+                                        .when(has_question_meta && !is_busy && !blocked, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-question-open", ix))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .px(px(space::S2_5U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(action_bg)
+                                                    .text_color(action_fg)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .shadow(palette.lift_1())
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.selected_item_id =
+                                                            Some(item_for_open_question.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if is_selected {
+                                                        "답변 중"
+                                                    } else {
+                                                        "답변하기"
+                                                    }),
+                                            )
+                                        })
                                         .when(can_decide, |d| {
                                             d.child(
                                                 div()

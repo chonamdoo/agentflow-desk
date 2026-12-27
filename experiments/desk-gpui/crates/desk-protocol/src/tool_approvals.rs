@@ -249,7 +249,10 @@ mod tests {
         .expect("list");
         assert_eq!(listed.approvals.len(), 1);
         assert_eq!(listed.approvals[0].status, ToolApprovalStatus::Pending);
-        assert_eq!(listed.approvals[0].risk_level, ToolApprovalRiskLevel::Medium);
+        assert_eq!(
+            listed.approvals[0].risk_level,
+            ToolApprovalRiskLevel::Medium
+        );
         assert_eq!(listed.approvals[0].tool_input["command"], "make check");
     }
 

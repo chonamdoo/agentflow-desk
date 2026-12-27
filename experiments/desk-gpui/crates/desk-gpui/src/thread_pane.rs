@@ -40,10 +40,6 @@ use desk_protocol::{
     SubagentParentProjection, SubagentStopContext, SubagentStopDenial, UpdateSessionRequest,
     is_fence_close, is_target_fence_info, parse_fence_open,
 };
-use session_tool_approvals::{
-    ToolApprovalCard, ToolApprovalFailure, ToolApprovalGate, ToolApprovalLoad, ToolApprovals,
-    is_tool_approval_item,
-};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle,
@@ -52,6 +48,10 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
     Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
     deferred, div, list, prelude::*, px, rgb, rgba, size,
+};
+use session_tool_approvals::{
+    ToolApprovalCard, ToolApprovalFailure, ToolApprovalGate, ToolApprovalLoad, ToolApprovals,
+    is_tool_approval_item,
 };
 
 use crate::composer::{

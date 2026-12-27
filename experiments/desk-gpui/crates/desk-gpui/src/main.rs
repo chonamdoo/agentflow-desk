@@ -252,9 +252,7 @@ use crate::theme::{
     badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
     space, status_badge, status_pill, target_switcher, transparent, type_scale,
 };
-use crate::thread_pane::session_tool_approvals::{
-    ToolApprovalGate, ToolApprovalLoad, is_af_bound,
-};
+use crate::thread_pane::session_tool_approvals::{ToolApprovalGate, ToolApprovalLoad};
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
     ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
@@ -7307,7 +7305,7 @@ impl DeskApp {
         let archived = self.thread_pane.read(cx).session_archived;
         let af_bound = session_id.as_deref().is_some_and(|sid| {
             self.thread_pane.read(cx).af_bound_session.as_deref() == Some(sid)
-                || self.sessions_meta.get(sid).is_some_and(is_af_bound)
+                || sid.starts_with("af:")
         });
         let gate = ToolApprovalGate {
             connected: self.surface_state.connection.connected,
@@ -11890,8 +11888,7 @@ impl DeskApp {
                 });
                 self.load_tool_approvals(load);
                 self.inbox_pane.update(cx, |pane, cx| {
-                    if pane.busy_tool_approval_id.as_deref()
-                        == Some(approval.approval_id.as_str())
+                    if pane.busy_tool_approval_id.as_deref() == Some(approval.approval_id.as_str())
                     {
                         pane.busy_tool_approval_id = None;
                     }
@@ -12082,6 +12079,8 @@ impl DeskApp {
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
+                                pane.af_bound_session =
+                                    payload.af_bound.then(|| session_id.clone());
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }

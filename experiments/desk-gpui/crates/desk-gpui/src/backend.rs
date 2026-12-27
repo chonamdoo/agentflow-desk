@@ -147,6 +147,7 @@ pub struct ThreadLoadedPayload {
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
     pub archived: bool,
+    pub af_bound: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
@@ -3467,6 +3468,8 @@ impl BackendController {
                         .archived_at
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty());
+                    let af_bound =
+                        crate::thread_pane::session_tool_approvals::is_af_bound(&snap.session);
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
                     Ok(ThreadLoadedPayload {
@@ -3479,6 +3482,7 @@ impl BackendController {
                         work_items,
                         seq,
                         archived,
+                        af_bound,
                         project_archived,
                         project_id,
                         last_user_prompt,
@@ -3813,7 +3817,9 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::ToolApprovalsLoaded {
                 load,
-                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
             });
             return;
         };
@@ -3835,7 +3841,9 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::AllToolApprovalsLoaded {
                 request,
-                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
             });
             return;
         };
@@ -3852,16 +3860,14 @@ impl BackendController {
         });
     }
 
-    pub fn decide_session_tool_approval(
-        &self,
-        approval: SessionToolApprovalRecord,
-        approve: bool,
-    ) {
+    pub fn decide_session_tool_approval(&self, approval: SessionToolApprovalRecord, approve: bool) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::ToolApprovalDecided {
                 approval,
-                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
             });
             return;
         };
@@ -3891,15 +3897,12 @@ impl BackendController {
             return;
         };
         self.runtime.spawn(async move {
-            let result = client
-                .list_session_queue(&session_id)
-                .await
-                .map_err(|err| {
-                    sanitize_queue_error_ko(
-                        &err,
-                        "대기 중인 메시지를 불러오지 못했어요. 잠시 뒤 다시 확인해 주세요.",
-                    )
-                });
+            let result = client.list_session_queue(&session_id).await.map_err(|err| {
+                sanitize_queue_error_ko(
+                    &err,
+                    "대기 중인 메시지를 불러오지 못했어요. 잠시 뒤 다시 확인해 주세요.",
+                )
+            });
             let _ = tx
                 .send(BackendMsg::SessionQueueLoaded { session_id, result })
                 .await;
@@ -23160,7 +23163,7 @@ Idle: 2
                     "createdAt": "2026-12-01T00:00:00Z",
                     "item": {
                         "id": "i-ok",
-                        "type": "user_message",
+                        "kind": "user_message",
                         "status": "completed",
                         "input": { "text": "visible owner", "attachments": [], "origin": "owner" }
                     }
@@ -23174,7 +23177,7 @@ Idle: 2
                     "createdAt": "2026-12-01T00:01:00Z",
                     "item": {
                         "id": "i-queued",
-                        "type": "user_message",
+                        "kind": "user_message",
                         "status": "in_progress",
                         "input": { "text": "hidden queued", "attachments": [], "origin": "owner" }
                     }
@@ -23188,7 +23191,7 @@ Idle: 2
                     "createdAt": "2026-12-01T00:02:00Z",
                     "item": {
                         "id": "i-cancelled",
-                        "type": "user_message",
+                        "kind": "user_message",
                         "status": "cancelled",
                         "input": { "text": "hidden cancelled", "attachments": [], "origin": "owner" }
                     }
@@ -23202,7 +23205,7 @@ Idle: 2
                     "createdAt": "2026-12-01T00:03:00Z",
                     "item": {
                         "id": "i-non-owner-cancelled",
-                        "type": "user_message",
+                        "kind": "user_message",
                         "status": "cancelled",
                         "input": { "text": "visible non-owner", "attachments": [], "origin": "system" }
                     }
