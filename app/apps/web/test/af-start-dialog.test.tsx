@@ -749,4 +749,83 @@ describe("team pin from .agent-flow/team.yaml (#2874)", () => {
       pinned.id !== "core-stage1",
     );
   });
+
+  it("applies the pinned non-core-stage1 flow workflow defaults instead of core-stage1", async () => {
+    const baseClient = makeCodingClient();
+    const baseSnapshot = await baseClient.getSnapshot();
+    const base = makeListResponse();
+    const pinned = base.builtins[1];
+    if (!pinned || pinned.id === "core-stage1") {
+      throw new Error("expected a non-core-stage1 built-in flow");
+    }
+    const baseCapabilities = baseSnapshot.runner.providers[0]?.capabilities;
+    if (!baseCapabilities) throw new Error("missing provider capabilities");
+    const providers: ProviderInfo[] = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        capabilities: baseCapabilities,
+        models: [{ id: "opus", label: "Opus", efforts: ["high"] }],
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        capabilities: baseCapabilities,
+        models: [{ id: "gpt-5", label: "GPT-5", efforts: ["medium", "high"] }],
+      },
+    ];
+    const snapshot = {
+      ...baseSnapshot,
+      providers: providers.map((entry) => ({
+        id: entry.id,
+        displayName: entry.displayName,
+        enabled: true,
+        capabilities: { afCodingDelegation: true },
+      })),
+      runner: { ...baseSnapshot.runner, providers },
+      settings: {
+        ...baseSnapshot.settings,
+        af: {
+          ...baseSnapshot.settings.af,
+          workflowDefaults: {
+            "core-stage1": { provider: "claude" as const, model: "opus", effort: "high" as const },
+            [pinned.id]: {
+              provider: "codex" as const,
+              model: "gpt-5",
+              effort: "medium" as const,
+            },
+          },
+        },
+      },
+    };
+    const response = AfCompositionListResponse.parse({
+      ...base,
+      pinnedComposition: { kind: "id", label: pinned.label, routable: true, reason: null },
+      builtins: base.builtins.map((item) =>
+        item.id === pinned.id
+          ? { ...item, pinned: true, selectable: true }
+          : { ...item, pinned: false, selectable: false, blockedReason: "team pin conflict" },
+      ),
+    });
+    vi.spyOn(baseClient, "getSnapshot").mockResolvedValue(snapshot);
+    vi.spyOn(baseClient, "listAfCompositions").mockResolvedValue(response);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        onEditWorkflow={vi.fn()}
+        executeAf={vi.fn(async () => true)}
+      />,
+      baseClient,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-provider-select").value).toBe("codex");
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-model-select").value).toBe("gpt-5");
+      expect(screen.getByTestId<HTMLSelectElement>("af-task-effort-select").value).toBe("medium");
+    });
+  });
 });

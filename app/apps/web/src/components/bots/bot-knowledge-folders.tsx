@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { botFetch, explainDeviceRefusal } from "@/lib/view-only";
 
 const Access = z.enum(["none", "read_only", "read_write"]);
 type Access = z.infer<typeof Access>;
@@ -26,7 +27,9 @@ const RegisteredFolderList = z.object({
   folders: z.array(BotFolder.pick({ folderId: true, label: true, rootPath: true })),
 });
 
-const Failure = z.object({ error: z.object({ message: z.string() }) });
+const Failure = z.object({
+  error: z.object({ code: z.string().optional(), message: z.string().optional() }),
+});
 
 async function listFolders(botId: string): Promise<BotFolder[]> {
   const [registered, granted] = await Promise.all([
@@ -42,7 +45,7 @@ async function listFolders(botId: string): Promise<BotFolder[]> {
 }
 
 async function request(path: string, method = "GET", body?: unknown): Promise<unknown> {
-  const res = await fetch(`${serverOrigin}/api/bots/${path}`, {
+  const res = await botFetch(`${serverOrigin}/api/bots/${path}`, {
     method,
     credentials: "include",
     ...(body === undefined
@@ -51,7 +54,9 @@ async function request(path: string, method = "GET", body?: unknown): Promise<un
   });
   const payload: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(Failure.safeParse(payload).data?.error.message ?? `HTTP ${res.status}`);
+    const failure = Failure.safeParse(payload).data?.error;
+    const explained = explainDeviceRefusal(res, failure?.code, failure?.message);
+    throw new Error(explained ?? failure?.message ?? `HTTP ${res.status}`);
   }
   return payload;
 }

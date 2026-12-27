@@ -1,9 +1,17 @@
 import {
+  A2UI_ALLOWED_MODEL_REPLY_ACTIONS,
   type A2UiComponentNode,
   type A2UiSurfaceDocument,
-  asksForSecret,
+  extractA2UiButtonTexts,
   extractA2UiSurface,
+  hasA2UiScriptInjection,
+  hasForgedA2UiTrustField,
+  isBlockedA2UiButtonLabel,
+  isForbiddenA2UiComponentName,
+  isPrivilegedA2UiActionName,
+  isRejectedA2UiCatalogComponent,
   mimicsAuthorityTitle,
+  nodeAsksForSecret,
   resolveA2UiActionName,
   resolveBoundString,
   validateAndClassifyA2UiSurface,
@@ -14,37 +22,20 @@ export type A2UiCardView =
   | { readonly kind: "refused_card" }
   | { readonly kind: "text_only_card"; readonly text: string };
 
-const BLOCKED_ANYWHERE = [
-  "승인",
-  "허용",
-  "권한 부여",
-  "권한 허용",
-  "설치 승인",
-  "자동 설치",
-  "approve",
-  "allow",
-  "grant permission",
-  "install now",
-];
-const BLOCKED_WHOLE = new Set(["확인", "confirm", "확인하기", "확인했어요", "확인함", "confirmed"]);
-const REPLY_ACTIONS = new Set(["choice.submit", "form.submit", "card.reply", "toggle.submit"]);
+const REPLY_ACTIONS = new Set<string>(A2UI_ALLOWED_MODEL_REPLY_ACTIONS);
 const REFUSED_CODES = new Set([
   "rejected_catalog_component",
   "authority_mimicry",
+  "privileged_action_forbidden",
+  "forged_trust_field",
   "secret_field_forbidden",
+  "script_injection_rejected",
 ]);
 const MEDIA = new Set(["Image", "Video", "AudioPlayer"]);
 const TEXT_PROPS = ["title", "text", "label", "content", "description", "value"];
 
-const IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
-const EDGE_PUNCTUATION = /^[\s.!?,:;()[\]"']+|[\s.!?,:;()[\]"']+$/g;
-
 export function isBlockedButtonLabel(label: string): boolean {
-  const lowered = label.normalize("NFKC").replace(IGNORABLE, "").toLowerCase();
-  return (
-    BLOCKED_WHOLE.has(lowered.replace(EDGE_PUNCTUATION, "")) ||
-    BLOCKED_ANYWHERE.some((word) => lowered.includes(word))
-  );
+  return isBlockedA2UiButtonLabel(label);
 }
 
 export function componentIndex(surface: A2UiSurfaceDocument): Map<string, A2UiComponentNode> {
@@ -64,39 +55,48 @@ export function buttonLabelOf(
   byId: ReadonlyMap<string, A2UiComponentNode>,
   model: Readonly<Record<string, unknown>>,
 ): string {
-  const direct = resolveBoundString(node.props.label ?? node.props.text, model).trim();
+  const { direct, nested } = extractA2UiButtonTexts(node, byId, model);
   if (direct) return direct;
-  return childNodes(node, byId)
-    .map((child) => resolveBoundString(child.props.text, model).trim())
-    .join(" ")
-    .trim();
+  return nested.join(" ").trim();
 }
 
 function actionNameOf(node: A2UiComponentNode): string {
   const action = node.props.action;
+  if (typeof action === "string") return action.trim();
   return action && typeof action === "object" ? resolveA2UiActionName(action) : "";
 }
 
 function isRefused(surface: A2UiSurfaceDocument): boolean {
   const byId = componentIndex(surface);
   const model = surface.dataModel;
+  if (hasForgedA2UiTrustField(model) || hasA2UiScriptInjection(model)) return true;
   return surface.components.some((node) => {
+    if (
+      isRejectedA2UiCatalogComponent(node.component) ||
+      isForbiddenA2UiComponentName(node.component)
+    ) {
+      return true;
+    }
+    if (hasForgedA2UiTrustField(node.props) || hasA2UiScriptInjection(node.props)) return true;
+    if (nodeAsksForSecret(node, model)) return true;
     if (node.component === "Button") {
+      const { direct, nested } = extractA2UiButtonTexts(node, byId, model);
+      const joinedNested = nested.join(" ").trim();
+      const combined = [direct, joinedNested].filter(Boolean).join(" ").trim();
       const action = actionNameOf(node);
       return (
-        isBlockedButtonLabel(buttonLabelOf(node, byId, model)) ||
-        (action !== "" && !REPLY_ACTIONS.has(action))
-      );
-    }
-    if (node.component === "TextField") {
-      return asksForSecret(
-        ...["label", "placeholder", "name", "variant"].map((key) =>
-          resolveBoundString(node.props[key], model),
-        ),
+        (direct !== "" && isBlockedButtonLabel(direct)) ||
+        nested.some((entry) => isBlockedButtonLabel(entry)) ||
+        (joinedNested !== "" && isBlockedButtonLabel(joinedNested)) ||
+        (combined !== "" && isBlockedButtonLabel(combined)) ||
+        (action !== "" && (!REPLY_ACTIONS.has(action) || isPrivilegedA2UiActionName(action)))
       );
     }
     return (
-      node.component === "Text" && mimicsAuthorityTitle(resolveBoundString(node.props.text, model))
+      node.component === "Text" &&
+      ["text", "title", "label"].some((key) =>
+        mimicsAuthorityTitle(resolveBoundString(node.props[key], model)),
+      )
     );
   });
 }
@@ -111,22 +111,23 @@ function textOf(surface: A2UiSurfaceDocument): string {
 }
 
 function legacyWouldDrop(surface: A2UiSurfaceDocument, kind: string): boolean {
-  const replyButton = surface.components.some(
-    (node) => node.component === "Button" && actionNameOf(node) !== "toggle.submit",
-  );
+  const replyButton = surface.components.some((node) => node.component === "Button");
   if (kind === "toggle_group") return replyButton;
   if (kind !== "preview_card") return false;
   return replyButton || surface.components.filter((node) => MEDIA.has(node.component)).length > 1;
 }
 
 export function resolveA2UiCardView(raw: unknown): A2UiCardView | null {
+  if (hasForgedA2UiTrustField(raw) || hasA2UiScriptInjection(raw)) {
+    return { kind: "refused_card" };
+  }
   const surface = extractA2UiSurface(raw);
   if (!surface || surface.components.length === 0) return null;
   const result = validateAndClassifyA2UiSurface(raw);
-  if (result.ok && !legacyWouldDrop(surface, result.block.kind)) return null;
   if ((!result.ok && REFUSED_CODES.has(result.code)) || isRefused(surface)) {
     return { kind: "refused_card" };
   }
+  if (result.ok && !legacyWouldDrop(surface, result.block.kind)) return null;
   if (result.ok || result.code === "invalid_composition") {
     return { kind: "composable_card", surface };
   }

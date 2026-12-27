@@ -7495,7 +7495,7 @@ export function BotWorkspace({
                   key={`delegate-af-${activeBot.botId}`}
                   botId={activeBot.botId}
                   conversationId={activeBotConversationId ?? undefined}
-                  disabled={changesLocked}
+                  disabled={changesLocked || bootHold}
                 />
               )}
 

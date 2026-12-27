@@ -13,6 +13,12 @@ export * from "./a2ui-expressions";
 
 export const A2UI_SPEC_VERSION = "1.0" as const;
 
+export const A2UI_ALLOWED_MODEL_REPLY_ACTIONS = [
+  "choice.submit",
+  "form.submit",
+  "card.reply",
+] as const;
+
 export const A2UI_GENUI_ALLOWED_KINDS = [
   "form",
   "choice_list",
@@ -40,7 +46,14 @@ export const A2UI_STANDARD_CATALOG_DISPLAY = [
   "AudioPlayer",
   "Divider",
 ] as const;
-export const A2UI_REJECTED_CATALOG_COMPONENTS = ["Tabs", "Modal"] as const;
+export const A2UI_REJECTED_CATALOG_COMPONENTS = [
+  "Tabs",
+  "Modal",
+  "Map",
+  "Favicon",
+  "LinkCard",
+  "Citation",
+] as const;
 export const A2UI_EXTENSION_CATALOG_COMPONENTS = ["ProgressBar"] as const;
 
 export const A2UI_STANDARD_CATALOG_ALLOWED = [
@@ -83,6 +96,11 @@ const A2UI_LEGACY_MESSAGE_ALIASES: Readonly<Record<string, A2UiServerMessageType
 const A2UI_FORBIDDEN_COMPONENT_NAMES = new Set([
   "tabs",
   "modal",
+  "map",
+  "favicon",
+  "linkcard",
+  "link_card",
+  "citation",
   "approval_button",
   "approvalbutton",
   "card_state_badge",
@@ -98,18 +116,158 @@ const A2UI_FORBIDDEN_COMPONENT_NAMES = new Set([
   "authority_chrome",
   "authoritychrome",
   "progress_badge",
+  "install_button",
+  "installbutton",
 ]);
 
 const ALLOWED_COMPONENT_SET = new Set<string>(A2UI_ALLOWED_COMPONENTS);
-const REJECTED_CATALOG_SET = new Set<string>(A2UI_REJECTED_CATALOG_COMPONENTS);
+const INPUT_COMPONENT_SET = new Set<string>(A2UI_STANDARD_CATALOG_INPUTS);
 const UNSAFE_POINTER_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const JSON_POINTER_RE = /^(?:\/(?:[^~/]|~[01])*)*$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
-const FORBIDDEN_APPROVAL_WORDS = ["approve", "allow", "confirm", "승인", "허용", "확인"] as const;
-const FORBIDDEN_TITLE_MIMICRY = ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"] as const;
-const SECRET_FIELD_RE =
-  /password|passcode|passwd|비밀\s*번호|암호|패스워드|card\s*(number|no)|카드\s*번호|cvv|cvc|\botp\b|\bpin\b|secret|api[\s_-]*key|token|private\s*key|seed\s*phrase|주민\s*등록|\bssn\b|인증\s*번호|보안\s*코드/i;
+const FORBIDDEN_APPROVAL_SUBSTRING_WORDS = [
+  "approve",
+  "allow",
+  "grant permission",
+  "install now",
+  "승인",
+  "허용",
+  "권한 부여",
+  "권한 허용",
+  "설치 승인",
+  "자동 설치",
+] as const;
+const FORBIDDEN_APPROVAL_EXACT_WORDS = new Set([
+  "확인",
+  "confirm",
+  "확인하기",
+  "확인했어요",
+  "확인함",
+  "confirmed",
+]);
+const FORBIDDEN_TITLE_MIMICRY = [
+  "nara 검증 요약",
+  "agentflow 검증 요약",
+  "actiondescriptor",
+] as const;
+const FORBIDDEN_TRUST_FIELD_KEYS = new Set([
+  "surfacetrust",
+  "surface_trust",
+  "trustlevel",
+  "trust_level",
+  "hosttrusted",
+  "host_trusted",
+  "approvalgranted",
+  "approval_granted",
+  "preapproved",
+  "pre_approved",
+  "approvaltoken",
+  "approval_token",
+]);
+const PRIVILEGED_ACTION_WORDS = new Set([
+  "approve",
+  "approval",
+  "allow",
+  "confirm",
+  "install",
+  "merge",
+  "elevate",
+  "exec",
+  "shell",
+  "grant",
+  "permission",
+  "permissions",
+  "sudo",
+  "admin",
+]);
+const OUTBOUND_ACTION_TARGETS = new Set([
+  "external",
+  "outbound",
+  "email",
+  "mail",
+  "webhook",
+  "slack",
+  "telegram",
+  "message",
+]);
+const PRIVILEGED_ACTION_PAIRS: readonly (readonly [string, string])[] = [
+  ["run", "command"],
+  ["write", "file"],
+  ["delete", "file"],
+  ["lsp", "install"],
+  ["bot", "approval"],
+  ["memory", "promote"],
+  ["memory", "persist"],
+];
+const SECRET_FIELD_SUBSTRINGS = [
+  "password",
+  "passcode",
+  "passwd",
+  "비밀번호",
+  "비밀 번호",
+  "암호",
+  "패스워드",
+  "card number",
+  "card no",
+  "카드번호",
+  "카드 번호",
+  "cvv",
+  "cvc",
+  "secret",
+  "api key",
+  "api_key",
+  "api-key",
+  "token",
+  "private key",
+  "private_key",
+  "seed phrase",
+  "주민등록",
+  "인증번호",
+  "보안코드",
+] as const;
+const SECRET_FIELD_KO_SPACED = ["인증 번호", "보안 코드"] as const;
+const SECRET_FIELD_WHOLE_WORDS = new Set(["otp", "pin", "ssn"]);
+const SECRET_INPUT_PROP_KEYS = ["label", "placeholder", "name", "hint", "type", "variant"] as const;
+const SCRIPT_INJECTION_PATTERNS = [
+  "<script",
+  "</script",
+  "javascript:",
+  "vbscript:",
+  "data:text/html",
+  "data:application/javascript",
+] as const;
+const INLINE_EVENT_HANDLER_ATTRS = [
+  "onerror",
+  "onload",
+  "onclick",
+  "onfocus",
+  "onmouseover",
+] as const;
+const DEFAULT_IGNORABLE_CHARS = /\p{Default_Ignorable_Code_Point}/gu;
+const NON_WHITESPACE_CONTROL_CHARS = /\p{Cc}/gu;
+const EDGE_PUNCTUATION = /^[\s.!?,:;…()[\]"']+|[\s.!?,:;…()[\]"']+$/g;
+
+function isInvisiblePolicyCodePoint(code: number): boolean {
+  return (
+    code === 0x00ad ||
+    code === 0x034f ||
+    code === 0x061c ||
+    code === 0x070f ||
+    code === 0x115f ||
+    code === 0x1160 ||
+    (code >= 0x180b && code <= 0x180f) ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x206f) ||
+    code === 0x3164 ||
+    (code >= 0xfe00 && code <= 0xfe0f) ||
+    code === 0xfeff ||
+    code === 0xffa0 ||
+    (code >= 0xe0000 && code <= 0xe007f) ||
+    (code >= 0xe0100 && code <= 0xe01ef)
+  );
+}
 
 export const A2UiJsonPointerSchema = z
   .string()
@@ -300,7 +458,10 @@ export type A2UiValidationResult =
         | "missing_root"
         | "invalid_composition"
         | "authority_mimicry"
+        | "privileged_action_forbidden"
+        | "forged_trust_field"
         | "secret_field_forbidden"
+        | "script_injection_rejected"
         | "invalid_expression";
       readonly message: string;
       readonly fallbackText: string;
@@ -724,18 +885,210 @@ function cleanText(value: string): string {
     .trim();
 }
 
+export function normalizeA2UiPolicyText(text: string): string {
+  const cleaned = Array.from(text)
+    .filter((ch) => {
+      const code = ch.codePointAt(0);
+      return code !== undefined && !isInvisiblePolicyCodePoint(code);
+    })
+    .join("");
+  return cleaned
+    .replace(DEFAULT_IGNORABLE_CHARS, "")
+    .replace(NON_WHITESPACE_CONTROL_CHARS, (ch) => (/\s/.test(ch) ? ch : ""))
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, " ")
+    .normalize("NFKC")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(" ");
+}
+
+export function isRejectedA2UiCatalogComponent(component: string): boolean {
+  const normalized = component.trim().toLowerCase();
+  return (
+    normalized === "tabs" ||
+    normalized === "modal" ||
+    normalized === "map" ||
+    normalized === "favicon" ||
+    normalized === "linkcard" ||
+    normalized === "link_card" ||
+    normalized === "citation"
+  );
+}
+
+export function isForbiddenA2UiComponentName(component: string): boolean {
+  return A2UI_FORBIDDEN_COMPONENT_NAMES.has(component.trim().toLowerCase());
+}
+
+export function isBlockedA2UiButtonLabel(label: string): boolean {
+  const normalized = normalizeA2UiPolicyText(label);
+  return (
+    FORBIDDEN_APPROVAL_EXACT_WORDS.has(normalized.replace(EDGE_PUNCTUATION, "")) ||
+    FORBIDDEN_APPROVAL_SUBSTRING_WORDS.some((word) => normalized.includes(word))
+  );
+}
+
+function splitActionWords(action: string): string[] {
+  const words: string[] = [];
+  let cur = "";
+  const chars = Array.from(action.trim());
+  for (let i = 0; i < chars.length; i += 1) {
+    const ch = chars[i] ?? "";
+    if (ch === "." || ch === ":" || ch === "/" || ch === "-" || ch === "_" || ch === " ") {
+      if (cur.length > 0) {
+        words.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    const prev = i > 0 ? (chars[i - 1] ?? "") : "";
+    const next = i + 1 < chars.length ? (chars[i + 1] ?? "") : "";
+    const prevLower = /[a-z]/.test(prev);
+    const prevUpper = /[A-Z]/.test(prev);
+    const nextLower = /[a-z]/.test(next);
+    if (/[A-Z]/.test(ch) && cur.length > 0 && (prevLower || (prevUpper && nextLower))) {
+      words.push(cur);
+      cur = "";
+    }
+    cur += ch.toLowerCase();
+  }
+  if (cur.length > 0) words.push(cur);
+  return words;
+}
+
+export function isPrivilegedA2UiActionName(action: string): boolean {
+  const words = splitActionWords(action);
+  if (words.length === 0) return false;
+  if (words.some((w) => PRIVILEGED_ACTION_WORDS.has(w))) return true;
+  if (words.includes("send") && words.some((w) => OUTBOUND_ACTION_TARGETS.has(w))) return true;
+  for (let i = 0; i < words.length - 1; i += 1) {
+    const a = words[i];
+    const b = words[i + 1];
+    if (PRIVILEGED_ACTION_PAIRS.some(([pa, pb]) => pa === a && pb === b)) return true;
+  }
+  return false;
+}
+
+function isForbiddenTrustKey(key: string): boolean {
+  return FORBIDDEN_TRUST_FIELD_KEYS.has(key.trim().toLowerCase());
+}
+
+export function hasForgedA2UiTrustField(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForgedA2UiTrustField(item, seen));
+  }
+  const record = value as Record<string, unknown>;
+  for (const [key, entry] of Object.entries(record)) {
+    if (isForbiddenTrustKey(key)) return true;
+    if (key === "@path" && typeof entry === "string") {
+      const segments = decodeJsonPointerSegments(entry);
+      if (segments?.some((segment) => isForbiddenTrustKey(segment))) return true;
+    }
+    if (hasForgedA2UiTrustField(entry, seen)) return true;
+  }
+  return false;
+}
+
+function findInlineEventHandler(lowered: string): boolean {
+  for (const attr of INLINE_EVENT_HANDLER_ATTRS) {
+    let start = 0;
+    while (start < lowered.length) {
+      const pos = lowered.indexOf(attr, start);
+      if (pos < 0) break;
+      const before = pos === 0 ? "" : (lowered[pos - 1] ?? "");
+      const beforeOk = pos === 0 || !/[a-z0-9]/.test(before);
+      const after = pos + attr.length;
+      if (beforeOk && after < lowered.length && /^\s*=/.test(lowered.slice(after))) {
+        return true;
+      }
+      start = after;
+    }
+  }
+  return false;
+}
+
+function stringHasScriptInjection(text: string): boolean {
+  const lowered = text.toLowerCase();
+  const compact = lowered.replace(/\s+/g, "");
+  return (
+    SCRIPT_INJECTION_PATTERNS.some((pat) => lowered.includes(pat) || compact.includes(pat)) ||
+    findInlineEventHandler(lowered)
+  );
+}
+
+export function hasA2UiScriptInjection(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value === "string") return stringHasScriptInjection(value);
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => hasA2UiScriptInjection(item, seen));
+  }
+  for (const entry of Object.values(value as Record<string, unknown>)) {
+    if (hasA2UiScriptInjection(entry, seen)) return true;
+  }
+  return false;
+}
+
 function mimicsAuthorityLabel(label: string): boolean {
-  const lowered = label.trim().toLowerCase();
-  return FORBIDDEN_APPROVAL_WORDS.some((word) => lowered.includes(word));
+  return isBlockedA2UiButtonLabel(label);
 }
 
 export function mimicsAuthorityTitle(title: string): boolean {
-  const lowered = title.trim().toLowerCase();
+  const lowered = normalizeA2UiPolicyText(title);
   return FORBIDDEN_TITLE_MIMICRY.some((phrase) => lowered.includes(phrase));
 }
 
+export function isSecretA2UiTypeOrVariant(value: string): boolean {
+  const normalized = normalizeA2UiPolicyText(value);
+  return normalized === "password" || normalized === "obscured";
+}
+
 export function asksForSecret(...parts: readonly string[]): boolean {
-  return parts.some((part) => SECRET_FIELD_RE.test(part));
+  return parts.some((part) => {
+    const lowered = normalizeA2UiPolicyText(part);
+    if (SECRET_FIELD_SUBSTRINGS.some((s) => lowered.includes(s))) return true;
+    if (SECRET_FIELD_KO_SPACED.some((s) => lowered.includes(s))) return true;
+    return lowered
+      .split(/[^a-z0-9]+/)
+      .some((word) => word.length > 0 && SECRET_FIELD_WHOLE_WORDS.has(word));
+  });
+}
+
+export function nodeAsksForSecret(
+  node: A2UiComponentNode,
+  dataModel: Readonly<Record<string, unknown>>,
+): boolean {
+  if (!INPUT_COMPONENT_SET.has(node.component)) return false;
+  if (asksForSecret(node.id)) return true;
+  for (const key of SECRET_INPUT_PROP_KEYS) {
+    const rawProp = node.props[key];
+    if (rawProp === undefined) continue;
+    if (isA2UiPathBinding(rawProp) && asksForSecret(rawProp["@path"])) return true;
+    const resolved = resolveBoundString(rawProp, dataModel);
+    if (resolved && asksForSecret(resolved)) return true;
+    if ((key === "type" || key === "variant") && resolved && isSecretA2UiTypeOrVariant(resolved)) {
+      return true;
+    }
+  }
+  const valueProp = node.props.value;
+  if (isA2UiPathBinding(valueProp) && asksForSecret(valueProp["@path"])) return true;
+  if (node.component === "ChoicePicker" && Array.isArray(node.props.options)) {
+    for (const rawOption of node.props.options) {
+      if (!rawOption || typeof rawOption !== "object" || Array.isArray(rawOption)) continue;
+      const option = rawOption as Record<string, unknown>;
+      for (const optKey of ["label", "title"] as const) {
+        const optVal = option[optKey];
+        if (isA2UiPathBinding(optVal) && asksForSecret(optVal["@path"])) return true;
+        const resolved = resolveBoundString(optVal, dataModel);
+        if (resolved && asksForSecret(resolved)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function childIdsOf(node: A2UiComponentNode): readonly string[] {
@@ -814,20 +1167,37 @@ function extractNodeText(
   );
 }
 
+export function extractA2UiButtonTexts(
+  node: A2UiComponentNode,
+  byId: ReadonlyMap<string, A2UiComponentNode>,
+  dataModel: Readonly<Record<string, unknown>>,
+): { readonly direct: string; readonly nested: readonly string[] } {
+  const direct = cleanText(resolveBoundString(node.props.label ?? node.props.text, dataModel));
+  const seen = new Set<string>([node.id]);
+  const nested: string[] = [];
+  const walk = (current: A2UiComponentNode) => {
+    if (seen.has(current.id)) return;
+    seen.add(current.id);
+    const own = cleanText(resolveBoundString(current.props.label ?? current.props.text, dataModel));
+    if (own.length > 0) nested.push(own);
+    for (const child of resolveChildNodes(current, byId)) {
+      walk(child);
+    }
+  };
+  for (const child of resolveChildNodes(node, byId)) {
+    walk(child);
+  }
+  return { direct, nested };
+}
+
 function extractButtonLabel(
   node: A2UiComponentNode,
   byId: ReadonlyMap<string, A2UiComponentNode>,
   dataModel: Readonly<Record<string, unknown>>,
 ): string {
-  const direct = cleanText(resolveBoundString(node.props.label ?? node.props.text, dataModel));
+  const { direct, nested } = extractA2UiButtonTexts(node, byId, dataModel);
   if (direct.length > 0) return direct;
-  for (const child of resolveChildNodes(node, byId)) {
-    if (child.component === "Text") {
-      const childText = extractNodeText(child, dataModel);
-      if (childText.length > 0) return childText;
-    }
-  }
-  return "";
+  return nested.join(" ").trim();
 }
 
 function extractButtonActionName(node: A2UiComponentNode): string | undefined {
@@ -1577,7 +1947,7 @@ function tryClassifyForm(
             "A2UI form TextField must not ask for a password, card number, code or other secret",
         };
       }
-      if (FORBIDDEN_APPROVAL_WORDS.some((word) => label.trim().toLowerCase() === word)) {
+      if (isBlockedA2UiButtonLabel(label)) {
         return {
           ok: false,
           code: "authority_mimicry",
@@ -1692,6 +2062,22 @@ function tryClassifyForm(
  * strict 6-composition contract from `ds-genui.html`.
  */
 export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResult {
+  if (hasForgedA2UiTrustField(raw)) {
+    return {
+      ok: false,
+      code: "forged_trust_field",
+      message: "A2UI payload must not supply forged trust fields",
+      fallbackText: "보여 줄 수 없는 카드예요",
+    };
+  }
+  if (hasA2UiScriptInjection(raw)) {
+    return {
+      ok: false,
+      code: "script_injection_rejected",
+      message: "A2UI payload must not contain script or unsafe protocol payloads",
+      fallbackText: "보여 줄 수 없는 카드예요",
+    };
+  }
   const surface = extractA2UiSurface(raw);
   if (!surface || surface.components.length === 0) {
     return {
@@ -1704,9 +2090,12 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
 
   const fallbackText = collectFallbackText(surface.components, surface.dataModel);
   const byId = new Map<string, A2UiComponentNode>();
+  for (const node of surface.components) {
+    byId.set(node.id, node);
+  }
 
   for (const node of surface.components) {
-    if (REJECTED_CATALOG_SET.has(node.component)) {
+    if (isRejectedA2UiCatalogComponent(node.component)) {
       return {
         ok: false,
         code: "rejected_catalog_component",
@@ -1714,7 +2103,7 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
         fallbackText,
       };
     }
-    if (A2UI_FORBIDDEN_COMPONENT_NAMES.has(node.component.toLowerCase())) {
+    if (isForbiddenA2UiComponentName(node.component)) {
       return {
         ok: false,
         code: "authority_mimicry",
@@ -1722,6 +2111,66 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
         fallbackText,
       };
     }
+    if (nodeAsksForSecret(node, surface.dataModel)) {
+      return {
+        ok: false,
+        code: "secret_field_forbidden",
+        message:
+          "A2UI input component must not ask for a password, card number, code or other secret",
+        fallbackText,
+      };
+    }
+    if (node.component === "Button") {
+      const { direct, nested } = extractA2UiButtonTexts(node, byId, surface.dataModel);
+      const joinedNested = nested.join(" ").trim();
+      const combined = [direct, joinedNested].filter(Boolean).join(" ").trim();
+      if (
+        (direct && isBlockedA2UiButtonLabel(direct)) ||
+        nested.some((entry) => isBlockedA2UiButtonLabel(entry)) ||
+        (joinedNested && isBlockedA2UiButtonLabel(joinedNested)) ||
+        (combined && isBlockedA2UiButtonLabel(combined))
+      ) {
+        return {
+          ok: false,
+          code: "authority_mimicry",
+          message: "A2UI Button label must not mimic an approval button",
+          fallbackText,
+        };
+      }
+      const actionName = extractButtonActionName(node);
+      if (actionName) {
+        if (isBlockedA2UiButtonLabel(actionName)) {
+          return {
+            ok: false,
+            code: "authority_mimicry",
+            message: "A2UI Button action name must not mimic an approval decision",
+            fallbackText,
+          };
+        }
+        if (isPrivilegedA2UiActionName(actionName)) {
+          return {
+            ok: false,
+            code: "privileged_action_forbidden",
+            message: `A2UI Button action '${actionName}' is privileged and forbidden`,
+            fallbackText,
+          };
+        }
+      }
+    }
+    if (node.component === "Text") {
+      const txt = extractNodeText(node, surface.dataModel);
+      if (txt && mimicsAuthorityTitle(txt)) {
+        return {
+          ok: false,
+          code: "authority_mimicry",
+          message: "A2UI surface title must not imitate the app verification summary",
+          fallbackText,
+        };
+      }
+    }
+  }
+
+  for (const node of surface.components) {
     if (!ALLOWED_COMPONENT_SET.has(node.component)) {
       return {
         ok: false,
@@ -1730,7 +2179,6 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
         fallbackText,
       };
     }
-    byId.set(node.id, node);
   }
 
   const rootNode = byId.get(surface.root);
@@ -2015,8 +2463,8 @@ export function compileGenUiBlockToA2UiSurface(
       props: {
         label: block.submitLabel ?? "보내기",
         action: {
-          name: "genui.submit",
-          event: { name: "genui.submit" },
+          name: "form.submit",
+          event: { name: "form.submit" },
         },
       },
     });
@@ -2133,7 +2581,7 @@ export function compileGenUiBlockToA2UiSurface(
         props: {
           label: "열기",
           url: { "@path": "/preview/url" },
-          action: { name: "genui.open_preview", event: { name: "genui.open_preview" } },
+          action: { name: "card.reply", event: { name: "card.reply" } },
         },
       });
     }

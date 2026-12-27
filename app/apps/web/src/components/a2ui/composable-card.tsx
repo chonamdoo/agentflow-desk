@@ -93,8 +93,27 @@ function topBlocks(
 function descendants(
   node: A2UiComponentNode,
   byId: ReadonlyMap<string, A2UiComponentNode>,
+  seen: Set<string> = new Set(),
 ): A2UiComponentNode[] {
-  return [node, ...childNodes(node, byId).flatMap((child) => descendants(child, byId))];
+  if (seen.has(node.id)) return [];
+  seen.add(node.id);
+  return [node, ...childNodes(node, byId).flatMap((child) => descendants(child, byId, seen))];
+}
+
+function checksPropOf(node: A2UiComponentNode): unknown {
+  const direct = node.props.checks;
+  const at = node.props["@checks"];
+  if (direct === undefined) return at;
+  if (at === undefined) return direct;
+  if (Array.isArray(direct) && Array.isArray(at)) return [...direct, ...at];
+  return direct;
+}
+
+function checkFailures(checks: unknown, model: Model): readonly string[] {
+  if (checks === undefined) return [];
+  const result = evaluateA2UiChecks(checks, model);
+  if (!result.ok) return [result.message];
+  return result.valid ? [] : Array.from(new Set(result.failures.map((failure) => failure.message)));
 }
 
 function paginate(
@@ -102,10 +121,19 @@ function paginate(
   byId: ReadonlyMap<string, A2UiComponentNode>,
   inputsPerPage: number,
 ): A2UiComponentNode[][] {
+  const contentBlocks: A2UiComponentNode[] = [];
+  const buttonBlocks: A2UiComponentNode[] = [];
+  for (const block of blocks) {
+    const inside = descendants(block, byId);
+    const hasButton = inside.some((node) => node.component === "Button");
+    const hasInput = inside.some((node) => INPUTS.has(node.component));
+    if (hasButton && !hasInput) buttonBlocks.push(block);
+    else contentBlocks.push(block);
+  }
   const pages: A2UiComponentNode[][] = [[]];
   let inputs = 0;
   let pickers = 0;
-  for (const block of blocks) {
+  for (const block of contentBlocks) {
     const inside = descendants(block, byId);
     const moreInputs = inside.filter((node) => INPUTS.has(node.component)).length;
     const morePickers = inside.filter((node) => node.component === "ChoicePicker").length;
@@ -118,6 +146,9 @@ function paginate(
     pages[pages.length - 1]?.push(block);
     inputs += moreInputs;
     pickers += morePickers;
+  }
+  if (buttonBlocks.length > 0) {
+    pages[pages.length - 1]?.push(...buttonBlocks);
   }
   return pages;
 }
@@ -236,27 +267,68 @@ export function A2UiComposableCard({
       .join(", ");
   };
 
+  const inputErrors = new Map<string, readonly string[]>();
+  const requiredMsg = locale === "en" ? "This field is required." : "필수 입력 항목입니다.";
+  for (const node of surface.components) {
+    if (!INPUTS.has(node.component)) continue;
+    const messages: string[] = [];
+    const required =
+      node.props.required === true ||
+      (node.props.required !== undefined && resolveBoundBoolean(node.props.required, model));
+    if (required) {
+      const value = fieldValue(node);
+      const missing =
+        node.component === "CheckBox"
+          ? !(value === true || value === "true")
+          : Array.isArray(value)
+            ? value.every((entry) => display(entry).trim().length === 0)
+            : display(value).trim().length === 0;
+      if (missing) messages.push(requiredMsg);
+    }
+    messages.push(...checkFailures(checksPropOf(node), model));
+    if (messages.length > 0) inputErrors.set(node.id, Array.from(new Set(messages)));
+  }
+  const hasInputErrors = inputErrors.size > 0;
+  const buttonCount = surface.components.filter((node) => node.component === "Button").length;
+
   const reply = (button: A2UiComponentNode) => {
     const action = button.props.action;
-    if (locked || !action || typeof action !== "object") return;
+    if (locked || hasInputErrors || !action || typeof action !== "object") return;
+    const buttonFailures = checkFailures(checksPropOf(button), model);
+    if (buttonFailures.length > 0) return;
     const label = buttonLabelOf(button, byId, model);
     const entries = Object.entries(resolveA2UiActionContext(action)).map(
       ([key, bound]) => [key, display(resolveBoundValue(bound, model))] as const,
     );
-    const answers = surface.components
-      .filter((node) => INPUTS.has(node.component))
-      .map((node) => {
-        const name = text(node.props.label) || text(node.props.name);
-        const answer = shownValue(node);
-        return answer ? (name ? `${name}: ${answer}` : answer) : "";
-      })
-      .filter(Boolean);
+    const inputValues: Record<string, string> = {};
+    const answers: string[] = [];
+    for (const node of surface.components) {
+      if (!INPUTS.has(node.component)) continue;
+      const rawValue = display(fieldValue(node));
+      const key = pointerOf(node.props.value)?.slice(1) || text(node.props.name) || node.id;
+      if (rawValue !== "") inputValues[key] = rawValue;
+      const name = text(node.props.label) || text(node.props.name);
+      const answer = shownValue(node);
+      if (answer) answers.push(name ? `${name}: ${answer}` : answer);
+    }
+    const values =
+      entries.length > 0
+        ? Object.fromEntries(entries)
+        : Object.keys(inputValues).length > 0
+          ? { ...inputValues, ...(label && !("reply" in inputValues) ? { reply: label } : {}) }
+          : { reply: label };
     const title = blocks.find((node) => node.component === "Text");
     onReply?.({
-      values: entries.length > 0 ? Object.fromEntries(entries) : { reply: label },
+      values,
       text:
         answers.length > 0
-          ? [title ? text(title.props.text) : "", ...answers].filter(Boolean).join("\n")
+          ? [
+              title ? text(title.props.text) : "",
+              ...answers,
+              ...(buttonCount >= 2 && label ? [label] : []),
+            ]
+              .filter(Boolean)
+              .join("\n")
           : label,
     });
   };
@@ -267,6 +339,12 @@ export function A2UiComposableCard({
     const children = () => childNodes(node, byId).map((child) => render(child, next));
     const fieldId = `${id}-${node.id}`;
     const label = text(node.props.label);
+    const nodeErrors = inputErrors.get(node.id) ?? [];
+    const errorNodes = nodeErrors.map((message) => (
+      <p key={message} role="alert" className="t-3xs text-status-failed">
+        {message}
+      </p>
+    ));
     const common = { key: node.id, "data-a2ui": node.component };
 
     switch (node.component) {
@@ -406,21 +484,25 @@ export function A2UiComposableCard({
             ) : (
               <Input {...shared} inputMode={node.props.variant === "number" ? "decimal" : "text"} />
             )}
+            {errorNodes}
           </div>
         );
       }
       case "CheckBox":
         return (
-          <label {...common} htmlFor={fieldId} className="flex min-w-0 items-center gap-2 t-ui">
-            <input
-              id={fieldId}
-              type="checkbox"
-              disabled={locked}
-              checked={resolveBoundBoolean(fieldValue(node), model)}
-              onChange={(event) => change(node, event.target.checked)}
-            />
-            <span className="min-w-0 break-words">{label}</span>
-          </label>
+          <div {...common} className="flex min-w-0 flex-col gap-1">
+            <label htmlFor={fieldId} className="flex min-w-0 items-center gap-2 t-ui">
+              <input
+                id={fieldId}
+                type="checkbox"
+                disabled={locked}
+                checked={resolveBoundBoolean(fieldValue(node), model)}
+                onChange={(event) => change(node, event.target.checked)}
+              />
+              <span className="min-w-0 break-words">{label}</span>
+            </label>
+            {errorNodes}
+          </div>
         );
       case "Slider": {
         const value = fieldValue(node);
@@ -441,6 +523,7 @@ export function A2UiComposableCard({
               onChange={(event) => change(node, Number(event.target.value))}
               className="w-full accent-current"
             />
+            {errorNodes}
           </div>
         );
       }
@@ -459,6 +542,7 @@ export function A2UiComposableCard({
               value={display(fieldValue(node))}
               onChange={(event) => change(node, event.target.value)}
             />
+            {errorNodes}
           </div>
         );
       }
@@ -488,26 +572,28 @@ export function A2UiComposableCard({
                 <span className="min-w-0 break-words">{option.label}</span>
               </label>
             ))}
+            {errorNodes}
           </fieldset>
         );
       }
       case "Button": {
-        const checks = evaluateA2UiChecks(node.props.checks, model);
-        const failures = checks.ok ? checks.failures : [];
+        const failures = checkFailures(checksPropOf(node), model);
         const enabled =
           node.props.enabled === undefined || resolveBoundBoolean(node.props.enabled, model);
         return (
           <div {...common} className="flex min-w-0 flex-col items-start gap-1">
-            {failures.map((failure) => (
-              <p key={failure.message} className="t-3xs text-fg3">
-                {failure.message}
+            {failures.map((message) => (
+              <p key={message} className="t-3xs text-fg3">
+                {message}
               </p>
             ))}
             <Button
               type="button"
               variant="action"
               size="sm"
-              disabled={locked || !enabled || failures.length > 0 || !node.props.action}
+              disabled={
+                locked || !enabled || failures.length > 0 || hasInputErrors || !node.props.action
+              }
               onClick={() => reply(node)}
               className="h-auto max-w-full whitespace-normal"
             >

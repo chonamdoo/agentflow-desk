@@ -489,11 +489,21 @@ export function AfStartDialog({
     setModelSource(next.source);
   };
 
+  const activeCompositionItem = useMemo(() => {
+    const chosen = allCompositions.find(
+      (item) => item.selector === selectedComposition || item.id === selectedComposition,
+    );
+    if (chosen?.selectable !== false) return chosen;
+    return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
+  }, [allCompositions, selectedComposition]);
+
+  const effectiveCompositionSelector = activeCompositionItem?.selector ?? selectedComposition;
+
   useEffect(() => {
     if (modelSource === "manual") return;
     const next = stageModelsAvailable
       ? resolveWorkflowDefaultSelection(
-          lookupWorkflowDefault(workflowDefaults, selectedComposition),
+          lookupWorkflowDefault(workflowDefaults, effectiveCompositionSelector),
           initialProvider,
           presets,
           runnerProviders,
@@ -510,20 +520,12 @@ export function AfStartDialog({
     unverifiedStartModelsAvailable,
     modelSource,
     workflowDefaults,
-    selectedComposition,
+    effectiveCompositionSelector,
     presets,
     runnerProviders,
     providerDescriptors,
     initialProvider,
   ]);
-
-  const activeCompositionItem = useMemo(() => {
-    const chosen = allCompositions.find(
-      (item) => item.selector === selectedComposition || item.id === selectedComposition,
-    );
-    if (chosen?.selectable !== false) return chosen;
-    return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
-  }, [allCompositions, selectedComposition]);
 
   const pin = list?.pinnedComposition;
   const pinBlocked = activeCompositionItem?.selectable === false;

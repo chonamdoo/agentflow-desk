@@ -900,7 +900,7 @@ function GenUiFormRenderer({
     if (onA2UiAction) {
       onA2UiAction(
         buildA2UiActionEvent({
-          name: block.actionName ?? "genui.submit",
+          name: block.actionName ?? "form.submit",
           surfaceId: resolvedBlockId ?? "default",
           sourceComponentId: "submit_btn",
           context: { values: snapshotValues, dataModel },

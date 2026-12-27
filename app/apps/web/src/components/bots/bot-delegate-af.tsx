@@ -1,5 +1,6 @@
 import type { Project } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useId, useState } from "react";
 import { z } from "zod";
 import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
@@ -8,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { botFetch, explainDeviceRefusal } from "@/lib/view-only";
 
 const DelegationResponse = z.object({
   delegated: z.boolean(),
@@ -34,19 +36,25 @@ interface DelegationRequest {
 
 async function delegateBotToAf(botId: string, body: DelegationRequest): Promise<DelegationResult> {
   try {
-    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/delegate-af`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await botFetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/delegate-af`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
     const payload: unknown = await res.json().catch(() => null);
     if (!res.ok) {
       const failure = DelegationFailure.safeParse(payload);
+      const code = failure.data?.error.code ?? "";
+      const rawMessage = failure.data?.error.message;
+      const explained = explainDeviceRefusal(res, code || undefined, rawMessage);
       return {
         kind: "refused",
-        code: failure.data?.error.code ?? "",
-        message: failure.data?.error.message ?? `HTTP ${res.status}`,
+        code,
+        message: explained ?? rawMessage ?? `HTTP ${res.status}`,
       };
     }
     const done = DelegationResponse.parse(payload);
@@ -201,12 +209,13 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
           </p>
         )}
         {result && result.kind !== "refused" && (
-          <a
-            href={`/projects/${encodeURIComponent(projectId)}`}
+          <Link
+            to="/projects/$projectId"
+            params={{ projectId }}
             className="font-semibold underline underline-offset-2"
           >
             {t("bots.delegate.openProject")}
-          </a>
+          </Link>
         )}
       </div>
     </ActionSheetDialog>
