@@ -5,6 +5,7 @@ import { NaraRow, NaraSheet } from "@/components/nara";
 import { duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
+import { useConnectionStore } from "@/stores/connection";
 
 let secondTickNow = Date.now();
 let secondTickTimer: ReturnType<typeof setInterval> | null = null;
@@ -33,12 +34,16 @@ function subscribeNoop() {
 }
 
 function getSecondTickSnapshot() {
-  return secondTickTimer === null ? Date.now() : secondTickNow;
+  return secondTickNow;
 }
 
-function useSheetClock(active: boolean): number {
+function useSheetClock(active: boolean, connectionLost: boolean): number {
+  const disconnectedAt = useConnectionStore((s) => s.disconnectedAt);
+  const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const [lastActive, setLastActive] = useState(active);
-  const [frozenAt, setFrozenAt] = useState(() => Date.now());
+  const [frozenAt, setFrozenAt] = useState(() =>
+    connectionLost ? (disconnectedAt ?? lastHealthyAt ?? Date.now()) : Date.now(),
+  );
   const liveNow = useSyncExternalStore(
     active ? subscribeSecondTick : subscribeNoop,
     getSecondTickSnapshot,
@@ -46,7 +51,16 @@ function useSheetClock(active: boolean): number {
   );
   if (active !== lastActive) {
     setLastActive(active);
-    setFrozenAt(active ? Date.now() : secondTickNow);
+    setFrozenAt(
+      active
+        ? Date.now()
+        : connectionLost
+          ? (disconnectedAt ?? lastHealthyAt ?? liveNow)
+          : liveNow,
+    );
+  }
+  if (!active && connectionLost) {
+    return disconnectedAt ?? lastHealthyAt ?? frozenAt;
   }
   return active ? liveNow : frozenAt;
 }
@@ -66,23 +80,18 @@ function resolveElapsedLabel(
   return duration(Math.max(0, now - startMs), lang);
 }
 
-export function SubtasksSheet({
-  open,
-  subtasks,
-  startedAtById,
-  onSelect,
-  onClose,
-}: {
+interface SubtasksSheetProps {
   open: boolean;
   subtasks: readonly ItemOf<"subagent">[];
   startedAtById?: Readonly<Record<string, string>>;
   onSelect: (childThreadId: string) => void;
   onClose: () => void;
-}) {
+}
+
+function SubtasksSheetBody({ subtasks, startedAtById, onSelect, onClose }: SubtasksSheetProps) {
   const { lang, t } = useI18n();
   const connectionLost = useLiveConnectionLost();
   const shouldTick =
-    open &&
     !connectionLost &&
     subtasks.some((item) => {
       if (item.status !== "in_progress" || typeof item.stats?.durationMs === "number") {
@@ -91,9 +100,8 @@ export function SubtasksSheet({
       const startedAt = startedAtById?.[item.id];
       return Boolean(startedAt && Number.isFinite(Date.parse(startedAt)));
     });
-  const now = useSheetClock(shouldTick);
+  const now = useSheetClock(shouldTick, connectionLost);
 
-  if (!open) return null;
   return createPortal(
     <NaraSheet
       open
@@ -132,4 +140,9 @@ export function SubtasksSheet({
     </NaraSheet>,
     document.body,
   );
+}
+
+export function SubtasksSheet(props: SubtasksSheetProps) {
+  if (!props.open) return null;
+  return <SubtasksSheetBody {...props} />;
 }

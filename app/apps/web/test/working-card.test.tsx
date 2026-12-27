@@ -310,4 +310,93 @@ describe("WorkingCard", () => {
     act(() => vi.advanceTimersByTime(10_000));
     expect(rows[0]?.textContent).toContain("15초");
   });
+
+  it("renders SubtasksSheet closed and open with real timers without infinite update loops", async () => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useConnectionStore.getState().resetHostConnection();
+    });
+    const startedAt = new Date(Date.now() - 2_000).toISOString();
+    const subtasks = [
+      {
+        id: "sub-real",
+        kind: "subagent" as const,
+        status: "in_progress" as const,
+        childThreadId: "th-real",
+        description: "Real timer worker",
+      },
+    ];
+    const view = renderWithClient(
+      <SubtasksSheet
+        open={false}
+        subtasks={subtasks}
+        startedAtById={{ "sub-real": startedAt }}
+        onSelect={() => undefined}
+        onClose={() => undefined}
+      />,
+      createMockClient(),
+    );
+    expect(screen.queryByTestId("subtasks-sheet")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    view.rerender(
+      <SubtasksSheet
+        open
+        subtasks={subtasks}
+        startedAtById={{ "sub-real": startedAt }}
+        onSelect={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    expect(screen.getByTestId("subtasks-sheet")).toBeTruthy();
+    expect(screen.getAllByTestId("subtask-row")).toHaveLength(1);
+  });
+
+  it("shows elapsed time frozen at disconnect when SubtasksSheet was closed during disconnect", () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-12-27T01:00:00.000Z");
+    vi.setSystemTime(start);
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useConnectionStore.getState().resetHostConnection();
+    });
+    const subtasks = [
+      {
+        id: "sub-closed-dc",
+        kind: "subagent" as const,
+        status: "in_progress" as const,
+        childThreadId: "th-closed-dc",
+        description: "Disconnected while closed",
+      },
+    ];
+    const view = renderWithClient(
+      <SubtasksSheet
+        open={false}
+        subtasks={subtasks}
+        startedAtById={{ "sub-closed-dc": new Date(start).toISOString() }}
+        onSelect={() => undefined}
+        onClose={() => undefined}
+      />,
+      createMockClient(),
+    );
+
+    act(() => vi.advanceTimersByTime(2_500));
+    act(() => useConnectionStore.getState().markDisconnected(start + 2_500));
+    act(() => vi.advanceTimersByTime(10_000));
+
+    view.rerender(
+      <SubtasksSheet
+        open
+        subtasks={subtasks}
+        startedAtById={{ "sub-closed-dc": new Date(start).toISOString() }}
+        onSelect={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+
+    const row = screen.getByTestId("subtask-row");
+    expect(row.textContent).toContain("2.5초");
+    expect(row.textContent).not.toContain("0초");
+    expect(row.textContent).not.toContain("12.5초");
+  });
 });
