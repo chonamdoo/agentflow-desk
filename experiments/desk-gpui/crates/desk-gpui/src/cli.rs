@@ -54,6 +54,9 @@ pub struct Args {
     #[arg(long)]
     pub remote_ssh_key: Option<PathBuf>,
 
+    #[arg(long)]
+    pub ssh_port: Option<u16>,
+
     #[arg(long, default_value_t = DEFAULT_REMOTE_ATTACH_PORT)]
     pub remote_attach_port: u16,
 

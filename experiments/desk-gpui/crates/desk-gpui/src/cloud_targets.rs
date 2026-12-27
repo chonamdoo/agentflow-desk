@@ -101,6 +101,8 @@ pub struct CloudHostProfile {
     pub destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_port: Option<u16>,
     #[serde(default = "default_attach_port")]
     pub attach_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +174,8 @@ pub struct CloudHostsRegistry {
     pub active_target: Option<String>,
     #[serde(default)]
     pub hosts: Vec<CloudHostProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub subscription_terms_acknowledged_hosts: std::collections::BTreeSet<String>,
 }
 
 impl CloudHostsRegistry {
@@ -238,6 +242,10 @@ impl CloudHostsRegistry {
     pub fn upsert_profile(&mut self, profile: CloudHostProfile) {
         let target = profile.id.trim();
         if let Some(existing) = self.hosts.iter_mut().find(|h| h.id.trim() == target) {
+            if existing.destination != profile.destination || existing.ssh_port != profile.ssh_port
+            {
+                self.subscription_terms_acknowledged_hosts.remove(target);
+            }
             *existing = profile;
         } else {
             self.hosts.push(profile);
@@ -383,12 +391,272 @@ pub fn apply_saved_startup_target(args: &mut Args, registry: &CloudHostsRegistry
     }
     args.remote_ssh = Some(dest.to_string());
     args.remote_ssh_key = profile.ssh_key.clone();
+    args.ssh_port = profile.ssh_port.filter(|&p| p > 0);
     args.remote_attach_port = if profile.attach_port == 0 {
         DEFAULT_REMOTE_ATTACH_PORT
     } else {
         profile.attach_port
     };
     Ok(true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSshAddress {
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl ParsedSshAddress {
+    pub fn destination(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+}
+
+fn has_unsafe_ssh_input_char(ch: char) -> bool {
+    ch.is_control()
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '\0' | ';'
+                | '|'
+                | '&'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '\''
+                | '"'
+                | '\\'
+                | '*'
+                | '?'
+                | '{'
+                | '}'
+                | '!'
+        )
+}
+
+fn is_safe_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn is_safe_ssh_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('-') {
+        return false;
+    }
+    if host.contains(':') {
+        return host.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
+pub fn parse_ssh_address_input(
+    raw: &str,
+    default_port: u16,
+) -> std::result::Result<ParsedSshAddress, String> {
+    if default_port == 0 {
+        return Err("SSH 기본 포트는 0일 수 없습니다.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("SSH 주소를 입력해 주세요.".to_string());
+    }
+    if trimmed.chars().any(has_unsafe_ssh_input_char) {
+        return Err("SSH 주소에 허용되지 않는 문자나 공백이 포함되어 있습니다.".to_string());
+    }
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("ssh") {
+            return Err("ssh:// 형식 또는 user@host[:port] 형식만 지원합니다.".to_string());
+        }
+        if rest.contains('/') || rest.contains('#') {
+            return Err("SSH 주소에 경로나 프래그먼트를 포함할 수 없습니다.".to_string());
+        }
+        rest
+    } else {
+        if trimmed.contains('/') || trimmed.contains('#') {
+            return Err("SSH 주소에 경로나 프래그먼트를 포함할 수 없습니다.".to_string());
+        }
+        trimmed
+    };
+    if without_scheme.starts_with('-') {
+        return Err("SSH 주소는 '-'로 시작할 수 없습니다.".to_string());
+    }
+    let Some((user, host_and_port)) = without_scheme.split_once('@') else {
+        return Err("user@host 또는 user@host:port 형식으로 입력해 주세요.".to_string());
+    };
+    if host_and_port.contains('@') {
+        return Err("SSH 주소에 '@'는 한 번만 사용할 수 있습니다.".to_string());
+    }
+    if !is_safe_ssh_user(user) {
+        return Err("SSH 사용자 이름이 올바르지 않습니다.".to_string());
+    }
+    let (host, port) = if let Some(rest) = host_and_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err("IPv6 주소 괄호가 닫히지 않았습니다.".to_string());
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("IPv6 주소 형식이 올바르지 않습니다.".to_string());
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            parse_nonzero_port(port_str)?
+        } else {
+            return Err("IPv6 주소 뒤 포트 형식이 올바르지 않습니다.".to_string());
+        };
+        (ipv6, port)
+    } else if host_and_port.parse::<std::net::Ipv6Addr>().is_ok() {
+        (host_and_port, default_port)
+    } else if let Some((h, port_str)) = host_and_port.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("IPv6 주소는 [addr]:port 형식으로 입력해 주세요.".to_string());
+        }
+        (h, parse_nonzero_port(port_str)?)
+    } else {
+        (host_and_port, default_port)
+    };
+    if !is_safe_ssh_host(host) {
+        return Err("SSH 호스트 이름이 올바르지 않습니다.".to_string());
+    }
+    Ok(ParsedSshAddress {
+        user: user.to_string(),
+        host: host.to_string(),
+        port,
+    })
+}
+
+fn parse_nonzero_port(raw: &str) -> std::result::Result<u16, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("SSH 포트는 숫자로 입력해 주세요.".to_string());
+    }
+    let port = raw
+        .parse::<u16>()
+        .map_err(|_| "SSH 포트는 1~65535 범위여야 합니다.".to_string())?;
+    if port == 0 {
+        return Err("SSH 포트는 0일 수 없습니다.".to_string());
+    }
+    Ok(port)
+}
+
+pub fn slugify_host_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "remote-host".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn upsert_cloud_host_profile(
+    path: &Path,
+    mut profile: CloudHostProfile,
+) -> std::result::Result<CloudHostsRegistry, String> {
+    let default_port = profile.ssh_port.unwrap_or(22);
+    let parsed = parse_ssh_address_input(&profile.destination, default_port)?;
+    profile.destination = parsed.destination();
+    if parsed.port != 22 || profile.ssh_port.is_some() {
+        profile.ssh_port = Some(parsed.port);
+    }
+    let mut registry = match load_registry_checked(path) {
+        RegistryLoadOutcome::Loaded(reg) => reg,
+        RegistryLoadOutcome::NotFound => CloudHostsRegistry::default(),
+        RegistryLoadOutcome::Failed { reason, .. } => {
+            return Err(format!("cloud-hosts.json을 읽지 못했습니다: {reason}"));
+        }
+    };
+    let explicit_id = profile.id.trim().to_string();
+    if explicit_id.eq_ignore_ascii_case(LOCAL_TARGET_ID) {
+        return Err(format!("'{LOCAL_TARGET_ID}'은 예약된 호스트 ID입니다."));
+    }
+    if explicit_id.is_empty() {
+        let seed = if profile.label.trim().is_empty() {
+            &profile.destination
+        } else {
+            &profile.label
+        };
+        let mut base = slugify_host_id(seed);
+        if base.eq_ignore_ascii_case(LOCAL_TARGET_ID) {
+            base = format!("{base}-2");
+        }
+        let mut candidate = base.clone();
+        let mut suffix = 2u32;
+        while candidate.eq_ignore_ascii_case(LOCAL_TARGET_ID)
+            || registry
+                .hosts
+                .iter()
+                .any(|existing| existing.id.trim().eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{base}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        profile.id = candidate;
+    } else {
+        profile.id = explicit_id;
+    }
+    registry.upsert_profile(profile);
+    save_registry_atomic(path, &registry).map_err(|err| err.to_string())?;
+    Ok(registry)
+}
+
+pub fn mark_host_subscription_terms_acknowledged(
+    path: &Path,
+    host_id: &str,
+) -> std::result::Result<bool, String> {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() {
+        return Err("호스트 ID가 비어 있습니다.".to_string());
+    }
+    let mut registry = match load_registry_checked(path) {
+        RegistryLoadOutcome::Loaded(reg) => reg,
+        RegistryLoadOutcome::NotFound => CloudHostsRegistry::default(),
+        RegistryLoadOutcome::Failed { reason, .. } => {
+            return Err(format!("cloud-hosts.json을 읽지 못했습니다: {reason}"));
+        }
+    };
+    let inserted = registry
+        .subscription_terms_acknowledged_hosts
+        .insert(trimmed.to_string());
+    if inserted {
+        save_registry_atomic(path, &registry).map_err(|err| err.to_string())?;
+    }
+    Ok(inserted)
+}
+
+pub fn is_host_subscription_terms_acknowledged(path: &Path, host_id: &str) -> bool {
+    let trimmed = host_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match load_registry_checked(path) {
+        RegistryLoadOutcome::Loaded(registry) => registry
+            .subscription_terms_acknowledged_hosts
+            .contains(trimmed),
+        RegistryLoadOutcome::NotFound | RegistryLoadOutcome::Failed { .. } => false,
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +681,7 @@ mod tests {
             label: "서울 클라우드 (GCP)".to_string(),
             destination: "afdesk@100.88.12.34".to_string(),
             ssh_key: Some(PathBuf::from("/tmp/id_ed25519_attach")),
+            ssh_port: None,
             attach_port: 4327,
             provider: Some(HostProviderKind::Gcp),
             region: Some("asia-northeast3-a".to_string()),
@@ -601,6 +870,7 @@ mod tests {
             label: "빈 목적지".to_string(),
             destination: "   ".to_string(),
             ssh_key: None,
+            ssh_port: None,
             attach_port: 4327,
             provider: Some(HostProviderKind::Aws),
             region: None,
@@ -615,6 +885,7 @@ mod tests {
             label: "중복 세그먼트".to_string(),
             destination: "box".to_string(),
             ssh_key: None,
+            ssh_port: None,
             attach_port: 4327,
             provider: Some(HostProviderKind::LinuxHost),
             region: None,
@@ -788,5 +1059,285 @@ mod tests {
         empty_dest_reg.set_active_cloud("gcp-seoul");
         let mut plain_empty = Args::try_parse_from(["desk-gpui"]).expect("parse plain empty");
         assert!(apply_saved_startup_target(&mut plain_empty, &empty_dest_reg).is_err());
+
+        let mut port_reg = CloudHostsRegistry::default();
+        let mut port_profile = sample_profile();
+        port_profile.ssh_port = Some(2222);
+        port_reg.upsert_profile(port_profile);
+        port_reg.set_active_cloud("gcp-seoul");
+        let mut plain_port = Args::try_parse_from(["desk-gpui"]).expect("parse plain port");
+        assert!(apply_saved_startup_target(&mut plain_port, &port_reg).expect("apply port"));
+        assert_eq!(plain_port.ssh_port, Some(2222));
+        let opts = crate::remote_attach::RemoteAttachOptions::from_args(&plain_port)
+            .expect("RemoteAttachOptions from_args");
+        assert_eq!(opts.ssh_port, Some(2222));
+    }
+
+    #[test]
+    fn parse_ssh_address_input_validates_addresses_and_blocks_injection() {
+        let ipv4 = parse_ssh_address_input("afdesk@100.88.12.34", 22).expect("ipv4");
+        assert_eq!(ipv4.user, "afdesk");
+        assert_eq!(ipv4.host, "100.88.12.34");
+        assert_eq!(ipv4.port, 22);
+        assert_eq!(ipv4.destination(), "afdesk@100.88.12.34");
+
+        let dns_port =
+            parse_ssh_address_input("ops@mini-box.tail1234.ts.net:2222", 22).expect("dns port");
+        assert_eq!(dns_port.host, "mini-box.tail1234.ts.net");
+        assert_eq!(dns_port.port, 2222);
+
+        let ssh_url =
+            parse_ssh_address_input("ssh://deploy@build.example.com:2022", 22).expect("ssh url");
+        assert_eq!(ssh_url.user, "deploy");
+        assert_eq!(ssh_url.host, "build.example.com");
+        assert_eq!(ssh_url.port, 2022);
+
+        let ipv6 = parse_ssh_address_input("ops@[::1]:2200", 22).expect("ipv6");
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 2200);
+
+        let ipv6_saved =
+            parse_ssh_address_input(&ipv6.destination(), 2200).expect("ipv6 roundtrip");
+        assert_eq!(ipv6_saved.host, "::1");
+        assert_eq!(ipv6_saved.port, 2200);
+
+        for bad in [
+            "",
+            "only-host",
+            "-oProxyCommand=id",
+            "-lroot@host",
+            "user@-badhost",
+            "user@host:0",
+            "user@host:99999",
+            "user@host\nInjected",
+            "user@host;id",
+            "user@host name",
+            "user@[example.com]:22",
+            "http://user@host:22",
+            "ssh://user@host/path",
+            "a@b@c",
+        ] {
+            assert!(
+                parse_ssh_address_input(bad, 22).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_cloud_host_profile_and_terms_ack_preserve_entries_and_permissions() {
+        let dir = unique_temp_dir("upsert-terms");
+        let path = dir.join("cloud-hosts.json");
+
+        let legacy_raw = r#"{
+            "activeTarget": "gcp-seoul",
+            "hosts": [{
+                "id": "gcp-seoul",
+                "label": "서울",
+                "destination": "afdesk@100.88.12.34",
+                "attachPort": 4327
+            }]
+        }"#;
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(&path, legacy_raw).expect("write legacy");
+        assert!(!is_host_subscription_terms_acknowledged(&path, "gcp-seoul"));
+
+        let added = upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: String::new(),
+                label: "Home Linux".to_string(),
+                destination: "namdoo@100.64.1.20".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: Some(HostProviderKind::LinuxHost),
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("upsert new host");
+        assert_eq!(added.hosts.len(), 2);
+        assert!(added.profile_by_id("gcp-seoul").is_some());
+        assert!(added.profile_by_id("home-linux").is_some());
+
+        let ko_1 = upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: String::new(),
+                label: "서울 서버".to_string(),
+                destination: "ops@100.64.1.30".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: None,
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("insert korean 1");
+        let ko_2 = upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: String::new(),
+                label: "집 맥미니".to_string(),
+                destination: "ops@100.64.1.40:2222".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: None,
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("insert korean 2");
+        assert_eq!(ko_1.hosts.len(), 3);
+        assert_eq!(ko_2.hosts.len(), 4);
+        assert!(ko_2.profile_by_id("remote-host").is_some());
+        assert_eq!(
+            ko_2.profile_by_id("remote-host-2").and_then(|h| h.ssh_port),
+            Some(2222)
+        );
+
+        assert!(
+            upsert_cloud_host_profile(
+                &path,
+                CloudHostProfile {
+                    id: "local".to_string(),
+                    label: "Reserved".to_string(),
+                    destination: "ops@100.64.1.50".to_string(),
+                    ssh_key: None,
+                    ssh_port: None,
+                    attach_port: 4327,
+                    provider: None,
+                    region: None,
+                    account_or_project: None,
+                    gcp_project: None,
+                    instance_name: None,
+                },
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        assert!(
+            mark_host_subscription_terms_acknowledged(&path, "home-linux").expect("mark first")
+        );
+        assert!(
+            !mark_host_subscription_terms_acknowledged(&path, "home-linux").expect("mark second")
+        );
+        assert!(is_host_subscription_terms_acknowledged(&path, "home-linux"));
+        assert!(!is_host_subscription_terms_acknowledged(&path, "gcp-seoul"));
+
+        upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: "home-linux".to_string(),
+                label: "Home Linux Updated".to_string(),
+                destination: "namdoo@100.64.1.99".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: Some(HostProviderKind::LinuxHost),
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("change destination");
+        assert!(
+            !is_host_subscription_terms_acknowledged(&path, "home-linux"),
+            "changing destination must clear terms acknowledgement"
+        );
+
+        assert!(
+            mark_host_subscription_terms_acknowledged(&path, "home-linux").expect("re-mark ack")
+        );
+        upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: "home-linux".to_string(),
+                label: "Home Linux Port Change".to_string(),
+                destination: "namdoo@100.64.1.99".to_string(),
+                ssh_key: None,
+                ssh_port: Some(2222),
+                attach_port: 4327,
+                provider: Some(HostProviderKind::LinuxHost),
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("change ssh port");
+        assert!(
+            !is_host_subscription_terms_acknowledged(&path, "home-linux"),
+            "changing ssh_port must clear terms acknowledgement"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_upsert_profile_clears_terms_ack_and_supports_ipv6_roundtrip() {
+        let mut reg = CloudHostsRegistry::default();
+        let mut profile = sample_profile();
+        profile.id = "box".to_string();
+        profile.destination = "ops@::1".to_string();
+        profile.ssh_port = Some(2200);
+        reg.upsert_profile(profile.clone());
+        reg.subscription_terms_acknowledged_hosts
+            .insert("box".to_string());
+
+        reg.upsert_profile(profile.clone());
+        assert!(reg.subscription_terms_acknowledged_hosts.contains("box"));
+
+        let mut changed = profile;
+        changed.destination = "ops@100.88.12.99".to_string();
+        reg.upsert_profile(changed);
+        assert!(!reg.subscription_terms_acknowledged_hosts.contains("box"));
+
+        let dir = unique_temp_dir("ipv6-roundtrip");
+        let path = dir.join("cloud-hosts.json");
+        let first = upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: "ipv6-box".to_string(),
+                label: "IPv6 Box".to_string(),
+                destination: "ops@[::1]:2200".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: None,
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("first ipv6 upsert");
+        let saved = first.profile_by_id("ipv6-box").expect("saved ipv6").clone();
+        assert_eq!(saved.destination, "ops@::1");
+        assert_eq!(saved.ssh_port, Some(2200));
+
+        let second = upsert_cloud_host_profile(&path, saved).expect("idempotent ipv6 re-upsert");
+        let re_saved = second.profile_by_id("ipv6-box").expect("re-saved ipv6");
+        assert_eq!(re_saved.destination, "ops@::1");
+        assert_eq!(re_saved.ssh_port, Some(2200));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

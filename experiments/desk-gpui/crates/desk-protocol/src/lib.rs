@@ -45,6 +45,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod mcp_marketplace;
 pub mod network;
+pub mod oauth_callback_listener;
 pub mod ops_studios;
 pub mod orchestration;
 pub mod parity;
@@ -305,6 +306,10 @@ pub use network::{
     TailscalePairResponse, TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
     build_mobile_pair_deeplink,
 };
+pub use oauth_callback_listener::{
+    CapturedLoopbackCallback, LoopbackCallbackListener, LoopbackHostKind, LoopbackListenerError,
+    LoopbackTarget, is_safe_non_root_callback_path, parse_expected_loopback_target,
+};
 pub use ops_studios::{
     AutomationExportFile, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     DEFAULT_MAX_CONCURRENT_BUILDS, DEFAULT_MAX_FIX_ATTEMPTS, FactoryAdmitRequest,
@@ -351,9 +356,12 @@ pub use provider_accounts::{
     ProviderAccountImpactPreservedRecords, ProviderAccountImpactProject,
     ProviderAccountImpactResponse, ProviderAccountImpactScheduledJob,
     ProviderAccountLogoutResponse, ProviderAccountStatus, ProviderAccountWithStatus,
-    ProviderAccountsListResponse, ProviderFailoverEndpoint, ProviderFailoverEvent, RateLimitWindow,
-    RateLimitsResponse, UpdateProviderAccountRequest, is_billing_inactive_failure_class,
-    parse_provider_failover_event,
+    ProviderAccountsListResponse, ProviderFailoverEndpoint, ProviderFailoverEvent,
+    ProviderLoginAttemptState, ProviderLoginCallbackRelayRequest,
+    ProviderLoginCallbackRelayResponse, ProviderLoginCommandRequest, ProviderLoginInteraction,
+    ProviderLoginSessionResponse, ProviderLoginVerificationState, RateLimitWindow,
+    RateLimitsResponse, UpdateProviderAccountRequest, format_login_session_summary,
+    is_billing_inactive_failure_class, parse_provider_failover_event,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateSaveOutcome, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,

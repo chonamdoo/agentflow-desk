@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
-pub use af_protocol::ProviderAccountCapabilities;
+pub use af_protocol::provider_login::{
+    ProviderAccountCapabilities, ProviderLoginAttemptState, ProviderLoginCommandRequest,
+    ProviderLoginInteraction, ProviderLoginSessionResponse, ProviderLoginVerificationState,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +13,8 @@ use url::Url;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 use crate::types::RawEventEnvelope;
+
+const LOGIN_ID_MAX_LEN: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -349,6 +355,8 @@ pub struct ProviderAccountsListResponse {
     pub account_capabilities_by_provider: BTreeMap<String, ProviderAccountCapabilities>,
     #[serde(default)]
     pub host_kind: HostDeploymentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_session_supported: Option<bool>,
     #[serde(default)]
     pub is_b_off: bool,
 }
@@ -406,6 +414,143 @@ pub struct AccountLoginCommandResponse {
     pub env: std::collections::HashMap<String, String>,
     pub cwd: String,
     pub profile_dir: String,
+}
+
+pub fn format_login_session_summary(resp: &ProviderLoginSessionResponse) -> String {
+    format!(
+        "attempt_id={} account_id={} state={} interaction={} verification_state={} auth_generation={:?} reason_code={:?} has_auth_url={} has_device_code={} has_device_url={}",
+        resp.attempt_id,
+        resp.account_id,
+        resp.state.as_str(),
+        resp.interaction.as_str(),
+        resp.verification_state.as_str(),
+        resp.auth_generation,
+        resp.reason_code,
+        resp.authorization_url.is_some(),
+        resp.device_user_code.is_some(),
+        resp.device_verification_url.is_some(),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderLoginCallbackRelayRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    callback_url: Option<String>,
+}
+
+impl ProviderLoginCallbackRelayRequest {
+    pub fn from_callback_url(callback_url: impl Into<String>) -> Result<Self, DeskError> {
+        let value = validate_relay_field(callback_url.into(), "callback_url")?;
+        Ok(Self {
+            callback_url: Some(value),
+        })
+    }
+}
+
+impl fmt::Debug for ProviderLoginCallbackRelayRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderLoginCallbackRelayRequest")
+            .field(
+                "callback_url",
+                &self.callback_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLoginCallbackRelayResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub forwarded_status: Option<u16>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+fn validate_opaque_login_id(raw: &str, field: &str) -> Result<String, DeskError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > LOGIN_ID_MAX_LEN {
+        return Err(DeskError::InvalidConfig(format!(
+            "{field} must be a non-empty identifier up to {LOGIN_ID_MAX_LEN} characters"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(DeskError::InvalidConfig(format!(
+            "{field} contains invalid characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_relay_field(raw: String, field: &str) -> Result<String, DeskError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(DeskError::InvalidConfig(format!("{field} is invalid")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_login_error_text(raw: &str) -> String {
+    if raw.chars().any(|c| c.is_control() || c == '\x1b') {
+        return "sensitive detail redacted".to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "http://", "https://", "code=", "state=", "token=", "secret=", "bearer ", "sk-", "gho_",
+        "ghp_",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return "sensitive detail redacted".to_string();
+    }
+    raw.to_string()
+}
+
+async fn decode_login_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, DeskError> {
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| DeskError::Transport("provider login request transport failed".to_string()))?;
+    if !status.is_success() {
+        let message = if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            let code = body
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(sanitize_login_error_text);
+            let detail = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(sanitize_login_error_text);
+            serde_json::json!({
+                "error": {
+                    "code": code.unwrap_or_else(|| "request_failed".to_string()),
+                    "message": detail.unwrap_or_else(|| "request failed".to_string()),
+                }
+            })
+            .to_string()
+        } else {
+            "request failed".to_string()
+        };
+        return Err(DeskError::HttpStatus {
+            status: status.as_u16(),
+            message,
+        });
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +834,97 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         decode_json_response(response).await
+    }
+
+    pub async fn start_provider_login_session(
+        &self,
+        account_id: &str,
+        request_id: &str,
+        rebind: bool,
+    ) -> Result<ProviderLoginSessionResponse, DeskError> {
+        let clean_request_id = validate_opaque_login_id(request_id, "request_id")?;
+        let url = self.account_url(account_id, Some("login-command"))?;
+        let body = ProviderLoginCommandRequest::Start {
+            request_id: clean_request_id,
+            rebind: Some(rebind),
+        };
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| DeskError::Transport("provider login start request failed".to_string()))?;
+        decode_login_response(response).await
+    }
+
+    pub async fn get_provider_login_session_status(
+        &self,
+        account_id: &str,
+        attempt_id: &str,
+    ) -> Result<ProviderLoginSessionResponse, DeskError> {
+        let clean_attempt_id = validate_opaque_login_id(attempt_id, "attempt_id")?;
+        let url = self.account_url(account_id, Some("login-command"))?;
+        let body = ProviderLoginCommandRequest::Status {
+            attempt_id: clean_attempt_id,
+        };
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| {
+                DeskError::Transport("provider login status request failed".to_string())
+            })?;
+        decode_login_response(response).await
+    }
+
+    pub async fn cancel_provider_login_session(
+        &self,
+        account_id: &str,
+        attempt_id: &str,
+    ) -> Result<ProviderLoginSessionResponse, DeskError> {
+        let clean_attempt_id = validate_opaque_login_id(attempt_id, "attempt_id")?;
+        let url = self.account_url(account_id, Some("login-command"))?;
+        let body = ProviderLoginCommandRequest::Cancel {
+            attempt_id: clean_attempt_id,
+        };
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| {
+                DeskError::Transport("provider login cancel request failed".to_string())
+            })?;
+        decode_login_response(response).await
+    }
+
+    pub async fn relay_provider_login_callback(
+        &self,
+        attempt_id: &str,
+        callback_url: &str,
+    ) -> Result<ProviderLoginCallbackRelayResponse, DeskError> {
+        let clean_attempt_id = validate_opaque_login_id(attempt_id, "attempt_id")?;
+        let payload = ProviderLoginCallbackRelayRequest::from_callback_url(callback_url)?;
+        let mut url = self
+            .config()
+            .http_url("api/provider-accounts/login-sessions")?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?;
+            segs.push(&clean_attempt_id);
+            segs.push("callback");
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| {
+                DeskError::Transport("provider login callback relay failed".to_string())
+            })?;
+        decode_login_response(response).await
     }
 
     pub async fn get_provider_account_impact(
@@ -1211,5 +1447,254 @@ mod tests {
         );
         let agy = parsed.account_capabilities_by_provider.get("agy").unwrap();
         assert!(agy.official_login && !agy.identity_verification && !agy.isolated_multi_profile);
+    }
+
+    #[test]
+    fn login_session_and_relay_types_redact_debug_and_support_backward_compat() {
+        let list_payload = json!({
+            "accounts": [],
+            "hostKind": "cloud_vm",
+            "loginSessionSupported": true,
+            "isBOff": false
+        });
+        let list: ProviderAccountsListResponse = serde_json::from_value(list_payload).unwrap();
+        assert_eq!(list.login_session_supported, Some(true));
+
+        let legacy_list: ProviderAccountsListResponse =
+            serde_json::from_value(json!({ "accounts": [], "hostKind": "local_mac" })).unwrap();
+        assert_eq!(legacy_list.login_session_supported, None);
+
+        let session_payload = json!({
+            "attemptId": "att-1",
+            "accountId": "acct-1",
+            "state": "awaiting_user",
+            "interaction": "device_code",
+            "expiresAt": "2026-12-27T15:00:00Z",
+            "verificationState": "needs_login",
+            "requestId": "req-1",
+            "authGeneration": 3,
+            "deviceUserCode": "ABCD-EFGH",
+            "deviceVerificationUrl": "https://verify.example.com/device?code=SECRET_DEV",
+            "authorizationUrl": "https://auth.example.com/authorize?redirect_uri=http://127.0.0.1:41234/cb&state=SECRET_STATE",
+            "message": "https://auth.example.com/authorize?token=SECRET_MSG"
+        });
+        let session: ProviderLoginSessionResponse =
+            serde_json::from_value(session_payload).unwrap();
+        assert!(session.matches_auth_generation(3));
+        assert!(!session.matches_auth_generation(2));
+        assert!(session.has_valid_verification_pair());
+        let summary = format_login_session_summary(&session);
+        assert!(!summary.contains("ABCD-EFGH"));
+        assert!(!summary.contains("SECRET_DEV"));
+        assert!(!summary.contains("SECRET_STATE"));
+        assert!(!summary.contains("SECRET_MSG"));
+        assert!(summary.contains("has_auth_url=true"));
+        assert!(summary.contains("has_device_code=true"));
+        assert!(summary.contains("has_device_url=true"));
+
+        let relay_url = ProviderLoginCallbackRelayRequest::from_callback_url(
+            "http://127.0.0.1:41234/auth/callback?code=SECRET_CODE&state=SECRET_STATE",
+        )
+        .unwrap();
+        let relay_dbg = format!("{relay_url:?}");
+        assert!(!relay_dbg.contains("SECRET_CODE"));
+        assert!(!relay_dbg.contains("SECRET_STATE"));
+        assert_eq!(
+            serde_json::to_value(&relay_url).unwrap(),
+            json!({ "callbackUrl": "http://127.0.0.1:41234/auth/callback?code=SECRET_CODE&state=SECRET_STATE" })
+        );
+        assert!(
+            serde_json::from_value::<ProviderLoginCallbackRelayRequest>(json!({
+                "callbackUrl": "http://127.0.0.1:41234/auth/callback",
+                "extra": true
+            }))
+            .is_err()
+        );
+
+        for secret_text in [
+            "Authorization: Bearer tok_123",
+            "key sk-proj-12345",
+            "gho_abcdef123",
+            "ghp_abcdef123",
+            "escape \x1b[31mred\x1b[0m",
+            "https://example.com?code=1",
+        ] {
+            assert_eq!(
+                sanitize_login_error_text(secret_text),
+                "sensitive detail redacted"
+            );
+        }
+        assert_eq!(
+            sanitize_login_error_text("invalid callback input"),
+            "invalid callback input"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_login_session_and_relay_client_roundtrip_and_redacts_errors() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let expected = [
+                "POST /api/provider-accounts/acct_1/login-command HTTP/1.1",
+                "POST /api/provider-accounts/acct_1/login-command HTTP/1.1",
+                "POST /api/provider-accounts/acct_1/login-command HTTP/1.1",
+                "POST /api/provider-accounts/login-sessions/att-1/callback HTTP/1.1",
+                "POST /api/provider-accounts/login-sessions/att-1/callback HTTP/1.1",
+            ];
+            for (idx, expected_line) in expected.iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_http_request(&mut stream).await;
+                assert_eq!(headers.lines().next().unwrap_or(""), *expected_line);
+                let req_json: Value = serde_json::from_str(&body).unwrap();
+                let (status_line, resp_body) = match idx {
+                    0 => {
+                        assert_eq!(
+                            req_json,
+                            json!({ "action": "start", "requestId": "req-1", "rebind": true })
+                        );
+                        (
+                            "200 OK",
+                            json!({
+                                "attemptId": "att-1",
+                                "accountId": "acct_1",
+                                "state": "awaiting_user",
+                                "interaction": "host_browser",
+                                "expiresAt": "2026-12-27T15:00:00Z",
+                                "verificationState": "needs_login",
+                                "authorizationUrl": "https://auth.example.com/authorize?redirect_uri=http://127.0.0.1:41234/auth/callback"
+                            })
+                            .to_string(),
+                        )
+                    }
+                    1 => {
+                        assert_eq!(
+                            req_json,
+                            json!({ "action": "status", "attemptId": "att-1" })
+                        );
+                        (
+                            "200 OK",
+                            json!({
+                                "attemptId": "att-1",
+                                "accountId": "acct_1",
+                                "state": "succeeded",
+                                "interaction": "host_browser",
+                                "expiresAt": "2026-12-27T15:00:00Z",
+                                "verificationState": "verified",
+                                "authGeneration": 2
+                            })
+                            .to_string(),
+                        )
+                    }
+                    2 => {
+                        assert_eq!(
+                            req_json,
+                            json!({ "action": "cancel", "attemptId": "att-1" })
+                        );
+                        (
+                            "200 OK",
+                            json!({
+                                "attemptId": "att-1",
+                                "accountId": "acct_1",
+                                "state": "cancelled",
+                                "interaction": "host_browser",
+                                "expiresAt": "2026-12-27T15:00:00Z",
+                                "verificationState": "needs_login"
+                            })
+                            .to_string(),
+                        )
+                    }
+                    3 => {
+                        assert_eq!(
+                            req_json,
+                            json!({ "callbackUrl": "http://127.0.0.1:41234/auth/callback?code=CB_CODE" })
+                        );
+                        (
+                            "200 OK",
+                            json!({
+                                "ok": true,
+                                "attemptId": "att-1",
+                                "outcome": "relayed",
+                                "forwardedStatus": 200
+                            })
+                            .to_string(),
+                        )
+                    }
+                    4 => (
+                        "400 Bad Request",
+                        json!({
+                            "error": {
+                                "code": "invalid_callback_input",
+                                "message": "Rejected http://127.0.0.1:41234/auth/callback?code=LEAK_ME"
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = crate::DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let started = client
+            .start_provider_login_session("acct_1", "req-1", true)
+            .await
+            .unwrap();
+        assert_eq!(started.attempt_id, "att-1");
+        assert_eq!(started.state, ProviderLoginAttemptState::AwaitingUser);
+
+        let polled = client
+            .get_provider_login_session_status("acct_1", "att-1")
+            .await
+            .unwrap();
+        assert_eq!(polled.state, ProviderLoginAttemptState::Succeeded);
+        assert_eq!(
+            polled.verification_state,
+            ProviderLoginVerificationState::Verified
+        );
+
+        let cancelled = client
+            .cancel_provider_login_session("acct_1", "att-1")
+            .await
+            .unwrap();
+        assert_eq!(cancelled.state, ProviderLoginAttemptState::Cancelled);
+
+        let relayed = client
+            .relay_provider_login_callback(
+                "att-1",
+                "http://127.0.0.1:41234/auth/callback?code=CB_CODE",
+            )
+            .await
+            .unwrap();
+        assert!(relayed.ok);
+        assert_eq!(relayed.outcome.as_deref(), Some("relayed"));
+
+        let err = client
+            .relay_provider_login_callback(
+                "att-1",
+                "http://127.0.0.1:41234/auth/callback?code=LEAK_ME",
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("LEAK_ME"));
+
+        let bad_id = client
+            .relay_provider_login_callback("../escape", "http://127.0.0.1:41234/auth/callback")
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_id, DeskError::InvalidConfig(_)));
+
+        server.await.unwrap();
     }
 }
