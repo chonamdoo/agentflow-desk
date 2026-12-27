@@ -170,6 +170,12 @@ pub struct ProjectAddFailure {
 }
 
 impl ProjectAddFailure {
+    pub fn api_error_code(&self) -> Option<String> {
+        let raw = self.raw_detail.as_deref()?;
+        let val: Value = serde_json::from_str(raw.trim()).ok()?;
+        extract_project_add_error_code(&val).map(str::to_string)
+    }
+
     /// Creates a plain Korean project-add failure without raw diagnostic details.
     pub fn plain(summary_ko: impl Into<String>) -> Self {
         Self {
@@ -265,6 +271,17 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
     }
 }
 
+fn extract_project_add_error_code(val: &Value) -> Option<&str> {
+    val.get("diagnostic")
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("code").or(Some(e)))
+                .and_then(Value::as_str)
+        })
+}
+
 fn parse_project_add_http_error(
     _status: u16,
     message: &str,
@@ -272,14 +289,12 @@ fn parse_project_add_http_error(
 ) -> Option<ProjectAddFailure> {
     let val: Value = serde_json::from_str(message.trim()).ok()?;
     let diag = val.get("diagnostic");
-    let code = diag
-        .and_then(|d| d.get("code"))
+    let code = extract_project_add_error_code(&val)?;
+    let server_message = val
+        .get("error")
+        .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("error")
-                .and_then(|e| e.get("code").or(Some(e)))
-                .and_then(Value::as_str)
-        })?;
+        .and_then(non_empty_trimmed);
     let expected_lock_path = diag
         .and_then(|d| d.get("expectedLockPath"))
         .and_then(Value::as_str)
@@ -369,6 +384,90 @@ fn parse_project_add_http_error(
                 "환경 설정을 맞추거나 `af project add --rebind`로 저장소 연결을 다시 지정한 뒤 시도해 주세요."
                     .to_string(),
             ),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "invalid_project_name" => Some(ProjectAddFailure {
+            summary_ko: "프로젝트 이름을 다시 정해 주세요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some(
+                    "비워 두거나 점(.)으로 시작할 수 없고, /, \\, .., 줄바꿈 없이 255바이트까지 쓸 수 있어요."
+                        .to_string(),
+                )
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "project_folder_unavailable" => Some(ProjectAddFailure {
+            summary_ko: "이 자리에 프로젝트 폴더를 만들 수 없어요.".to_string(),
+            guidance_ko: server_message
+                .or_else(|| Some("홈 폴더 설정이나 프로젝트를 둘 폴더를 확인해 주세요.".to_string())),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "project_folder_exists" => Some(ProjectAddFailure {
+            summary_ko: "같은 이름의 폴더가 이미 있어요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some(
+                    "다른 이름을 쓰거나, 이미 등록된 프로젝트인지 목록에서 확인해 주세요."
+                        .to_string(),
+                )
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "git_not_found" => Some(ProjectAddFailure {
+            summary_ko: "이 컴퓨터에 Git이 없어 빈 프로젝트를 만들 수 없어요.".to_string(),
+            guidance_ko: server_message
+                .or_else(|| Some("Git을 설치한 뒤 다시 시도해 주세요.".to_string())),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "git_init_failed" => Some(ProjectAddFailure {
+            summary_ko: "Git으로 새 프로젝트를 준비하지 못했어요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("잠시 뒤 다시 시도하거나 아래 문제 해결 정보를 확인해 주세요.".to_string())
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "project_add_restricted" => Some(ProjectAddFailure {
+            summary_ko: "이 기기에서는 새 프로젝트를 추가할 수 없어요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("정해진 프로젝트만 쓸 수 있어요. Mac에서 추가해 주세요.".to_string())
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "forbidden" => Some(ProjectAddFailure {
+            summary_ko: "이 권한으로는 프로젝트를 추가하거나 만들 수 없어요.".to_string(),
+            guidance_ko: server_message
+                .or_else(|| Some("권한이 있는 계정이나 기기에서 다시 시도해 주세요.".to_string())),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "invalid_request" => Some(ProjectAddFailure {
+            summary_ko: "프로젝트 요청 형식을 확인해 주세요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("입력한 이름이나 경로를 확인한 뒤 다시 시도해 주세요.".to_string())
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "internal" => Some(ProjectAddFailure {
+            summary_ko: "서버에서 프로젝트 요청을 처리하지 못했어요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("잠시 뒤 다시 시도하거나 아래 문제 해결 정보를 확인해 주세요.".to_string())
+            }),
             raw_detail,
             v1_registration: None,
             retry_path,
@@ -1374,6 +1473,14 @@ struct ProjectAddBody<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CreateEmptyProjectBody<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_dir: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProjectRemoveBody<'a> {
     id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1687,6 +1794,38 @@ struct InstallRemoveV1Body<'a> {
     remove_v1_registrations: bool,
 }
 
+pub fn validate_empty_project_name(raw: &str) -> Result<String, DeskError> {
+    if raw.contains('\0') {
+        return Err(DeskError::InvalidConfig(
+            "project name must not contain NUL bytes".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DeskError::InvalidConfig(
+            "project name must be non-empty".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_optional_parent_dir(raw: Option<&str>) -> Result<Option<String>, DeskError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.contains('\0') {
+        return Err(DeskError::InvalidConfig(
+            "parent dir must not contain NUL bytes".to_string(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
+}
+
 /// Validates and trims a local project path before invoking `project-add`.
 pub fn validate_project_path(raw: &str) -> Result<String, DeskError> {
     if raw.contains('\0') {
@@ -1774,6 +1913,13 @@ pub fn classify_project_add_op(
     op: AfOperationResult,
     path: &str,
 ) -> Result<Option<String>, Box<ProjectAddFailure>> {
+    classify_project_add_op_ref(op, path).map(|project| project.map(|p| p.id))
+}
+
+pub fn classify_project_add_op_ref(
+    op: AfOperationResult,
+    path: &str,
+) -> Result<Option<AfProjectRef>, Box<ProjectAddFailure>> {
     if op.timed_out {
         return Err(Box::new(ProjectAddFailure::plain(
             "프로젝트 추가 요청 시간이 초과되었습니다.",
@@ -1863,7 +2009,7 @@ pub fn classify_project_add_op(
                 "서버가 비어 있는 프로젝트 ID를 반환했습니다.",
             )));
         }
-        return Ok(Some(reg.project.id));
+        return Ok(Some(reg.project));
     }
     if let Some(val) = parse_stdout_json(&op.stdout) {
         if val
@@ -1883,14 +2029,23 @@ pub fn classify_project_add_op(
                 retry_path: Some(path.to_string()),
             }));
         }
-        let project_id = val
-            .get("project")
+        let project = val.get("project");
+        let project_id = project
             .and_then(|p| p.get("id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
-        return Ok(project_id);
+        let project_path = project
+            .and_then(|p| p.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        return Ok(project_id.map(|id| AfProjectRef {
+            id,
+            path: project_path,
+        }));
     }
     Ok(None)
 }
@@ -1999,6 +2154,41 @@ fn interpret_project_add_result(op: AfOperationResult) -> Result<Option<String>,
 }
 
 impl DeskClient {
+    pub async fn create_empty_project(
+        &self,
+        name: &str,
+        parent_dir: Option<&str>,
+    ) -> Result<Option<AfProjectRef>, Box<ProjectAddFailure>> {
+        let clean_name = validate_empty_project_name(name)
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+        let clean_parent = validate_optional_parent_dir(parent_dir)
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+        let endpoint = self
+            .config()
+            .http_url("api/projects/empty")
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+        let response = self
+            .authorized_request(Method::POST, endpoint)
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?
+            .timeout(PROJECT_CLONE_TIMEOUT)
+            .json(&CreateEmptyProjectBody {
+                name: &clean_name,
+                parent_dir: clean_parent.as_deref(),
+            })
+            .send()
+            .await
+            .map_err(|err| {
+                Box::new(ProjectAddFailure::from_desk_error(
+                    DeskError::Transport(err.to_string()),
+                    None,
+                ))
+            })?;
+        let op: AfOperationResult = decode_json_response(response)
+            .await
+            .map_err(|err| Box::new(ProjectAddFailure::from_desk_error(err, None)))?;
+        classify_project_add_op_ref(op, "")
+    }
+
     /// Clones a Git repository via `POST /api/projects/clone` and returns the local folder path.
     pub async fn clone_project(&self, url: &str) -> Result<String, DeskError> {
         let clean_url = validate_clone_url(url)?;
@@ -2807,6 +2997,186 @@ mod tests {
         assert_eq!(project_id.as_deref(), Some("desk-1"));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_empty_project_round_trip_and_error_classification() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let cases: Vec<(&str, Value, Value)> = vec![
+                (
+                    "200 OK",
+                    serde_json::json!({ "name": "우리 동네 지도" }),
+                    serde_json::json!({
+                        "code": 0,
+                        "stdout": "",
+                        "stderr": "",
+                        "timedOut": false,
+                        "registration": {
+                            "project": {
+                                "id": "empty-1",
+                                "path": "/Users/dev/AgentFlow/우리 동네 지도"
+                            },
+                            "added": true,
+                            "kit": {
+                                "action": "installed",
+                                "version": "0.2.0",
+                                "capabilities": []
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "200 OK",
+                    serde_json::json!({ "name": "실패", "parentDir": "/tmp/custom" }),
+                    serde_json::json!({
+                        "code": 2,
+                        "stdout": "",
+                        "stderr": "af: refused",
+                        "timedOut": false
+                    }),
+                ),
+                (
+                    "409 Conflict",
+                    serde_json::json!({ "name": "중복" }),
+                    serde_json::json!({
+                        "error": {
+                            "code": "project_folder_exists",
+                            "message": "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/중복"
+                        }
+                    }),
+                ),
+            ];
+            for (status_text, expected_body, resp_json) in cases {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_text.starts_with("POST /api/projects/empty HTTP/1.1"),
+                    "unexpected request: {req_text}"
+                );
+                let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let body_json: Value = serde_json::from_str(body_str).unwrap();
+                assert_eq!(body_json, expected_body);
+
+                let resp_body = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+
+        let created = client
+            .create_empty_project("  우리 동네 지도  ", None)
+            .await
+            .unwrap()
+            .expect("project ref");
+        assert_eq!(created.id, "empty-1");
+        assert_eq!(created.path, "/Users/dev/AgentFlow/우리 동네 지도");
+
+        let nonzero = client
+            .create_empty_project("실패", Some("/tmp/custom"))
+            .await
+            .unwrap_err();
+        assert!(nonzero.summary_ko.contains("종료 코드 2"));
+        assert_eq!(nonzero.raw_detail.as_deref(), Some("af: refused"));
+
+        let exists = client.create_empty_project("중복", None).await.unwrap_err();
+        assert_eq!(
+            exists.api_error_code().as_deref(),
+            Some("project_folder_exists")
+        );
+        assert_eq!(exists.summary_ko, "같은 이름의 폴더가 이미 있어요.");
+        assert_eq!(
+            exists.guidance_ko.as_deref(),
+            Some(
+                "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/중복"
+            )
+        );
+
+        server.await.unwrap();
+
+        for (status, code, expected_summary) in [
+            (
+                400,
+                "invalid_project_name",
+                "프로젝트 이름을 다시 정해 주세요.",
+            ),
+            (
+                400,
+                "project_folder_unavailable",
+                "이 자리에 프로젝트 폴더를 만들 수 없어요.",
+            ),
+            (
+                409,
+                "project_folder_exists",
+                "같은 이름의 폴더가 이미 있어요.",
+            ),
+            (
+                503,
+                "git_not_found",
+                "이 컴퓨터에 Git이 없어 빈 프로젝트를 만들 수 없어요.",
+            ),
+            (
+                502,
+                "git_init_failed",
+                "Git으로 새 프로젝트를 준비하지 못했어요.",
+            ),
+            (
+                403,
+                "project_add_restricted",
+                "이 기기에서는 새 프로젝트를 추가할 수 없어요.",
+            ),
+            (
+                403,
+                "forbidden",
+                "이 권한으로는 프로젝트를 추가하거나 만들 수 없어요.",
+            ),
+            (
+                400,
+                "invalid_request",
+                "프로젝트 요청 형식을 확인해 주세요.",
+            ),
+            (
+                500,
+                "internal",
+                "서버에서 프로젝트 요청을 처리하지 못했어요.",
+            ),
+            (
+                500,
+                "something_new",
+                "프로젝트 요청을 처리하지 못했습니다 (HTTP 500).",
+            ),
+        ] {
+            let body = serde_json::json!({
+                "error": { "code": code, "message": "server detail" }
+            })
+            .to_string();
+            let failure = ProjectAddFailure::from_desk_error(
+                DeskError::HttpStatus {
+                    status,
+                    message: body,
+                },
+                None,
+            );
+            assert_eq!(failure.summary_ko, expected_summary, "code={code}");
+            if code != "something_new" {
+                assert_eq!(
+                    failure.guidance_ko.as_deref(),
+                    Some("server detail"),
+                    "code={code}"
+                );
+            }
+        }
     }
 
     #[test]

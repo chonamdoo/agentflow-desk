@@ -5053,8 +5053,8 @@ impl DeskApp {
         let add_project_modal = cx.new(|cx| {
             AddProjectModal::new(
                 cx,
-                Arc::new(move |source| {
-                    backend_for_add_project.add_project(source);
+                Arc::new(move |source, request_id| {
+                    backend_for_add_project.add_project(source, request_id)
                 }),
                 Arc::new(move || {
                     let _ = add_project_close_tx.try_send(BackendMsg::CloseAddProjectModal);
@@ -9063,6 +9063,8 @@ impl DeskApp {
                 modal.state.submitting = false;
                 cx.notify();
             });
+            self.add_project_modal
+                .update(cx, |modal, cx| modal.invalidate_in_flight(cx));
             self.pending_bot_composer_prefill = None;
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
@@ -9552,6 +9554,8 @@ impl DeskApp {
                         self.mobile_pairing_view.update(cx, |view, cx| {
                             view.on_connection_generation_changed(cx);
                         });
+                        self.add_project_modal
+                            .update(cx, |m, cx| m.invalidate_in_flight(cx));
                     }
                     ConnectionState::Connecting => {}
                 }
@@ -11053,6 +11057,8 @@ impl DeskApp {
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
+                self.add_project_modal
+                    .update(cx, |m, cx| m.invalidate_in_flight(cx));
             }
             BackendMsg::NetworkStatusLoaded {
                 request_gen,
@@ -15328,6 +15334,7 @@ impl DeskApp {
                 self.add_project_modal.update(cx, |m, cx| {
                     m.theme_mode = mode;
                     m.reset(cx);
+                    m.state.focus_empty_name();
                 });
                 cx.notify();
             }
@@ -15335,42 +15342,66 @@ impl DeskApp {
                 self.pending_new_project_starter = None;
                 self.show_add_project_modal = false;
                 self.add_project_modal.update(cx, |m, cx| {
-                    m.set_busy(false, cx);
+                    m.invalidate_in_flight(cx);
                     m.set_error(None, cx);
                 });
                 self.schedule_workspace_focus();
                 cx.notify();
             }
-            BackendMsg::AddProjectResult(res) => match res {
-                Ok(maybe_pid) => {
-                    let starter_prefill = self.pending_new_project_starter.take().and_then(|s| {
-                        format_create_new_project_starter_prefill(
-                            s.summary.as_deref(),
-                            s.starter_prompt.as_deref(),
-                        )
-                    });
-                    self.show_add_project_modal = false;
-                    self.add_project_modal.update(cx, |m, cx| {
-                        m.set_busy(false, cx);
-                        m.reset(cx);
-                    });
-                    if let Some(pid) = maybe_pid {
-                        if let Some(prefill_text) = starter_prefill {
-                            self.pending_project_draft_prefill = Some((pid.clone(), prefill_text));
+            BackendMsg::AddProjectResult {
+                request_id,
+                connection_gen,
+                result,
+            } => {
+                if connection_gen == self.backend.connection_generation() {
+                    match result {
+                        Ok(added) => {
+                            let accepted = self.add_project_modal.update(cx, |m, cx| {
+                                m.accept_result_ok(request_id, connection_gen, cx)
+                            });
+                            if accepted {
+                                let starter_prefill =
+                                    self.pending_new_project_starter.take().and_then(|s| {
+                                        format_create_new_project_starter_prefill(
+                                            s.summary.as_deref(),
+                                            s.starter_prompt.as_deref(),
+                                        )
+                                    });
+                                self.show_add_project_modal = false;
+                                self.add_project_modal.update(cx, |m, cx| {
+                                    m.reset(cx);
+                                });
+                                if let Some(created_path) = added
+                                    .created_path
+                                    .as_deref()
+                                    .filter(|p| !p.trim().is_empty())
+                                {
+                                    self.action_notice = Some((
+                                        format!("빈 프로젝트를 만들었어요 · {created_path}"),
+                                        false,
+                                    ));
+                                }
+                                if let Some(pid) = added.id {
+                                    if let Some(prefill_text) = starter_prefill {
+                                        self.pending_project_draft_prefill =
+                                            Some((pid.clone(), prefill_text));
+                                    }
+                                    let _ =
+                                        self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
+                                } else {
+                                    self.sync_sidebar_selection(cx);
+                                    cx.notify();
+                                }
+                            }
                         }
-                        let _ = self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
-                    } else {
-                        self.sync_sidebar_selection(cx);
-                        cx.notify();
+                        Err(err) => {
+                            self.add_project_modal.update(cx, |m, cx| {
+                                let _ = m.accept_result_err(request_id, connection_gen, *err, cx);
+                            });
+                        }
                     }
                 }
-                Err(err) => {
-                    self.add_project_modal.update(cx, |m, cx| {
-                        m.set_busy(false, cx);
-                        m.set_error(Some(err), cx);
-                    });
-                }
-            },
+            }
             BackendMsg::DiscardProjectDraft(project_id) => {
                 if self.new_task_draft_mode
                     && self.active_draft_project_id().as_deref() == Some(project_id.as_str())

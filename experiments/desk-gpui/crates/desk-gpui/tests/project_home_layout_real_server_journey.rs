@@ -12,7 +12,7 @@ use gpui::{
 };
 use serde_json::json;
 
-use crate::add_project_modal::AddProjectTab;
+use crate::add_project_modal::{AddProjectField, AddProjectTab};
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
@@ -2758,6 +2758,183 @@ pub fn run() {
                     capture_product(cx, &app_entity, any_win, "home-multi").await;
                 }
 
+                trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);
+                wait_for_ui(cx, &app_entity, "AddProjectModal open (empty project)", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.show_add_project_modal)
+                        .expect("read show_add_project_modal for empty project")
+                })
+                .await;
+                let empty_project_name = "우리 동네 지도";
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.add_project_modal.update(cx, |modal, cx| {
+                            assert_eq!(modal.state.active_field, AddProjectField::EmptyName);
+                            modal.state.empty_name_composer.clear();
+                            modal
+                                .state
+                                .empty_name_composer
+                                .replace_text_in_range(None, empty_project_name);
+                            cx.notify();
+                        });
+                    })
+                    .expect("fill empty project name");
+                settle_and_draw(cx, any_win).await;
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let focus = app_entity
+                            .read(cx)
+                            .add_project_modal
+                            .read(cx)
+                            .focus_handle
+                            .clone();
+                        focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+                    })
+                    .expect("submit empty project via AddProjectModal");
+                wait_for_ui(cx, &app_entity, "third empty project added via sidebar +", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            !app.show_add_project_modal && app.projects.len() == 3
+                        })
+                        .expect("read empty project added")
+                })
+                .await;
+                let empty_id = app_entity
+                    .read_with(cx, |app, _| {
+                        app.projects
+                            .iter()
+                            .map(|project| project.id.clone())
+                            .find(|id| id != &project_id_flow && id != &cloned_id)
+                            .expect("empty project in the client list")
+                    })
+                    .expect("read empty project id");
+                wait_for_ui(cx, &app_entity, "newly created empty project opened", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.active_project_id.as_deref() == Some(empty_id.as_str())
+                        })
+                        .expect("read active empty project")
+                })
+                .await;
+                let empty_proj = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot for the empty project")
+                    .projects
+                    .into_iter()
+                    .find(|project| project.id == empty_id)
+                    .expect("empty project served by the server");
+                assert!(
+                    empty_proj
+                        .path
+                        .ends_with(&format!("/AgentFlow/{empty_project_name}")),
+                    "unexpected empty project path: {}",
+                    empty_proj.path
+                );
+                assert!(Path::new(&empty_proj.path).join(".git").is_dir());
+                app_entity
+                    .read_with(cx, |app, _| {
+                        let (notice, is_error) = app
+                            .action_notice
+                            .as_ref()
+                            .expect("created empty project path notice");
+                        assert!(!is_error);
+                        assert!(
+                            notice.contains(&empty_proj.path),
+                            "notice missing created path: {notice}"
+                        );
+                    })
+                    .expect("assert empty project notice");
+                let three_projects = [
+                    "GPUI 초안 경계 프로젝트",
+                    cloned.name.as_str(),
+                    empty_proj.name.as_str(),
+                ];
+                assert_projects_persisted(
+                    &runtime_flow,
+                    &client_flow,
+                    &root_flow,
+                    &three_projects,
+                    "empty-project",
+                );
+
+                trigger_sidebar_add_project(cx, any_win, &ui_tx_flow);
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "AddProjectModal open (duplicate empty project)",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, _| app.show_add_project_modal)
+                            .expect("read show_add_project_modal for duplicate empty project")
+                    },
+                )
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.add_project_modal.update(cx, |modal, cx| {
+                            modal.state.empty_name_composer.clear();
+                            modal
+                                .state
+                                .empty_name_composer
+                                .replace_text_in_range(None, empty_project_name);
+                            cx.notify();
+                        });
+                    })
+                    .expect("fill duplicate empty project name");
+                settle_and_draw(cx, any_win).await;
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let focus = app_entity
+                            .read(cx)
+                            .add_project_modal
+                            .read(cx)
+                            .focus_handle
+                            .clone();
+                        focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+                    })
+                    .expect("submit duplicate empty project");
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "duplicate empty project reports already in list",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                let modal = app.add_project_modal.read(cx);
+                                !modal.state.submitting && modal.state.error.is_some()
+                            })
+                            .expect("read duplicate empty project error")
+                    },
+                )
+                .await;
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        assert!(app.show_add_project_modal);
+                        let modal = app.add_project_modal.read(cx);
+                        assert_eq!(modal.state.empty_name_composer.text(), empty_project_name);
+                        let err = modal.state.error.as_ref().expect("duplicate error");
+                        assert_eq!(err.summary_ko, "이 이름의 프로젝트가 이미 목록에 있어요.");
+                        assert!(
+                            err.guidance_ko
+                                .as_deref()
+                                .is_some_and(|g| g.contains(&empty_proj.path))
+                        );
+                    })
+                    .expect("assert duplicate empty project preserves name");
+                let _ = ui_tx_flow.try_send(BackendMsg::CloseAddProjectModal);
+                wait_for_ui(cx, &app_entity, "AddProjectModal closed after duplicate", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| !app.show_add_project_modal)
+                        .expect("read modal closed after duplicate")
+                })
+                .await;
+
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());
@@ -2773,7 +2950,7 @@ pub fn run() {
                     &runtime_flow,
                     &reopened_client,
                     &root_flow,
-                    &both_projects,
+                    &three_projects,
                     "server-restart",
                 );
                 if let Ok(mut guard) = server_guard_exit.lock() {

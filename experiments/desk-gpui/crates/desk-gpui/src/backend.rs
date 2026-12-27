@@ -108,6 +108,16 @@ pub enum AddProjectSource {
     LocalFolder(String),
     GitClone(String),
     CleanupV1AndAdd(String),
+    EmptyProject {
+        name: String,
+        parent_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedProjectOutcome {
+    pub id: Option<String>,
+    pub created_path: Option<String>,
 }
 
 /// Combined network access, Tailscale, and VPN probe status loaded for mobile pairing UI.
@@ -557,7 +567,11 @@ pub enum BackendMsg {
     },
     OpenAddProjectModal,
     CloseAddProjectModal,
-    AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
+    AddProjectResult {
+        request_id: u64,
+        connection_gen: u64,
+        result: Result<AddedProjectOutcome, Box<ProjectAddFailure>>,
+    },
     DiscardProjectDraft(String),
     RequestArchiveSession {
         project_id: String,
@@ -3852,21 +3866,39 @@ impl BackendController {
         });
     }
 
-    pub fn add_project(&self, source: AddProjectSource) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::AddProjectResult(Err(Box::new(
-                    ProjectAddFailure::plain("Nara 서버에 연결되지 않았습니다."),
-                ))));
-            return;
+    pub fn add_project(&self, source: AddProjectSource, request_id: u64) -> u64 {
+        let Some((client, connection_gen)) = self.tagged_client() else {
+            let connection_gen = self.connection_generation();
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult {
+                request_id,
+                connection_gen,
+                result: Err(Box::new(ProjectAddFailure::plain(
+                    "Nara 서버에 연결되지 않았습니다.",
+                ))),
+            });
+            return connection_gen;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            let result = execute_add_project(&client, &rt_slot, &tx, source).await;
-            let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+            let result = execute_add_project(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((rt_gen.as_ref(), connection_gen)),
+                source,
+            )
+            .await;
+            let _ = tx
+                .send(BackendMsg::AddProjectResult {
+                    request_id,
+                    connection_gen,
+                    result,
+                })
+                .await;
         });
+        connection_gen
     }
 
     pub fn ensure_orchestrator(&self) {
@@ -12329,9 +12361,29 @@ async fn execute_add_project(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
     source: AddProjectSource,
-) -> Result<Option<String>, Box<ProjectAddFailure>> {
+) -> Result<AddedProjectOutcome, Box<ProjectAddFailure>> {
     let path = match source {
+        AddProjectSource::EmptyProject { name, parent_dir } => {
+            match client
+                .create_empty_project(&name, parent_dir.as_deref())
+                .await
+            {
+                Ok(project_ref) => {
+                    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+                    return Ok(AddedProjectOutcome {
+                        id: project_ref.as_ref().map(|p| p.id.clone()),
+                        created_path: project_ref.map(|p| p.path).filter(|p| !p.trim().is_empty()),
+                    });
+                }
+                Err(err) => {
+                    return Err(
+                        resolve_empty_project_failure(client, rt_slot, tx, scope, err).await,
+                    );
+                }
+            }
+        }
         AddProjectSource::LocalFolder(path) => path,
         AddProjectSource::GitClone(url) => client
             .clone_project(&url)
@@ -12343,8 +12395,78 @@ async fn execute_add_project(
         }
     };
     let project_id = client.add_project_by_path_detailed(&path).await?;
-    refresh_snapshot_and_emit(client, rt_slot, tx).await;
-    Ok(project_id)
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+    Ok(AddedProjectOutcome {
+        id: project_id,
+        created_path: None,
+    })
+}
+
+fn extract_error_message(raw_detail: Option<&str>) -> Option<String> {
+    let raw = raw_detail?;
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    val.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn find_existing_empty_project<'a>(
+    projects: &'a [desk_protocol::Project],
+    raw_detail: Option<&str>,
+) -> Option<&'a desk_protocol::Project> {
+    let message = extract_error_message(raw_detail)?;
+    let hint = message
+        .split_once(": ")
+        .map(|(_, path)| path.trim().trim_end_matches('/'))
+        .filter(|path| !path.is_empty() && path.starts_with('/'))?;
+    projects
+        .iter()
+        .find(|project| project.archived_at.is_none() && project.path.trim_end_matches('/') == hint)
+}
+
+async fn resolve_empty_project_failure(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    mut err: Box<ProjectAddFailure>,
+) -> Box<ProjectAddFailure> {
+    if err.api_error_code().as_deref() != Some("project_folder_exists") {
+        return err;
+    }
+    let server_message = extract_error_message(err.raw_detail.as_deref());
+    let Some(projects) = fetch_and_emit_snapshot(client, rt_slot, tx, scope, true).await else {
+        let guidance =
+            "다른 이름을 쓰거나, 연결이 돌아오면 이미 만들어졌는지 프로젝트 목록을 확인해 주세요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
+        return err;
+    };
+    if let Some(found) = find_existing_empty_project(&projects, err.raw_detail.as_deref()) {
+        err.summary_ko = "이 이름의 프로젝트가 이미 목록에 있어요.".to_string();
+        let guidance = format!(
+            "{} ({}) — 취소로 닫고 목록에서 열거나, 다른 이름으로 만들어 주세요.",
+            found.name, found.path
+        );
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance,
+        });
+    } else {
+        err.summary_ko = "같은 이름의 폴더가 이미 있어요.".to_string();
+        let guidance =
+            "다른 이름을 써 주세요. 이 이름의 폴더는 있지만 프로젝트 목록에는 아직 없어요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
+    }
+    err
 }
 
 static PENDING_MODEL_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -12382,7 +12504,7 @@ async fn refresh_snapshot_and_emit(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
-    refresh_connection_snapshot(client, rt_slot, tx, None).await;
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None, false).await;
 }
 
 async fn refresh_resolved_inbox_and_emit(
@@ -12410,6 +12532,16 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+}
+
+async fn fetch_and_emit_snapshot(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    capture_projects: bool,
+) -> Option<Vec<desk_protocol::Project>> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -12417,13 +12549,12 @@ async fn refresh_connection_snapshot(
             .filter(|handle| handle.same_connection(client.gate()))
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
-    let Ok(snap) = client.get_snapshot().await else {
-        return;
-    };
+    let snap = client.get_snapshot().await.ok()?;
+    let captured_projects = capture_projects.then(|| snap.projects.clone());
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
-            return;
+            return None;
         }
         if let Some(handle) = guard.as_ref() {
             if handle.same_connection(client.gate()) {
@@ -12432,7 +12563,7 @@ async fn refresh_connection_snapshot(
                     None => handle.replace_snapshot(snap),
                 }
             } else {
-                return;
+                return None;
             }
         } else {
             let inbox = snap.inbox.clone();
@@ -12453,6 +12584,7 @@ async fn refresh_connection_snapshot(
         None => BackendMsg::StateUpdated(state),
     };
     let _ = tx.send(message).await;
+    captured_projects
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -16592,17 +16724,20 @@ Idle: 2
             DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
                 .unwrap();
         let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(7);
         let (tx, rx) = async_channel::unbounded();
 
-        let project_id = execute_add_project(
+        let outcome = execute_add_project(
             &client,
             &rt_slot,
             &tx,
+            Some((&rt_gen, 7)),
             AddProjectSource::LocalFolder("/tmp/new-repo".to_string()),
         )
         .await
         .expect("add_project should succeed");
-        assert_eq!(project_id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.created_path, None);
 
         let recorded = server.await.unwrap();
         assert_eq!(
@@ -16615,7 +16750,7 @@ Idle: 2
         assert!(recorded.iter().all(|req| !req.contains("/pm/ensure")));
 
         match rx.try_recv().unwrap() {
-            BackendMsg::StateUpdated(state) => {
+            BackendMsg::ConnectionSnapshotUpdated(7, state) => {
                 let snap = state.snapshot.expect("snapshot emitted");
                 assert_eq!(snap.projects.len(), 1);
                 assert!(snap.sessions.is_empty());
@@ -16625,6 +16760,276 @@ Idle: 2
                 std::mem::discriminant(&other)
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_add_empty_project_recovers_on_project_folder_exists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let conflict = serde_json::json!({
+                "error": {
+                    "code": "project_folder_exists",
+                    "message": "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/우리 동네 지도"
+                }
+            })
+            .to_string();
+            let snapshot_with_match = serde_json::json!({
+                "seq": 2,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-map",
+                    "name": "우리 동네 지도",
+                    "path": "/Users/dev/AgentFlow/우리 동네 지도",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            let snapshot_without_match = serde_json::json!({
+                "seq": 3,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            for (head, status_line, body) in [
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict.clone(),
+                ),
+                ("GET /api/snapshot HTTP/1.1", "200 OK", snapshot_with_match),
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict,
+                ),
+                (
+                    "GET /api/snapshot HTTP/1.1",
+                    "200 OK",
+                    snapshot_without_match,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                assert_eq!(first_line, head);
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(7);
+        let (tx, rx) = async_channel::unbounded();
+
+        let existing = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            Some((&rt_gen, 7)),
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            existing.summary_ko,
+            "이 이름의 프로젝트가 이미 목록에 있어요."
+        );
+        assert!(
+            existing
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("/Users/dev/AgentFlow/우리 동네 지도"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(7, _)
+        ));
+
+        let unregistered = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            Some((&rt_gen, 7)),
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unregistered.summary_ko, "같은 이름의 폴더가 이미 있어요.");
+        assert!(
+            unregistered
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("목록에는 아직 없어요"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(7, _)
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_and_emit_snapshot_drops_stale_scope_when_realtime_slot_empty() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = serde_json::json!({
+                "seq": 9,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-stale",
+                    "name": "이전 연결",
+                    "path": "/Users/dev/AgentFlow/이전 연결",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(2);
+        let (tx, rx) = async_channel::unbounded();
+
+        let dropped =
+            fetch_and_emit_snapshot(&client, &rt_slot, &tx, Some((&rt_gen, 1)), true).await;
+        assert!(dropped.is_none());
+        assert!(rx.try_recv().is_err());
+
+        let kept = fetch_and_emit_snapshot(&client, &rt_slot, &tx, Some((&rt_gen, 2)), true)
+            .await
+            .expect("matching generation returns projects");
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(2, _)
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn find_existing_empty_project_requires_exact_hint_and_excludes_archived() {
+        let make_project =
+            |id: &str, path: &str, archived_at: Option<&str>| desk_protocol::Project {
+                id: id.to_string(),
+                name: "지도".to_string(),
+                slug: String::new(),
+                path: path.to_string(),
+                is_git_repo: true,
+                default_branch: None,
+                default_provider: None,
+                default_model: None,
+                default_effort: None,
+                default_accounts: Default::default(),
+                autonomy: None,
+                autonomy_mode: String::new(),
+                factory_limits: None,
+                pinned: false,
+                sort_order: 0,
+                kind: String::new(),
+                github: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: archived_at.map(str::to_string),
+                kill_switch: false,
+            };
+        let hint_raw = serde_json::json!({
+            "error": {
+                "code": "project_folder_exists",
+                "message": "같은 이름의 폴더가 이미 있어요: /Users/dev/AgentFlow/지도"
+            }
+        })
+        .to_string();
+
+        let other_suffix = vec![make_project("p-other", "/other/root/AgentFlow/지도", None)];
+        assert!(find_existing_empty_project(&other_suffix, Some(&hint_raw)).is_none());
+        assert!(find_existing_empty_project(&other_suffix, None).is_none());
+
+        let archived_exact = vec![make_project(
+            "p-arch",
+            "/Users/dev/AgentFlow/지도",
+            Some("2026-12-01T00:00:00Z"),
+        )];
+        assert!(find_existing_empty_project(&archived_exact, Some(&hint_raw)).is_none());
+        assert!(find_existing_empty_project(&archived_exact, None).is_none());
+
+        let mixed = vec![
+            make_project(
+                "p-arch",
+                "/Users/dev/AgentFlow/지도",
+                Some("2026-12-01T00:00:00Z"),
+            ),
+            make_project("p-live", "/Users/dev/AgentFlow/지도", None),
+        ];
+        assert_eq!(
+            find_existing_empty_project(&mixed, Some(&hint_raw)).map(|p| p.id.as_str()),
+            Some("p-live")
+        );
+        assert!(find_existing_empty_project(&mixed, None).is_none());
     }
 
     #[tokio::test]
