@@ -1617,6 +1617,9 @@ fn load_drainable_queued_message_row_on_conn(
     else {
         return Ok(PeekQueuedMessageOutcome::Empty);
     };
+    if has_earlier_or_tied_unheld_queued_turn_on_conn(conn, session_id, &created_at)? {
+        return Ok(PeekQueuedMessageOutcome::Empty);
+    }
     if held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
         return Ok(PeekQueuedMessageOutcome::Blocked);
     }
@@ -1627,9 +1630,6 @@ fn load_drainable_queued_message_row_on_conn(
         rowid,
     )? {
         return Ok(PeekQueuedMessageOutcome::Blocked);
-    }
-    if has_earlier_or_tied_unheld_queued_turn_on_conn(conn, session_id, &created_at)? {
-        return Ok(PeekQueuedMessageOutcome::Empty);
     }
     let input =
         serde_json::from_str(&raw_input).unwrap_or_else(|_| Value::String(raw_input.clone()));
@@ -5172,6 +5172,12 @@ impl DeskDb {
         now: &str,
     ) -> Result<bool, DbError> {
         crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
+        let session = get_session_on_conn(tx, sid)?;
+        if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)?
+            || session.status == "stopped"
+        {
+            return Ok(false);
+        }
         let changed = tx.execute(
             "UPDATE turns SET status = 'running' \
              WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
@@ -6815,49 +6821,60 @@ impl DeskDb {
                     )?;
                     return Ok(PromoteQueuedOutcome::SkippedAdvance);
                 };
-                let client_message_id = current
-                    .record
-                    .input
-                    .get("clientMessageId")
-                    .or_else(|| current.record.input.get("client_message_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                let client_message_id = extract_client_message_id(&current.record.input)?;
+                let mut idempotency_payload = current.record.input.clone();
+                if let Value::Object(ref mut map) = idempotency_payload {
+                    for key in [
+                        "quoteRefs",
+                        "excludeMemoryIds",
+                        crate::material_refs::MATERIAL_REF_KEY,
+                    ] {
+                        if !map.contains_key(key)
+                            && let Some(nested) = map
+                                .get("input")
+                                .and_then(|v| v.get(key))
+                                .cloned()
+                        {
+                            map.insert(key.to_string(), nested);
+                        }
+                    }
+                }
                 if let Some(cmid) = client_message_id.as_deref()
                     && let Some(existing) = find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
-                    if crate::conversation_recall::check_client_message_idempotency(
+                    let reason = if crate::conversation_recall::check_client_message_idempotency(
                         &existing.data_raw,
                         &prompt,
-                        &current.record.input,
+                        &idempotency_payload,
                     )
                     .is_ok()
                     {
-                        tx.execute(
-                            "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
-                            params![mid, sid],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
-                            params![
-                                queued_msg_artifacts_flag_key(&sid, &mid),
-                                format!("turn_sender:{sid}:{mid}")
-                            ],
-                        )?;
-                        append_event_on_conn(
-                            tx,
-                            Some(&sid),
-                            "session.queue.deleted",
-                            &json!({
-                                "sessionId": sid,
-                                "messageId": mid,
-                                "reason": "duplicate_client_message_id"
-                            }),
-                        )?;
-                        return Ok(PromoteQueuedOutcome::SkippedAdvance);
-                    }
-                    return Ok(PromoteQueuedOutcome::Blocked);
+                        "duplicate_client_message_id"
+                    } else {
+                        "idempotency_key_conflict"
+                    };
+                    tx.execute(
+                        "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                        params![mid, sid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![
+                            queued_msg_artifacts_flag_key(&sid, &mid),
+                            format!("turn_sender:{sid}:{mid}")
+                        ],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.queue.deleted",
+                        &json!({
+                            "sessionId": sid,
+                            "messageId": mid,
+                            "reason": reason
+                        }),
+                    )?;
+                    return Ok(PromoteQueuedOutcome::SkippedAdvance);
                 }
                 let session = get_session_on_conn(tx, &sid)?;
                 let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
@@ -6906,9 +6923,36 @@ impl DeskDb {
                 if effort_patch != TurnEffortPatch::Unchanged {
                     item_json["turnEffortPatch"] = serde_json::to_value(&effort_patch)?;
                 }
-                if let Some(material) = current
-                    .record
-                    .input
+                if let Some(quote_refs) = idempotency_payload
+                    .get("quoteRefs")
+                    .and_then(Value::as_array)
+                    && !quote_refs.is_empty()
+                {
+                    let validated_refs = crate::conversation_recall::parse_and_validate_quote_refs(
+                        &Value::Array(quote_refs.clone()),
+                    )?;
+                    let canonical_refs =
+                        crate::conversation_recall::canonicalize_quote_refs(validated_refs);
+                    let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
+                        canonical_refs
+                            .iter()
+                            .map(|r| crate::conversation_recall::AppliedQuoteRecord {
+                                session_id: r.session_id.clone(),
+                                item_id: r.item_id.clone(),
+                                content_revision: r.content_revision,
+                                promoted_to_memory: false,
+                            })
+                            .collect();
+                    item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
+                    item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
+                }
+                let exclude_memory_ids = crate::approved_recall::parse_exclude_memory_ids(
+                    idempotency_payload.get("excludeMemoryIds"),
+                )?;
+                if !exclude_memory_ids.is_empty() {
+                    item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
+                }
+                if let Some(material) = idempotency_payload
                     .get(crate::material_refs::MATERIAL_REF_KEY)
                     .filter(|v| !v.is_null())
                 {
@@ -6931,6 +6975,9 @@ impl DeskDb {
                     params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
+                if !mark_owner_origin {
+                    record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
+                }
                 rebind_queued_msg_artifacts_to_item_on_tx(
                     tx,
                     &sid,

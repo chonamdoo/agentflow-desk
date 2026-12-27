@@ -57,7 +57,7 @@ server-rs/crates/af-desk-server/src/providers/mod.rs 2
 server-rs/crates/af-desk-server/src/quota_summary.rs 3
 server-rs/crates/af-desk-server/src/routes_batch2/network_mobile_config.rs 2
 server-rs/crates/af-desk-server/src/routes_batch2/providers_secrets.rs 16
-server-rs/crates/af-desk-server/src/routes_batch3/mod.rs 3
+server-rs/crates/af-desk-server/src/routes_batch3/mod.rs 1
 server-rs/crates/af-desk-server/src/server.rs 1
 server-rs/crates/af-desk-server/src/session_runner.rs 6
 server-rs/crates/af-desk-server/src/setup_status.rs 3

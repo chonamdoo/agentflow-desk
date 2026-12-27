@@ -2089,7 +2089,11 @@ fn spawn_cli_clear_drain_waiter(
                 }
                 let has_queued = d
                     .next_queued_session_turn_with_attachments(&sid_db)?
-                    .is_some();
+                    .is_some()
+                    || matches!(
+                        d.peek_next_queued_message_for_drain(&sid_db)?,
+                        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(_)
+                    );
                 let has_unverified = if has_queued {
                     d.list_session_cli_processes(Some(&sid_db))?
                         .iter()
@@ -2296,13 +2300,19 @@ pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), 
     Ok(())
 }
 
-fn resolve_queued_effort_patch(
-    session: &SessionRecord,
-    input: &Value,
+pub const CANONICAL_REASONING_EFFORTS: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub enum EffortValidationPolicy<'a> {
+    Unsupported,
+    AllowedList(&'a [String]),
+    CanonicalFallback,
+}
+
+pub fn parse_turn_effort_patch(
+    raw: Option<&Value>,
+    policy: EffortValidationPolicy<'_>,
 ) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
-    let raw = input
-        .get("effort")
-        .or_else(|| input.get("input").and_then(|v| v.get("effort")));
     let Some(value) = raw else {
         return Ok(af_desk_db::write_sessions::TurnEffortPatch::Unchanged);
     };
@@ -2326,26 +2336,211 @@ fn resolve_queued_effort_patch(
             message: "effort contains unsupported characters".into(),
         });
     }
-    let Ok(provider) = crate::providers::SupportedProvider::from_id(&session.provider) else {
-        return Err(DbError::InvalidInput {
+    match policy {
+        EffortValidationPolicy::Unsupported => Err(DbError::InvalidInput {
             code: "invalid_effort",
             message: "This model does not support reasoning effort selection".into(),
-        });
+        }),
+        EffortValidationPolicy::AllowedList(allowed) => {
+            if allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&normalized))
+            {
+                Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(normalized))
+            } else {
+                Err(DbError::InvalidInput {
+                    code: "invalid_effort",
+                    message: format!("Effort '{normalized}' is not supported by this model"),
+                })
+            }
+        }
+        EffortValidationPolicy::CanonicalFallback => {
+            if CANONICAL_REASONING_EFFORTS.contains(&normalized.as_str()) {
+                Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(normalized))
+            } else {
+                Err(DbError::InvalidInput {
+                    code: "invalid_effort",
+                    message: format!("Effort '{normalized}' is not a valid reasoning effort"),
+                })
+            }
+        }
+    }
+}
+
+pub fn reject_agy_suffixed_model_with_effort(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+    descriptor_reasoning_effort: bool,
+    class_b_off: bool,
+) -> Result<(), DbError> {
+    if !provider.descriptor().models.strict_live_effort_validation {
+        return Ok(());
+    }
+    let Some(mid) = model_id.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(());
     };
-    if !provider.descriptor().models.reasoning_effort {
+    let Some(eff) = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let has_cached_live_agy = model_discovery
+        .cached_model_efforts(provider, None)
+        .is_some();
+    if !has_cached_live_agy && (class_b_off || !descriptor_reasoning_effort) {
+        return Ok(());
+    }
+    let cached_for_model = model_discovery.cached_model_efforts(provider, Some(mid));
+    let is_known_base_with_efforts = cached_for_model
+        .as_ref()
+        .is_some_and(|effs| !effs.is_empty());
+    let base_models: Vec<String> = if is_known_base_with_efforts {
+        vec![mid.to_string()]
+    } else {
+        Vec::new()
+    };
+    let levels: Vec<String> = if let Some(effs) = cached_for_model.filter(|e| !e.is_empty()) {
+        effs
+    } else if let Some(base_effs) = mid
+        .rsplit_once('-')
+        .and_then(|(base, _)| model_discovery.cached_model_efforts(provider, Some(base)))
+        .filter(|e| !e.is_empty())
+    {
+        base_effs
+    } else {
+        CANONICAL_REASONING_EFFORTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
+    if let Err(message) = crate::providers::agy_model_discovery::validate_agy_model_effort_pair(
+        mid,
+        Some(eff),
+        &base_models,
+        &levels,
+    ) {
         return Err(DbError::InvalidInput {
             code: "invalid_effort",
-            message: "This model does not support reasoning effort selection".into(),
+            message,
         });
     }
-    const CANONICAL_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-    if !CANONICAL_EFFORTS.contains(&normalized.as_str()) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_effort",
-            message: format!("Effort '{normalized}' is not supported by this model"),
-        });
+    Ok(())
+}
+
+pub fn validate_provider_effort_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+    allow_legacy_cold_create: bool,
+) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
+    validate_provider_effort_patch_with_options(
+        model_discovery,
+        provider,
+        model_id,
+        raw,
+        allow_legacy_cold_create,
+        provider.descriptor().models.reasoning_effort,
+        crate::providers::agy_model_discovery::is_class_b_off(),
+    )
+}
+
+pub fn validate_provider_effort_patch_with_options(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider: crate::providers::SupportedProvider,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+    allow_legacy_cold_create: bool,
+    descriptor_reasoning_effort: bool,
+    class_b_off: bool,
+) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
+    reject_agy_suffixed_model_with_effort(
+        model_discovery,
+        provider,
+        model_id,
+        raw,
+        descriptor_reasoning_effort,
+        class_b_off,
+    )?;
+    let cached = model_discovery.cached_model_efforts(provider, model_id);
+    if provider.descriptor().models.strict_live_effort_validation {
+        let has_cached_live_agy = model_discovery
+            .cached_model_efforts(provider, None)
+            .is_some();
+        if class_b_off {
+            return if !has_cached_live_agy && allow_legacy_cold_create {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+            } else {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+            };
+        }
+        if has_cached_live_agy {
+            return match cached {
+                Some(efforts) if !efforts.is_empty() => {
+                    parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+                }
+                _ => parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported),
+            };
+        }
+        return if descriptor_reasoning_effort || allow_legacy_cold_create {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+        } else {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+        };
     }
-    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(normalized))
+    if !descriptor_reasoning_effort {
+        if allow_legacy_cold_create {
+            return parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback);
+        }
+        return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+    }
+    match cached {
+        Some(efforts) if efforts.is_empty() => {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+        }
+        Some(efforts) => {
+            parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+        }
+        None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
+    }
+}
+
+pub fn validate_default_turn_effort_with_cache(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    body: &Value,
+    provider_id: &str,
+    model_id: Option<&str>,
+) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
+    let raw = body
+        .get("effort")
+        .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+    if raw.is_none() {
+        return Ok(af_desk_db::write_sessions::TurnEffortPatch::Unchanged);
+    }
+    if matches!(raw, Some(Value::Null)) {
+        return Ok(af_desk_db::write_sessions::TurnEffortPatch::Clear);
+    }
+    let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
+        return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
+    };
+    validate_provider_effort_patch(model_discovery, provider, model_id, raw, false)
+}
+
+fn resolve_queued_effort_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    session: &SessionRecord,
+    input: &Value,
+) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
+    validate_default_turn_effort_with_cache(
+        model_discovery,
+        input,
+        &session.provider,
+        session.model.as_deref(),
+    )
 }
 
 fn queued_message_drain_allowed(
@@ -2406,6 +2601,51 @@ pub async fn drain_next_queued_turn(
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     session_id: &str,
+) {
+    let mut needs_redrain = false;
+    drain_next_queued_turn_once(
+        db,
+        state,
+        realtime,
+        data_dir,
+        session_id,
+        &mut needs_redrain,
+    )
+    .await;
+    if needs_redrain {
+        let db_next = Arc::clone(db);
+        let state_next = Arc::clone(state);
+        let realtime_next = Arc::clone(realtime);
+        let data_dir_next = data_dir.to_path_buf();
+        let sid_next = session_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut again = false;
+                drain_next_queued_turn_once(
+                    &db_next,
+                    &state_next,
+                    &realtime_next,
+                    &data_dir_next,
+                    &sid_next,
+                    &mut again,
+                )
+                .await;
+                if !again {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+async fn drain_next_queued_turn_once(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    session_id: &str,
+    needs_redrain: &mut bool,
 ) {
     if has_active_turn(state, session_id) {
         return;
@@ -2475,6 +2715,8 @@ pub async fn drain_next_queued_turn(
         return;
     }
     const MAX_LEGACY_QUEUE_DRAIN_STEPS: usize = 8;
+    let mut drained_empty = false;
+    let mut skipped_any = false;
     for _ in 0..MAX_LEGACY_QUEUE_DRAIN_STEPS {
         if has_active_turn(state, session_id) {
             return;
@@ -2492,6 +2734,17 @@ pub async fn drain_next_queued_turn(
                     let connected =
                         crate::held_queue::connected_standard_mobile_device_ids(&state_c);
                     let provider_update = Arc::clone(&state_c.env.provider_update);
+                    let model_discovery = state_c
+                        .env
+                        .model_discovery
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                        .unwrap_or_else(|| {
+                            Arc::new(crate::model_discovery::ModelDiscoveryCache::new(Some(
+                                &data_dir_q,
+                            )))
+                        });
                     run_db(&db_c, move |d| {
                         let snapshot = match d.peek_next_queued_message_for_drain(&sid_q)? {
                             af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty => {
@@ -2525,9 +2778,11 @@ pub async fn drain_next_queued_turn(
                         ) {
                             return Ok(DrainLegacyQueueStep::Blocked);
                         }
-                        let Ok(effort_patch) =
-                            resolve_queued_effort_patch(&session, &snapshot.record.input)
-                        else {
+                        let Ok(effort_patch) = resolve_queued_effort_patch(
+                            &model_discovery,
+                            &session,
+                            &snapshot.record.input,
+                        ) else {
                             return Ok(DrainLegacyQueueStep::Blocked);
                         };
                         let prov_key = format!("queued_turn_prov:{sid_q}:");
@@ -2591,13 +2846,17 @@ pub async fn drain_next_queued_turn(
             Err(_) => return,
         };
         match step {
-            DrainLegacyQueueStep::Empty => break,
+            DrainLegacyQueueStep::Empty => {
+                drained_empty = true;
+                break;
+            }
             DrainLegacyQueueStep::Blocked => return,
             DrainLegacyQueueStep::Held => {
                 sync_db_events_and_notify(db, realtime).await;
                 return;
             }
             DrainLegacyQueueStep::SkippedAdvance => {
+                skipped_any = true;
                 sync_db_events_and_notify(db, realtime).await;
             }
             DrainLegacyQueueStep::Stale => continue,
@@ -2645,6 +2904,12 @@ pub async fn drain_next_queued_turn(
                 return;
             }
         }
+    }
+    if !drained_empty {
+        if skipped_any {
+            *needs_redrain = true;
+        }
+        return;
     }
     if has_active_turn(state, session_id) {
         return;

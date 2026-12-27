@@ -1227,6 +1227,7 @@ impl ProviderAdapter for ClaudeAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: true,
+            strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::EveryModel,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,

@@ -460,6 +460,9 @@ impl Batch3State {
         &self,
         cache: Option<Arc<crate::model_discovery::ModelDiscoveryCache>>,
     ) {
+        if let Ok(mut guard) = self.env.model_discovery.lock() {
+            *guard = cache.clone();
+        }
         if let Ok(mut guard) = self.model_discovery.lock() {
             *guard = cache;
         }
@@ -814,19 +817,12 @@ impl<'a> Batch3Context<'a> {
         provider_id: &str,
         model_id: Option<&str>,
     ) -> Result<TurnEffortPatch, DbError> {
-        let raw = body
-            .get("effort")
-            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
-        if raw.is_none() {
-            return Ok(TurnEffortPatch::Unchanged);
-        }
-        if matches!(raw, Some(Value::Null)) {
-            return Ok(TurnEffortPatch::Clear);
-        }
-        let Ok(provider) = crate::providers::SupportedProvider::from_id(provider_id) else {
-            return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
-        };
-        validate_provider_effort_patch(self.model_discovery, provider, model_id, raw, false)
+        crate::session_runner::validate_default_turn_effort_with_cache(
+            self.model_discovery,
+            body,
+            provider_id,
+            model_id,
+        )
     }
 
     pub(crate) async fn chat_model_selection(
@@ -1032,213 +1028,12 @@ pub(crate) fn validate_and_normalize_session_create_effort(
     }
 }
 
-fn reject_agy_suffixed_model_with_effort(
-    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
-    provider: crate::providers::SupportedProvider,
-    model_id: Option<&str>,
-    raw: Option<&Value>,
-    descriptor_reasoning_effort: bool,
-    class_b_off: bool,
-) -> Result<(), DbError> {
-    if provider != crate::providers::SupportedProvider::Agy {
-        return Ok(());
-    }
-    let Some(mid) = model_id.map(str::trim).filter(|m| !m.is_empty()) else {
-        return Ok(());
-    };
-    let Some(eff) = raw
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    let has_cached_live_agy = model_discovery
-        .cached_model_efforts(provider, None)
-        .is_some();
-    if !has_cached_live_agy && (class_b_off || !descriptor_reasoning_effort) {
-        return Ok(());
-    }
-    let cached_for_model = model_discovery.cached_model_efforts(provider, Some(mid));
-    let is_known_base_with_efforts = cached_for_model
-        .as_ref()
-        .is_some_and(|effs| !effs.is_empty());
-    let base_models: Vec<String> = if is_known_base_with_efforts {
-        vec![mid.to_string()]
-    } else {
-        Vec::new()
-    };
-    let levels: Vec<String> = if let Some(effs) = cached_for_model.filter(|e| !e.is_empty()) {
-        effs
-    } else if let Some(base_effs) = mid
-        .rsplit_once('-')
-        .and_then(|(base, _)| model_discovery.cached_model_efforts(provider, Some(base)))
-        .filter(|e| !e.is_empty())
-    {
-        base_effs
-    } else {
-        CANONICAL_REASONING_EFFORTS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
-    };
-    if let Err(message) = crate::providers::agy_model_discovery::validate_agy_model_effort_pair(
-        mid,
-        Some(eff),
-        &base_models,
-        &levels,
-    ) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_effort",
-            message,
-        });
-    }
-    Ok(())
-}
-
-fn validate_provider_effort_patch(
-    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
-    provider: crate::providers::SupportedProvider,
-    model_id: Option<&str>,
-    raw: Option<&Value>,
-    allow_legacy_cold_create: bool,
-) -> Result<TurnEffortPatch, DbError> {
-    validate_provider_effort_patch_with_options(
-        model_discovery,
-        provider,
-        model_id,
-        raw,
-        allow_legacy_cold_create,
-        provider.descriptor().models.reasoning_effort,
-        crate::providers::agy_model_discovery::is_class_b_off(),
-    )
-}
-
-fn validate_provider_effort_patch_with_options(
-    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
-    provider: crate::providers::SupportedProvider,
-    model_id: Option<&str>,
-    raw: Option<&Value>,
-    allow_legacy_cold_create: bool,
-    descriptor_reasoning_effort: bool,
-    class_b_off: bool,
-) -> Result<TurnEffortPatch, DbError> {
-    reject_agy_suffixed_model_with_effort(
-        model_discovery,
-        provider,
-        model_id,
-        raw,
-        descriptor_reasoning_effort,
-        class_b_off,
-    )?;
-    let cached = model_discovery.cached_model_efforts(provider, model_id);
-    if provider == crate::providers::SupportedProvider::Agy {
-        let has_cached_live_agy = model_discovery
-            .cached_model_efforts(provider, None)
-            .is_some();
-        if class_b_off {
-            return if !has_cached_live_agy && allow_legacy_cold_create {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
-            } else {
-                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-            };
-        }
-        if has_cached_live_agy {
-            return match cached {
-                Some(efforts) if !efforts.is_empty() => {
-                    parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
-                }
-                _ => parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported),
-            };
-        }
-        return if descriptor_reasoning_effort || allow_legacy_cold_create {
-            parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
-        } else {
-            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-        };
-    }
-    if !descriptor_reasoning_effort {
-        if allow_legacy_cold_create {
-            return parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback);
-        }
-        return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
-    }
-    match cached {
-        Some(efforts) if efforts.is_empty() => {
-            parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
-        }
-        Some(efforts) => {
-            parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
-        }
-        None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
-    }
-}
-
-const CANONICAL_REASONING_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-
-pub(crate) enum EffortValidationPolicy<'a> {
-    Unsupported,
-    AllowedList(&'a [String]),
-    CanonicalFallback,
-}
-
-pub(crate) fn parse_turn_effort_patch(
-    raw: Option<&Value>,
-    policy: EffortValidationPolicy<'_>,
-) -> Result<TurnEffortPatch, DbError> {
-    let Some(value) = raw else {
-        return Ok(TurnEffortPatch::Unchanged);
-    };
-    if value.is_null() {
-        return Ok(TurnEffortPatch::Clear);
-    }
-    let Some(text) = value.as_str() else {
-        return Err(DbError::InvalidInput {
-            code: "invalid_effort",
-            message: "effort must be a string or null".into(),
-        });
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(TurnEffortPatch::Clear);
-    }
-    let normalized = trimmed.to_ascii_lowercase();
-    if !crate::providers::drivers::is_safe_effort_token(&normalized) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_effort",
-            message: "effort contains unsupported characters".into(),
-        });
-    }
-    match policy {
-        EffortValidationPolicy::Unsupported => Err(DbError::InvalidInput {
-            code: "invalid_effort",
-            message: "This model does not support reasoning effort selection".into(),
-        }),
-        EffortValidationPolicy::AllowedList(allowed) => {
-            if allowed
-                .iter()
-                .any(|entry| entry.eq_ignore_ascii_case(&normalized))
-            {
-                Ok(TurnEffortPatch::Set(normalized))
-            } else {
-                Err(DbError::InvalidInput {
-                    code: "invalid_effort",
-                    message: format!("Effort '{normalized}' is not supported by this model"),
-                })
-            }
-        }
-        EffortValidationPolicy::CanonicalFallback => {
-            if CANONICAL_REASONING_EFFORTS.contains(&normalized.as_str()) {
-                Ok(TurnEffortPatch::Set(normalized))
-            } else {
-                Err(DbError::InvalidInput {
-                    code: "invalid_effort",
-                    message: format!("Effort '{normalized}' is not a valid reasoning effort"),
-                })
-            }
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::session_runner::validate_provider_effort_patch_with_options;
+pub(crate) use crate::session_runner::{
+    EffortValidationPolicy, parse_turn_effort_patch, reject_agy_suffixed_model_with_effort,
+    validate_provider_effort_patch,
+};
 
 pub async fn try_handle_batch3(
     method: &Method,

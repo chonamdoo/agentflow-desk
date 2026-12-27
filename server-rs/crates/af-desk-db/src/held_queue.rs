@@ -1150,6 +1150,12 @@ impl DeskDb {
                 {
                     return Ok((PreStartTurnOutcome::NotQueued, false));
                 }
+                let session = get_session_on_conn(tx, session_id)?;
+                if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)?
+                    || session.status == "stopped"
+                {
+                    return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                }
                 if !allow_held {
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));
