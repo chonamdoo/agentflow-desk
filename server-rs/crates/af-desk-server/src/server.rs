@@ -578,6 +578,7 @@ impl ServerState {
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
@@ -786,6 +787,7 @@ impl ServerState {
         let report_mcp_host = local_mcp_active.then(|| {
             Arc::new(crate::report_mcp::ReportMcpHost {
                 realtime: Arc::clone(&batch4_state),
+                data_dir: data_dir.clone(),
                 install_token: auth.token.clone(),
                 version: config.version.clone(),
                 batch3: Default::default(),
@@ -5238,6 +5240,7 @@ async fn dispatch_in_request_scope(
                 realtime: &state.batch4_state,
                 computer_use: &state.computer_use,
                 batch3: &state.batch3_state,
+                data_dir: Some(data_dir.as_path()),
                 install_token: &state.auth.token,
                 version: &state.config.version,
                 csp_host: csp_host_ref,
