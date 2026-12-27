@@ -246,6 +246,15 @@ fn should_apply_admit_response(
     current_generation == request_generation && active_project_id == Some(request_project_id)
 }
 
+fn should_apply_autonomy_mutation_response(
+    current_generation: u64,
+    request_generation: u64,
+    active_project_id: Option<&str>,
+    request_project_id: &str,
+) -> bool {
+    current_generation == request_generation && active_project_id == Some(request_project_id)
+}
+
 fn resolve_factory_item_title(item: &Value, work_key: &str) -> String {
     item.get("title")
         .and_then(Value::as_str)
@@ -2120,10 +2129,19 @@ impl FactoryIncidentsPane {
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.read_generation = self.read_generation.wrapping_add(1);
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
+        self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+        self.draft_detail_gen = self.draft_detail_gen.wrapping_add(1);
         self.loading = false;
         self.event_loading = false;
         self.reload_again = false;
+        self.busy = false;
         self.vision_saving = false;
+        self.lesson_deleting = false;
+        self.draft_detail_loading = false;
         self.in_flight_vision_saves.clear();
     }
 
@@ -2953,9 +2971,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -3017,9 +3038,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -3097,9 +3121,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -6941,6 +6968,37 @@ mod tests {
             "서버 최신본"
         ));
         assert!(takes_server_vision(true, "", "", "서버 최신본"));
+    }
+
+    #[test]
+    fn stale_budget_mutation_after_connection_invalidation_cannot_trigger_full_reload() {
+        use super::{should_apply_autonomy_mutation_response, takes_server_vision};
+        let gen_before_disconnect = 4_u64;
+        let gen_after_invalidation = gen_before_disconnect.wrapping_add(1);
+        assert!(!should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_before_disconnect,
+            Some("proj-a"),
+            "proj-a",
+        ));
+        assert!(should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_after_invalidation,
+            Some("proj-a"),
+            "proj-a",
+        ));
+        assert!(!should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_after_invalidation,
+            Some("proj-b"),
+            "proj-a",
+        ));
+        assert!(!takes_server_vision(
+            true,
+            "미저장 비전 초안",
+            "기존 저장본",
+            "서버 최신본",
+        ));
     }
 
     #[test]
