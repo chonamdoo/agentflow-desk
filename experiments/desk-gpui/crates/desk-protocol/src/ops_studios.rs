@@ -648,6 +648,8 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_incident_drafts")]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
+    #[serde(default)]
+    pub publish_supported: bool,
 }
 
 impl IncidentsStoreResponse {
@@ -2080,10 +2082,12 @@ mod tests {
             Some("Array wire payload")
         );
         assert_eq!(array_store.merged_records().len(), 1);
+        assert!(array_store.publish_supported);
 
         let null_store: IncidentsStoreResponse =
             serde_json::from_value(json!({ "incidents": [], "drafts": null })).unwrap();
         assert!(null_store.drafts.is_empty());
+        assert!(!null_store.publish_supported);
 
         assert!(
             serde_json::from_value::<IncidentsStoreResponse>(
@@ -2510,6 +2514,7 @@ mod tests {
                     data: json!({ "target": "org/repo#12" }),
                 },
             )]),
+            publish_supported: false,
         };
 
         let merged = store.merged_records();

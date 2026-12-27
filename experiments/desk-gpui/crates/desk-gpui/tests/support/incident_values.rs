@@ -9,9 +9,9 @@ const UNREPORTED: &str = "아직 등록하지 않은 다른 장애";
 
 static FAKE_GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-pub(super) struct Server {
-    pub(super) client: DeskClient,
-    pub(super) runtime: Arc<tokio::runtime::Runtime>,
+pub(crate) struct Server {
+    pub(crate) client: DeskClient,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl Server {
@@ -26,7 +26,7 @@ impl Server {
     }
 }
 
-pub(super) fn fake_gh() -> PathBuf {
+pub(crate) fn fake_gh() -> PathBuf {
     FAKE_GH.get().expect("fake gh is written first").clone()
 }
 
@@ -38,7 +38,7 @@ fn gh_calls() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
+pub(crate) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
     let dir = root.join("fake-gh");
     let gh = FAKE_GH.get_or_init(|| dir.join("gh"));
     std::fs::create_dir_all(&dir).expect("create fake gh folder");
@@ -57,7 +57,7 @@ pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
         .expect("PATH with fake gh")
 }
 
-pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server) {
+pub(crate) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server) {
     let kept = report(server, KEPT_SUMMARY);
     let other = report(server, "답이 두 번 보임");
     pane.update(cx, |pane, _, cx| {
@@ -82,8 +82,16 @@ pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server)
         ("reassign", "민지", "desk, core, both"),
         ("tracking", "", "담당자"),
         ("evaluate-reopen", "zz", "16진수"),
-        ("approve", "acme", "소유자/저장소"),
-        ("publish", "", "먼저 승인"),
+        (
+            "approve",
+            "acme",
+            factory_incidents_pane::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+        ),
+        (
+            "publish",
+            "",
+            factory_incidents_pane::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+        ),
     ] {
         refused(cx, pane, action, &kept, typed, reason).await;
         assert_eq!(
@@ -263,8 +271,46 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, server: &Ser
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
         pane.submit_incident_action("approve", Some(id.to_string()), cx);
     })
-    .expect("press approve twice");
-    outcome(cx, pane, "approve").await.expect("approve");
+    .expect("press approve twice while unsupported");
+    let blocked_approve = outcome(cx, pane, "approve")
+        .await
+        .expect_err("unsupported approve must be refused");
+    assert_eq!(
+        blocked_approve,
+        factory_incidents_pane::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE
+    );
+    pane.read_with(cx, |pane, _| {
+        assert_eq!(pane.typed_incident_value(), TEST_REPO);
+    })
+    .expect("read kept target repo");
+    refused(
+        cx,
+        pane,
+        "publish",
+        id,
+        "",
+        factory_incidents_pane::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+    )
+    .await;
+    let blocked = draft(server, id);
+    let blocked_approvals = blocked["history"]
+        .as_array()
+        .expect("history")
+        .iter()
+        .filter(|entry| entry["action"] == "approve")
+        .count();
+    assert_eq!(
+        blocked_approvals, 0,
+        "blocked approve must not reach the server"
+    );
+    assert_eq!(blocked["summary"], KEPT_SUMMARY);
+
+    saved_send(
+        server,
+        "approve",
+        id,
+        Some(("targetRepo", TEST_REPO.to_string())),
+    );
     let approved = draft(server, id);
     let approvals = approved["history"]
         .as_array()
@@ -275,7 +321,7 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, server: &Ser
     assert_eq!(approvals, 1, "one press must approve once");
     assert_eq!(approved["summary"], KEPT_SUMMARY);
 
-    refused(cx, pane, "publish", id, "", "꺼져").await;
+    refused_send(server, "publish", id, None, "꺼져");
     server.ask(
         "turn on publishing",
         server.client.post_incident_action(
@@ -283,19 +329,65 @@ async fn publish_with_approval(cx: &mut gpui::AsyncApp, pane: Pane, server: &Ser
             &json!({ "enabled": true, "targetRepo": TEST_REPO, "targetEnabled": true }),
         ),
     );
-    refused(cx, pane, "publish", id, "", "연결이 아직 없어").await;
+    refused_send(server, "publish", id, None, "연결이 아직 없어");
     let approval = server
         .ask("read the approval", server.client.get_incident_approval(id))
         .expect("the approval is kept");
     assert_eq!(approval.target_repo, TEST_REPO);
     assert!(!approval.used);
     saved(cx, pane, "reassign", id, "core").await;
-    refused(cx, pane, "publish", id, "", "다시 승인").await;
+    refused_send(server, "publish", id, None, "다시 승인");
     saved(cx, pane, "reassign", id, "desk").await;
-    saved(cx, pane, "approve", id, TEST_REPO).await;
-    refused(cx, pane, "publish", id, "", "연결이 아직 없어").await;
+    saved_send(
+        server,
+        "approve",
+        id,
+        Some(("targetRepo", TEST_REPO.to_string())),
+    );
+    refused_send(server, "publish", id, None, "연결이 아직 없어");
     saved(cx, pane, "link", id, "acme/app#13").await;
-    refused(cx, pane, "publish", id, "", "다시 승인").await;
+    refused_send(server, "publish", id, None, "다시 승인");
+}
+
+fn send_incident(
+    server: &Server,
+    action: &str,
+    id: &str,
+    typed: factory_incidents_pane::incident_action::TypedValue,
+) -> Result<desk_protocol::ops_studios::IncidentActionResponse, String> {
+    let body = json!({ "id": id, "draftId": id, "projectId": "proj-nav-1" })
+        .as_object()
+        .expect("object body")
+        .clone();
+    server
+        .runtime
+        .block_on(factory_incidents_pane::incident_action::send(
+            &server.client,
+            action,
+            body,
+            typed,
+        ))
+}
+
+fn refused_send(
+    server: &Server,
+    action: &str,
+    id: &str,
+    typed: factory_incidents_pane::incident_action::TypedValue,
+    reason: &str,
+) {
+    let error =
+        send_incident(server, action, id, typed).expect_err("a refused action must not look done");
+    assert!(error.contains(reason), "{action}: {error}");
+}
+
+fn saved_send(
+    server: &Server,
+    action: &str,
+    id: &str,
+    typed: factory_incidents_pane::incident_action::TypedValue,
+) {
+    send_incident(server, action, id, typed).unwrap_or_else(|error| panic!("{action}: {error}"));
 }
 
 fn report(server: &Server, summary: &str) -> String {
