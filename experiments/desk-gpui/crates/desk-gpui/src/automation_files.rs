@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use desk_protocol::{AutomationExportFile, SkippedAutomation};
 use serde_json::{Value, json};
@@ -10,6 +11,24 @@ const SAME_NAME_TRIES: usize = 100;
 const MAX_IMPORT_ZIP_BYTES: u64 = 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_STEM_BYTES: usize = 200;
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const O_NONBLOCK_FLAG: i32 = 0x0000_0004;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const O_CLOEXEC_FLAG: i32 = 0x0100_0000;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const ELOOP_ERRNO: i32 = 62;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK_FLAG: i32 = 0x0000_0800;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_CLOEXEC_FLAG: i32 = 0x0008_0000;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ELOOP_ERRNO: i32 = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAutomations {
@@ -58,27 +77,55 @@ pub fn downloads_folder() -> PathBuf {
     if downloads.is_dir() { downloads } else { home }
 }
 
+pub fn save_automations_gated(
+    folder: Option<&Path>,
+    export: AutomationExportFile,
+    gate: &Mutex<u64>,
+    expected_gen: u64,
+) -> Result<Option<SavedAutomations>, String> {
+    let bytes = if export.count == 0 {
+        None
+    } else {
+        Some(
+            decode_base64(&export.zip_base64)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or("서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.")?,
+        )
+    };
+    let resolved_folder = folder.map(PathBuf::from).unwrap_or_else(downloads_folder);
+    let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
+    if *guard != expected_gen {
+        return Ok(None);
+    }
+    let path = match bytes {
+        Some(bytes) => Some(write_new_file(&resolved_folder, &export.file_name, &bytes)?),
+        None => None,
+    };
+    drop(guard);
+    Ok(Some(SavedAutomations {
+        path,
+        count: export.count,
+        skipped: export.skipped,
+    }))
+}
+
+#[cfg(test)]
 pub fn save_automations(
     folder: &Path,
     export: AutomationExportFile,
 ) -> Result<SavedAutomations, String> {
-    let path = if export.count == 0 {
-        None
-    } else {
-        let bytes = decode_base64(&export.zip_base64)
-            .filter(|bytes| !bytes.is_empty())
-            .ok_or("서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.")?;
-        Some(write_new_file(folder, &export.file_name, &bytes)?)
-    };
-    Ok(SavedAutomations {
-        path,
-        count: export.count,
-        skipped: export.skipped,
-    })
+    let gate = Mutex::new(0u64);
+    save_automations_gated(Some(folder), export, &gate, 0)?
+        .ok_or_else(|| "내보내기 요청이 취소됐어요.".to_string())
 }
 
 fn is_reserved_windows_name(stem: &str) -> bool {
-    let head = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    let head = stem
+        .split('.')
+        .next()
+        .unwrap_or(stem)
+        .trim()
+        .to_ascii_uppercase();
     matches!(head.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (head.len() == 4
             && (head.starts_with("COM") || head.starts_with("LPT"))
@@ -125,11 +172,52 @@ fn sanitize_export_file_name(raw: &str) -> Result<String, String> {
     Ok(stem.to_string())
 }
 
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn folder_matches_id(folder: &Path, expected: (u64, u64)) -> bool {
+    std::fs::symlink_metadata(folder).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_dir() && file_id(&meta) == expected
+    })
+}
+
+#[cfg(unix)]
+fn remove_if_same_file(
+    folder: &Path,
+    expected_folder: (u64, u64),
+    path: &Path,
+    created: (u64, u64),
+) {
+    if !folder_matches_id(folder, expected_folder) {
+        return;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.file_type().is_file() && file_id(&meta) == created
+    }) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_if_same_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let stem = sanitize_export_file_name(name)?;
     let failed = |err: std::io::Error| {
         format!(
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
+            folder.display()
+        )
+    };
+    let folder_changed = || {
+        format!(
+            "{} 폴더가 저장 도중 바뀌어서 파일을 저장하지 않았어요.",
             folder.display()
         )
     };
@@ -140,22 +228,46 @@ fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, St
             folder.display()
         ));
     }
+    #[cfg(unix)]
+    let expected_folder = file_id(&folder_meta);
     for turn in 1..=SAME_NAME_TRIES {
+        #[cfg(unix)]
+        if !folder_matches_id(folder, expected_folder) {
+            return Err(folder_changed());
+        }
         let path = folder.join(match turn {
             1 => format!("{stem}.zip"),
             _ => format!("{stem}-{turn}.zip"),
         });
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG);
+        }
+        let mut file = match options.open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(failed(err)),
         };
+        #[cfg(unix)]
+        let created_id = {
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(err) => return Err(failed(err)),
+            };
+            file_id(&meta)
+        };
+        #[cfg(unix)]
+        if !folder_matches_id(folder, expected_folder) {
+            return Err(folder_changed());
+        }
         if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            let _ = std::fs::remove_file(&path);
+            #[cfg(unix)]
+            remove_if_same_file(folder, expected_folder, &path, created_id);
+            #[cfg(not(unix))]
+            remove_if_same_file(&path);
             return Err(failed(err));
         }
         return Ok(path);
@@ -179,7 +291,30 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
         return None;
     }
     let path = Path::new(typed.trim());
-    let meta = match std::fs::symlink_metadata(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG | O_NONBLOCK_FLAG);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(ELOOP_ERRNO) {
+                return Some(Err(format!(
+                    "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
+                    path.display()
+                )));
+            }
+            return Some(Err(format!(
+                "{} 파일을 읽지 못했어요. ({err})",
+                path.display()
+            )));
+        }
+    };
+    let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(err) => {
             return Some(Err(format!(
@@ -188,7 +323,7 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
             )));
         }
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return Some(Err(format!(
             "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
             path.display()
@@ -200,15 +335,6 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
             path.display()
         )));
     }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            return Some(Err(format!(
-                "{} 파일을 읽지 못했어요. ({err})",
-                path.display()
-            )));
-        }
-    };
     let mut bytes = Vec::new();
     if let Err(err) = file.take(MAX_IMPORT_ZIP_BYTES + 1).read_to_end(&mut bytes) {
         return Some(Err(format!(
@@ -289,6 +415,18 @@ mod tests {
     }
 
     #[test]
+    fn stale_generation_never_writes_a_file() {
+        let folder = folder("stale-gate");
+        let gate = Mutex::new(2u64);
+        let zip = encode_base64(b"PK\x05\x06");
+        let res = save_automations_gated(Some(&folder), export(1, &zip), &gate, 1)
+            .expect("stale check succeeds");
+        assert_eq!(res, None);
+        assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn unsafe_file_names_and_symlink_targets_are_rejected() {
         let folder = folder("unsafe");
         let zip = encode_base64(b"PK\x05\x06");
@@ -311,6 +449,7 @@ mod tests {
             "nul",
             "LPT1.zip",
             "CON.backup.zip",
+            "CON .backup.zip",
             "evil.sh",
             "evil.command",
         ] {
@@ -381,6 +520,12 @@ mod tests {
                 Some(Err(reason)) if reason.contains("일반 파일")
             ));
         }
+        let dir_zip = folder.join("dir.zip");
+        std::fs::create_dir_all(&dir_zip).expect("dir zip");
+        assert!(matches!(
+            saved_file_payload(dir_zip.to_str().expect("utf8")),
+            Some(Err(reason)) if reason.contains("일반 파일")
+        ));
         assert_eq!(
             saved_file_payload(real.to_str().expect("utf8")),
             Some(Ok(json!({"zipBase64": encode_base64(b"PK\x05\x06")})))
