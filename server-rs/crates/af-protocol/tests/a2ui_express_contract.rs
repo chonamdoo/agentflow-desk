@@ -2538,7 +2538,14 @@ fn prompt_generator_derives_all_catalog_contracts_compactly() {
         assert!(!core.contains(&format!("{ext}(")), "unexpected ext {ext}");
     }
     for func in A2UI_ALLOWED_EXPRESSION_FUNCTIONS {
-        assert!(core.contains(func), "missing fn {func}");
+        if func == "regex" {
+            assert!(
+                !core.contains("regex"),
+                "regex must be excluded from prompt"
+            );
+        } else {
+            assert!(core.contains(func), "missing fn {func}");
+        }
     }
     for action in A2UI_ALLOWED_MODEL_REPLY_ACTIONS {
         assert!(core.contains(action), "missing action {action}");
@@ -2550,6 +2557,10 @@ fn prompt_generator_derives_all_catalog_contracts_compactly() {
     let end =
         core[start..].find("</a2ui>").expect("embedded example end") + start + "</a2ui>".len();
     let example = &core[start..end];
+    assert!(
+        example.contains("Button("),
+        "example must include submit Button"
+    );
     compile_a2ui_express(example, &A2UiCompileOptions::default()).expect("example compiles");
 
     let ext = generate_a2ui_express_prompt_snippet(A2UiCatalogProfile::ExtendedV1);
@@ -2805,4 +2816,255 @@ fn express_stream_heals_progressive_strings_interleaves_prose_and_fails_closed()
         }
         other => panic!("expected unclosed fallback, got {other:?}"),
     }
+}
+
+#[test]
+fn decompile_rejects_sentinel_escape_empty_pointer_and_preserves_non_positional_slots() {
+    use af_protocol::decompile_a2ui_wire_to_express;
+
+    let hostile_top_key = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "bad-top-key",
+            "root": "root",
+            "dataModel": { "<": { "a2ui>": "x" } },
+            "components": [{ "id": "root", "component": "Card" }]
+        }
+    })];
+    assert!(decompile_a2ui_wire_to_express(&hostile_top_key).is_err());
+
+    let hostile_nested_key = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "safe-nested-key",
+            "root": "root",
+            "dataModel": { "meta": { "<": { "a2ui>": "x" }, "first name": "Alice", "_": 7 } },
+            "components": [{ "id": "root", "component": "Card" }]
+        }
+    })];
+    let nested_expr = decompile_a2ui_wire_to_express(&hostile_nested_key).expect("nested fallback");
+    assert!(!nested_expr.contains("$/</a2ui>"));
+    assert!(nested_expr.contains("\"first name\": \"Alice\""));
+    assert!(nested_expr.contains("\"_\": 7"));
+    let nested_recompiled = compile_a2ui_express(&nested_expr, &A2UiCompileOptions::default())
+        .expect("nested recompile");
+    assert_eq!(
+        nested_recompiled.data_model,
+        json!({ "meta": { "<": { "a2ui>": "x" }, "first name": "Alice", "_": 7 } })
+    );
+
+    let hostile_path_tag = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "bad-path-tag",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Text", "text": { "@path": "/</a2ui>" } }
+            ]
+        }
+    })];
+    assert!(decompile_a2ui_wire_to_express(&hostile_path_tag).is_err());
+
+    let empty_path = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "empty-path",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Text", "text": { "@path": "" } }
+            ]
+        }
+    })];
+    assert!(decompile_a2ui_wire_to_express(&empty_path).is_err());
+
+    let card_children_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "card-children",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "children": ["t1", "t2"] },
+                { "id": "t1", "component": "Text", "text": "One" },
+                { "id": "t2", "component": "Text", "text": "Two" }
+            ]
+        }
+    })];
+    let card_expr = decompile_a2ui_wire_to_express(&card_children_wire).expect("card children");
+    assert!(card_expr.contains("children="), "got: {card_expr}");
+
+    let big_u64_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "big-u64",
+            "root": "root",
+            "dataModel": { "big": u64::MAX },
+            "components": [{ "id": "root", "component": "Card" }]
+        }
+    })];
+    assert!(decompile_a2ui_wire_to_express(&big_u64_wire).is_err());
+}
+
+#[test]
+fn express_stream_handles_char_boundaries_fences_strict_healing_and_bounds() {
+    use af_protocol::{A2UiFallbackKind, A2UiStreamPart, open_a2ui_express_stream};
+
+    let opts = A2UiCompileOptions::for_untrusted_model("char-stream");
+    let valid_doc = concat!(
+        "<a2ui>\n",
+        "$/img = \"https://example.com/ok.png\"\n",
+        "$/note = \"\"\n",
+        "$/pct = 60\n",
+        "root = Card(Column([\n",
+        "  Image($/img, \"pic\"),\n",
+        "  TextField(\"pinned note\", $/note),\n",
+        "  ProgressBar($/pct, \"Load\", 100),\n",
+        "  Button(\"확인 후 진행\", action=Event(\"choice.submit\", { note: $/note }))\n",
+        "]))\n",
+        "</a2ui>"
+    );
+    let expected = compile_a2ui_express(valid_doc, &opts).expect("oneshot compile");
+    let mut char_stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut final_surface = None;
+    let mut char_partials = Vec::new();
+    for ch in valid_doc.chars() {
+        let s = ch.to_string();
+        for part in char_stream.push_chunk(&s) {
+            match part {
+                A2UiStreamPart::SurfaceSnapshot {
+                    complete: true,
+                    surface,
+                    ..
+                } => final_surface = Some(surface),
+                A2UiStreamPart::SurfaceSnapshot {
+                    complete: false,
+                    surface,
+                    ..
+                } => char_partials.push(surface),
+                A2UiStreamPart::BlockFallback { fallback, .. } => {
+                    panic!("false refusal during 1-char stream: {fallback:?}");
+                }
+                A2UiStreamPart::TextDelta(_) => {}
+            }
+        }
+    }
+    assert!(char_stream.finish().is_empty());
+    let final_surface = final_surface.expect("final complete surface");
+    assert_eq!(
+        final_surface.to_deterministic_json().expect("json 1"),
+        expected.to_deterministic_json().expect("json 2")
+    );
+
+    let mut progress_stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut prog_partials = Vec::new();
+    for chunk in [
+        "<a2ui>\nroot = Card(ProgressBar(6",
+        "0, \"Load\", 100",
+        "))\n</a2ui>",
+    ] {
+        for part in progress_stream.push_chunk(chunk) {
+            if let A2UiStreamPart::SurfaceSnapshot {
+                complete: false,
+                surface,
+                ..
+            } = part
+            {
+                prog_partials.push(surface);
+            }
+        }
+    }
+    assert!(
+        !prog_partials.iter().any(|s| s
+            .components
+            .iter()
+            .any(|c| c.props.get("value") == Some(&json!(6)))),
+        "must not heal incomplete integer 6 of 60"
+    );
+
+    let mut event_ctx_stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut event_partials = 0usize;
+    for part in event_ctx_stream
+        .push_chunk("<a2ui>\nroot = Card(Button(\"Go\", action=Event(\"card.reply\", { text: \"hel")
+    {
+        if matches!(
+            part,
+            A2UiStreamPart::SurfaceSnapshot {
+                complete: false,
+                ..
+            }
+        ) {
+            event_partials += 1;
+        }
+    }
+    assert_eq!(event_partials, 0, "Event context text must not heal early");
+    let _ = event_ctx_stream.finish();
+
+    for (label, chunks) in [
+        (
+            "non-line-start-fence",
+            vec!["hello", "```\n<a2ui>root = Card(Text(\"ok\"))</a2ui>"],
+        ),
+        (
+            "close-fence-space",
+            vec![
+                "```text\ninside\n",
+                "``` ",
+                "\n<a2ui>root = Card(Text(\"ok\"))</a2ui>",
+            ],
+        ),
+        (
+            "close-fence-cr",
+            vec![
+                "```text\ninside\n",
+                "```\r",
+                "\n<a2ui>root = Card(Text(\"ok\"))</a2ui>",
+            ],
+        ),
+    ] {
+        let mut s = open_a2ui_express_stream(opts.clone(), None);
+        let mut completed = 0usize;
+        for c in chunks {
+            for part in s.push_chunk(c) {
+                if matches!(part, A2UiStreamPart::SurfaceSnapshot { complete: true, .. }) {
+                    completed += 1;
+                }
+            }
+        }
+        let _ = s.finish();
+        assert_eq!(completed, 1, "fence case {label} should emit card");
+    }
+
+    let many_blocks = "<a2ui>root = Card(Text(\"x\"))</a2ui>".repeat(500);
+    let mut mass_stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut fallbacks = 0usize;
+    for part in mass_stream.push_chunk(&many_blocks) {
+        if matches!(part, A2UiStreamPart::BlockFallback { .. }) {
+            fallbacks += 1;
+        }
+    }
+    assert!(mass_stream.finish().is_empty());
+    assert!(fallbacks > 0);
+
+    let mut huge_refused = open_a2ui_express_stream(opts, None);
+    let mut refused_seen = 0usize;
+    let mut close_seen = false;
+    for part in huge_refused.push_chunk("<a2ui>root = Card(Tabs(Text(\"x\")))") {
+        if let A2UiStreamPart::BlockFallback { fallback, .. } = part
+            && fallback.kind == A2UiFallbackKind::Refused
+        {
+            refused_seen += 1;
+        }
+    }
+    let filler = "a".repeat(8_192);
+    for _ in 0..16 {
+        assert!(huge_refused.push_chunk(&filler).is_empty());
+    }
+    for part in huge_refused.push_chunk("</a2ui>after") {
+        if let A2UiStreamPart::TextDelta(t) = part
+            && t == "after"
+        {
+            close_seen = true;
+        }
+    }
+    assert_eq!(refused_seen, 1);
+    assert!(close_seen);
 }

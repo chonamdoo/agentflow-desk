@@ -9,7 +9,7 @@ metadata:
 
 # A2UI Express
 
-Use one complete `<a2ui>...</a2ui>` block directly in the reply, outside Markdown fences and quoted code. Write Express source only; do not write `surface(...)`, direct JSON, or fenced card blocks. The host compiles Express to `v1.0` wire messages.
+Use one complete Express block directly in the reply, outside Markdown fences and quoted code. Write Express source only; do not write `surface(...)`, direct JSON, or fenced card blocks. The host compiles Express to `v1.0` wire messages.
 
 ## Core Catalog (17 Components)
 
@@ -23,7 +23,7 @@ Use one complete `<a2ui>...</a2ui>` block directly in the reply, outside Markdow
 - Required root: `root = Component(...)`. Reuse shared subtrees by assigning an identifier.
 - Positional omission: use `_` to skip an earlier positional argument, or omit trailing optional arguments.
 - Events: pass `action=Event(name, context?)` as a keyword argument. Allowed model actions: `choice.submit`, `form.submit`, `card.reply`.
-- Expressions: use whitelisted `?fn(...)` calls: `formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `upper`, `lower`, `trim`, `pluralize`, `required`, `length`, `regex`, `email`, `numeric`, `and`, `or`, `not`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `if`.
+- Expressions: use whitelisted `?fn(...)` calls: `formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `upper`, `lower`, `trim`, `pluralize`, `required`, `length`, `email`, `numeric`, `and`, `or`, `not`, `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `if`.
 
 ## Examples
 

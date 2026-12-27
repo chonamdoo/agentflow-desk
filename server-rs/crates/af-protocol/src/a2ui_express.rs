@@ -9664,6 +9664,9 @@ pub fn is_secret_field_hint(text: &str) -> bool {
 pub const A2UI_DEFAULT_PROGRESSIVE_KEYS: [&str; 5] =
     ["text", "label", "title", "subtitle", "description"];
 
+const A2UI_STREAM_MAX_PROSE_PENDING_BYTES: usize = 4_096;
+const A2UI_STREAM_MAX_HEAL_ATTEMPTS_PER_BLOCK: usize = 64;
+
 pub fn generate_a2ui_express_prompt_snippet(profile: A2UiCatalogProfile) -> String {
     let mut components: Vec<String> = A2UI_CORE_CATALOG_COMPONENTS
         .iter()
@@ -9678,17 +9681,22 @@ pub fn generate_a2ui_express_prompt_snippet(profile: A2UiCatalogProfile) -> Stri
             components.push(format!("{name}({})", sig.join(",")));
         }
     }
-    let funcs = A2UI_ALLOWED_EXPRESSION_FUNCTIONS.join(",");
+    let funcs = A2UI_ALLOWED_EXPRESSION_FUNCTIONS
+        .iter()
+        .copied()
+        .filter(|f| *f != "regex")
+        .collect::<Vec<_>>()
+        .join(",");
     let actions = A2UI_ALLOWED_MODEL_REPLY_ACTIONS.join(",");
     let rejected = A2UI_REJECTED_CATALOG_COMPONENTS.join(",");
     format!(
-        "<a2ui> Express (no JSON/surface()):\n{}\n$/p=v; root=C(..); _ omit; action=Event(n,ctx?)\n?fn:{funcs}\nAct:{actions}\nNo:{rejected};no secret/trust/approval\nEx:<a2ui>$/s=\"\";root=Card(ChoicePicker([{{id:\"a\",label:\"A\"}}],$/s))</a2ui>",
+        "<a2ui> Express (no JSON/surface()):\n{}\n$/p=v; root=C(..); _ omit; action=Event(n,ctx?)\n?fn:{funcs}\nAct:{actions}\nNo:{rejected};no secret/trust/approval\nEx:<a2ui>$/s=\"\";root=Card(Column([ChoicePicker([{{id:\"a\",label:\"A\"}}],$/s),Button(\"Go\",action=Event(\"choice.submit\",{{s:$/s}}))]))</a2ui>",
         components.join(" ")
     )
 }
 
 fn is_express_bare_ident_key(key: &str) -> bool {
-    if key.is_empty() || RESERVED_KEYWORDS.contains(&key) {
+    if key.is_empty() || key == "_" || RESERVED_KEYWORDS.contains(&key) {
         return false;
     }
     let mut chars = key.chars();
@@ -9702,7 +9710,35 @@ fn is_express_bare_ident_key(key: &str) -> bool {
 }
 
 fn is_express_binding_ident(id: &str) -> bool {
-    is_express_bare_ident_key(id) && id != "_"
+    is_express_bare_ident_key(id)
+}
+
+fn is_express_pointer_disallowed_byte(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b','
+                | b'='
+                | b':'
+                | b';'
+                | b'"'
+                | b'\''
+                | b'<'
+                | b'>'
+        )
+}
+
+fn can_encode_pointer_segment(seg: &str) -> bool {
+    if seg.is_empty() || UNSAFE_POINTER_SEGMENTS.contains(&seg) {
+        return false;
+    }
+    let escaped = seg.replace('~', "~0").replace('/', "~1");
+    !escaped.bytes().any(is_express_pointer_disallowed_byte)
 }
 
 fn format_express_string(s: &str) -> String {
@@ -9725,26 +9761,16 @@ fn format_express_string(s: &str) -> String {
 }
 
 fn encode_express_pointer(segments: &[String]) -> Result<String, A2UiExpressError> {
+    if segments.is_empty() {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::UnsafePointer,
+            "JSON pointer cannot be empty in A2UI Express",
+        ));
+    }
     let mut out = String::from("$");
     for seg in segments {
         let escaped = seg.replace('~', "~0").replace('/', "~1");
-        if escaped.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'(' | b')'
-                        | b'['
-                        | b']'
-                        | b'{'
-                        | b'}'
-                        | b','
-                        | b'='
-                        | b':'
-                        | b';'
-                        | b'"'
-                        | b'\''
-                )
-        }) {
+        if escaped.is_empty() || escaped.bytes().any(is_express_pointer_disallowed_byte) {
             return Err(A2UiExpressError::new(
                 A2UiRejectionCode::InvalidSyntax,
                 format!("data model key '{seg}' cannot be encoded as A2UI Express $/pointer"),
@@ -9789,7 +9815,17 @@ fn decompile_value_expr(
     match value {
         Value::Null => Ok("null".to_string()),
         Value::Bool(b) => Ok(b.to_string()),
-        Value::Number(n) => Ok(n.to_string()),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64()
+                && u > i64::MAX as u64
+            {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidSyntax,
+                    format!("integer literal '{u}' exceeds A2UI Express i64 range"),
+                ));
+            }
+            Ok(n.to_string())
+        }
         Value::String(s) => Ok(format_express_string(s)),
         Value::Array(items) => {
             let mut rendered = Vec::with_capacity(items.len());
@@ -9803,31 +9839,20 @@ fn decompile_value_expr(
                 && map.len() == 1
                 && let Some(ptr) = map.get("@path").and_then(Value::as_str)
             {
+                if ptr.is_empty() || !ptr.starts_with('/') {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnsafePointer,
+                        format!("pointer '{ptr}' cannot be encoded in A2UI Express"),
+                    ));
+                }
                 validate_json_pointer(ptr)?;
-                let pointer_str = format!("${ptr}");
-                if pointer_str[1..].bytes().any(|b| {
-                    b.is_ascii_whitespace()
-                        || matches!(
-                            b,
-                            b'(' | b')'
-                                | b'['
-                                | b']'
-                                | b'{'
-                                | b'}'
-                                | b','
-                                | b'='
-                                | b':'
-                                | b';'
-                                | b'"'
-                                | b'\''
-                        )
-                }) {
+                if ptr.bytes().any(is_express_pointer_disallowed_byte) {
                     return Err(A2UiExpressError::new(
                         A2UiRejectionCode::InvalidSyntax,
                         format!("pointer '{ptr}' cannot be encoded in A2UI Express"),
                     ));
                 }
-                return Ok(pointer_str);
+                return Ok(format!("${ptr}"));
             }
             if allow_express_nodes
                 && let Some(func) = map.get("@call").and_then(Value::as_str)
@@ -9923,6 +9948,12 @@ fn collect_data_bindings(
                 }
                 return Ok(());
             }
+            if !path.is_empty() && map.keys().any(|k| !can_encode_pointer_segment(k)) {
+                let ptr = encode_express_pointer(path)?;
+                let rhs = decompile_value_expr(value, false)?;
+                out.push(format!("{ptr} = {rhs}"));
+                return Ok(());
+            }
             let sorted: BTreeMap<&String, &Value> = map.iter().collect();
             for (k, v) in sorted {
                 path.push(k.clone());
@@ -9976,6 +10007,8 @@ impl<'a> DecompileCtx<'a> {
         let sig = component_positional_signature(&node.component);
         let mut positional = Vec::with_capacity(sig.len());
         let mut consumed_props = HashSet::new();
+        let mut consumed_child = false;
+        let mut consumed_children = false;
         let mut keyword = Vec::new();
 
         for &slot in sig {
@@ -9983,6 +10016,7 @@ impl<'a> DecompileCtx<'a> {
                 "child" => {
                     if let Some(cid) = node.child.as_deref() {
                         positional.push(Some(self.render_child(cid)?));
+                        consumed_child = true;
                     } else if node.component == "Button"
                         && let Some(lbl) = node.props.get("label")
                     {
@@ -9999,8 +10033,10 @@ impl<'a> DecompileCtx<'a> {
                             rendered.push(self.render_child(cid)?);
                         }
                         positional.push(Some(format!("[{}]", rendered.join(", "))));
+                        consumed_children = true;
                     } else if matches!(node.component.as_str(), "Row" | "Column" | "List") {
                         positional.push(Some("[]".to_string()));
+                        consumed_children = true;
                     } else {
                         positional.push(None);
                     }
@@ -10023,9 +10059,29 @@ impl<'a> DecompileCtx<'a> {
             }
         }
 
+        if !consumed_child && let Some(cid) = node.child.as_deref() {
+            keyword.push(("child".to_string(), self.render_child(cid)?));
+        }
+        if !consumed_children && !node.children.is_empty() {
+            let mut rendered = Vec::with_capacity(node.children.len());
+            for cid in &node.children {
+                rendered.push(self.render_child(cid)?);
+            }
+            keyword.push(("children".to_string(), format!("[{}]", rendered.join(", "))));
+        }
+
         for (k, v) in &node.props {
             if consumed_props.contains(k.as_str()) {
                 continue;
+            }
+            if matches!(k.as_str(), "id" | "component" | "type") {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidProps,
+                    format!(
+                        "reserved wire property '{k}' on '{}' cannot be encoded as keyword argument",
+                        node.component
+                    ),
+                ));
             }
             if !is_express_bare_ident_key(k) {
                 return Err(A2UiExpressError::new(
@@ -10047,6 +10103,39 @@ impl<'a> DecompileCtx<'a> {
         let args_str = format_express_call_args(positional, keyword);
         Ok(format!("{}({args_str})", node.component))
     }
+}
+
+fn normalized_decompile_tree(
+    by_id: &HashMap<&str, &A2UiWireComponent>,
+    id: &str,
+) -> Result<Value, A2UiExpressError> {
+    let node = by_id.get(id).copied().ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::DanglingComponentRef,
+            format!("missing component '{id}' during round-trip check"),
+        )
+    })?;
+    let child = match node.child.as_deref() {
+        Some(cid) => normalized_decompile_tree(by_id, cid)?,
+        None => Value::Null,
+    };
+    let mut children = Vec::with_capacity(node.children.len());
+    for cid in &node.children {
+        children.push(normalized_decompile_tree(by_id, cid)?);
+    }
+    let mut props = Map::new();
+    for (k, v) in &node.props {
+        props.insert(k.clone(), canonicalize_value(v));
+    }
+    let mut obj = Map::new();
+    obj.insert(
+        "component".to_string(),
+        Value::String(node.component.clone()),
+    );
+    obj.insert("child".to_string(), child);
+    obj.insert("children".to_string(), Value::Array(children));
+    obj.insert("props".to_string(), Value::Object(props));
+    Ok(Value::Object(obj))
 }
 
 pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2UiExpressError> {
@@ -10110,7 +10199,7 @@ pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2Ui
     }
 
     let ctx = DecompileCtx {
-        by_id,
+        by_id: by_id.clone(),
         hoisted,
         ident_map,
     };
@@ -10136,7 +10225,38 @@ pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2Ui
     let mut body = Vec::with_capacity(data_lines.len() + comp_lines.len());
     body.extend(data_lines);
     body.extend(comp_lines);
-    Ok(format!("<a2ui>\n{}\n</a2ui>", body.join("\n")))
+    let express = format!("<a2ui>\n{}\n</a2ui>", body.join("\n"));
+    if express.len() > options.input_limits.max_source_bytes {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "decompiled A2UI Express exceeds maximum source byte limit",
+        ));
+    }
+
+    let mut recompile_opts = options;
+    recompile_opts.surface_id = surface.surface_id.clone();
+    recompile_opts.catalog_id = surface.catalog_id.clone();
+    let recompiled = compile_a2ui_express(&express, &recompile_opts)?;
+    if canonicalize_value(&surface.data_model) != canonicalize_value(&recompiled.data_model) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "decompiled Express data model mismatch on round-trip verification",
+        ));
+    }
+    let recompiled_by_id: HashMap<&str, &A2UiWireComponent> = recompiled
+        .components
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    if normalized_decompile_tree(&by_id, &surface.root)?
+        != normalized_decompile_tree(&recompiled_by_id, &recompiled.root)?
+    {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::InvalidLegacyRecord,
+            "decompiled Express component tree mismatch on round-trip verification",
+        ));
+    }
+    Ok(express)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10166,9 +10286,12 @@ pub struct A2UiExpressStream {
     at_line_start: bool,
     in_md_fence: Option<(char, usize)>,
     block_buf: String,
+    refused_tail: String,
     block_index: usize,
     block_refused: bool,
     last_emitted_json: Option<String>,
+    heal_attempts: usize,
+    last_heal_len: usize,
 }
 
 pub fn open_a2ui_express_stream(
@@ -10196,9 +10319,12 @@ impl A2UiExpressStream {
             at_line_start: true,
             in_md_fence: None,
             block_buf: String::new(),
+            refused_tail: String::new(),
             block_index: 0,
             block_refused: false,
             last_emitted_json: None,
+            heal_attempts: 0,
+            last_heal_len: 0,
         }
     }
 
@@ -10211,24 +10337,44 @@ impl A2UiExpressStream {
     }
 
     fn reset_block(&mut self) {
-        self.block_buf.clear();
+        self.block_buf = String::new();
+        self.refused_tail.clear();
         self.block_refused = false;
         self.last_emitted_json = None;
+        self.heal_attempts = 0;
+        self.last_heal_len = 0;
         self.block_index = self.block_index.saturating_add(1);
         self.state = StreamState::Prose;
         self.at_line_start = false;
     }
 
+    fn poison_block(&mut self) {
+        self.block_refused = true;
+        let keep = trailing_tag_prefix_len(&self.block_buf, "</a2ui>");
+        self.refused_tail = self.block_buf[self.block_buf.len() - keep..].to_string();
+        self.block_buf = String::new();
+    }
+
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<A2UiStreamPart> {
         let mut parts = Vec::new();
-        let mut remaining = chunk;
-        while !remaining.is_empty() {
+        let mut pending = chunk.to_string();
+        loop {
             match self.state {
                 StreamState::Prose => {
-                    remaining = self.consume_prose(remaining, &mut parts);
+                    let src = std::mem::take(&mut pending);
+                    if let Some(leftover) = self.step_prose(&src, &mut parts) {
+                        pending = leftover;
+                    } else {
+                        break;
+                    }
                 }
                 StreamState::InBlock => {
-                    remaining = self.consume_block(remaining, &mut parts);
+                    let src = std::mem::take(&mut pending);
+                    if let Some(leftover) = self.step_block(&src, &mut parts) {
+                        pending = leftover;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -10274,7 +10420,7 @@ impl A2UiExpressStream {
         parts
     }
 
-    fn consume_prose<'a>(&mut self, input: &'a str, parts: &mut Vec<A2UiStreamPart>) -> &'a str {
+    fn step_prose(&mut self, input: &str, parts: &mut Vec<A2UiStreamPart>) -> Option<String> {
         self.prose_pending.push_str(input);
         let mut emit_buf = String::new();
         let mut open_found = false;
@@ -10303,17 +10449,16 @@ impl A2UiExpressStream {
                     self.at_line_start = false;
                 } else {
                     let trimmed = self.prose_pending.trim_start();
-                    let could_be_fence = trimmed.is_empty()
-                        || trimmed.chars().all(|c| c == '`')
-                        || trimmed.chars().all(|c| c == '~');
-                    if could_be_fence {
-                        break;
-                    }
-                    if self.in_md_fence.is_some() {
+                    let under_cap = self.prose_pending.len() < A2UI_STREAM_MAX_PROSE_PENDING_BYTES;
+                    if let Some((fc, flen)) = self.in_md_fence {
+                        if under_cap && is_potential_md_fence_close(trimmed, fc, flen) {
+                            break;
+                        }
+                        self.at_line_start = false;
                         emit_buf.push_str(&std::mem::take(&mut self.prose_pending));
                         break;
                     }
-                    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    if under_cap && is_potential_md_fence_open(trimmed) {
                         break;
                     }
                     self.at_line_start = false;
@@ -10368,11 +10513,14 @@ impl A2UiExpressStream {
         if open_found {
             let leftover = std::mem::take(&mut self.prose_pending);
             self.state = StreamState::InBlock;
-            self.block_buf.clear();
+            self.block_buf = String::new();
+            self.refused_tail.clear();
             self.block_refused = false;
             self.last_emitted_json = None;
+            self.heal_attempts = 0;
+            self.last_heal_len = 0;
             if self.block_index >= A2UI_MAX_BLOCKS_PER_DOCUMENT {
-                self.block_refused = true;
+                self.poison_block();
                 if let Some(fallback) =
                     malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, String::new())
                         .fallback
@@ -10383,32 +10531,64 @@ impl A2UiExpressStream {
                     });
                 }
             }
-            self.consume_block(&leftover, parts);
-            return "";
+            return Some(leftover);
         }
 
-        ""
+        None
     }
 
-    fn consume_block<'a>(&mut self, input: &'a str, parts: &mut Vec<A2UiStreamPart>) -> &'a str {
+    fn step_block(&mut self, input: &str, parts: &mut Vec<A2UiStreamPart>) -> Option<String> {
         let close_tag = "</a2ui>";
+        if self.block_refused {
+            if input.is_empty() {
+                return None;
+            }
+            let mut scan = std::mem::take(&mut self.refused_tail);
+            scan.push_str(input);
+            if let Some(end_idx) = scan.find(close_tag) {
+                let after = scan[end_idx + close_tag.len()..].to_string();
+                self.reset_block();
+                return (!after.is_empty()).then_some(after);
+            }
+            let keep = trailing_tag_prefix_len(&scan, close_tag);
+            self.refused_tail = scan[scan.len() - keep..].to_string();
+            return None;
+        }
+
         let search_base = self.block_buf.len();
         self.block_buf.push_str(input);
 
-        if self.block_buf.len() > self.options.input_limits.max_source_bytes && !self.block_refused
-        {
-            self.block_refused = true;
-            if let Some(fallback) = malformed_card_resolution(
-                A2UiRejectionCode::SizeLimitExceeded,
-                extract_plain_text_from_malformed(&self.block_buf),
-            )
-            .fallback
+        if self.block_buf.len() > self.options.input_limits.max_source_bytes {
+            let fallback_text = extract_plain_text_from_malformed(
+                &self.block_buf[..self.block_buf.len().min(A2UI_MAX_STRING_LEN)],
+            );
+            let scan_end = self.block_buf.find(close_tag);
+            if let Some(end_idx) = scan_end {
+                let after = self.block_buf[end_idx + close_tag.len()..].to_string();
+                let block_index = self.block_index;
+                self.reset_block();
+                if let Some(fallback) =
+                    malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, fallback_text)
+                        .fallback
+                {
+                    parts.push(A2UiStreamPart::BlockFallback {
+                        block_index,
+                        fallback,
+                    });
+                }
+                return (!after.is_empty()).then_some(after);
+            }
+            self.poison_block();
+            if let Some(fallback) =
+                malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, fallback_text)
+                    .fallback
             {
                 parts.push(A2UiStreamPart::BlockFallback {
                     block_index: self.block_index,
                     fallback,
                 });
             }
+            return None;
         }
 
         let scan_start = search_base.saturating_sub(close_tag.len());
@@ -10420,152 +10600,158 @@ impl A2UiExpressStream {
             let end_idx = aligned_start + rel_end;
             let body = self.block_buf[..end_idx].to_string();
             let after = self.block_buf[end_idx + close_tag.len()..].to_string();
-            let was_refused = self.block_refused;
             let block_index = self.block_index;
             let block_opts = self.current_block_options();
             self.reset_block();
 
-            if !was_refused {
-                if body.contains("<a2ui>") {
-                    if let Some(fallback) = malformed_card_resolution(
-                        A2UiRejectionCode::InvalidSyntax,
-                        extract_plain_text_from_malformed(&body),
-                    )
-                    .fallback
-                    {
-                        parts.push(A2UiStreamPart::BlockFallback {
-                            block_index,
-                            fallback,
-                        });
-                    }
-                } else {
-                    let res = resolve_a2ui_express_card(&body, &block_opts);
-                    match res.kind {
-                        A2UiFallbackKind::Rendered => {
-                            if let Some(surface) = res.surface {
-                                parts.push(A2UiStreamPart::SurfaceSnapshot {
-                                    block_index,
-                                    complete: true,
-                                    surface: Box::new(surface),
-                                });
-                            }
+            if body.contains("<a2ui>") {
+                if let Some(fallback) = malformed_card_resolution(
+                    A2UiRejectionCode::InvalidSyntax,
+                    extract_plain_text_from_malformed(&body),
+                )
+                .fallback
+                {
+                    parts.push(A2UiStreamPart::BlockFallback {
+                        block_index,
+                        fallback,
+                    });
+                }
+            } else {
+                let res = resolve_a2ui_express_card(&body, &block_opts);
+                match res.kind {
+                    A2UiFallbackKind::Rendered => {
+                        if let Some(surface) = res.surface {
+                            parts.push(A2UiStreamPart::SurfaceSnapshot {
+                                block_index,
+                                complete: true,
+                                surface: Box::new(surface),
+                            });
                         }
-                        _ => {
-                            if let Some(fallback) = res.fallback {
-                                parts.push(A2UiStreamPart::BlockFallback {
-                                    block_index,
-                                    fallback,
-                                });
-                            }
+                    }
+                    _ => {
+                        if let Some(fallback) = res.fallback {
+                            parts.push(A2UiStreamPart::BlockFallback {
+                                block_index,
+                                fallback,
+                            });
                         }
                     }
                 }
             }
 
-            if !after.is_empty() {
-                let mut rem = after.as_str();
-                while !rem.is_empty() {
-                    rem = match self.state {
-                        StreamState::Prose => self.consume_prose(rem, parts),
-                        StreamState::InBlock => self.consume_block(rem, parts),
-                    };
-                }
-            }
-            return "";
-        }
-
-        if self.block_refused {
-            return "";
+            return (!after.is_empty()).then_some(after);
         }
 
         if self.block_buf.contains("<a2ui>") {
-            self.block_refused = true;
-            if let Some(fallback) = malformed_card_resolution(
-                A2UiRejectionCode::InvalidSyntax,
-                extract_plain_text_from_malformed(&self.block_buf),
-            )
-            .fallback
+            let fallback_text = extract_plain_text_from_malformed(&self.block_buf);
+            self.poison_block();
+            if let Some(fallback) =
+                malformed_card_resolution(A2UiRejectionCode::InvalidSyntax, fallback_text).fallback
             {
                 parts.push(A2UiStreamPart::BlockFallback {
                     block_index: self.block_index,
                     fallback,
                 });
             }
-            return "";
+            return None;
         }
 
         let hold = trailing_tag_prefix_len(&self.block_buf, close_tag);
         let candidate = &self.block_buf[..self.block_buf.len() - hold];
         if candidate.trim().is_empty() {
-            return "";
+            return None;
         }
 
-        if let Some(code) =
-            detect_raw_refusal_reason(candidate, self.options.input_limits.max_string_len)
-        {
-            if code == A2UiRejectionCode::PrivilegedActionForbidden
-                && has_open_allowed_event_prefix(candidate)
-            {
-                return "";
-            }
-            self.block_refused = true;
+        if let Some(code) = detect_closed_early_refusal(candidate) {
+            self.poison_block();
             if let Some(fallback) = refused_card_resolution(code).fallback {
                 parts.push(A2UiStreamPart::BlockFallback {
                     block_index: self.block_index,
                     fallback,
                 });
             }
-            return "";
+            return None;
+        }
+
+        if self.heal_attempts >= A2UI_STREAM_MAX_HEAL_ATTEMPTS_PER_BLOCK {
+            return None;
+        }
+        let min_step = if self.heal_attempts < 16 {
+            1
+        } else {
+            (candidate.len() / 64).max(16)
+        };
+        if candidate.len() < self.last_heal_len.saturating_add(min_step) {
+            return None;
         }
 
         if let Some(healed) = heal_express_stream_source(candidate, &self.progressive_keys) {
+            self.heal_attempts += 1;
+            self.last_heal_len = candidate.len();
             let block_opts = self.current_block_options();
-            match compile_a2ui_express(&healed, &block_opts) {
-                Ok(compiled) => {
-                    match validate_wire_messages(
-                        &compiled.to_wire_json_messages(),
-                        &block_opts,
-                        A2UiReplayMode::Live,
-                    ) {
-                        Ok(validated) => {
-                            if let Ok(json_sig) = validated.surface.to_deterministic_json()
-                                && self.last_emitted_json.as_deref() != Some(json_sig.as_str())
-                            {
-                                self.last_emitted_json = Some(json_sig);
-                                parts.push(A2UiStreamPart::SurfaceSnapshot {
-                                    block_index: self.block_index,
-                                    complete: false,
-                                    surface: Box::new(validated.surface),
-                                });
-                            }
-                        }
-                        Err(err) if is_rule3_refusal_code(err.code) => {
-                            self.block_refused = true;
-                            if let Some(fallback) = refused_card_resolution(err.code).fallback {
-                                parts.push(A2UiStreamPart::BlockFallback {
-                                    block_index: self.block_index,
-                                    fallback,
-                                });
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-                Err(err) if is_rule3_refusal_code(err.code) => {
-                    self.block_refused = true;
-                    if let Some(fallback) = refused_card_resolution(err.code).fallback {
-                        parts.push(A2UiStreamPart::BlockFallback {
-                            block_index: self.block_index,
-                            fallback,
-                        });
-                    }
-                }
-                Err(_) => {}
+            if let Ok(compiled) = compile_a2ui_express(&healed, &block_opts)
+                && let Ok(validated) = validate_wire_messages(
+                    &compiled.to_wire_json_messages(),
+                    &block_opts,
+                    A2UiReplayMode::Live,
+                )
+                && let Ok(json_sig) = validated.surface.to_deterministic_json()
+                && self.last_emitted_json.as_deref() != Some(json_sig.as_str())
+            {
+                self.last_emitted_json = Some(json_sig);
+                parts.push(A2UiStreamPart::SurfaceSnapshot {
+                    block_index: self.block_index,
+                    complete: false,
+                    surface: Box::new(validated.surface),
+                });
             }
         }
 
-        ""
+        None
     }
+}
+
+fn is_potential_md_fence_open(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return true;
+    };
+    if first != '`' && first != '~' {
+        return false;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if fence_len == trimmed.len() {
+        return true;
+    }
+    if fence_len < 3 {
+        return false;
+    }
+    if first == '`' && trimmed[fence_len..].contains('`') {
+        return false;
+    }
+    true
+}
+
+fn is_potential_md_fence_close(trimmed: &str, open_char: char, open_len: usize) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return true;
+    };
+    if first != open_char {
+        return false;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if fence_len == trimmed.len() {
+        return true;
+    }
+    fence_len >= open_len
+        && trimmed[fence_len..]
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\r'))
 }
 
 fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
@@ -10579,12 +10765,17 @@ fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
     0
 }
 
-fn has_open_allowed_event_prefix(candidate: &str) -> bool {
-    let mut in_string: Option<u8> = None;
-    let mut string_start = 0usize;
-    let mut escape = false;
+fn detect_closed_early_refusal(candidate: &str) -> Option<A2UiRejectionCode> {
+    if has_unsafe_control_or_bidi(candidate) {
+        return Some(A2UiRejectionCode::UnsafeControlChars);
+    }
     let bytes = candidate.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    let mut in_string: Option<u8> = None;
+    let mut escape = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(quote) = in_string {
             if escape {
                 escape = false;
@@ -10593,37 +10784,50 @@ fn has_open_allowed_event_prefix(candidate: &str) -> bool {
             } else if b == quote {
                 in_string = None;
             }
-        } else if b == b'"' || b == b'\'' {
-            in_string = Some(b);
-            string_start = i + 1;
+            i += 1;
+            continue;
         }
+        if b == b'"' || b == b'\'' {
+            in_string = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                break;
+            }
+            let ident = &candidate[start..i];
+            let lower = ident.to_ascii_lowercase();
+            let mut look = i;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let next_byte = bytes.get(look).copied();
+            if next_byte == Some(b'(') {
+                if is_rejected_catalog_component(ident) {
+                    return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                }
+                if is_forbidden_component_name(ident) {
+                    return Some(A2UiRejectionCode::AuthorityMimicry);
+                }
+            }
+            if UNSAFE_POINTER_SEGMENTS.contains(&lower.as_str()) {
+                return Some(A2UiRejectionCode::UnsafePointer);
+            }
+            if FORBIDDEN_TRUST_FIELD_KEYS.contains(&lower.as_str())
+                && matches!(next_byte, Some(b'=' | b':' | b',' | b')' | b'}' | b']'))
+            {
+                return Some(A2UiRejectionCode::ForgedTrustField);
+            }
+            continue;
+        }
+        i += 1;
     }
-    if in_string.is_none() {
-        return false;
-    }
-    let before = candidate[..string_start.saturating_sub(1)].trim_end();
-    let Some(before_paren) = before.strip_suffix('(') else {
-        return false;
-    };
-    let before_event = before_paren.trim_end();
-    let Some(event_prefix) = before_event.strip_suffix("Event") else {
-        return false;
-    };
-    if event_prefix
-        .chars()
-        .next_back()
-        .is_some_and(is_ascii_ident_char)
-    {
-        return false;
-    }
-    if detect_privileged_event_in_raw(event_prefix).is_some() {
-        return false;
-    }
-    let prefix = &candidate[string_start..];
-    !prefix.is_empty()
-        && A2UI_ALLOWED_MODEL_REPLY_ACTIONS
-            .iter()
-            .any(|allowed| allowed.starts_with(prefix))
+    None
 }
 
 enum HealFrame {
@@ -10639,7 +10843,16 @@ enum HealFrame {
     },
 }
 
+fn has_event_ancestor(frames: &[HealFrame]) -> bool {
+    frames
+        .iter()
+        .any(|f| matches!(f, HealFrame::Paren { name, .. } if name == "Event"))
+}
+
 fn active_progressive_key(frames: &[HealFrame], data_binding_key: Option<&str>) -> Option<String> {
+    if has_event_ancestor(frames) {
+        return None;
+    }
     if let Some(frame) = frames.last() {
         return match frame {
             HealFrame::Brace {
@@ -10663,9 +10876,7 @@ fn active_progressive_key(frames: &[HealFrame], data_binding_key: Option<&str>) 
                 if name == "Button" && *arg_index == 0 {
                     return Some("label".to_string());
                 }
-                let sig = if name == "Event" {
-                    &["name", "context"][..]
-                } else if let Some(fn_name) = name.strip_prefix('?') {
+                let sig = if let Some(fn_name) = name.strip_prefix('?') {
                     check_function_signature(fn_name)
                 } else {
                     component_positional_signature(name)
@@ -10681,6 +10892,27 @@ fn active_progressive_key(frames: &[HealFrame], data_binding_key: Option<&str>) 
         };
     }
     data_binding_key.map(ToString::to_string)
+}
+
+fn ends_with_incomplete_non_string_token(candidate: &str) -> bool {
+    let trimmed = candidate.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return true;
+    };
+    if matches!(last, b'"' | b'\'' | b')' | b']' | b'}') {
+        return false;
+    }
+    if matches!(
+        last,
+        b'$' | b'/' | b'-' | b'.' | b'+' | b'=' | b':' | b',' | b'(' | b'[' | b'{' | b'?'
+    ) {
+        return true;
+    }
+    last.is_ascii_alphanumeric() || last == b'_'
 }
 
 fn heal_express_stream_source(
@@ -10869,6 +11101,10 @@ fn heal_express_stream_source(
         }
     }
 
+    if has_event_ancestor(&frames) {
+        return None;
+    }
+
     let mut healed = candidate.to_string();
     if let Some(quote) = in_string {
         let active_key = active_progressive_key(&frames, data_binding_key.as_deref());
@@ -10882,6 +11118,8 @@ fn heal_express_stream_source(
             healed.pop();
         }
         healed.push(quote as char);
+    } else if ends_with_incomplete_non_string_token(candidate) {
+        return None;
     }
 
     for frame in frames.iter().rev() {
