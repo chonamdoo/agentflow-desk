@@ -911,6 +911,10 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
+    BotBrowserWallResolved {
+        bot_id: String,
+        run_id: Option<String>,
+    },
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1296,6 +1300,7 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
+                | Self::BotBrowserWallResolved { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8219,7 +8224,20 @@ impl BackendController {
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
             {
-                Ok(_) => {
+                Ok(resp) => {
+                    let resolved_bot_id = if resp.bot_id.trim().is_empty() {
+                        bot_id
+                    } else {
+                        resp.bot_id
+                    };
+                    let resolved_run_id =
+                        resp.run_id.filter(|rid| !rid.trim().is_empty()).or(run_id);
+                    let _ = tx
+                        .send(BackendMsg::BotBrowserWallResolved {
+                            bot_id: resolved_bot_id,
+                            run_id: resolved_run_id,
+                        })
+                        .await;
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -12731,7 +12749,11 @@ async fn start_realtime_with_policy(
                 let notice_connection = rt_gen.clone();
                 tokio::spawn(async move {
                     loop {
-                        match notice_rx.recv().await {
+                        let notice = notice_rx.recv().await;
+                        if notice_connection.load(Ordering::Acquire) != expected_gen {
+                            break;
+                        }
+                        match notice {
                             Ok(RealtimeNotice::BotBrowserScreenshot(ev)) => {
                                 let tx_shot = tx_notices.clone();
                                 let client_shot = client_notices.clone();

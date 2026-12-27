@@ -8,15 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig, HostMode, ItemStatus, LiveStreamSupport};
+use desk_protocol::{
+    DeskClient, DeskConfig, HostMode, ItemStatus, LiveStreamSupport, WsServerMessage,
+    classify_realtime_event_notices,
+};
 use gpui::{AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px, size};
 use serde_json::{Value, json};
 
-use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::backend::{
+    BackendController, BackendMsg, ConnectionMode, map_realtime_notice_to_backend_msg,
+};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
-use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
+use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -704,6 +709,16 @@ pub fn run() {
                 }).unwrap();
                 eprintln!("C22_STEP5_DISCONNECT_REVOKED_AND_RETRY_VERIFIED");
 
+                let wall_env = BrowserWallEnv {
+                    journey: &journey,
+                    base_url: &base_url_after,
+                    token: host_token,
+                    backend: &backend,
+                    ui_tx: &ui_tx,
+                };
+                verify_browser_wall_journey(cx, window, &app_entity, &wall_env).await;
+                eprintln!("C22_STEP6_BROWSER_WALL_REAL_SERVER_VERIFIED");
+
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);
                 eprintln!("C22_SUBAGENT_REAL_SERVER_JOURNEY: PASSED");
@@ -813,4 +828,393 @@ async fn verify_short_window(
                 .unwrap();
         }
     }
+}
+
+struct BrowserWallEnv<'a> {
+    journey: &'a Journey,
+    base_url: &'a str,
+    token: &'a str,
+    backend: &'a BackendController,
+    ui_tx: &'a async_channel::Sender<BackendMsg>,
+}
+
+fn run_sqlite(root: &Path, sql: &str) -> String {
+    let db_path = root.join("data/agentflow.db");
+    let mut child = Command::new("sqlite3")
+        .arg("-bail")
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sqlite3");
+    child
+        .stdin
+        .take()
+        .expect("sqlite3 stdin")
+        .write_all(format!(".timeout 10000\n{sql}\n").as_bytes())
+        .expect("write sqlite3 sql");
+    let output = child.wait_with_output().expect("wait sqlite3");
+    assert!(
+        output.status.success(),
+        "sqlite3 failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn seed_browser_wall_run(base_url: &str, token: &str, root: &Path) -> (String, String) {
+    let (bot_status, bot_json) = http_json(
+        base_url,
+        "POST",
+        "/api/bots",
+        token,
+        Some(&json!({
+            "slug": "wall-bot",
+            "displayName": "로그인 봇",
+            "kind": "specialist",
+            "role": "ops"
+        })),
+    );
+    assert!(
+        matches!(bot_status, 200 | 201),
+        "create browser wall bot failed: {bot_status} {bot_json}"
+    );
+    let bot_id = bot_json["bot"]["botId"]
+        .as_str()
+        .expect("browser wall botId")
+        .to_string();
+    let (run_status, run_json) = http_json(
+        base_url,
+        "POST",
+        &format!("/api/bots/{bot_id}/runs"),
+        token,
+        Some(&json!({ "prompt": "로그인이 필요한 일" })),
+    );
+    assert!(
+        matches!(run_status, 200 | 201),
+        "create browser wall run failed: {run_status} {run_json}"
+    );
+    let run_id = run_json["runId"]
+        .as_str()
+        .expect("browser wall runId")
+        .to_string();
+    assert!(
+        run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "unexpected browser wall runId: {run_id}"
+    );
+    run_sqlite(
+        root,
+        &format!("UPDATE bot_runs SET state = 'WAITING_HUMAN_WALL' WHERE run_id = '{run_id}';"),
+    );
+    let seeded_state = run_sqlite(
+        root,
+        &format!("SELECT state FROM bot_runs WHERE run_id = '{run_id}';"),
+    );
+    assert_eq!(
+        seeded_state, "WAITING_HUMAN_WALL",
+        "expected WAITING_HUMAN_WALL after seeding run {run_id}"
+    );
+    (bot_id, run_id)
+}
+
+fn build_browser_wall_msg(bot_id: &str, run_id: &str, connection: u64) -> BackendMsg {
+    let ts = "2026-12-22T00:00:00.000000+00:00";
+    let frame = json!({
+        "type": "events",
+        "events": [{
+            "seq": 0,
+            "sessionId": null,
+            "type": "bot.browser.wall",
+            "payload": {
+                "botId": bot_id,
+                "runId": run_id,
+                "wallKind": "sign_in",
+                "url": "https://example.com/login",
+                "origin": "https://example.com",
+                "siteEtld1": "example.com",
+                "signal": "url:login",
+                "message": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+                "at": ts
+            },
+            "ts": ts
+        }]
+    });
+    let WsServerMessage::Events { events } =
+        serde_json::from_value(frame).expect("decode server bot.browser.wall frame")
+    else {
+        panic!("expected events frame for bot.browser.wall");
+    };
+    let notices = classify_realtime_event_notices(&events[0]);
+    assert_eq!(
+        notices.len(),
+        1,
+        "expected one notice for bot.browser.wall, got {notices:?}"
+    );
+    map_realtime_notice_to_backend_msg(notices.into_iter().next().expect("wall notice"), connection)
+        .expect("map bot.browser.wall notice to BackendMsg")
+}
+
+fn server_run_state(base_url: &str, token: &str, bot_id: &str, run_id: &str) -> Option<String> {
+    let (status, body) = http_json(
+        base_url,
+        "GET",
+        &format!("/api/bots/{bot_id}/runs"),
+        token,
+        None,
+    );
+    if status != 200 {
+        return None;
+    }
+    body["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| run["runId"].as_str() == Some(run_id))
+        .and_then(|run| run["state"].as_str())
+        .map(str::to_string)
+}
+
+#[cfg(feature = "gallery-observe")]
+fn observe_nodes(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+) -> Vec<gpui::observe::ObservedNode> {
+    window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            win.observe_take()
+        })
+        .expect("observe browser wall frame")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn visible_node_center(
+    nodes: &[gpui::observe::ObservedNode],
+    id: &str,
+) -> Option<Point<gpui::Pixels>> {
+    let node = nodes.iter().find(|n| n.id.as_deref() == Some(id))?;
+    let b = node.bounds;
+    let visible = b.size.width > px(0.0)
+        && b.size.height > px(0.0)
+        && b.left() >= node.clip.left()
+        && b.right() <= node.clip.right()
+        && b.top() >= node.clip.top()
+        && b.bottom() <= node.clip.bottom();
+    visible.then(|| b.center())
+}
+
+#[cfg(feature = "gallery-observe")]
+fn dispatch_mouse_click(win: &mut gpui::Window, cx: &mut gpui::App, position: Point<gpui::Pixels>) {
+    let modifiers = gpui::Modifiers::default();
+    win.observe_dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+async fn finish_browser_wall(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    backend: &BackendController,
+    bot_id: &str,
+    run_id: &str,
+) {
+    #[cfg(feature = "gallery-observe")]
+    {
+        let _ = (backend, bot_id, run_id);
+        let mut finish_center: Option<Point<gpui::Pixels>> = None;
+        wait_for(
+            cx,
+            "bots-browser-wall-card and bots-browser-wall-finish rendered and unclipped",
+            Duration::from_secs(10),
+            |cx| {
+                let nodes = observe_nodes(cx, window);
+                let has_card = visible_node_center(&nodes, "bots-browser-wall-card").is_some();
+                let finish = visible_node_center(&nodes, "bots-browser-wall-finish");
+                if has_card && finish.is_some() {
+                    finish_center = finish;
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .await;
+        let position = finish_center.expect("bots-browser-wall-finish center");
+        window
+            .update(cx, |_, win, cx| {
+                dispatch_mouse_click(win, cx, position);
+            })
+            .expect("click bots-browser-wall-finish");
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    {
+        window
+            .update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+            })
+            .expect("draw browser wall card");
+        backend.resolve_bot_browser_wall(
+            bot_id.to_string(),
+            "finish".to_string(),
+            Some(run_id.to_string()),
+        );
+    }
+}
+
+async fn verify_browser_wall_journey(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    env: &BrowserWallEnv<'_>,
+) {
+    let target = size(px(1440.0), px(900.0));
+    window.update(cx, |_, win, _| win.resize(target)).unwrap();
+    wait_for(
+        cx,
+        "browser wall viewport restored to 1440x900",
+        Duration::from_secs(5),
+        |cx| {
+            window
+                .update(cx, |_, win, _| win.viewport_size() == target)
+                .unwrap()
+        },
+    )
+    .await;
+
+    let (bot_id, run_id) = seed_browser_wall_run(env.base_url, env.token, &env.journey.root);
+    env.backend.refresh_bots();
+    wait_for(
+        cx,
+        "browser wall bot loaded in bots_pane",
+        Duration::from_secs(10),
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    app.bots_pane
+                        .read(cx)
+                        .bots()
+                        .iter()
+                        .any(|bot| bot.bot_id == bot_id)
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    env.ui_tx
+        .try_send(BackendMsg::SelectBot(bot_id.clone()))
+        .expect("select browser wall bot");
+    wait_for(
+        cx,
+        "browser wall bot selected and idle in bots view",
+        Duration::from_secs(10),
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    app.center_mode == CenterMode::Bots
+                        && app.active_bot_id.as_deref() == Some(bot_id.as_str())
+                        && pane.selected_bot_id() == Some(bot_id.as_str())
+                        && !pane.is_busy()
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    let wall_msg = build_browser_wall_msg(&bot_id, &run_id, env.backend.connection_generation());
+    env.ui_tx
+        .try_send(wall_msg)
+        .expect("enqueue bot.browser.wall message");
+    wait_for(
+        cx,
+        "browser wall card state active on bot",
+        Duration::from_secs(10),
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    !pane.is_busy()
+                        && pane.active_browser_wall(&bot_id).is_some_and(|wall| {
+                            wall.run_id.as_deref() == Some(run_id.as_str())
+                                && wall.wall_kind == "sign_in"
+                        })
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    finish_browser_wall(cx, window, env.backend, &bot_id, &run_id).await;
+
+    wait_for(
+        cx,
+        "browser wall card cleared after finishing",
+        Duration::from_secs(10),
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    !pane.is_busy() && pane.active_browser_wall(&bot_id).is_none()
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    #[cfg(feature = "gallery-observe")]
+    wait_for(
+        cx,
+        "bots-browser-wall-card removed from rendered frame",
+        Duration::from_secs(10),
+        |cx| {
+            !observe_nodes(cx, window)
+                .iter()
+                .any(|n| n.id.as_deref() == Some("bots-browser-wall-card"))
+        },
+    )
+    .await;
+
+    wait_for(
+        cx,
+        "bot_runs state DONE in sqlite and GET /api/bots/:id/runs",
+        Duration::from_secs(10),
+        |_| {
+            let db_state = run_sqlite(
+                &env.journey.root,
+                &format!("SELECT state FROM bot_runs WHERE run_id = '{run_id}';"),
+            );
+            db_state == "DONE"
+                && server_run_state(env.base_url, env.token, &bot_id, &run_id).as_deref()
+                    == Some("DONE")
+        },
+    )
+    .await;
 }
