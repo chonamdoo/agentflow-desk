@@ -186,7 +186,7 @@ impl ProviderAdapter for SyntheticAdapter {
             auto_fallback_priority: None,
             af_coding_delegation: true,
             text_only_one_shot: false,
-            supports_isolated_bot_resume: false,
+            supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: ReadOnlySupport::Native,
             usage_mode: REGISTRATION.usage_mode,
