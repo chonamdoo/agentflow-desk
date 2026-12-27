@@ -3943,7 +3943,7 @@ class SettingsViewModel @Inject constructor(
             deskRealtime.observeEvents().collect { event ->
                 mutableRealtimeEvents.tryEmit(event)
                 when (event) {
-                    is DeskRealtimeEvent.ProviderFailover -> mutableFailoverToast.value = event
+                    is DeskRealtimeEvent.ProviderFailover -> if (event.scope != "session") mutableFailoverToast.value = event
                     is DeskRealtimeEvent.ProviderLimitReached -> mutableLimitNotice.value = event
                     is DeskRealtimeEvent.EstopChanged -> estopChannel.trySend(event.active)
                     is DeskRealtimeEvent.RoomUpdated,
@@ -3988,7 +3988,7 @@ class SettingsViewModel @Inject constructor(
             result
                 .onSuccess { loaded ->
                     if (gen != loadGeneration || conn != connectionEpoch) return@onSuccess
-                    failoverSnapshot = loaded.copy(policies = persistentMapOf())
+                    failoverSnapshot = loaded
                     providerErrors = emptyMap()
                     publishFailoverState(false, null)
                 }
@@ -4007,8 +4007,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun selectConversationAccount(account: ProviderAccountItem) {
-        if (!failoverSnapshot.allowConversationAccountSwitch || !account.isVerified) return
-        val exists = failoverSnapshot.accounts.any { it.provider == account.provider && it.id == account.id && it.isVerified }
+        if (!failoverSnapshot.allowConversationAccountSwitch || !account.isSelectableForConversation) return
+        val exists = failoverSnapshot.accounts.any { it.provider == account.provider && it.id == account.id && it.isSelectableForConversation }
         if (!exists) return
         mutableAccountFailover.update { state ->
             state.copy(
@@ -4024,7 +4024,7 @@ class SettingsViewModel @Inject constructor(
                 persistentMapOf()
             } else {
                 current.selectedNewChatAccounts.filter { (provider, accountId) ->
-                    failoverSnapshot.accounts.any { it.provider == provider && it.id == accountId && it.isVerified }
+                    failoverSnapshot.accounts.any { it.provider == provider && it.id == accountId && it.isSelectableForConversation }
                 }.toImmutableMap()
             }
             current.copy(

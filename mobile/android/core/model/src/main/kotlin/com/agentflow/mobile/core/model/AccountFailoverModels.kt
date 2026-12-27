@@ -1,6 +1,12 @@
 package com.agentflow.mobile.core.model
 
 import androidx.compose.runtime.Immutable
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.util.Locale
 import kotlinx.collections.immutable.*
 import kotlin.math.roundToInt
 
@@ -42,12 +48,33 @@ import kotlin.math.roundToInt
             ?: id
     val isVerified: Boolean
         get() = enabled && verificationState == "verified"
+    val isBillingInactive: Boolean
+        get() = failureClass?.trim().equals("billing_inactive", ignoreCase = true)
+    val isSelectableForConversation: Boolean
+        get() = isVerified && !isBillingInactive
+    val isUsable: Boolean
+        get() = enabled &&
+            !isBillingInactive &&
+            (isApiKeyBilling || isVerified) &&
+            !isLimited &&
+            remainingPercent != 0 &&
+            quotaWindows.none { it.isLimited || it.remainingPercent == 0 }
 }
 
 @Immutable data class ProviderFailoverPolicyData(
-    val autoSwitchOnLimit: Boolean = false,
+    val ownerAutoRotate: Boolean = false,
+    val proactiveSwitchRemainingPct: Int? = null,
     val backupAccountIds: ImmutableList<String> = persistentListOf(),
-)
+) {
+    companion object {
+        val PROACTIVE_SWITCH_RANGE = 1..50
+    }
+}
+
+sealed interface OwnerRotationEdit {
+    data class AutoRotate(val enabled: Boolean) : OwnerRotationEdit
+    data class ProactiveThreshold(val remainingPct: Int?) : OwnerRotationEdit
+}
 
 @Immutable data class AccountFailoverSnapshot(
     val policies: ImmutableMap<ProviderId, ProviderFailoverPolicyData> = persistentMapOf(),
@@ -55,13 +82,15 @@ import kotlin.math.roundToInt
     val allowConversationAccountSwitch: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
     val allowAccountManagement: Boolean = false,
+    val accountCapabilitiesByProvider: ImmutableMap<ProviderId, ProviderAccountCapabilities> = persistentMapOf(),
 )
 
 @Immutable data class ProviderFailoverSlice(
     val provider: ProviderId,
     val providerName: String = provider.wire,
     val usesLogin: Boolean = true,
-    val autoSwitchOnLimit: Boolean = false,
+    val autoRotateSupported: Boolean = false,
+    val policy: ProviderFailoverPolicyData = ProviderFailoverPolicyData(),
     val backupAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val availableAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val isSaving: Boolean = false,
@@ -70,6 +99,19 @@ import kotlin.math.roundToInt
 ) {
     val allAccounts: ImmutableList<ProviderAccountItem>
         get() = (backupAccounts + availableAccounts).distinctBy { it.id }.toImmutableList()
+    val rotatesAccounts: Boolean
+        get() = autoRotateSupported && policy.ownerAutoRotate
+    val usableAccountCount: Int
+        get() = allAccounts.count { it.isUsable }
+    val rotationAccountCount: Int
+        get() = if (!rotatesAccounts) 0 else allAccounts.count {
+            it.isUsable &&
+                it.isSubscriptionCli &&
+                it.isolationStatus == "isolated_verified" &&
+                (policy.backupAccountIds.isEmpty() || it.id in policy.backupAccountIds)
+        }
+    val showsNoUsableAccounts: Boolean
+        get() = usableAccountCount == 0 && allAccounts.any { it.isBillingInactive }
 }
 
 @Immutable data class AccountFailoverUiState(
@@ -88,8 +130,18 @@ import kotlin.math.roundToInt
 )
 
 object AccountRecoveryClassifier {
-    fun classify(account: ProviderAccountItem): AccountRecoveryBanner? {
+    fun classify(
+        account: ProviderAccountItem,
+        billingInactiveDetail: String = AccountRotationCopy.BILLING_STOPPED,
+    ): AccountRecoveryBanner? {
         val fullLabel = "${account.providerName} · ${account.displayLabel}"
+        if (account.isBillingInactive) {
+            return AccountRecoveryBanner(
+                title = AccountRotationCopy.BILLING_INACTIVE_BADGE,
+                detail = billingInactiveDetail,
+                actionLabel = "다시 확인",
+            )
+        }
         return when (account.failureClass) {
             "mobile_unpaired" -> AccountRecoveryBanner(
                 title = "이 기기의 연결이 해제됐어요",
@@ -156,7 +208,7 @@ object FailoverNoticeCopy {
     const val HOST_MANAGED_BODY = "모바일에는 CLI 자격 증명을 저장하지 않습니다. 호스트에서 허용된 경우에만 새 대화 계정을 수동으로 고를 수 있으며, 읽기 전용 기기는 항상 차단됩니다."
     const val OPEN_SETTINGS_LABEL = "연결 계정 보기"
     const val DISMISS_LABEL = "닫기"
-    const val MANUAL_RETRY_NOTICE = "구독 한도에 도달해도 다른 계정으로 자동 전환하지 않습니다. 초기화 시각 이후 같은 계정으로 직접 다시 시도하거나 새 대화를 시작하세요."
+    const val MANUAL_RETRY_NOTICE = "초기화 시각 이후 같은 계정으로 직접 다시 시도하거나 새 대화를 시작하세요."
 
     fun limitReachedBody(provider: String, resetsAt: String?): String {
         val reset = resetsAt?.trim()?.takeIf { it.isNotEmpty() }
@@ -171,6 +223,82 @@ object FailoverNoticeCopy {
     }
 }
 
+object AccountRotationCopy {
+    const val TITLE = "구독 한도 시 자동 전환"
+    const val SUMMARY = "한도가 차면 내 다른 계정으로 이어서 실행해요"
+    const val THRESHOLD_TITLE = "미리 바꾸기"
+    const val TERMS = "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다"
+    const val PHONE_NOTICE = "휴대폰에서 시작한 일은 자동으로 전환하지 않아요. 한도가 차면 멈춰요."
+    const val BILLING_INACTIVE_BADGE = "결제 중단"
+    const val BILLING_STOPPED = "결제가 멈춰 쓸 수 없어요"
+    const val NO_USABLE_ACCOUNTS = "사용 가능한 계정 없음"
+    const val NO_USABLE_ACCOUNTS_BODY = "하던 일은 멈췄고 그대로 남아 있어요."
+    private const val EXCLUDED = "자동 전환에서 제외됨"
+
+    fun billingInactiveDetail(slice: ProviderFailoverSlice): String = when {
+        !slice.rotatesAccounts -> BILLING_STOPPED
+        slice.rotationAccountCount > 0 -> "$EXCLUDED · 남은 계정으로 실행"
+        else -> EXCLUDED
+    }
+
+    fun sectionTitle(slice: ProviderFailoverSlice): String =
+        if (slice.rotatesAccounts) "이어 쓸 계정" else "계정"
+
+    fun thresholdLabel(remainingPct: Int?): String =
+        remainingPct?.let { "잔여 $it%" } ?: "0% 도달 시"
+}
+
+object FailoverTimelineCopy {
+    private const val UNKNOWN_ACCOUNT = "계정"
+
+    fun appliesTo(event: DeskRealtimeEvent.ProviderFailover, sessionId: String): Boolean =
+        event.scope == "session" && sessionId.isNotBlank() && event.targetId == sessionId
+
+    fun line(
+        event: DeskRealtimeEvent.ProviderFailover,
+        nowMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val from = accountName(event.fromAccountLabel, event.fromProvider)
+        if (event.reason == "all_exhausted") {
+            val reset = localReset(event.resetsAt, nowMs, zone)?.let { " · $it 초기화" }.orEmpty()
+            return "$from 한도 도달 · 전환할 계정 없음$reset"
+        }
+        val cause = when (event.reason) {
+            "usage_limit_reached", "usage_limit_reached_next_turn_reseed" -> "$from 한도 도달"
+            "proactive_threshold" -> "$from 한도 임박"
+            "account_unavailable_fallback" -> "$from 사용 불가"
+            "reseed_target_revalidated" -> "$from 다시 확인"
+            else -> from
+        }
+        if (event.toProvider == null) return if (cause == from) "$from 상태가 바뀌었어요" else cause
+        val to = accountName(event.toAccountLabel, event.toProvider)
+        val target = "$to${directionParticle(to)} 이어서 실행"
+        return if (cause == from && to == from) target else "$cause → $target"
+    }
+
+    private fun accountName(label: String?, provider: String?): String =
+        label?.trim()?.takeIf { it.isNotEmpty() }
+            ?: provider?.trim()?.takeIf { it.isNotEmpty() }
+            ?: UNKNOWN_ACCOUNT
+
+    private fun directionParticle(name: String): String {
+        val last = name.last()
+        val finalConsonant = if (last in '가'..'힣') (last - '가') % 28 else 0
+        return if (finalConsonant == 0 || finalConsonant == 8) "로" else "으로"
+    }
+
+    private fun localReset(raw: String?, nowMs: Long, zone: ZoneId): String? {
+        val at = try {
+            OffsetDateTime.parse(raw?.trim() ?: return null).atZoneSameInstant(zone)
+        } catch (_: DateTimeParseException) {
+            return null
+        }
+        val isToday = at.toLocalDate() == Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        return DateTimeFormatter.ofPattern(if (isToday) "HH:mm" else "M월 d일 HH:mm", Locale.KOREA).format(at)
+    }
+}
+
 object AccountFailoverProjection {
     fun buildSlices(snapshot: AccountFailoverSnapshot, savingProviders: Set<ProviderId> = emptySet(), providerErrors: Map<ProviderId, String?> = emptyMap()): ImmutableList<ProviderFailoverSlice> =
         providersOf(snapshot).map { provider ->
@@ -181,7 +309,8 @@ object AccountFailoverProjection {
                 provider = provider,
                 providerName = snapshot.providers.nameOf(provider),
                 usesLogin = snapshot.providers.entry(provider.wire)?.usesLogin ?: true,
-                autoSwitchOnLimit = false,
+                autoRotateSupported = snapshot.accountCapabilitiesByProvider[provider]?.supportsMultiAccount == true,
+                policy = snapshot.policies[provider] ?: ProviderFailoverPolicyData(),
                 backupAccounts = persistentListOf(),
                 availableAccounts = providerAccounts.toImmutableList(),
                 isSaving = provider in savingProviders,

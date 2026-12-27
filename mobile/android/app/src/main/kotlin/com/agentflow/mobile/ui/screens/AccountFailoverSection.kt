@@ -12,8 +12,11 @@ import com.agentflow.mobile.core.designsystem.components.*
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFormToggleRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.*
@@ -44,10 +47,18 @@ fun AccountFailoverSectionPanel(
     var showTroubleshoot by remember { mutableStateOf(false) }
     val effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != null
 
+    fun recoveryFor(account: ProviderAccountItem): AccountRecoveryBanner? {
+        val slice = state.slices.firstOrNull { it.provider == account.provider }
+        return AccountRecoveryClassifier.classify(
+            account,
+            slice?.let(AccountRotationCopy::billingInactiveDetail) ?: AccountRotationCopy.BILLING_STOPPED,
+        )
+    }
+
     fun accountAlertSpec(account: ProviderAccountItem): NaraAlertSpec {
-        val recovery = AccountRecoveryClassifier.classify(account)
+        val recovery = recoveryFor(account)
         val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
-        val allowPick = effectiveSwitchEnabled && account.isVerified
+        val allowPick = effectiveSwitchEnabled && account.isSelectableForConversation
         val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
         val bodyText = buildList {
             if (account.isApiKeyBilling) {
@@ -97,7 +108,7 @@ fun AccountFailoverSectionPanel(
 
     fun troubleshootAlertSpec(): NaraAlertSpec {
         val issues = state.slices.flatMap { it.allAccounts }.mapNotNull { acct ->
-            AccountRecoveryClassifier.classify(acct)?.let { acct to it }
+            recoveryFor(acct)?.let { acct to it }
         }
         val bodyText = if (issues.isEmpty()) {
             "현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다."
@@ -144,6 +155,8 @@ fun AccountFailoverSectionPanel(
             NoticeBox(title = "연결 계정 정보를 불러오지 못했습니다", body = error, tone = NoticeTone.WARN)
             TextButton(onClick = onRetryLoad, modifier = Modifier.testTag("accounts-retry")) { Text("다시 확인") }
         }
+        val rotationSlices = state.slices.filter { it.autoRotateSupported }
+        if (rotationSlices.isNotEmpty()) AccountRotationCard(rotationSlices)
         for (slice in state.slices) {
             key(slice.provider.wire) {
                 ProviderConnectedAccountsCard(
@@ -236,6 +249,76 @@ fun AccountFailoverHeader(
 }
 
 @Composable
+private fun AccountRotationCard(slices: List<ProviderFailoverSlice>, modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(modifier = modifier.testTag("account-rotation-card")) {
+        NaraForm(readOnlyOnPhone = true) {
+            Text(AccountRotationCopy.TITLE, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+            Text(AccountRotationCopy.SUMMARY, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+            slices.forEach { slice ->
+                key(slice.provider.wire) {
+                    NaraFormToggleRow(
+                        label = slice.providerName,
+                        checked = slice.policy.ownerAutoRotate,
+                        onCheckedChange = {},
+                        modifier = Modifier.testTag("account-rotation-${slice.provider.wire}"),
+                        lockedOnPhone = true,
+                    )
+                    if (slice.policy.ownerAutoRotate) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = NaraTouchMetrics.touchTarget)
+                                .padding(horizontal = AgentFlowSpacing.s1u)
+                                .testTag("account-rotation-threshold-${slice.provider.wire}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(AccountRotationCopy.THRESHOLD_TITLE, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, modifier = Modifier.weight(1f))
+                            Text(
+                                AccountRotationCopy.thresholdLabel(slice.policy.proactiveSwitchRemainingPct),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                    }
+                }
+            }
+            Text(AccountRotationCopy.TERMS, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+            Text(AccountRotationCopy.PHONE_NOTICE, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+        }
+    }
+}
+
+@Composable
+internal fun FailoverTimelineLine(event: DeskRealtimeEvent.ProviderFailover, modifier: Modifier = Modifier) {
+    val tokens = AgentFlowTokens.colors
+    val text = remember(event) { FailoverTimelineCopy.line(event, System.currentTimeMillis()) }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = AgentFlowSpacing.s7u)
+            .testTag("session-failover-line"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+    ) {
+        Icon(
+            imageVector = DsIcons.Retry,
+            contentDescription = null,
+            tint = tokens.fg3,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg3,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun ProviderConnectedAccountsCard(
     slice: ProviderFailoverSlice,
     selectedAccountId: String?,
@@ -261,13 +344,22 @@ private fun ProviderConnectedAccountsCard(
             subtitle = capabilitySubtitle,
         )
         slice.errorMessage?.let { NoticeBox(title = it, body = "", tone = NoticeTone.DANGER) }
+        if (slice.showsNoUsableAccounts) {
+            NoticeBox(
+                title = AccountRotationCopy.NO_USABLE_ACCOUNTS,
+                body = AccountRotationCopy.NO_USABLE_ACCOUNTS_BODY,
+                tone = NoticeTone.DANGER,
+                modifier = Modifier.testTag("no-usable-accounts-${slice.provider.wire}"),
+            )
+        }
         HorizontalDivider(color = tokens.line)
+        if (accounts.isNotEmpty()) SectionLabel(AccountRotationCopy.sectionTitle(slice))
         if (accounts.isEmpty()) {
             Text(if (slice.usesLogin) "연결된 컴퓨터에 등록된 계정이 없습니다." else "이 프로바이더는 로그인 계정을 쓰지 않습니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         } else {
             accounts.forEach { account ->
                 key(account.id) {
-                    val recovery = AccountRecoveryClassifier.classify(account)
+                    val recovery = AccountRecoveryClassifier.classify(account, AccountRotationCopy.billingInactiveDetail(slice))
                     val quotaLine = when {
                         account.isApiKeyBilling -> "API 키 과금 · 구독 한도와 별도"
                         account.quotaWindows.isNotEmpty() -> account.quotaWindows.joinToString(" · ") { win ->
@@ -275,7 +367,8 @@ private fun ProviderConnectedAccountsCard(
                         }
                         else -> FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited)
                     }
-                    val subtitle = recovery?.title ?: quotaLine
+                    val billingInactive = account.isBillingInactive
+                    val subtitle = if (billingInactive) recovery?.detail.orEmpty() else recovery?.title ?: quotaLine
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget).testTag("connected-account-${account.provider.wire}-${account.id}"),
                         verticalAlignment = Alignment.CenterVertically,
@@ -286,7 +379,21 @@ private fun ProviderConnectedAccountsCard(
                                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(account.displayLabel, style = MaterialTheme.typography.bodyLarge, color = tokens.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    account.displayLabel,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = tokens.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (billingInactive) {
+                                    StatusPill(
+                                        AccountRotationCopy.BILLING_INACTIVE_BADGE,
+                                        StatusTone.IDLE,
+                                        modifier = Modifier.testTag("billing-inactive-${account.provider.wire}-${account.id}"),
+                                    )
+                                }
                                 if (selectedAccountId == account.id) {
                                     StatusPill("새 대화 선택됨", StatusTone.DONE)
                                 }
@@ -294,7 +401,7 @@ private fun ProviderConnectedAccountsCard(
                             Text(
                                 subtitle,
                                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                                color = if (account.isLimited || recovery != null) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg3,
+                                color = if (!billingInactive && (account.isLimited || recovery != null)) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg3,
                             )
                         }
                         TextButton(
@@ -335,7 +442,7 @@ fun FailoverToastBanner(
             Text("$providerName 계정 상태 안내", style = MaterialTheme.typography.titleMedium, color = tokens.fg, modifier = Modifier.weight(1f))
             StatusPill("확인 필요", StatusTone.NEEDS)
         }
-        Text(FailoverNoticeCopy.limitReachedBody(providerName, event.resetsAt), style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        Text(FailoverTimelineCopy.line(event, System.currentTimeMillis()), style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onOpenSettings) { Text(FailoverNoticeCopy.OPEN_SETTINGS_LABEL) }
             TextButton(onClick = onDismiss) { Text(FailoverNoticeCopy.DISMISS_LABEL) }

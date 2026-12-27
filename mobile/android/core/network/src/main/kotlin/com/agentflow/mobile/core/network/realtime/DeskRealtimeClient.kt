@@ -451,7 +451,7 @@ object DeskRealtimeEventParser {
                     fromProvider = fromObj?.optionalString("provider").orEmpty(),
                     fromAccountLabel = fromObj?.optionalString("accountLabel")
                         ?: fromObj?.optionalString("accountId"),
-                    toProvider = toObj?.optionalString("provider"),
+                    toProvider = toObj?.optionalString("provider").orEmpty().takeIf { toObj != null },
                     toAccountLabel = toObj?.optionalString("accountLabel")
                         ?: toObj?.optionalString("accountId"),
                     resetsAt = payload.optionalString("resetsAt"),

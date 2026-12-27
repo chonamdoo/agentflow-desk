@@ -586,6 +586,8 @@ fun ProjectSessionScreen(
                         )
                     }
                     state.messages[index].toolCalls.forEach { SessionToolCallCard(it) }
+                    state.failoverNotice?.takeIf { it.afterMessageId == state.messages[index].messageId }
+                        ?.let { FailoverTimelineLine(it.event) }
                 }
             }
             if (state.activeTodoPlan != null) {
@@ -608,9 +610,14 @@ fun ProjectSessionScreen(
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             }
             val activeTurnTiming = state.turnTiming.takeIf { isTurnActive }
-            val hasLiveNotes = state.limitState != null || activeTurnTiming != null || state.worktreeConflicts.isNotEmpty()
+            val trailingFailover = state.failoverNotice?.takeIf { notice ->
+                state.messages.none { it.messageId == notice.afterMessageId }
+            }
+            val hasLiveNotes = state.limitState != null || activeTurnTiming != null ||
+                state.worktreeConflicts.isNotEmpty() || trailingFailover != null
             if (hasLiveNotes && !state.isDeleted) {
                 item(key = "session-live-notes") {
+                    trailingFailover?.let { FailoverTimelineLine(it.event) }
                     SessionLiveNotes(
                         limit = state.limitState,
                         limitCheckedAtEpochMs = state.limitCheckedAtEpochMs,

@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
+import com.agentflow.mobile.core.model.OwnerRotationEdit
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.SubagentStopResult
@@ -578,8 +579,7 @@ interface AccountFailoverRepository {
     suspend fun load(): Result<AccountFailoverSnapshot>
     suspend fun patchPolicy(
         provider: ProviderId,
-        autoSwitchOnLimit: Boolean? = null,
-        backupAccountIds: List<String>? = null,
+        edit: OwnerRotationEdit,
     ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>>
 }
 

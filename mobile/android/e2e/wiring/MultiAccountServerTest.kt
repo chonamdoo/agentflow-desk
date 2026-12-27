@@ -1,9 +1,21 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AccountFailoverProjection
+import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OwnerRotationEdit
+import com.agentflow.mobile.core.model.ProviderFailoverSlice
+import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -13,12 +25,15 @@ import com.agentflow.mobile.data.repository.AccountFailoverRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import dagger.Lazy
 import java.io.File
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -27,6 +42,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -77,7 +93,17 @@ class MultiAccountServerTest : WiringServerCase() {
                     "  exit 0",
                     "fi",
                     "if [ \"\$1\" = \"--version\" ]; then printf '2.1.0\\n'; exit 0; fi",
-                    "exit 0",
+                    "root=\${0%/bin/*}",
+                    "[ -f \"\$root/turns.on\" ] || exit 0",
+                    "case \"\$*\" in *--no-session-persistence*) exit 0 ;; esac",
+                    "IFS= read -r first || first=",
+                    "printf '%s\\n' \"\$id\" >> \"\$root/turns.log\"",
+                    "if [ \"\$id\" = \"acc-ma-1\" ]; then",
+                    "  while [ ! -f \"\$root/limit.gate\" ]; do sleep 0.05; done",
+                    "  printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"You have hit your limit · resets 2099-01-01T00:00:00Z\"}'",
+                    "  exit 0",
+                    "fi",
+                    "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"이어서 끝냈어요\",\"session_id\":\"cl-ma\"}'",
                 ).joinToString("\n", postfix = "\n"),
             )
             setExecutable(true)
@@ -139,6 +165,137 @@ class MultiAccountServerTest : WiringServerCase() {
 
     private fun allowSwitch(allowed: Boolean) {
         call("PATCH", "/api/settings", """{"mobile":{"allowConversationAccountSwitch":$allowed}}""")
+    }
+
+    private fun newProject(): String = call(
+        "POST",
+        "/api/projects",
+        """{"name":"multi-account-live","source":{"type":"local","path":"${File(root, "work").absolutePath}"}}""",
+    ).getValue("project").jsonObject.text("id")
+
+    private fun ownerPatch(policy: String) {
+        call("PATCH", "/api/settings", """{"providers":{"accountFailover":{"claude":$policy}}}""")
+    }
+
+    private fun Phone.claude(): ProviderFailoverSlice =
+        AccountFailoverProjection.buildSlices(runBlocking { accounts.load().getOrThrow() }).single { it.provider.wire == "claude" }
+
+    private fun markBillingInactive(accountId: String) {
+        val probes = File(root, "data/provider-account-probes.json")
+        val entries = json.parseToJsonElement(probes.readText()).jsonObject
+        val entry = JsonObject(entries.getValue(accountId).jsonObject + ("failureClass" to JsonPrimitive("billing_inactive")))
+        probes.writeText(JsonObject(entries + (accountId to entry)).toString())
+    }
+
+    @Test
+    fun ownerRotationSettingsReachThePhoneAndThePhoneCannotChangeThem() {
+        val projectId = newProject()
+        addVerifiedAccount("acc-ma-1", "집 계정")
+        addVerifiedAccount("acc-ma-2", "회사 계정")
+        val standard = Phone(scopedToken(MobileScope.MOBILE_STANDARD, projectId), MobileScope.MOBILE_STANDARD)
+        val readonly = Phone(scopedToken(MobileScope.MOBILE_READONLY, projectId), MobileScope.MOBILE_READONLY)
+
+        val initial = standard.claude()
+        assertTrue(initial.autoRotateSupported)
+        assertFalse(initial.policy.ownerAutoRotate)
+        assertNull(initial.policy.proactiveSwitchRemainingPct)
+
+        ownerPatch("""{"ownerAutoRotate":true,"proactiveSwitchRemainingPct":15}""")
+        listOf(standard, readonly).forEach { phone ->
+            val capabilities = runBlocking { phone.accounts.load().getOrThrow() }
+                .accountCapabilitiesByProvider.getValue(ProviderId("claude"))
+            assertTrue(capabilities.officialLogin && capabilities.identityVerification && capabilities.isolatedMultiProfile)
+            val on = phone.claude()
+            assertTrue(on.rotatesAccounts)
+            assertEquals(15, on.policy.proactiveSwitchRemainingPct)
+            assertEquals(2, on.rotationAccountCount)
+        }
+
+        listOf(
+            """{"providers":{"accountFailover":{"claude":{"ownerAutoRotate":false}}}}""",
+            """{"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":null}}}}""",
+        ).forEach { body ->
+            val refused = send("PATCH", "/api/settings", body, standard.token)
+            assertEquals(refused.second, 403, refused.first)
+            assertEquals("owner_required", errorCode(refused.second))
+            assertEquals(403, send("PATCH", "/api/settings", body, readonly.token).first)
+        }
+        val edit = runBlocking { standard.accounts.patchPolicy(ProviderId("claude"), OwnerRotationEdit.AutoRotate(false)) }
+        assertEquals("이 작업은 컴퓨터에서만 할 수 있습니다.", edit.exceptionOrNull()?.message)
+        val unchanged = standard.claude().policy
+        assertTrue(unchanged.ownerAutoRotate)
+        assertEquals(15, unchanged.proactiveSwitchRemainingPct)
+
+        ownerPatch("""{"proactiveSwitchRemainingPct":null}""")
+        val cleared = standard.claude().policy
+        assertTrue(cleared.ownerAutoRotate)
+        assertNull(cleared.proactiveSwitchRemainingPct)
+        ownerPatch("""{"ownerAutoRotate":false}""")
+        assertFalse(standard.claude().policy.ownerAutoRotate)
+
+        markBillingInactive("acc-ma-1")
+        val oneLeft = standard.claude()
+        assertEquals(listOf("acc-ma-1"), oneLeft.allAccounts.filter { it.isBillingInactive }.map { it.id })
+        assertEquals(1, oneLeft.usableAccountCount)
+        assertFalse(oneLeft.showsNoUsableAccounts)
+        markBillingInactive("acc-ma-2")
+        assertTrue(standard.claude().showsNoUsableAccounts)
+    }
+
+    @Test
+    fun aRealOwnerRotationShowsOneLineInTheOpenConversation() {
+        val projectId = newProject()
+        addVerifiedAccount("acc-ma-1", "집 계정")
+        addVerifiedAccount("acc-ma-2", "회사 계정")
+        ownerPatch("""{"ownerAutoRotate":true}""")
+        File(root, "turns.on").writeText("on")
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"projectId":"$projectId","role":"agent","provider":"claude","accountId":"acc-ma-1","title":"이어 하기"}""",
+        ).text("sessionId")
+
+        val phone = Device(scopedToken(MobileScope.MOBILE_STANDARD, projectId), MobileScope.MOBILE_STANDARD.wire)
+        val vm = ProjectSessionViewModel(
+            repository = phone.sessions,
+            realtimeRepository = phone.realtime,
+            activePollIntervalMs = 600_000L,
+            idlePollIntervalMs = 600_000L,
+        )
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.runOnIdle { vm.openSession(sessionId) }
+        await { vm.state.value.session != null }
+        call("POST", "/api/sessions/$sessionId/messages", """{"text":"저장을 확인해 줘"}""")
+        await { vm.state.value.session?.status == "running" }
+        assertNull(vm.state.value.failoverNotice)
+
+        File(root, "limit.gate").writeText("go")
+        await { vm.state.value.failoverNotice != null }
+        val event = vm.state.value.failoverNotice!!.event
+        assertEquals("session", event.scope)
+        assertEquals(sessionId, event.targetId)
+        assertEquals("usage_limit_reached", event.reason)
+        await { sqlite("SELECT account_id FROM sessions WHERE id = '$sessionId';") == "acc-ma-2" }
+        assertEquals(listOf("acc-ma-1", "acc-ma-2"), File(root, "turns.log").readLines())
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasTestTag("session-failover-line"))
+        compose.onNodeWithText("집 계정 한도 도달 → 회사 계정으로 이어서 실행").assertIsDisplayed()
+        compose.runOnIdle { vm.closeSession(sessionId) }
     }
 
     @Test

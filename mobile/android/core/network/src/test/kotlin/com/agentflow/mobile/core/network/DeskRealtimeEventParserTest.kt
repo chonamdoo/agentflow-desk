@@ -3,8 +3,11 @@ package com.agentflow.mobile.core.network
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.FailoverTimelineCopy
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
+import java.time.Instant
+import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.take
@@ -869,5 +872,34 @@ class DeskRealtimeEventParserTest {
             ),
             DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L),
         )
+    }
+
+    @Test
+    fun providerFailoverLinesFollowTheServerReasonAndFallBackToSafeNames() {
+        val now = Instant.parse("2026-12-27T03:00:00Z").toEpochMilli()
+        fun line(reason: String, from: String, to: String, resetsAt: String = "null"): String {
+            val event = DeskRealtimeEventParser.parseFrame(
+                """{"type":"events","events":[{"seq":1,"type":"provider.failover","ts":1,"payload":{"scope":"session","targetId":"s1","reason":"$reason","from":$from,"to":$to,"resetsAt":$resetsAt}}]}""",
+            ).single() as DeskRealtimeEvent.ProviderFailover
+            return FailoverTimelineCopy.line(event, now, ZoneId.of("Asia/Seoul"))
+        }
+        val home = """{"provider":"claude","accountId":"a1","accountLabel":"집 계정"}"""
+        val work = """{"provider":"claude","accountId":"a2","accountLabel":"회사"}"""
+
+        assertEquals("집 계정 한도 도달 → 회사로 이어서 실행", line("usage_limit_reached", home, work))
+        assertEquals("집 계정 한도 도달 → 회사로 이어서 실행", line("usage_limit_reached_next_turn_reseed", home, work))
+        assertEquals("회사 한도 임박 → 집 계정으로 이어서 실행", line("proactive_threshold", work, home))
+        assertEquals("집 계정 사용 불가 → 회사로 이어서 실행", line("account_unavailable_fallback", home, work))
+        assertEquals("집 계정 다시 확인 → 회사로 이어서 실행", line("reseed_target_revalidated", home, work))
+        assertEquals("집 계정 → 회사로 이어서 실행", line("something_new", home, work))
+        assertEquals(
+            "a1 한도 도달 → claude로 이어서 실행",
+            line("usage_limit_reached", """{"provider":"claude","accountId":"a1","accountLabel":"  "}""", """{"provider":"claude","accountId":" ","accountLabel":null}"""),
+        )
+        assertEquals("계정 한도 도달 → 계정으로 이어서 실행", line("usage_limit_reached", "{}", "{}"))
+
+        assertEquals("집 계정 한도 도달 · 전환할 계정 없음 · 14:30 초기화", line("all_exhausted", home, "null", "\"2026-12-27T05:30:00Z\""))
+        assertEquals("집 계정 한도 도달 · 전환할 계정 없음 · 12월 28일 00:10 초기화", line("all_exhausted", home, "null", "\"2026-12-27T15:10:00Z\""))
+        assertEquals("집 계정 한도 도달 · 전환할 계정 없음", line("all_exhausted", home, "null", "\"soon\""))
     }
 }

@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.OwnerRotationEdit
 import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.SwarmBatchState
@@ -729,8 +730,7 @@ class WorkApprovalServerTest : WiringServerCase() {
                 override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
                 override suspend fun patchPolicy(
                     provider: ProviderId,
-                    autoSwitchOnLimit: Boolean?,
-                    backupAccountIds: List<String>?,
+                    edit: OwnerRotationEdit,
                 ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
             },
             deskRealtime = realtime,
