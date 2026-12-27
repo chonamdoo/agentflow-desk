@@ -173,6 +173,7 @@ import {
   resolveBotChatPhaseMeta,
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
+import { BotDelegateAf } from "./bot-delegate-af";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
 import {
   AF_BTN_ACTION,
@@ -7461,6 +7462,15 @@ export function BotWorkspace({
                   />
                 </div>
               </details>
+
+              {activeBot.autonomyLevel === 3 && activeBot.status !== "paused" && (
+                <BotDelegateAf
+                  key={`delegate-af-${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  conversationId={activeBotConversationId ?? undefined}
+                  disabled={changesLocked}
+                />
+              )}
 
               <BotPinnedSkillsSection
                 key={`pinned-skills-${activeBot.botId}`}
