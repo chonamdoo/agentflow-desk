@@ -15,9 +15,9 @@ use super::fair_limits::{
     AttachDecision, GateDenyReason, ProjectCapacitySnapshot, QueuedAdmission, StartPermit,
 };
 #[cfg(test)]
-use super::fleet_projector::{FleetProjectorConfig, HoldMode, TriagePageRequest};
+use super::fleet_projector::{FleetProjectorConfig, TriagePageRequest};
 use super::fleet_projector::{
-    LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
+    HoldMode, LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
     ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory, truncate_utf8_with_ellipsis,
 };
 use super::role_wake::{
@@ -30,6 +30,7 @@ use super::wake_coalesce::{
     WakeProvenance as CoalesceProvenance, WakeRequest as CoalesceRequest,
     format_transition_summary,
 };
+use crate::event_hub::try_read_db_change_token;
 use crate::factory::af_port::parse_board_snapshot;
 use crate::factory::ports::{BoardRunDesired, BoardSnapshot};
 use crate::features::af_cli::cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
@@ -321,27 +322,85 @@ impl ProjectSnapshotFetcher for AfBoardFetcher {
     }
 }
 
-async fn sync_registered_projects(db: &Arc<DeskDb>, fleet: &SharedFleetProjector) {
-    let Ok(projects) = run_db(db, |d| d.list_projects(false)).await else {
-        return;
+#[derive(Default)]
+struct FleetDbSyncState {
+    last_db_token: Option<(u64, i64)>,
+    saw_cancel_hold: bool,
+}
+
+async fn sync_fleet_db_if_changed(
+    db: &Arc<DeskDb>,
+    fleet: &SharedFleetProjector,
+    state: &mut FleetDbSyncState,
+) -> bool {
+    let cur_mode = fleet.with_projector(|p| p.hold_gate().mode());
+    if state.saw_cancel_hold && !matches!(cur_mode, Some(HoldMode::Cancel)) {
+        state.last_db_token = None;
+    }
+    let pre_token = match try_read_db_change_token(db) {
+        Ok(Some(cur)) if state.last_db_token == Some(cur) => return false,
+        Ok(Some(cur)) => Some(cur),
+        Ok(None) => {
+            state.last_db_token = None;
+            return false;
+        }
+        Err(_) => None,
     };
-    let now = Instant::now();
-    fleet.with_projector(|projector| {
-        let active: std::collections::BTreeSet<&str> =
-            projects.iter().map(|p| p.id.as_str()).collect();
-        let stale: Vec<String> = projector
-            .projects()
-            .keys()
-            .filter(|id| !active.contains(id.as_str()))
-            .cloned()
-            .collect();
-        for id in stale {
-            projector.unregister_project(&id);
+    let Ok((estop_res, projects_res, post_token)) = run_db(db, |d| {
+        let estop = d.get_estop_state();
+        let projects = d.list_projects(false);
+        let post_token = try_read_db_change_token(d).ok().flatten();
+        Ok((estop, projects, post_token))
+    })
+    .await
+    else {
+        state.last_db_token = None;
+        return false;
+    };
+    let estop_ok = match estop_res {
+        Ok((active, _, epoch)) => {
+            let epoch = u64::try_from(epoch).unwrap_or(0);
+            fleet.with_projector(|projector| apply_estop_observation(projector, active, epoch));
+            true
         }
-        for project in &projects {
-            projector.register_project(project.id.clone(), now);
+        Err(err) => {
+            eprintln!("E-STOP hold sync could not read the flag: {err}");
+            false
         }
-    });
+    };
+    let projects_ok = match projects_res {
+        Ok(projects) => {
+            let now = Instant::now();
+            fleet.with_projector(|projector| {
+                let active: BTreeSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+                let stale: Vec<String> = projector
+                    .projects()
+                    .keys()
+                    .filter(|id| !active.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                for id in stale {
+                    projector.unregister_project(&id);
+                }
+                for project in &projects {
+                    projector.register_project(project.id.clone(), now);
+                }
+            });
+            true
+        }
+        Err(err) => {
+            eprintln!("fleet project sync could not list projects: {err}");
+            false
+        }
+    };
+    state.saw_cancel_hold =
+        fleet.with_projector(|p| matches!(p.hold_gate().mode(), Some(HoldMode::Cancel)));
+    state.last_db_token = if estop_ok && projects_ok {
+        pre_token.filter(|pre| post_token == Some(*pre))
+    } else {
+        None
+    };
+    estop_ok && projects_ok
 }
 
 fn notice_category(category: TriageCategory) -> Option<&'static str> {
@@ -607,6 +666,7 @@ pub fn spawn_fleet_poll_loop<P>(
     let fetcher = AfBoardFetcher::new(Arc::clone(&db), home_dir, timeout);
     tokio::spawn(async move {
         let mut detector = TransitionDetector::default();
+        let mut db_sync = FleetDbSyncState::default();
         #[cfg(any(test, feature = "test-support"))]
         let tick_interval = test_fleet_poll_tick_from_env().unwrap_or(FLEET_POLL_TICK);
         #[cfg(not(any(test, feature = "test-support")))]
@@ -619,8 +679,7 @@ pub fn spawn_fleet_poll_loop<P>(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    sync_global_hold_with_estop(&db, &fleet).await;
-                    sync_registered_projects(&db, &fleet).await;
+                    sync_fleet_db_if_changed(&db, &fleet, &mut db_sync).await;
                     tokio::select! {
                         _ = fleet.poll_due_projects(&fetcher, Instant::now()) => {}
                         changed = shutdown_rx.changed() => {
@@ -2195,5 +2254,144 @@ mod tests {
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_skips_idle_ticks_and_preserves_idle_millis() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+        let selects = Arc::new(AtomicU64::new(0));
+        db.handle()
+            .set_select_counter(Some(Arc::clone(&selects)))
+            .expect("set select counter");
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        let after_initial = selects.load(Ordering::Relaxed);
+        assert!(after_initial > 0, "initial sync must query DB");
+        assert!(state.last_db_token.is_some());
+
+        std::thread::sleep(Duration::from_millis(30));
+        let idle_before = db.idle_millis();
+        for _ in 0..5 {
+            assert!(!sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        }
+        let after_idle = selects.load(Ordering::Relaxed);
+        let idle_after = db.idle_millis();
+
+        assert_eq!(after_idle, after_initial);
+        assert!(
+            idle_after >= idle_before,
+            "idle_before={idle_before} idle_after={idle_after}"
+        );
+        eprintln!(
+            "fleet_db_sync_idle_measure: initial_selects={after_initial} after_5_idle_selects={after_idle} idle_before_ms={idle_before} idle_after_ms={idle_after}"
+        );
+
+        db.handle().set_select_counter(None).expect("clear counter");
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_detects_estop_and_project_changes_immediately() {
+        let dir = std::env::temp_dir().join(format!("af-fleet-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(!rt.fleet.with_projector(|p| p.hold_gate().is_active()));
+        assert!(rt.fleet.with_projector(|p| p.projects().is_empty()));
+
+        db.set_estop(true).expect("engage estop");
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(rt.fleet.with_projector(|p| p.hold_gate().is_active()));
+
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "sync-proj",
+                "path": dir.to_string_lossy(),
+            }))
+            .expect("create project");
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(
+            rt.fleet
+                .with_projector(|p| p.projects().contains_key(&project.id))
+        );
+
+        db.set_estop(false).expect("release estop");
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(!rt.fleet.with_projector(|p| p.hold_gate().is_active()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_recovers_after_writer_holds_db_lock() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(state.last_db_token.is_some());
+
+        {
+            let _guard = db.handle().lock_raw().expect("lock raw");
+            assert!(!sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+            assert!(state.last_db_token.is_none());
+        }
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(state.last_db_token.is_some());
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_reapplies_live_estop_after_in_memory_cancel_hold_clear() {
+        let dir = std::env::temp_dir().join(format!("af-fleet-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "cancel-proj",
+                "path": dir.to_string_lossy(),
+            }))
+            .expect("create project");
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+        rt.fleet.with_projector(|p| {
+            p.activate_global_hold(1, HoldMode::Cancel)
+                .expect("cancel hold");
+        });
+        db.set_estop(true).expect("engage estop");
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(state.saw_cancel_hold);
+        assert_eq!(
+            rt.fleet.with_projector(|p| p.hold_gate().mode()),
+            Some(HoldMode::Cancel)
+        );
+
+        rt.fleet.with_projector(|p| {
+            p.mark_project_drained(1, &project.id).expect("drain");
+            p.clear_global_hold(1).expect("clear cancel hold");
+        });
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(!state.saw_cancel_hold);
+        assert!(matches!(
+            rt.fleet.with_projector(|p| p.hold_gate().mode()),
+            Some(HoldMode::Pause { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

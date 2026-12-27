@@ -379,14 +379,16 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
 
 const DB_EVENT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
-fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
+pub fn try_read_db_change_token(db: &DeskDb) -> Result<Option<(u64, i64)>, af_desk_db::DbError> {
     db.try_with_conn_maintenance(|conn| {
         let total = conn.total_changes();
         let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
         Ok((total, data_version))
     })
-    .ok()
-    .flatten()
+}
+
+fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
+    try_read_db_change_token(db).ok().flatten()
 }
 
 fn read_db_change_token_and_head(db: &DeskDb) -> Option<((u64, i64), i64)> {
