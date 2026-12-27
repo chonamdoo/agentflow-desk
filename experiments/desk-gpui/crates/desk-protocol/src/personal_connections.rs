@@ -118,6 +118,13 @@ pub enum PersonalOAuthCompleteResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersonalLinkResponse {
+    pub connection_id: String,
+    pub auth_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersonalAffectedLink {
     pub connection_id: String,
 }
@@ -362,6 +369,8 @@ pub fn personal_error_reason(err: &DeskError) -> String {
 pub fn personal_error_label_ko(code: &str) -> &'static str {
     match code {
         "owner_required" => "이 기기의 설치 소유자만 관리할 수 있습니다.",
+        "already_linked" => "이미 개인 계정에 연결되어 있습니다.",
+        "personal_connection_not_found" => "연결된 커넥터를 찾지 못했습니다.",
         "permission_changed" => "연결 또는 허용이 바뀌었습니다. 계정을 다시 선택하세요.",
         "reauth_required" => "인증이 만료됐거나 거절됐습니다. 계정을 다시 연결하세요.",
         "insufficient_scope" => "요청한 권한을 확인한 뒤 다시 연결하세요.",
@@ -438,6 +447,32 @@ impl DeskClient {
             Method::GET,
             "api/personal-connections/management",
             Option::<&()>::None,
+        )
+        .await
+    }
+
+    pub async fn link_personal_slack(
+        &self,
+        connector_id: &str,
+    ) -> Result<PersonalLinkResponse, DeskError> {
+        let body = json!({ "connectorId": connector_id });
+        self.personal_send_json(
+            Method::POST,
+            "api/personal-connections/slack-link",
+            Some(&body),
+        )
+        .await
+    }
+
+    pub async fn link_personal_imap(
+        &self,
+        connector_id: &str,
+    ) -> Result<PersonalLinkResponse, DeskError> {
+        let body = json!({ "connectorId": connector_id });
+        self.personal_send_json(
+            Method::POST,
+            "api/personal-connections/imap-link",
+            Some(&body),
         )
         .await
     }
@@ -912,5 +947,33 @@ mod tests {
         let t2 = guard.advance();
         assert!(!guard.matches(t1));
         assert!(guard.matches(t2));
+    }
+
+    #[test]
+    fn personal_link_response_and_error_labels_match_server_contract() {
+        let slack: PersonalLinkResponse = serde_json::from_value(json!({
+            "connectionId": "pc-slack-1",
+            "authMode": "bot_token"
+        }))
+        .unwrap();
+        assert_eq!(slack.connection_id, "pc-slack-1");
+        assert_eq!(slack.auth_mode, "bot_token");
+
+        let imap: PersonalLinkResponse = serde_json::from_value(json!({
+            "connectionId": "pc-imap-1",
+            "authMode": "app_password"
+        }))
+        .unwrap();
+        assert_eq!(imap.connection_id, "pc-imap-1");
+        assert_eq!(imap.auth_mode, "app_password");
+
+        assert_eq!(
+            personal_error_label_ko("already_linked"),
+            "이미 개인 계정에 연결되어 있습니다."
+        );
+        assert_eq!(
+            personal_error_label_ko("personal_connection_not_found"),
+            "연결된 커넥터를 찾지 못했습니다."
+        );
     }
 }

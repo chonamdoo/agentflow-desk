@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     BiometricChallengeResponse, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
-    ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody,
-    CreateChannelTicketRequest, DeskClient, DeskConfig, InboundEmailPreviewRequest,
-    InboundEmailPreviewResponse, InboundTestRequest, InboundTestResponse,
-    RequestChannelPairingBody,
+    ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody, ConnectorGateState,
+    ConnectorTransportMode, CreateChannelTicketRequest, DeskClient, DeskConfig,
+    ExternalConnectorKind, ExternalConnectorState, ExternalConnectorStatus,
+    InboundEmailPreviewRequest, InboundEmailPreviewResponse, InboundTestRequest,
+    InboundTestResponse, OutboundSendPreviewInput, OutboundSendRequestBody,
+    OutboundSendRequestResponse, RequestChannelPairingBody, UnifiedConnectorsResponse,
+    personal_error_label_ko, personal_error_reason,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -73,6 +76,12 @@ enum ChannelsFieldKey {
     InboundSender,
     InboundChannel,
     InboundText,
+    SendReqConnectorId,
+    SendReqBotId,
+    SendReqRunId,
+    SendReqTargets,
+    SendReqSubject,
+    SendReqBody,
 }
 
 /// Partitioned pairing lists combining explicit `pending` entries with `status == "pending"` items.
@@ -288,6 +297,100 @@ fn apply_post_snapshot_fields(
     *status_summary_out = status;
 }
 
+pub fn is_switchable_telegram_connector(connector: &ExternalConnectorStatus) -> bool {
+    connector.kind == ExternalConnectorKind::Telegram
+        && connector.transport_mode == ConnectorTransportMode::Polling
+        && connector.auto_receive.is_some()
+}
+
+pub fn telegram_receive_badge(
+    connector: &ExternalConnectorStatus,
+    gate_blocked: bool,
+) -> Option<(&'static str, &'static str, StatusTone)> {
+    let auto_receive = connector.auto_receive?;
+    if !auto_receive {
+        return Some(("○", "보내기만", StatusTone::Idle));
+    }
+    if gate_blocked || connector.state == ExternalConnectorState::Error {
+        return Some(("⏸", "지금은 받지 않아요", StatusTone::Idle));
+    }
+    match connector.polling_active {
+        Some(true) => Some(("✓", "받는 중", StatusTone::Done)),
+        Some(false) => Some(("⏸", "지금은 받지 않아요", StatusTone::Idle)),
+        None => None,
+    }
+}
+
+pub fn is_linkable_personal_connector(connector: &ExternalConnectorStatus) -> bool {
+    matches!(
+        connector.kind,
+        ExternalConnectorKind::Slack | ExternalConnectorKind::ImapSmtp
+    ) && connector.state == ExternalConnectorState::Connected
+}
+
+pub fn format_personal_link_error_ko(err: &desk_protocol::DeskError) -> String {
+    let reason = personal_error_reason(err);
+    format!("{} ({reason})", personal_error_label_ko(&reason))
+}
+
+pub struct OutboundSendFormInput<'a> {
+    pub connector: &'a ExternalConnectorStatus,
+    pub bot_id: &'a str,
+    pub run_id: &'a str,
+    pub targets_csv: &'a str,
+    pub subject: &'a str,
+    pub body_preview: &'a str,
+}
+
+pub fn build_outbound_send_request(
+    input: OutboundSendFormInput<'_>,
+) -> Result<OutboundSendRequestBody, String> {
+    let bot_id = input.bot_id.trim();
+    let run_id = input.run_id.trim();
+    let body_preview = input.body_preview.trim();
+    let recipients_or_target: Vec<String> = input
+        .targets_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if bot_id.is_empty() || run_id.is_empty() || recipients_or_target.is_empty() {
+        return Err("봇 ID, 실행 ID, 수신 대상 1개 이상이 필요합니다.".to_string());
+    }
+    if body_preview.is_empty() {
+        return Err("발송 미리보기 본문을 입력해 주세요.".to_string());
+    }
+    let account_label = input
+        .connector
+        .account_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&input.connector.label)
+        .to_string();
+    let subject = Some(input.subject.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(OutboundSendRequestBody {
+        bot_id: bot_id.to_string(),
+        run_id: run_id.to_string(),
+        action_id: None,
+        action_class: None,
+        ttl_ms: None,
+        preview: OutboundSendPreviewInput {
+            connector_id: input.connector.id.clone(),
+            kind: input.connector.kind,
+            account_label,
+            recipients_or_target,
+            subject,
+            body_preview: body_preview.to_string(),
+            attachment_count: 0,
+            attachment_sha256s: Vec::new(),
+            thread_id: None,
+        },
+    })
+}
+
 fn tickets_queue_heading(tickets_len: usize, tickets_state: &TicketsLoadState) -> String {
     match tickets_state {
         TicketsLoadState::Loaded => format!("ActionTicket 대기열 ({tickets_len})"),
@@ -474,6 +577,21 @@ pub struct ChannelsOpsView {
     last_loaded_at: Option<Instant>,
     capabilities: Option<Capabilities>,
     find_connectors: Option<webhook_ingress_card::FindConnectors>,
+    connectors: Vec<ExternalConnectorStatus>,
+    connector_gate: ConnectorGateState,
+    telegram_toggle_busy_id: Option<String>,
+    telegram_toggle_errors: HashMap<String, String>,
+    personal_link_busy_id: Option<String>,
+    personal_link_messages: HashMap<String, (bool, String)>,
+    send_req_connector_id: ComposerBuffer,
+    send_req_bot_id: ComposerBuffer,
+    send_req_run_id: ComposerBuffer,
+    send_req_targets: ComposerBuffer,
+    send_req_subject: ComposerBuffer,
+    send_req_body: ComposerBuffer,
+    send_req_result: Option<OutboundSendRequestResponse>,
+    send_req_error: Option<String>,
+    on_connectors_changed: Option<std::rc::Rc<dyn Fn(UnifiedConnectorsResponse, &mut App)>>,
 }
 
 impl Focusable for ChannelsOpsView {
@@ -543,7 +661,277 @@ impl ChannelsOpsView {
             last_loaded_at: None,
             capabilities: None,
             find_connectors: None,
+            connectors: Vec::new(),
+            connector_gate: ConnectorGateState::default(),
+            telegram_toggle_busy_id: None,
+            telegram_toggle_errors: HashMap::new(),
+            personal_link_busy_id: None,
+            personal_link_messages: HashMap::new(),
+            send_req_connector_id: ComposerBuffer::new(),
+            send_req_bot_id: ComposerBuffer::new(),
+            send_req_run_id: ComposerBuffer::new(),
+            send_req_targets: ComposerBuffer::new(),
+            send_req_subject: ComposerBuffer::new(),
+            send_req_body: ComposerBuffer::new(),
+            send_req_result: None,
+            send_req_error: None,
+            on_connectors_changed: None,
         }
+    }
+
+    pub fn set_connectors_snapshot(
+        &mut self,
+        connectors: Vec<ExternalConnectorStatus>,
+        gate: ConnectorGateState,
+        cx: &mut Context<Self>,
+    ) {
+        self.connectors = connectors;
+        self.connector_gate = gate;
+        if self.send_req_connector_id.text().trim().is_empty()
+            && let Some(first) = self.connectors.first()
+        {
+            self.send_req_connector_id
+                .replace_text_in_range(None, &first.id);
+        }
+        cx.notify();
+    }
+
+    pub fn set_on_connectors_changed(
+        &mut self,
+        callback: std::rc::Rc<dyn Fn(UnifiedConnectorsResponse, &mut App)>,
+    ) {
+        self.on_connectors_changed = Some(callback);
+    }
+
+    pub fn telegram_toggle_error(&self, connector_id: &str) -> Option<&str> {
+        self.telegram_toggle_errors
+            .get(connector_id)
+            .map(String::as_str)
+    }
+
+    pub fn telegram_toggle_busy(&self) -> bool {
+        self.telegram_toggle_busy_id.is_some()
+    }
+
+    pub fn personal_link_message(&self, connector_id: &str) -> Option<(bool, &str)> {
+        self.personal_link_messages
+            .get(connector_id)
+            .map(|(ok, msg)| (*ok, msg.as_str()))
+    }
+
+    pub fn personal_link_busy(&self, connector_id: &str) -> bool {
+        self.personal_link_busy_id.as_deref() == Some(connector_id)
+    }
+
+    pub fn refresh_connectors_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Ok(client) = self.current_client() else {
+            return;
+        };
+        self.spawn_backend_task(
+            cx,
+            async move {
+                client
+                    .list_unified_connectors()
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |view, result, cx| {
+                if let Ok(resp) = result {
+                    view.connectors = resp.connectors.clone();
+                    view.connector_gate = resp.gate.clone();
+                    if view.send_req_connector_id.text().trim().is_empty()
+                        && let Some(first) = view.connectors.first()
+                    {
+                        view.send_req_connector_id
+                            .replace_text_in_range(None, &first.id);
+                    }
+                    if let Some(cb) = view.on_connectors_changed.clone() {
+                        cb(resp, cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub fn toggle_telegram_auto_receive(
+        &mut self,
+        connector_id: String,
+        next_auto_receive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.telegram_toggle_busy_id.is_some() || self.connector_gate.blocked {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.telegram_toggle_errors.insert(connector_id, err);
+                cx.notify();
+                return;
+            }
+        };
+        self.telegram_toggle_busy_id = Some(connector_id.clone());
+        self.telegram_toggle_errors.remove(&connector_id);
+        cx.notify();
+
+        let cid = connector_id.clone();
+        self.spawn_backend_task(
+            cx,
+            async move {
+                client
+                    .set_telegram_auto_receive(&cid, next_auto_receive)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client
+                    .list_unified_connectors()
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |view, result, cx| {
+                view.telegram_toggle_busy_id = None;
+                match result {
+                    Ok(resp) => {
+                        view.connectors = resp.connectors.clone();
+                        view.connector_gate = resp.gate.clone();
+                        view.status_banner = Some(if next_auto_receive {
+                            "Telegram 자동 수신을 켰습니다. 이전 밀린 메시지는 건너뜁니다."
+                                .to_string()
+                        } else {
+                            "Telegram 자동 수신을 껐습니다. 보내기만 동작합니다.".to_string()
+                        });
+                        if let Some(cb) = view.on_connectors_changed.clone() {
+                            cb(resp, cx);
+                        }
+                    }
+                    Err(err) => {
+                        view.telegram_toggle_errors.insert(connector_id, err);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn link_personal_connector(
+        &mut self,
+        connector_id: String,
+        kind: ExternalConnectorKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.personal_link_busy_id.is_some() || self.connector_gate.blocked {
+            return;
+        }
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.personal_link_messages
+                    .insert(connector_id, (false, err));
+                cx.notify();
+                return;
+            }
+        };
+        self.personal_link_busy_id = Some(connector_id.clone());
+        self.personal_link_messages.remove(&connector_id);
+        cx.notify();
+
+        let cid = connector_id.clone();
+        self.spawn_backend_task(
+            cx,
+            async move {
+                let res = match kind {
+                    ExternalConnectorKind::Slack => client.link_personal_slack(&cid).await,
+                    ExternalConnectorKind::ImapSmtp => client.link_personal_imap(&cid).await,
+                    _ => return Err("지원되지 않는 개인 연결 종류입니다.".to_string()),
+                };
+                res.map_err(|err| format_personal_link_error_ko(&err))
+            },
+            move |view, result, cx| {
+                view.personal_link_busy_id = None;
+                match result {
+                    Ok(linked) => {
+                        let msg = format!("개인 계정 연결됨 ({})", linked.connection_id);
+                        view.personal_link_messages
+                            .insert(connector_id, (true, msg.clone()));
+                        view.status_banner = Some(msg);
+                    }
+                    Err(err) => {
+                        view.personal_link_messages
+                            .insert(connector_id, (false, err.clone()));
+                        view.error_message = Some(err);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn submit_outbound_send_request(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let cid = self.send_req_connector_id.text().trim().to_string();
+        let Some(connector) = self.connectors.iter().find(|c| c.id == cid).cloned() else {
+            self.send_req_error = Some(
+                "유효한 커넥터 ID를 선택하거나 입력해 주세요. (먼저 커넥터 목록을 새로고침하세요)"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let req = match build_outbound_send_request(OutboundSendFormInput {
+            connector: &connector,
+            bot_id: self.send_req_bot_id.text(),
+            run_id: self.send_req_run_id.text(),
+            targets_csv: self.send_req_targets.text(),
+            subject: self.send_req_subject.text(),
+            body_preview: self.send_req_body.text(),
+        }) {
+            Ok(req) => req,
+            Err(err) => {
+                self.send_req_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let client = match self.current_client() {
+            Ok(c) => c,
+            Err(err) => {
+                self.send_req_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.send_req_error = None;
+        cx.notify();
+
+        self.spawn_backend_task(
+            cx,
+            async move {
+                client
+                    .request_connector_send(&cid, &req)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |view, result, cx| {
+                view.busy = false;
+                match result {
+                    Ok(resp) => {
+                        view.status_banner = Some(format!(
+                            "발송 승인 요청이 생성되었습니다 ({}). 소유자 승인 전까지 발송되지 않습니다.",
+                            resp.approval_id
+                        ));
+                        view.send_req_result = Some(resp);
+                        view.send_req_error = None;
+                    }
+                    Err(err) => {
+                        view.send_req_error = Some(err);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
@@ -595,6 +983,14 @@ impl ChannelsOpsView {
         self.biometric_challenge = None;
         self.email_preview_result = None;
         self.inbound_test_result = None;
+        self.connectors.clear();
+        self.connector_gate = ConnectorGateState::default();
+        self.telegram_toggle_busy_id = None;
+        self.telegram_toggle_errors.clear();
+        self.personal_link_busy_id = None;
+        self.personal_link_messages.clear();
+        self.send_req_result = None;
+        self.send_req_error = None;
         self.loading = false;
         self.last_loaded_at = None;
         self.loaded_config = next.cloned();
@@ -746,6 +1142,8 @@ impl ChannelsOpsView {
         let req_gen = self.request_generation;
         cx.notify();
 
+        self.refresh_connectors_snapshot(cx);
+
         self.spawn_backend_task(
             cx,
             async move { fetch_channels_reload_payload(&client).await },
@@ -822,6 +1220,12 @@ impl ChannelsOpsView {
             ChannelsFieldKey::InboundSender => Some(&self.inbound_sender),
             ChannelsFieldKey::InboundChannel => Some(&self.inbound_channel),
             ChannelsFieldKey::InboundText => Some(&self.inbound_text),
+            ChannelsFieldKey::SendReqConnectorId => Some(&self.send_req_connector_id),
+            ChannelsFieldKey::SendReqBotId => Some(&self.send_req_bot_id),
+            ChannelsFieldKey::SendReqRunId => Some(&self.send_req_run_id),
+            ChannelsFieldKey::SendReqTargets => Some(&self.send_req_targets),
+            ChannelsFieldKey::SendReqSubject => Some(&self.send_req_subject),
+            ChannelsFieldKey::SendReqBody => Some(&self.send_req_body),
         }
     }
 
@@ -846,6 +1250,12 @@ impl ChannelsOpsView {
             ChannelsFieldKey::InboundSender => Some(&mut self.inbound_sender),
             ChannelsFieldKey::InboundChannel => Some(&mut self.inbound_channel),
             ChannelsFieldKey::InboundText => Some(&mut self.inbound_text),
+            ChannelsFieldKey::SendReqConnectorId => Some(&mut self.send_req_connector_id),
+            ChannelsFieldKey::SendReqBotId => Some(&mut self.send_req_bot_id),
+            ChannelsFieldKey::SendReqRunId => Some(&mut self.send_req_run_id),
+            ChannelsFieldKey::SendReqTargets => Some(&mut self.send_req_targets),
+            ChannelsFieldKey::SendReqSubject => Some(&mut self.send_req_subject),
+            ChannelsFieldKey::SendReqBody => Some(&mut self.send_req_body),
         }
     }
 
@@ -1528,6 +1938,12 @@ impl ChannelsOpsView {
             ChannelsFieldKey::InboundSender => &self.inbound_sender,
             ChannelsFieldKey::InboundChannel => &self.inbound_channel,
             ChannelsFieldKey::InboundText => &self.inbound_text,
+            ChannelsFieldKey::SendReqConnectorId => &self.send_req_connector_id,
+            ChannelsFieldKey::SendReqBotId => &self.send_req_bot_id,
+            ChannelsFieldKey::SendReqRunId => &self.send_req_run_id,
+            ChannelsFieldKey::SendReqTargets => &self.send_req_targets,
+            ChannelsFieldKey::SendReqSubject => &self.send_req_subject,
+            ChannelsFieldKey::SendReqBody => &self.send_req_body,
         };
         let empty_buf = ComposerBuffer::new();
         let buf_ref = match &key {
@@ -2443,6 +2859,456 @@ impl ChannelsOpsView {
                     ),
             );
         root.child(issue_card)
+            .child(self.render_outbound_send_request_card(palette, window, cx))
+    }
+
+    fn render_outbound_send_request_card(
+        &self,
+        palette: &'static ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (action_bg, action_fg) =
+            primary_action_style(palette, !self.busy && !self.connector_gate.blocked);
+        let (danger_fg, _, danger_border) = danger_pill_colors(palette);
+
+        let mut connector_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for (ix, conn) in self.connectors.iter().enumerate() {
+            let cid = conn.id.clone();
+            let active = self.send_req_connector_id.text().trim() == conn.id;
+            let label = format!("{} · {}", conn.kind.label(), conn.label);
+            connector_chips = connector_chips.child(
+                div()
+                    .id(("send-req-conn-chip", ix))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::MD))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send_req_connector_id.clear();
+                        this.send_req_connector_id.replace_text_in_range(None, &cid);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut card = card_surface(palette)
+            .w_full()
+            .p(px(space::S4U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(
+                render_wrap_row_between_fit()
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T13_5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("외부 발송 승인 요청 (send-request)"),
+                    )
+                    .child(status_pill(palette, "🔒", "소유자 승인 필수", StatusTone::Needs)),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("직접 발송하지 않고 승인 요청 카드만 생성합니다. 실제 전송은 소유자 승인 후에만 실행됩니다."),
+            );
+
+        if !self.connectors.is_empty() {
+            card = card.child(connector_chips);
+        }
+
+        card = card
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2_5U))
+                    .child(self.render_input_field(
+                        ChannelFieldSpec {
+                            id: "send-req-connector-input".into(),
+                            key: ChannelsFieldKey::SendReqConnectorId,
+                            label: "커넥터 ID",
+                            placeholder: "slack-primary",
+                        },
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        ChannelFieldSpec {
+                            id: "send-req-bot-input".into(),
+                            key: ChannelsFieldKey::SendReqBotId,
+                            label: "봇 ID",
+                            placeholder: "bot-ops",
+                        },
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        ChannelFieldSpec {
+                            id: "send-req-run-input".into(),
+                            key: ChannelsFieldKey::SendReqRunId,
+                            label: "실행 ID",
+                            placeholder: "run-send-1",
+                        },
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        ChannelFieldSpec {
+                            id: "send-req-targets-input".into(),
+                            key: ChannelsFieldKey::SendReqTargets,
+                            label: "수신 대상 (쉼표 구분)",
+                            placeholder: "C_OPS",
+                        },
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(self.render_input_field(
+                        ChannelFieldSpec {
+                            id: "send-req-subject-input".into(),
+                            key: ChannelsFieldKey::SendReqSubject,
+                            label: "제목 (선택)",
+                            placeholder: "상태 보고",
+                        },
+                        palette,
+                        window,
+                        cx,
+                    )),
+            )
+            .child(self.render_input_field(
+                ChannelFieldSpec {
+                    id: "send-req-body-input".into(),
+                    key: ChannelsFieldKey::SendReqBody,
+                    label: "발송 미리보기 본문",
+                    placeholder: "승인 후 보낼 메시지 내용",
+                },
+                palette,
+                window,
+                cx,
+            ))
+            .child(
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("send-req-submit")
+                        .px(px(space::legacy::PX13))
+                        .py(px(space::legacy::PX7))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .when(!self.busy && !self.connector_gate.blocked, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_outbound_send_request(cx);
+                            }))
+                        })
+                        .child("발송 승인 요청"),
+                ),
+            );
+
+        if let Some(err) = self.send_req_error.as_deref() {
+            card = card.child(
+                well_surface(palette)
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
+
+        if let Some(resp) = &self.send_req_result {
+            card = card.child(
+                well_surface(palette)
+                    .w_full()
+                    .p(px(space::S3U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(
+                        render_wrap_row_between_fit()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!("approvalId: {}", resp.approval_id)),
+                            )
+                            .child(status_pill(
+                                palette,
+                                "●",
+                                format!("{} · epoch {}", resp.status, resp.policy_epoch),
+                                StatusTone::Needs,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(format!(
+                                "expiresAt: {} · sha256: {}",
+                                resp.expires_at, resp.preview.payload_sha256
+                            )),
+                    ),
+            );
+        }
+
+        card
+    }
+
+    fn render_telegram_receive_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let rows: Vec<&ExternalConnectorStatus> = self
+            .connectors
+            .iter()
+            .filter(|c| is_switchable_telegram_connector(c))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let (danger_fg, _, danger_border) = danger_pill_colors(palette);
+        let gate_blocked = self.connector_gate.blocked;
+        let busy = self.telegram_toggle_busy_id.is_some();
+
+        let mut card = card_surface(palette)
+            .w_full()
+            .p(px(space::S4U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("Telegram 자동 수신 (autoReceive)"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("켜면 이전 밀린 메시지는 건너뛰고 새 메시지부터 받습니다. 외부 답장은 여전히 소유자 승인 후에만 전송됩니다."),
+            );
+
+        for (ix, conn) in rows.iter().enumerate() {
+            let auto_receive = conn.auto_receive.unwrap_or(false);
+            let next_on = !auto_receive;
+            let cid = conn.id.clone();
+            let detail = conn
+                .account_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&conn.id);
+            let help = if !auto_receive {
+                "꺼져 있어요. 봇이 보내는 글만 올라가요."
+            } else if conn.bound_bot_count == 0 {
+                "연결된 봇이 없어 메시지를 받아도 전달할 대상이 없어요."
+            } else {
+                "새 메시지를 주기적으로 확인합니다."
+            };
+            let mut row_box = well_surface(palette)
+                .w_full()
+                .p(px(space::S3U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U));
+            let mut header = render_wrap_row_between_fit().child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T12))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(format!("{} ({detail})", conn.label)),
+                    )
+                    .when_some(
+                        telegram_receive_badge(conn, gate_blocked),
+                        |el, (icon, label, tone)| el.child(status_pill(palette, icon, label, tone)),
+                    ),
+            );
+            header = header.child(render_small_pill(
+                ("tg-auto-receive-toggle", ix),
+                if auto_receive {
+                    "메시지 받기 끄기"
+                } else {
+                    "메시지 받기 켜기"
+                },
+                !busy && !gate_blocked,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_telegram_auto_receive(cid.clone(), next_on, cx);
+                }),
+            ));
+            row_box = row_box.child(header).child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(help),
+            );
+            if let Some(last_err) = conn.last_error.as_deref().filter(|s| !s.is_empty()) {
+                row_box = row_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("최근 오류: {last_err}")),
+                );
+            }
+            if let Some(fail) = self.telegram_toggle_errors.get(&conn.id) {
+                row_box = row_box.child(
+                    div()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .border_1()
+                        .border_color(danger_border)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(danger_fg)
+                        .child(format!("바꾸지 못했어요: {fail}")),
+                );
+            }
+            card = card.child(row_box);
+        }
+        Some(card)
+    }
+
+    fn render_personal_link_card(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let rows: Vec<&ExternalConnectorStatus> = self
+            .connectors
+            .iter()
+            .filter(|c| is_linkable_personal_connector(c))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let (danger_fg, _, danger_border) = danger_pill_colors(palette);
+        let gate_blocked = self.connector_gate.blocked;
+
+        let mut card = card_surface(palette)
+            .w_full()
+            .p(px(space::S4U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg))
+                    .child("개인 계정 연결 (Slack · IMAP)"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("검증된 Slack 또는 IMAP 커넥터를 개인 조회 계정에 연결합니다. 실패해도 기존 입력과 시크릿은 유지됩니다."),
+            );
+
+        for (ix, conn) in rows.iter().enumerate() {
+            let cid = conn.id.clone();
+            let kind = conn.kind;
+            let row_busy = self.personal_link_busy_id.is_some();
+            let account = conn
+                .account_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&conn.id);
+            let mut row_box = well_surface(palette)
+                .w_full()
+                .p(px(space::S3U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    render_wrap_row_between_fit()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!("{} · {} ({account})", kind.label(), conn.label)),
+                        )
+                        .child(render_small_pill(
+                            ("personal-link-btn", ix),
+                            if self.personal_link_busy(&conn.id) {
+                                "연결 중…"
+                            } else {
+                                "개인 계정 연결"
+                            },
+                            !row_busy && !gate_blocked,
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.link_personal_connector(cid.clone(), kind, cx);
+                            }),
+                        )),
+                );
+            if let Some((ok, msg)) = self.personal_link_messages.get(&conn.id) {
+                if *ok {
+                    row_box =
+                        row_box.child(status_pill(palette, "✓", msg.clone(), StatusTone::Done));
+                } else {
+                    row_box = row_box.child(
+                        div()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::MD))
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(danger_fg)
+                            .child(msg.clone()),
+                    );
+                }
+            }
+            card = card.child(row_box);
+        }
+        Some(card)
     }
 
     fn render_inbound_tab(
@@ -2522,6 +3388,12 @@ impl ChannelsOpsView {
                     )),
             );
         root = root.child(status_card);
+        if let Some(tg_card) = self.render_telegram_receive_card(palette, cx) {
+            root = root.child(tg_card);
+        }
+        if let Some(link_card) = self.render_personal_link_card(palette, cx) {
+            root = root.child(link_card);
+        }
 
         let mut email_card = card_surface(palette)
             .w_full()
@@ -3761,5 +4633,170 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("500"))
         );
+    }
+
+    fn sample_connector(
+        id: &str,
+        kind: ExternalConnectorKind,
+        transport_mode: ConnectorTransportMode,
+        state: ExternalConnectorState,
+        auto_receive: Option<bool>,
+        polling_active: Option<bool>,
+    ) -> ExternalConnectorStatus {
+        ExternalConnectorStatus {
+            id: id.to_string(),
+            kind,
+            label: format!("{id}-label"),
+            transport_mode,
+            state,
+            has_credentials: true,
+            credential_fingerprint: Some("fp".to_string()),
+            account_label: Some("ops@example.com".to_string()),
+            scopes: Vec::new(),
+            allowlist: Default::default(),
+            auto_receive,
+            polling_active,
+            bound_bot_count: 1,
+            last_inbound_at: None,
+            last_outbound_at: None,
+            last_error: None,
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn telegram_receive_badge_matches_web_rules() {
+        let off = sample_connector(
+            "tg-1",
+            ExternalConnectorKind::Telegram,
+            ConnectorTransportMode::Polling,
+            ExternalConnectorState::Connected,
+            Some(false),
+            Some(false),
+        );
+        assert!(is_switchable_telegram_connector(&off));
+        assert_eq!(
+            telegram_receive_badge(&off, false),
+            Some(("○", "보내기만", StatusTone::Idle))
+        );
+
+        let on_polling = sample_connector(
+            "tg-2",
+            ExternalConnectorKind::Telegram,
+            ConnectorTransportMode::Polling,
+            ExternalConnectorState::Connected,
+            Some(true),
+            Some(true),
+        );
+        assert_eq!(
+            telegram_receive_badge(&on_polling, false),
+            Some(("✓", "받는 중", StatusTone::Done))
+        );
+        assert_eq!(
+            telegram_receive_badge(&on_polling, true),
+            Some(("⏸", "지금은 받지 않아요", StatusTone::Idle))
+        );
+
+        let on_err = sample_connector(
+            "tg-3",
+            ExternalConnectorKind::Telegram,
+            ConnectorTransportMode::Polling,
+            ExternalConnectorState::Error,
+            Some(true),
+            Some(true),
+        );
+        assert_eq!(
+            telegram_receive_badge(&on_err, false),
+            Some(("⏸", "지금은 받지 않아요", StatusTone::Idle))
+        );
+
+        let webhook = sample_connector(
+            "tg-4",
+            ExternalConnectorKind::Telegram,
+            ConnectorTransportMode::Webhook,
+            ExternalConnectorState::Connected,
+            Some(true),
+            Some(false),
+        );
+        assert!(!is_switchable_telegram_connector(&webhook));
+    }
+
+    #[test]
+    fn linkable_personal_connector_and_error_formatting_match_contract() {
+        let slack_ok = sample_connector(
+            "slack-1",
+            ExternalConnectorKind::Slack,
+            ConnectorTransportMode::Socket,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        let imap_ok = sample_connector(
+            "imap-1",
+            ExternalConnectorKind::ImapSmtp,
+            ConnectorTransportMode::ImapSmtp,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        let slack_err = sample_connector(
+            "slack-2",
+            ExternalConnectorKind::Slack,
+            ConnectorTransportMode::Socket,
+            ExternalConnectorState::Error,
+            None,
+            None,
+        );
+        assert!(is_linkable_personal_connector(&slack_ok));
+        assert!(is_linkable_personal_connector(&imap_ok));
+        assert!(!is_linkable_personal_connector(&slack_err));
+
+        let err = desk_protocol::DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"error":{"code":"already_linked"}}"#.to_string(),
+        };
+        assert_eq!(
+            format_personal_link_error_ko(&err),
+            "이미 개인 계정에 연결되어 있습니다. (already_linked)"
+        );
+    }
+
+    #[test]
+    fn build_outbound_send_request_validates_and_builds_approval_preview() {
+        let slack = sample_connector(
+            "slack-1",
+            ExternalConnectorKind::Slack,
+            ConnectorTransportMode::Socket,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &slack,
+                bot_id: "",
+                run_id: "run-1",
+                targets_csv: "C_OPS",
+                subject: "",
+                body_preview: "hi",
+            })
+            .is_err()
+        );
+        let ok = build_outbound_send_request(OutboundSendFormInput {
+            connector: &slack,
+            bot_id: "bot-ops",
+            run_id: "run-1",
+            targets_csv: "C_OPS, C_LOG",
+            subject: "  ",
+            body_preview: "배포 완료 안내",
+        })
+        .expect("valid send request");
+        assert_eq!(ok.bot_id, "bot-ops");
+        assert_eq!(ok.run_id, "run-1");
+        assert_eq!(ok.preview.connector_id, "slack-1");
+        assert_eq!(ok.preview.recipients_or_target, vec!["C_OPS", "C_LOG"]);
+        assert_eq!(ok.preview.subject, None);
+        assert_eq!(ok.preview.attachment_count, 0);
+        assert!(ok.preview.attachment_sha256s.is_empty());
     }
 }

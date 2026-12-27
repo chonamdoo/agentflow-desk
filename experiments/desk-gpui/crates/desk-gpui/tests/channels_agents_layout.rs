@@ -412,6 +412,8 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                     account_label: Some("OpsTeam".to_string()),
                     scopes: vec!["chat:write".to_string()],
                     allowlist: Default::default(),
+                    auto_receive: None,
+                    polling_active: None,
                     bound_bot_count: 1,
                     last_inbound_at: None,
                     last_outbound_at: None,

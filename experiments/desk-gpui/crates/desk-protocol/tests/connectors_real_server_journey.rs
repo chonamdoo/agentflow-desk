@@ -6,12 +6,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    ChannelAllowlistRule, ConfirmChannelPairingBody, ConnectorTransportMode,
-    CreateChannelTicketRequest, DeskClient, DeskConfig, DeskError, ExternalConnectorKind,
-    InboundEmailPreviewRequest, InboundTestRequest, McpCustomInstallRequest,
+    BotChannelBindingMode, ChannelAllowlistRule, ConfirmChannelPairingBody, ConnectorTransportMode,
+    CreateBotRequest, CreateChannelTicketRequest, DeskClient, DeskConfig, DeskError,
+    ExternalConnectorKind, InboundEmailPreviewRequest, InboundTestRequest, McpCustomInstallRequest,
     McpCustomPreviewTestRequest, McpMarketplaceProviderTarget, McpMarketplaceTransport,
     McpOAuthAuthStatus, McpOAuthSaveTokenRequest, McpOAuthTokenPayload, McpServerSpec,
-    OAuthCompleteRequest, OAuthStartRequest, RequestChannelPairingBody, UpsertConnectorRequest,
+    OAuthCompleteRequest, OAuthStartRequest, OutboundSendPreviewInput, OutboundSendRequestBody,
+    RequestChannelPairingBody, UpsertBotBindingRequest, UpsertConnectorRequest,
+    personal_error_reason,
 };
 use serde_json::{Value, json};
 
@@ -637,6 +639,169 @@ async fn real_server_custom_mcp_install_oauth_and_cleanup() {
         .await
         .expect("list after cleanup");
     assert!(final_list.installs.is_empty());
+
+    server_guard.shutdown();
+}
+
+#[tokio::test]
+async fn channels_personal_and_send_request_roundtrip_against_real_server() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-desk-2877-real-e2e-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    let _temp_guard = TempDirGuard(root.clone());
+
+    let token = "desk-proto-2877-real-e2e-token-0123456789abcdef";
+    let (base_url, mut server_guard) = start_real_desk_server(&root, token);
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
+        .expect("DeskClient");
+
+    let tg = client
+        .upsert_unified_connector(&UpsertConnectorRequest {
+            id: "tg-2877".to_string(),
+            kind: ExternalConnectorKind::Telegram,
+            label: "Telegram 2877".to_string(),
+            transport_mode: ConnectorTransportMode::Polling,
+            account_label: Some("@ops_2877".to_string()),
+            allowlist: Some(ChannelAllowlistRule {
+                allowlisted_senders: vec!["12345".to_string()],
+                allowlisted_channels: vec!["12345".to_string()],
+                owner_only_chat: true,
+            }),
+            secrets: Some(json!({ "botToken": "123456:synthetic-2877-token" })),
+        })
+        .await
+        .expect("upsert telegram connector");
+    assert_eq!(tg.auto_receive, Some(true));
+
+    client
+        .set_telegram_auto_receive("tg-2877", false)
+        .await
+        .expect("disable telegram autoReceive");
+    let after_off = client
+        .list_unified_connectors()
+        .await
+        .expect("list after autoReceive off");
+    let tg_off = after_off
+        .connectors
+        .iter()
+        .find(|c| c.id == "tg-2877")
+        .expect("tg-2877 present");
+    assert_eq!(tg_off.auto_receive, Some(false));
+    assert_eq!(tg_off.polling_active, Some(false));
+
+    client
+        .set_telegram_auto_receive("tg-2877", true)
+        .await
+        .expect("re-enable telegram autoReceive");
+    let after_on = client
+        .list_unified_connectors()
+        .await
+        .expect("list after autoReceive on");
+    let tg_on = after_on
+        .connectors
+        .iter()
+        .find(|c| c.id == "tg-2877")
+        .expect("tg-2877 present");
+    assert_eq!(tg_on.auto_receive, Some(true));
+
+    let slack_err = client
+        .link_personal_slack("missing-slack-2877")
+        .await
+        .expect_err("missing slack connector returns error");
+    assert_eq!(
+        personal_error_reason(&slack_err),
+        "personal_connection_not_found"
+    );
+    let imap_err = client
+        .link_personal_imap("missing-imap-2877")
+        .await
+        .expect_err("missing imap connector returns error");
+    assert_eq!(
+        personal_error_reason(&imap_err),
+        "personal_connection_not_found"
+    );
+
+    client
+        .upsert_unified_connector(&UpsertConnectorRequest {
+            id: "slack-2877".to_string(),
+            kind: ExternalConnectorKind::Slack,
+            label: "Slack 2877".to_string(),
+            transport_mode: ConnectorTransportMode::Socket,
+            account_label: Some("Ops2877".to_string()),
+            allowlist: Some(ChannelAllowlistRule {
+                allowlisted_senders: vec!["U_OWNER".to_string()],
+                allowlisted_channels: vec!["C_OPS".to_string()],
+                owner_only_chat: true,
+            }),
+            secrets: Some(json!({
+                "botToken": "xoxb-2877-synthetic-token",
+                "appToken": "xapp-2877-synthetic-token"
+            })),
+        })
+        .await
+        .expect("upsert slack connector");
+
+    let bot = client
+        .create_bot(&CreateBotRequest {
+            slug: "ops-bot-2877".to_string(),
+            display_name: "Ops Bot 2877".to_string(),
+            kind: "worker".to_string(),
+            role: "ops".to_string(),
+            autonomy_level: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("create bot");
+    let bot_id = bot.bot_id;
+
+    client
+        .upsert_bot_channel_binding(
+            &bot_id,
+            "slack-2877",
+            &UpsertBotBindingRequest {
+                mode: BotChannelBindingMode::SendWithApproval,
+                owner_only_chat: Some(true),
+                allowlist: None,
+            },
+        )
+        .await
+        .expect("bind slack send_with_approval");
+
+    let send_req_resp = client
+        .request_connector_send(
+            "slack-2877",
+            &OutboundSendRequestBody {
+                bot_id: bot_id.clone(),
+                run_id: "run-2877-send".to_string(),
+                action_id: None,
+                action_class: None,
+                ttl_ms: None,
+                preview: OutboundSendPreviewInput {
+                    connector_id: "slack-2877".to_string(),
+                    kind: ExternalConnectorKind::Slack,
+                    account_label: "Ops2877".to_string(),
+                    recipients_or_target: vec!["C_OPS".to_string()],
+                    subject: None,
+                    body_preview: "approval-gated hello".to_string(),
+                    attachment_count: 0,
+                    attachment_sha256s: Vec::new(),
+                    thread_id: None,
+                },
+            },
+        )
+        .await
+        .expect("request_connector_send");
+    assert_eq!(send_req_resp.bot_id, bot_id);
+    assert_eq!(send_req_resp.run_id, "run-2877-send");
+    assert_eq!(send_req_resp.status, "pending");
+    assert!(!send_req_resp.approval_id.is_empty());
+    assert_eq!(send_req_resp.preview.payload_sha256.len(), 64);
 
     server_guard.shutdown();
 }

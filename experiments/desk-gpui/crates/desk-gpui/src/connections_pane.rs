@@ -188,10 +188,19 @@ impl ConnectionsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
         let ops_view = cx.new(ChannelsOpsView::new);
         let pane = cx.weak_entity();
+        let pane_sync = cx.weak_entity();
         ops_view.update(cx, |ops, _| {
             ops.set_find_connectors(Rc::new(move |_, cx| {
                 let _ = pane.update(cx, |pane, cx| {
                     pane.active_tab = ConnectionsTab::Connectors;
+                    cx.notify();
+                });
+            }));
+            ops.set_on_connectors_changed(Rc::new(move |resp, cx| {
+                let _ = pane_sync.update(cx, |pane, cx| {
+                    pane.connectors = resp.connectors;
+                    pane.mcp_connectors = resp.mcp_connectors;
+                    pane.gate = resp.gate;
                     cx.notify();
                 });
             }));
@@ -278,6 +287,12 @@ impl ConnectionsPane {
         self.busy = false;
         self.error_message = None;
         let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        let mut ops_gate = self.gate.clone();
+        ops_gate.blocked = blocked;
+        let ops_connectors = self.connectors.clone();
+        self.ops_view.update(cx, |ops, cx| {
+            ops.set_connectors_snapshot(ops_connectors, ops_gate, cx);
+        });
         self.personal_view.update(cx, |personal, cx| {
             personal.set_gate_blocked(blocked, cx);
         });
@@ -303,6 +318,12 @@ impl ConnectionsPane {
         self.host_mode = host_mode;
         self.estop_active = estop_active;
         let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        let mut ops_gate = self.gate.clone();
+        ops_gate.blocked = blocked;
+        let ops_connectors = self.connectors.clone();
+        self.ops_view.update(cx, |ops, cx| {
+            ops.set_connectors_snapshot(ops_connectors, ops_gate, cx);
+        });
         self.personal_view.update(cx, |personal, cx| {
             personal.set_gate_blocked(blocked, cx);
         });
@@ -421,6 +442,23 @@ impl ConnectionsPane {
             item.kind,
             ExternalConnectorKind::Gmail | ExternalConnectorKind::ImapSmtp
         );
+        let can_tg_toggle = crate::channels_ops_view::is_switchable_telegram_connector(item);
+        let tg_auto_receive = item.auto_receive.unwrap_or(false);
+        let tg_badge = crate::channels_ops_view::telegram_receive_badge(item, gate_blocked);
+        let can_personal_link = crate::channels_ops_view::is_linkable_personal_connector(item);
+        let ops_view_ref = self.ops_view.read(cx);
+        let tg_busy = ops_view_ref.telegram_toggle_busy();
+        let tg_err = ops_view_ref
+            .telegram_toggle_error(&item.id)
+            .map(str::to_string);
+        let link_busy = ops_view_ref.personal_link_busy(&item.id);
+        let link_msg = ops_view_ref
+            .personal_link_message(&item.id)
+            .map(|(ok, s)| (ok, s.to_string()));
+        let ops_for_tg = self.ops_view.clone();
+        let ops_for_link = self.ops_view.clone();
+        let id_tg = item.id.clone();
+        let id_link = item.id.clone();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut meta_parts = vec![transport_mode_label(item.transport_mode).to_string()];
@@ -475,6 +513,9 @@ impl ConnectionsPane {
                                     )
                                     .child(status_pill(palette, "●", state_label, state_tone)),
                             )
+                            .when_some(tg_badge, |row, (icon, label, tone)| {
+                                row.child(status_pill(palette, icon, label, tone))
+                            })
                             .child(
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
@@ -495,6 +536,49 @@ impl ConnectionsPane {
                                     controls_enabled,
                                     palette,
                                     move || on_sync(id_sync.clone()),
+                                ))
+                            })
+                            .when(can_tg_toggle, |row| {
+                                let ops_for_tg = ops_for_tg.clone();
+                                let id_tg = id_tg.clone();
+                                let label = if tg_auto_receive {
+                                    "수신 끄기"
+                                } else {
+                                    "수신 켜기"
+                                };
+                                row.child(render_action_pill_ev(
+                                    SharedString::from(format!("conn-tg-recv-{ix}")),
+                                    label,
+                                    controls_enabled && !tg_busy,
+                                    palette,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ops_for_tg.update(cx, |ops, cx| {
+                                            ops.toggle_telegram_auto_receive(
+                                                id_tg.clone(),
+                                                !tg_auto_receive,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                ))
+                            })
+                            .when(can_personal_link, |row| {
+                                let ops_for_link = ops_for_link.clone();
+                                let id_link = id_link.clone();
+                                row.child(render_action_pill_ev(
+                                    SharedString::from(format!("conn-personal-link-{ix}")),
+                                    if link_busy {
+                                        "연결 중…"
+                                    } else {
+                                        "개인 연결"
+                                    },
+                                    controls_enabled && !link_busy,
+                                    palette,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ops_for_link.update(cx, |ops, cx| {
+                                            ops.link_personal_connector(id_link.clone(), kind, cx);
+                                        });
+                                    }),
                                 ))
                             })
                             .child(render_action_pill(
@@ -539,6 +623,38 @@ impl ConnectionsPane {
                             ),
                     ),
             );
+
+        if let Some(err) = tg_err.as_deref() {
+            card = card.child(
+                div()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(format!("수신 설정 변경 실패: {err}")),
+            );
+        }
+
+        if let Some((ok, msg)) = link_msg.as_ref() {
+            card = card.child(if *ok {
+                div().child(status_pill(palette, "✓", msg.clone(), StatusTone::Done))
+            } else {
+                div()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(msg.clone())
+            });
+        }
 
         if let Some(err) = item.last_error.as_deref().filter(|s| !s.is_empty()) {
             card = card.child(
@@ -646,6 +762,16 @@ fn render_action_pill(
     palette: &'static ThemePalette,
     on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    render_action_pill_ev(id, label, enabled, palette, move |_, _, _| on_click())
+}
+
+fn render_action_pill_ev(
+    id: SharedString,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -660,9 +786,7 @@ fn render_action_pill(
         .text_size(px(type_scale::legacy::T11_5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg2))
-        .when(enabled, |d| {
-            d.cursor_pointer().on_click(move |_, _, _| on_click())
-        })
+        .when(enabled, |d| d.cursor_pointer().on_click(on_click))
         .when(!enabled, |d| d.opacity(opacity::MUTED))
         .child(label)
 }
