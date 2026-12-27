@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.DeliveryAction
+import com.agentflow.mobile.domain.repository.QueuedSummary
 import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
@@ -154,8 +155,8 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun generalSettings(host: HostProfile) = repository.generalSettings(host)
 
-    suspend fun queuedCount(host: HostProfile, session: String): Result<Int> =
-        repository.queuedCount(host, session)
+    suspend fun queuedSummary(host: HostProfile, session: String): Result<QueuedSummary> =
+        repository.queuedSummary(host, session)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))

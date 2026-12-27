@@ -241,13 +241,15 @@ internal fun NaraPendingQueueBubble(
                     onClick = { onSendNow(latest.messageId) },
                     testTag = "nara-queue-send-now",
                 )
-                QueueInlineButton(
-                    label = "끝난 뒤",
-                    enabled = sendEnabled,
-                    emphasized = false,
-                    onClick = { onKeepAfterTurn(latest.messageId) },
-                    testTag = "nara-queue-after-turn",
-                )
+                if (isRunning) {
+                    QueueInlineButton(
+                        label = "끝난 뒤",
+                        enabled = sendEnabled,
+                        emphasized = false,
+                        onClick = { onKeepAfterTurn(latest.messageId) },
+                        testTag = "nara-queue-after-turn",
+                    )
+                }
                 QueueInlineButton(
                     label = "취소",
                     enabled = buttonsEnabled,

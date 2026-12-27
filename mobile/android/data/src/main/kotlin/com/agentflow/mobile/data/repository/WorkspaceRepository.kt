@@ -21,6 +21,7 @@ import com.agentflow.mobile.domain.repository.CommandEvent
 import com.agentflow.mobile.domain.repository.DeskGeneralSettings
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.QueuedSummary
 import com.agentflow.mobile.domain.repository.DeliveryAction
 import com.agentflow.mobile.data.mapper.DeliveryMapper
 import com.agentflow.mobile.domain.repository.Workspace
@@ -103,8 +104,12 @@ class WorkspaceRepository @Inject constructor(
         DeliveryMapper.codingFlows(api.compositions(binding, project).delivered())
     }
 
-    override suspend fun queuedCount(host: HostProfile, session: String): Result<Int> = request(host) { binding ->
-        api.sessionQueue(binding, session).value().messages.size
+    override suspend fun queuedSummary(host: HostProfile, session: String): Result<QueuedSummary> = request(host) { binding ->
+        val messages = api.sessionQueue(binding, session).value().messages
+        QueuedSummary(
+            total = messages.size,
+            held = messages.count { it.state == "held" },
+        )
     }
 
     override suspend fun saveCodingFlow(

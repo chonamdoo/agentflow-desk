@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.repository.QueuedSummary
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import java.io.File
 import java.io.FileOutputStream
@@ -364,5 +365,29 @@ class ArchiveReadUnarchiveTest {
         composeRule.runOnIdle { darkMode = true }
         composeRule.waitForIdle()
         composeRule.runOnIdle { hostView?.let { savePng(it, "archived-session-dark-320.png") } }
+    }
+
+    @Test
+    fun unarchiveNoticeDistinguishesEmptyManualHeldMixedAndFailure() {
+        assertEquals(
+            "테스트 대화의 보관을 해제했어요.",
+            unarchiveNoticeText("테스트", Result.success(QueuedSummary(total = 0, held = 0))),
+        )
+        assertEquals(
+            "테스트 대화의 보관을 해제했어요. 기다리는 말 2개는 자동으로 보내지 않아요. 대화에서 하나씩 보내거나 취소할 수 있어요.",
+            unarchiveNoticeText("테스트", Result.success(QueuedSummary(total = 2, held = 0))),
+        )
+        assertEquals(
+            "테스트 대화의 보관을 해제했어요. 기다리는 말 2개는 휴대폰 권한이 바뀌어 멈춰 있어요. 컴퓨터에서 보내거나 지워 주세요.",
+            unarchiveNoticeText("테스트", Result.success(QueuedSummary(total = 2, held = 2))),
+        )
+        assertEquals(
+            "테스트 대화의 보관을 해제했어요. 기다리는 말 3개는 자동으로 보내지 않아요. 이 중 1개는 휴대폰 권한이 바뀌어 멈춰 있어 컴퓨터에서 보내거나 지워 주세요.",
+            unarchiveNoticeText("테스트", Result.success(QueuedSummary(total = 3, held = 1))),
+        )
+        assertEquals(
+            "테스트 대화의 보관을 해제했어요. 기다리는 말이 있는지 확인하지 못했어요.",
+            unarchiveNoticeText("테스트", Result.failure(IllegalStateException("timeout"))),
+        )
     }
 }
