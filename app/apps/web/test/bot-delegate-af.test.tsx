@@ -380,7 +380,7 @@ describe("BotDelegateAf and RoomDelegateAf", () => {
       makeBot({ botId: "b-paused", name: "멈춤3 봇", autonomyLevel: 3, status: "paused" }),
     ];
 
-    renderWithClient(
+    const first = renderWithClient(
       <BotWorkspace
         bots={bots}
         rooms={[
@@ -405,6 +405,7 @@ describe("BotDelegateAf and RoomDelegateAf", () => {
     expect((await screen.findByTestId<HTMLButtonElement>("room-delegate-af-open")).disabled).toBe(
       true,
     );
+    first.unmount();
 
     renderWithClient(
       <BotWorkspace
@@ -428,8 +429,9 @@ describe("BotDelegateAf and RoomDelegateAf", () => {
       { withRouter: true },
     );
 
-    const buttons = await screen.findAllByTestId<HTMLButtonElement>("room-delegate-af-open");
-    expect(buttons.every((btn) => btn.disabled)).toBe(true);
+    expect((await screen.findByTestId<HTMLButtonElement>("room-delegate-af-open")).disabled).toBe(
+      true,
+    );
   });
 
   it("keeps 1:1 BotDelegateAf contract and test IDs unchanged", async () => {

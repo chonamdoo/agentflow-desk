@@ -309,10 +309,10 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
         </label>
         {(roomTainted || result) && (
           <p role="status" data-testid="bot-delegate-af-result" className="break-words">
-            {roomTainted
-              ? t("bots.delegate.roomTainted")
-              : result?.kind === "delegated"
-                ? t("bots.delegate.done", { branch: result.branch })
+            {result?.kind === "delegated"
+              ? t("bots.delegate.done", { branch: result.branch })
+              : roomTainted
+                ? t("bots.delegate.roomTainted")
                 : result?.kind === "not-delegated"
                   ? t("bots.delegate.notDelegated", { reason: result.reason })
                   : result

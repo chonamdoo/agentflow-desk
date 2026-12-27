@@ -1,10 +1,19 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 test("group room delegates coding work through /api/bots/rooms/:roomId/delegate-af on real server", async ({
   page,
 }) => {
-  const server = await startE2eServer();
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (_base, env) => ({
+      ...env,
+      AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-00000000f00d",
+    }),
+  });
   const headers = { authorization: `Bearer ${server.token}` };
   const post = async (path: string, data: object) => {
     const res = await page.request.post(`${server.url}${path}`, { headers, data });
@@ -14,7 +23,32 @@ test("group room delegates coding work through /api/bots/rooms/:roomId/delegate-
 
   try {
     await post("/api/setup/complete", {});
-    await post("/api/projects", { path: server.repo, name: "room-delegate-repo" });
+    const madeProject = await post("/api/projects", {
+      path: server.repo,
+      name: "room-delegate-repo",
+    });
+    const projectId = String(madeProject.project?.id ?? madeProject.id);
+
+    execFileSync(server.afBin, ["project", "add", server.repo], {
+      cwd: server.home,
+      encoding: "utf8",
+      env: { ...process.env, AGENT_FLOW_STATE_ROOT: server.afStateDir },
+    });
+    const boardFile = join(server.afStateDir, "board.json");
+    const seededBoard = JSON.parse(readFileSync(boardFile, "utf8")) as {
+      projects: Array<{
+        id: string;
+        path: string;
+        board: { runs: Array<Record<string, unknown>> };
+      }>;
+    };
+    const seededProj = seededBoard.projects.find((p) => p.path === server.repo);
+    expect(seededProj).toBeTruthy();
+    if (seededProj) {
+      seededProj.id = projectId;
+      writeFileSync(boardFile, JSON.stringify(seededBoard));
+    }
+
     const level2Bot = await post("/api/bots", {
       displayName: "보조 봇",
       role: "ops",
@@ -60,8 +94,32 @@ test("group room delegates coding work through /api/bots/rooms/:roomId/delegate-
     );
     await submitBtn.click();
     const response = await responsePromise;
-    expect([200, 409]).toContain(response.status());
-    await expect(page.getByTestId("bot-delegate-af-result")).toBeVisible();
+    expect(response.status()).toBe(200);
+    const payload = (await response.json()) as {
+      delegated?: boolean;
+      branch?: string;
+      afRunId?: string;
+    };
+    expect(payload.delegated).toBe(true);
+    expect(typeof payload.afRunId).toBe("string");
+    expect(payload.afRunId?.length).toBeGreaterThan(0);
+
+    const resultEl = page.getByTestId("bot-delegate-af-result");
+    await expect(resultEl).toBeVisible();
+    await expect(resultEl).toContainText("맡겼어요");
+    if (typeof payload.branch === "string" && payload.branch.length > 0) {
+      await expect(resultEl).toContainText(payload.branch);
+    }
+    await expect(page.getByRole("link", { name: "프로젝트 열기" })).toHaveAttribute(
+      "href",
+      `/projects/${projectId}`,
+    );
+
+    const updatedBoard = JSON.parse(readFileSync(boardFile, "utf8")) as {
+      projects: Array<{ id: string; board: { runs: Array<Record<string, unknown>> } }>;
+    };
+    const updatedProj = updatedBoard.projects.find((p) => p.id === projectId);
+    expect(updatedProj?.board.runs).toHaveLength(1);
   } finally {
     await server.stop();
   }
