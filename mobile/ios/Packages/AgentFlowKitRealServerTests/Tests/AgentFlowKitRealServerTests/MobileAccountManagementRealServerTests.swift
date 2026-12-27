@@ -162,6 +162,8 @@ final class MobileAccountManagementRealServerTests: XCTestCase {
                 try await repository.loginStatus(accountId: second, attemptId: abandoned).state == .cancelled
             }
 
+            await model.loadImpact(accountId: first)
+            XCTAssertEqual(model.impact?.isBlocked, false, model.actionError ?? "")
             await model.logOut(accountId: first)
             XCTAssertNil(model.actionError)
             await model.loadImpact(accountId: first)
@@ -191,7 +193,11 @@ final class MobileAccountManagementRealServerTests: XCTestCase {
                 try await self.management(readOnly).deleteAccount(accountId: second)
             }
 
+            await model.logIn(accountId: second)
+            try await desk.wait("회수 전 로그인 대기") { model.attempt?.state == .awaitingUser }
             try await desk.call("PATCH", "/api/settings", ["mobile": ["allowAccountManagement": false]])
+            try await desk.wait("권한을 회수하면 로그인 주소를 지움") { model.attempt == nil }
+            XCTAssertNotNil(model.loginError)
             await assertRefused("다시 끄면 거절", codes: ["forbidden"]) {
                 try await repository.deleteAccount(accountId: second)
             }

@@ -91,11 +91,10 @@ public enum AccountManagementPolicy {
     }
 
     public static func reordered(_ accounts: [ProviderAccountItem], moving accountId: String, by offset: Int) -> [String]? {
-        guard accounts.allSatisfy(canManage),
-              let from = accounts.firstIndex(where: { $0.id == accountId }) else { return nil }
+        var ids = accounts.filter(canManage).map(\.id)
+        guard let from = ids.firstIndex(of: accountId) else { return nil }
         let to = from + offset
-        guard accounts.indices.contains(to), to != from else { return nil }
-        var ids = accounts.map(\.id)
+        guard ids.indices.contains(to), to != from else { return nil }
         ids.swapAt(from, to)
         return ids
     }

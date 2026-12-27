@@ -17,15 +17,14 @@ private struct LoginSessionDTO: Decodable, Sendable {
     let authorizationUrl: String?
 
     var domain: ProviderLoginAttempt {
-        let url = authorizationUrl.flatMap(URL.init(string:))
-        return ProviderLoginAttempt(
+        ProviderLoginAttempt(
             attemptId: attemptId,
             accountId: accountId,
             state: ProviderLoginAttemptState(rawValue: state) ?? .unknown,
             isVerified: verificationState == "verified",
             expiresAt: HostResourcesFormatter.parseSampledAt(expiresAt),
             deviceUserCode: deviceUserCode,
-            authorizationURL: url?.scheme?.lowercased() == "https" && url?.host != nil ? url : nil
+            authorizationURL: LiveAccountManagementRepository.externalLoginURL(authorizationUrl)
         )
     }
 }
@@ -78,6 +77,16 @@ public final class LiveAccountManagementRepository: AccountManagementRepository,
     }
 
     public var canRelayCallback: Bool { !isRelayIsolated }
+
+    static func externalLoginURL(_ raw: String?) -> URL? {
+        guard let raw, let parts = URLComponents(string: raw),
+              parts.scheme?.lowercased() == "https",
+              let host = parts.host, !host.isEmpty,
+              !host.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }),
+              parts.user == nil, parts.password == nil
+        else { return nil }
+        return parts.url
+    }
 
     private func perform<T: Sendable>(
         _ operation: (URL, String?) async throws -> T

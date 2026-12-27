@@ -56,28 +56,50 @@ final class AccountManagementModel {
         } catch is CancellationError {
             finishStarting(current)
         } catch {
-            guard current == generation else { return }
-            isStarting = false
-            loginError = message(for: error)
+            failStarting(current, with: error)
         }
     }
 
     func logIn(accountId: String) async {
         guard !isStarting else { return }
-        await start(accountId: accountId, generation: beginFlow())
+        let current = beginFlow()
+        await Task { await start(accountId: accountId, generation: current) }.value
     }
 
     private func beginFlow() -> Int {
+        reset()
+        isStarting = true
+        return generation
+    }
+
+    private func reset() {
         generation += 1
         pollTask?.cancel()
         pollTask = nil
         attempt = nil
+        isStarting = false
         loginError = nil
         pollError = nil
         didSendCallback = false
         pasted = ""
-        isStarting = true
-        return generation
+    }
+
+    private func failStarting(_ current: Int, with error: Error) {
+        let isCurrent = current == generation
+        dropIfAccessLost(error)
+        guard isCurrent else { return }
+        isStarting = false
+        loginError = message(for: error)
+    }
+
+    @discardableResult
+    private func dropIfAccessLost(_ error: Error) -> Bool {
+        guard Self.isAccessLost(error) else { return false }
+        reset()
+        createdAccountId = nil
+        impact = nil
+        onChanged()
+        return true
     }
 
     private func finishStarting(_ current: Int) {
@@ -101,10 +123,7 @@ final class AccountManagementModel {
         } catch is CancellationError {
             finishStarting(current)
         } catch {
-            guard current == generation else { return }
-            isStarting = false
-            loginError = message(for: error)
-            if Self.isAuthLoss(error) { onChanged() }
+            failStarting(current, with: error)
         }
     }
 
@@ -121,6 +140,10 @@ final class AccountManagementModel {
                 return
             } catch {
                 guard current == generation else { return }
+                if dropIfAccessLost(error) {
+                    loginError = message(for: error)
+                    return
+                }
                 pollError = message(for: error)
                 if Self.endsAttempt(error) {
                     attempt = running.replacingState(.failed)
@@ -147,25 +170,19 @@ final class AccountManagementModel {
         } catch is CancellationError {
             return
         } catch {
-            guard current == generation else { return }
+            let isCurrent = current == generation
+            dropIfAccessLost(error)
+            guard isCurrent else { return }
             loginError = message(for: error)
-            if Self.isAuthLoss(error) { onChanged() }
         }
     }
 
     func close() {
-        generation += 1
-        pollTask?.cancel()
-        pollTask = nil
         let running = attempt
-        attempt = nil
+        reset()
         createdAccountId = nil
-        isStarting = false
-        loginError = nil
-        pollError = nil
-        didSendCallback = false
-        pasted = ""
         impact = nil
+        actionError = nil
         if let running, !running.state.isTerminal {
             Task { await cancelOnComputer(running) }
         }
@@ -175,7 +192,7 @@ final class AccountManagementModel {
         do {
             try await repository.cancelLogin(accountId: running.accountId, attemptId: running.attemptId)
         } catch {
-            if Self.isAuthLoss(error) { onChanged() }
+            dropIfAccessLost(error)
         }
     }
 
@@ -188,7 +205,8 @@ final class AccountManagementModel {
         await perform { try await self.repository.probe(accountId: accountId) }
     }
 
-    func logOut(accountId: String) async {
+    @discardableResult
+    func logOut(accountId: String) async -> Bool {
         await perform { try await self.repository.logOut(accountId: accountId) }
     }
 
@@ -203,9 +221,10 @@ final class AccountManagementModel {
         } catch is CancellationError {
             return
         } catch {
-            guard current == generation else { return }
+            let isCurrent = current == generation
+            dropIfAccessLost(error)
+            guard isCurrent else { return }
             actionError = message(for: error)
-            if Self.isAuthLoss(error) { onChanged() }
         }
     }
 
@@ -228,7 +247,7 @@ final class AccountManagementModel {
             return false
         } catch {
             actionError = message(for: error)
-            onChanged()
+            if !dropIfAccessLost(error) { onChanged() }
             return false
         }
     }
@@ -237,21 +256,21 @@ final class AccountManagementModel {
         UserFacingCopy.errorMessageKo(error)
     }
 
-    private static func isAuthLoss(_ error: Error) -> Bool {
+    private static func isAccessLost(_ error: Error) -> Bool {
         switch error {
         case DomainError.unauthorized: return true
-        case DomainError.serverRefused(let code, _): return OptionalRead.isAuthFailure(code: code)
+        case DomainError.serverRefused(let code, _):
+            return OptionalRead.isAuthFailure(code: code)
+                || ["forbidden", "mobile_readonly", "owner_required"].contains(code)
         default: return false
         }
     }
 
     private static func endsAttempt(_ error: Error) -> Bool {
-        if isAuthLoss(error) { return true }
         switch error {
         case DomainError.noActiveProfile: return true
         case DomainError.serverRefused(let code, _):
-            return ["forbidden", "mobile_readonly", "owner_required", "login_attempt_not_found", "login_attempt_stale"]
-                .contains(code)
+            return ["login_attempt_not_found", "login_attempt_stale"].contains(code)
         default: return false
         }
     }

@@ -8,12 +8,14 @@ import UIKit
 enum AccountManagementRoute: Identifiable, Equatable {
     case add(provider: ProviderId, providerName: String)
     case login(accountId: String, title: String)
+    case logOut(accountId: String, title: String)
     case delete(accountId: String, title: String)
 
     var id: String {
         switch self {
         case .add(let provider, _): return "add-\(provider.wire)"
         case .login(let accountId, _): return "login-\(accountId)"
+        case .logOut(let accountId, _): return "logout-\(accountId)"
         case .delete(let accountId, _): return "delete-\(accountId)"
         }
     }
@@ -97,8 +99,10 @@ struct AccountManagementSheet: View {
                 Task { await model.logIn(accountId: accountId) }
             }
             .task { await model.logIn(accountId: accountId) }
+        case .logOut(let accountId, let title):
+            AccountRemovalSheet(model: model, removal: .logOut, accountId: accountId, title: title, onClose: onClose)
         case .delete(let accountId, let title):
-            AccountDeleteSheet(model: model, accountId: accountId, title: title, onClose: onClose)
+            AccountRemovalSheet(model: model, removal: .delete, accountId: accountId, title: title, onClose: onClose)
         }
     }
 }
@@ -154,7 +158,7 @@ struct AccountLoginSheet: View {
             title: "계정 로그인",
             onClose: onClose,
             footerTitle: footer.title,
-            isFooterDisabled: footer == .sendPasted && (model.pasted.isEmpty || model.isSending),
+            isFooterDisabled: footer == .sendPasted && (model.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending),
             onFooterAction: { perform(footer) }
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -253,9 +257,41 @@ struct AccountLoginSheet: View {
     }
 }
 
-struct AccountDeleteSheet: View {
+enum AccountRemoval: Equatable {
+    case logOut
+    case delete
+
+    var title: String { self == .logOut ? "로그아웃" : "계정 삭제" }
+    var confirmTitle: String { self == .logOut ? "이 계정에서 로그아웃" : "이 계정 삭제" }
+    var sheetIdentifier: String { self == .logOut ? "account-logout-sheet" : "account-delete-sheet" }
+
+    static func isConfirmDisabled(impact: AccountRemovalImpact?, isWorking: Bool) -> Bool {
+        impact == nil || impact?.isBlocked == true || isWorking
+    }
+
+    func lines(_ impact: AccountRemovalImpact) -> [String] {
+        var lines = [self == .logOut
+            ? "로그아웃하면 다시 로그인하기 전까지 이 계정을 쓸 수 없습니다. 지난 대화 기록은 남습니다."
+            : "지우면 이 계정의 로그인 연결이 없어집니다. 지난 대화 기록은 남습니다."]
+        if !impact.projectNames.isEmpty {
+            let lead = self == .logOut ? "이 계정을 기본으로 쓰는 프로젝트" : "기본 계정이 비는 프로젝트"
+            lines.append("\(lead): \(impact.projectNames.joined(separator: ", "))")
+        }
+        if !impact.automationNames.isEmpty {
+            lines.append("영향받는 자동 작업: \(impact.automationNames.joined(separator: ", "))")
+        }
+        if impact.isBlocked {
+            let action = self == .logOut ? "로그아웃할" : "지울"
+            lines.append("진행 중이거나 승인을 기다리는 작업이 있어 지금은 \(action) 수 없습니다.")
+        }
+        return lines
+    }
+}
+
+struct AccountRemovalSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let model: AccountManagementModel
+    let removal: AccountRemoval
     let accountId: String
     let title: String
     let onClose: () -> Void
@@ -263,13 +299,16 @@ struct AccountDeleteSheet: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         NaraSheet(
-            title: "계정 삭제",
+            title: removal.title,
             onClose: onClose,
-            footerTitle: "이 계정 삭제",
-            isFooterDisabled: model.impact == nil || model.impact?.isBlocked == true || model.isWorking,
+            footerTitle: removal.confirmTitle,
+            isFooterDisabled: AccountRemoval.isConfirmDisabled(impact: model.impact, isWorking: model.isWorking),
             onFooterAction: {
                 Task {
-                    if await model.delete(accountId: accountId) { onClose() }
+                    let done = removal == .logOut
+                        ? await model.logOut(accountId: accountId)
+                        : await model.delete(accountId: accountId)
+                    if done { onClose() }
                 }
             }
         ) {
@@ -277,7 +316,7 @@ struct AccountDeleteSheet: View {
                 Text(title).font(AgentFlowFont.title).foregroundStyle(palette.fg)
                     .fixedSize(horizontal: false, vertical: true)
                 if let impact = model.impact {
-                    ForEach(Self.lines(impact), id: \.self) { line in
+                    ForEach(removal.lines(impact), id: \.self) { line in
                         Text(line).font(AgentFlowFont.body).foregroundStyle(palette.fg2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -292,20 +331,6 @@ struct AccountDeleteSheet: View {
             .padding(.top, AgentFlowSpace.u3)
         }
         .task { await model.loadImpact(accountId: accountId) }
-        .accessibilityIdentifier("account-delete-sheet")
-    }
-
-    static func lines(_ impact: AccountRemovalImpact) -> [String] {
-        var lines = ["지우면 이 계정의 로그인 연결이 없어집니다. 지난 대화 기록은 남습니다."]
-        if !impact.projectNames.isEmpty {
-            lines.append("기본 계정이 비는 프로젝트: \(impact.projectNames.joined(separator: ", "))")
-        }
-        if !impact.automationNames.isEmpty {
-            lines.append("영향받는 자동 작업: \(impact.automationNames.joined(separator: ", "))")
-        }
-        if impact.isBlocked {
-            lines.append("진행 중이거나 승인을 기다리는 작업이 있어 지금은 지울 수 없습니다.")
-        }
-        return lines
+        .accessibilityIdentifier(removal.sheetIdentifier)
     }
 }

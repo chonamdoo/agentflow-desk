@@ -4,35 +4,67 @@ import AgentFlowDomain
 import Foundation
 import XCTest
 
+private enum LoginStep: CaseIterable {
+    case add, start, status, relay, impact, cancel
+}
+
 private actor LoginRepositoryDouble: AccountManagementRepository {
     private(set) var cancelled: [String] = []
-    private let statusFailure: DomainError?
+    private let failures: [LoginStep: DomainError]
+    private let holdsStart: Bool
+    private var startGate: CheckedContinuation<Void, Never>?
 
-    init(statusFailure: DomainError? = nil) {
-        self.statusFailure = statusFailure
+    init(failures: [LoginStep: DomainError] = [:], holdsStart: Bool = false) {
+        self.failures = failures
+        self.holdsStart = holdsStart
     }
 
     nonisolated var canRelayCallback: Bool { true }
 
-    func addAccount(provider: ProviderId, alias: String?) async throws -> String { "acc-new" }
+    var isStartWaiting: Bool { startGate != nil }
+
+    func releaseStart() {
+        startGate?.resume()
+        startGate = nil
+    }
+
+    private func fail(_ step: LoginStep) throws {
+        if let error = failures[step] { throw error }
+    }
+
+    func addAccount(provider: ProviderId, alias: String?) async throws -> String {
+        try fail(.add)
+        return "acc-new"
+    }
 
     func startLogin(accountId: String, requestId: String) async throws -> ProviderLoginAttempt {
-        ProviderLoginAttempt(attemptId: "attempt-1", accountId: accountId, state: .awaitingUser)
+        if holdsStart { await withCheckedContinuation { startGate = $0 } }
+        try Task.checkCancellation()
+        try fail(.start)
+        return ProviderLoginAttempt(
+            attemptId: "attempt-1", accountId: accountId, state: .awaitingUser,
+            authorizationURL: URL(string: "https://auth.example/login")
+        )
     }
 
     func loginStatus(accountId: String, attemptId: String) async throws -> ProviderLoginAttempt {
-        if let statusFailure { throw statusFailure }
+        try fail(.status)
         return ProviderLoginAttempt(attemptId: attemptId, accountId: accountId, state: .awaitingUser)
     }
 
     func cancelLogin(accountId: String, attemptId: String) async throws {
+        try Task.checkCancellation()
         cancelled.append(attemptId)
+        try fail(.cancel)
     }
 
-    func relayCallback(attemptId: String, pasted: String) async throws {}
+    func relayCallback(attemptId: String, pasted: String) async throws { try fail(.relay) }
     func reorder(accountIds: [String]) async throws {}
     func probe(accountId: String) async throws {}
-    func removalImpact(accountId: String) async throws -> AccountRemovalImpact { AccountRemovalImpact() }
+    func removalImpact(accountId: String) async throws -> AccountRemovalImpact {
+        try fail(.impact)
+        return AccountRemovalImpact()
+    }
     func logOut(accountId: String) async throws {}
     func deleteAccount(accountId: String) async throws {}
 }
@@ -54,17 +86,72 @@ final class AccountManagementTests: XCTestCase {
         )
         XCTAssertEqual(MobileOAuthCallbackRelay.request(from: "code=a&state=b")?.query, "code=a&state=b")
         XCTAssertEqual(MobileOAuthCallbackRelay.request(from: "abc#def")?.code, "abc#def")
-        for rejected in ["https://localhost:1455/cb?code=a", "http://example.com/cb?code=a", "a b", ""] {
+        XCTAssertEqual(MobileOAuthCallbackRelay.request(from: "state=s&code=c")?.query, "state=s&code=c")
+        XCTAssertEqual(
+            MobileOAuthCallbackRelay.request(from: "http://127.0.0.1:1455/cb?code=a")?.callbackUrl,
+            "http://127.0.0.1:1455/cb?code=a"
+        )
+        for rejected in [
+            "https://localhost:1455/cb?code=a", "http://example.com/cb?code=a", "a b", "",
+            "http://localhost:1455@evil.example/cb?code=a", "http://user@localhost:1455/cb?code=a",
+            "http://localhost/cb?code=a", "http://localhost:0/cb?code=a", "http://localhost:70000/cb?code=a",
+            "http://localhost:1455/cb?code=a#frag", "http://localhost.evil.example:1455/cb",
+        ] {
             XCTAssertNil(MobileOAuthCallbackRelay.request(from: rejected), rejected)
         }
     }
 
-    func testReorderIsRefusedWhenAHostOnlyAccountIsInTheList() {
+    func testReorderMovesOnlyTheAccountsThePhoneManages() {
         let first = account("a", authMode: "subscription_cli")
         let second = account("b", authMode: "subscription_cli")
         let vault = account("c", authMode: "api_key")
-        XCTAssertEqual(AccountManagementPolicy.reordered([first, second], moving: "b", by: -1), ["b", "a"])
-        XCTAssertNil(AccountManagementPolicy.reordered([first, second, vault], moving: "b", by: -1))
+        XCTAssertEqual(AccountManagementPolicy.reordered([vault, first, second], moving: "b", by: -1), ["b", "a"])
+        XCTAssertNil(AccountManagementPolicy.reordered([vault, first, second], moving: "a", by: -1))
+        XCTAssertNil(AccountManagementPolicy.reordered([first, vault, second], moving: "c", by: 1))
+    }
+
+    func testOnlyAPlainHttpsAddressIsOpenedForLogin() {
+        XCTAssertNotNil(LiveAccountManagementRepository.externalLoginURL("https://auth.example/path?x=1"))
+        for rejected in [
+            "http://auth.example", "https://%20/login", "https://user:pass@auth.example/path",
+            "https://user@auth.example", "https:///path", "javascript:alert(1)",
+        ] {
+            XCTAssertNil(LiveAccountManagementRepository.externalLoginURL(rejected), rejected)
+        }
+    }
+
+    func testTurningTheRelayOffSendsNothingAndOffersOnlyCancel() async throws {
+        let repository = LiveAccountManagementRepository(
+            apiClient: AgentFlowAPIClient(),
+            profileStore: RemoteProfileStore(),
+            host: RemoteHostProfile(id: "h", label: "desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:1"))),
+            isRelayIsolated: true
+        )
+        XCTAssertFalse(repository.canRelayCallback)
+        do {
+            try await repository.relayCallback(attemptId: "attempt-1", pasted: "code=a")
+            XCTFail("relay ran while turned off")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "feature_disabled")
+        }
+        let attempt = ProviderLoginAttempt(
+            attemptId: "attempt-1", accountId: "acc-1", state: .awaitingUser,
+            authorizationURL: URL(string: "https://auth.example/login")
+        )
+        XCTAssertEqual(
+            AccountLoginFooter.resolve(
+                attempt: attempt, isStarting: false, hasError: false, canRelayCallback: repository.canRelayCallback
+            ),
+            .cancel
+        )
+    }
+
+    func testLogOutWaitsForTheImpactSummary() {
+        XCTAssertTrue(AccountRemoval.isConfirmDisabled(impact: nil, isWorking: false))
+        XCTAssertTrue(AccountRemoval.isConfirmDisabled(impact: AccountRemovalImpact(runningTurns: 1), isWorking: false))
+        let impact = AccountRemovalImpact(projectNames: ["Desk"])
+        XCTAssertFalse(AccountRemoval.isConfirmDisabled(impact: impact, isWorking: false))
+        XCTAssertTrue(AccountRemoval.logOut.lines(impact).contains("이 계정을 기본으로 쓰는 프로젝트: Desk"))
     }
 
     func testHeldPhoneMessageBlocksItselfAndTheOnesBehindIt() {
@@ -86,16 +173,56 @@ final class AccountManagementTests: XCTestCase {
     }
 
     @MainActor
-    func testLoginStopsWaitingWhenThePhoneLosesAccess() async throws {
-        var changes = 0
-        let model = AccountManagementModel(
-            repository: LoginRepositoryDouble(statusFailure: .unauthorized),
-            pollInterval: .milliseconds(5),
-            onChanged: { changes += 1 }
-        )
-        await model.logIn(accountId: "acc-1")
-        try await waitUntil { model.attempt?.state == .failed && changes == 1 }
-        XCTAssertFalse(model.isStarting)
+    func testClosingWhileTheComputerIsStillStartingCancelsTheAttempt() async throws {
+        let repository = LoginRepositoryDouble(holdsStart: true)
+        let model = AccountManagementModel(repository: repository, pollInterval: .seconds(60), onChanged: {})
+        let sheet = Task { await model.logIn(accountId: "acc-1") }
+        try await waitUntil { await repository.isStartWaiting }
+        sheet.cancel()
+        model.close()
+        await repository.releaseStart()
+        try await waitUntil { await repository.cancelled == ["attempt-1"] }
+        XCTAssertNil(model.attempt)
+    }
+
+    @MainActor
+    func testLosingAccessDropsTheLoginAddressOnEveryStep() async throws {
+        let losses: [DomainError] = [
+            .unauthorized,
+            .serverRefused(code: "forbidden", message: "no"),
+            .serverRefused(code: "mobile_readonly", message: "no"),
+            .serverRefused(code: "owner_required", message: "no"),
+        ]
+        for step in LoginStep.allCases {
+            for loss in losses {
+                var changes = 0
+                let repository = LoginRepositoryDouble(failures: [step: loss])
+                let model = AccountManagementModel(
+                    repository: repository,
+                    pollInterval: step == .status ? .milliseconds(5) : .seconds(60),
+                    onChanged: { changes += 1 }
+                )
+                if step == .add {
+                    await model.addAccountAndLogIn(provider: .claude, alias: "")
+                } else {
+                    await model.logIn(accountId: "acc-1")
+                }
+                switch step {
+                case .add, .start, .status: break
+                case .relay:
+                    model.pasted = "code=a"
+                    await model.sendPasted()
+                case .impact: await model.loadImpact(accountId: "acc-1")
+                case .cancel: model.close()
+                }
+                try await waitUntil { model.attempt == nil && changes >= 1 }
+                XCTAssertNil(model.attempt, "\(step) \(loss)")
+                XCTAssertEqual(changes, 1, "\(step) \(loss)")
+                XCTAssertEqual(model.pasted, "")
+                model.close()
+                XCTAssertNil(model.actionError)
+            }
+        }
     }
 
     private func account(_ id: String, authMode: String) -> ProviderAccountItem {

@@ -18,17 +18,24 @@ enum MobileOAuthCallbackRelay {
               !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) })
         else { return nil }
         let lowered = value.lowercased()
-        if lowered.hasPrefix("http://localhost:") || lowered.hasPrefix("http://127.0.0.1:") {
-            return CallbackRelayRequestDTO(callbackUrl: value)
-        }
         if lowered.hasPrefix("localhost:") || lowered.hasPrefix("127.0.0.1:") {
-            return CallbackRelayRequestDTO(callbackUrl: "http://\(value)")
+            return loopbackRequest("http://\(value)")
         }
-        if lowered.contains("://") { return nil }
+        if lowered.contains("://") { return loopbackRequest(value) }
         if value.hasPrefix("?") || lowered.hasPrefix("code=") || lowered.contains("&code=") {
             return CallbackRelayRequestDTO(query: value)
         }
         return CallbackRelayRequestDTO(code: value)
+    }
+
+    private static func loopbackRequest(_ address: String) -> CallbackRelayRequestDTO? {
+        guard let parts = URLComponents(string: address),
+              parts.scheme?.lowercased() == "http",
+              let host = parts.host?.lowercased(), ["localhost", "127.0.0.1"].contains(host),
+              let port = parts.port, (1...65535).contains(port),
+              parts.user == nil, parts.password == nil, parts.fragment == nil
+        else { return nil }
+        return CallbackRelayRequestDTO(callbackUrl: address)
     }
 
     static func messageKo(code: String) -> String? {

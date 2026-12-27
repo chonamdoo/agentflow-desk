@@ -219,6 +219,10 @@ struct AccountFailoverSectionView: View {
                     .presentationDetents([.large])
             }
         }
+        .onChange(of: canManageAccounts ? management.map(ObjectIdentifier.init) : nil) { _, _ in
+            pendingRoute = nil
+            route = nil
+        }
         .onDisappear {
             NaraSheetSlotHelper.release(id: Self.manageSheetId, coordinator: sheetCoordinator)
             NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
@@ -270,7 +274,7 @@ struct AccountFailoverSectionView: View {
             onMoveDown: mover(1),
             onProbe: { run { await management.probe(accountId: account.id) } },
             onLogOut: AccountManagementPolicy.canLogOut(account, capabilities: slice.capabilities)
-                ? { run { await management.logOut(accountId: account.id) } }
+                ? { open(.logOut(accountId: account.id, title: title)) }
                 : nil,
             onDelete: { open(.delete(accountId: account.id, title: title)) }
         )
@@ -428,7 +432,6 @@ private struct ConnectedAccountDetailSheet: View {
     let account: ProviderAccountItem
     let hostName: String
     let management: ConnectedAccountActions?
-    @State private var confirmsLogOut = false
     let isSelectedForNewChat: Bool
     let canSwitch: Bool
     let onSelect, onRecheck, onDismiss: () -> Void
@@ -507,7 +510,7 @@ private struct ConnectedAccountDetailSheet: View {
                 if let onMoveUp = actions.onMoveUp { Button("순서 위로", action: onMoveUp) }
                 if let onMoveDown = actions.onMoveDown { Button("순서 아래로", action: onMoveDown) }
                 Button("상태 확인", action: actions.onProbe)
-                if actions.onLogOut != nil { Button("로그아웃") { confirmsLogOut = true } }
+                if let onLogOut = actions.onLogOut { Button("로그아웃", action: onLogOut) }
                 Button("삭제", role: .destructive, action: actions.onDelete)
             } label: {
                 Text("더 보기")
@@ -517,10 +520,6 @@ private struct ConnectedAccountDetailSheet: View {
                     .contentShape(Rectangle())
             }
             .accessibilityIdentifier("account-manage-more")
-        }
-        .confirmationDialog("이 계정에서 로그아웃할까요?", isPresented: $confirmsLogOut, titleVisibility: .visible) {
-            Button("로그아웃", role: .destructive) { actions.onLogOut?() }
-            Button("취소", role: .cancel) {}
         }
     }
 
