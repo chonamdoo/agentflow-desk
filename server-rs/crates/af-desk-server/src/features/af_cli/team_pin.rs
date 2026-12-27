@@ -869,7 +869,7 @@ fn track_nested_duplicate_key(
         while scopes.last().is_some_and(|(lvl, _)| *lvl >= indent) {
             scopes.pop();
         }
-        if effective.is_empty() {
+        if effective.is_empty() || effective.starts_with('{') || effective.starts_with('[') {
             return Ok(());
         }
         let Some((key, _)) = parse_key_and_rest(effective)? else {
@@ -882,6 +882,9 @@ fn track_nested_duplicate_key(
     }
     while scopes.last().is_some_and(|(lvl, _)| *lvl > indent) {
         scopes.pop();
+    }
+    if effective.starts_with('{') || effective.starts_with('[') {
+        return Ok(());
     }
     let Some((key, _)) = parse_key_and_rest(effective)? else {
         return Ok(());
@@ -914,6 +917,7 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
     let mut block_scalar_indent: Option<usize> = None;
     let mut root_indent: Option<usize> = None;
     let mut seen_root_keys: BTreeSet<String> = BTreeSet::new();
+    let mut latest_root_key_allows_seq = false;
     let mut nested_scopes: Vec<(usize, BTreeSet<String>)> = Vec::new();
     let mut found: Option<TeamCompositionPin> = None;
 
@@ -990,6 +994,16 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
             } else {
                 content
             };
+            if effective.starts_with('{') || effective.starts_with('[') {
+                let flow = match collect_flow_collection(effective, &lines, &mut idx) {
+                    Ok(flow) => flow,
+                    Err(reason) => return invalid(reason),
+                };
+                if let Err(reason) = validate_flow_collection_text(&flow) {
+                    return invalid(reason);
+                }
+                continue;
+            }
             let rest = match parse_key_and_rest(effective) {
                 Ok(Some((_, rest))) => Some(rest),
                 Ok(None) => is_seq_item_line(content).then_some(effective),
@@ -1015,11 +1029,26 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
             if seen_root_keys.is_empty() {
                 return invalid("root of .agent-flow/team.yaml must be a mapping");
             }
+            if !latest_root_key_allows_seq {
+                return invalid(
+                    "sequence item requires a preceding parent key in .agent-flow/team.yaml",
+                );
+            }
             seen_content = true;
             if let Err(reason) = track_nested_duplicate_key(&mut nested_scopes, indent, content) {
                 return invalid(reason);
             }
             let effective = content[1..].trim_start();
+            if effective.starts_with('{') || effective.starts_with('[') {
+                let flow = match collect_flow_collection(effective, &lines, &mut idx) {
+                    Ok(flow) => flow,
+                    Err(reason) => return invalid(reason),
+                };
+                if let Err(reason) = validate_flow_collection_text(&flow) {
+                    return invalid(reason);
+                }
+                continue;
+            }
             let rest = match parse_key_and_rest(effective) {
                 Ok(Some((_, rest))) => Some(rest),
                 Ok(None) => Some(effective),
@@ -1042,6 +1071,7 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
         }
 
         nested_scopes.clear();
+        latest_root_key_allows_seq = false;
         if content.starts_with('{') {
             return invalid("top-level flow mapping in .agent-flow/team.yaml is unsupported");
         }
@@ -1067,6 +1097,7 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
         }
 
         if key != "composition" {
+            latest_root_key_allows_seq = rest.is_empty();
             if rest.starts_with('{') || rest.starts_with('[') {
                 let flow = match collect_flow_collection(rest, &lines, &mut idx) {
                     Ok(flow) => flow,
@@ -1645,6 +1676,10 @@ mod tests {
             "schema: 1\npolicy_envelope: { <<: *a, owner: b }\n".to_string(),
             "schema: 1\nstacks: [\n  { id: a, id: b }\n]\n".to_string(),
             "schema: 1\nstacks:\n- id: a\n  id: b\n".to_string(),
+            "schema: 1\nstacks:\n  - {id: a, id: b}\n".to_string(),
+            "schema: 1\nstacks:\n- {id: a, id: b}\n".to_string(),
+            "schema: 1\nstacks:\n- [{id: a, id: b}]\n".to_string(),
+            "schema: 1\n- id: api\n- id: web\n".to_string(),
             "- id: api\n- id: web\n".to_string(),
         ];
 
@@ -1724,6 +1759,18 @@ mod tests {
                 id: "bugfix".to_string(),
                 version: 1,
             }
+        );
+
+        let nested_flow_attach = "schema: 1\nattach:\n  {core-stage1@1: {work: [stack-rules]}}\n";
+        assert_eq!(
+            parse_team_composition_yaml(nested_flow_attach),
+            TeamCompositionPin::None
+        );
+
+        let nested_flow_policy = "schema: 1\npolicy_envelope:\n  {allow_override: [x]}\n";
+        assert_eq!(
+            parse_team_composition_yaml(nested_flow_policy),
+            TeamCompositionPin::None
         );
     }
 
@@ -1857,6 +1904,21 @@ mod tests {
             read_team_composition_pin(&repo),
             TeamCompositionPin::Invalid { .. }
         ));
+
+        fs::remove_file(&af_dir).expect("rm af_dir symlink");
+        fs::create_dir_all(&af_dir).expect("restore af_dir");
+        fs::write(
+            af_dir.join("team.yaml"),
+            "schema: 1\ncomposition: { id: bugfix, version: 1 }\n",
+        )
+        .expect("restore valid team.yaml");
+        assert_eq!(
+            read_team_composition_pin(&repo),
+            TeamCompositionPin::Id {
+                id: "bugfix".to_string(),
+                version: 1,
+            }
+        );
 
         let repo_link = root.join("repo-link");
         std::os::unix::fs::symlink(&repo, &repo_link).expect("repo symlink");
