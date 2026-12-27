@@ -251,8 +251,8 @@ impl BotMemoryPanelState {
             self.notes.clear();
             self.clear_draft();
             self.non_edit_notice_pending = false;
-            self.pending_realtime_refresh = false;
         }
+        self.pending_realtime_refresh = false;
         self.serial = self.serial.wrapping_add(1);
         self.bot_id = Some(bot_id);
         self.state = ParityLoadState::Loading;
@@ -1797,5 +1797,10 @@ mod tests {
         assert!(direct > follow_up);
         assert_eq!(panel.state, ParityLoadState::Ready);
         assert_eq!(panel.draft_body, "수정 초안");
+
+        panel.pending_realtime_refresh = true;
+        let same_bot_load = panel.begin_load("bot-1".to_string());
+        assert!(same_bot_load > direct);
+        assert!(!panel.pending_realtime_refresh);
     }
 }

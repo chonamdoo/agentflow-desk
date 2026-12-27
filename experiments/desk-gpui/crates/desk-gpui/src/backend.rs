@@ -1324,6 +1324,32 @@ fn room_members_refusal(err: &DeskError) -> String {
     reason.to_string()
 }
 
+fn safe_bot_memory_load_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "메모리 접근 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("메모리를 불러오지 못했어요. {detail}"),
+            None => "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
+fn safe_room_read_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "이 방에 접근할 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("그룹 정보를 불러오지 못했어요. {detail}"),
+            None => "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
 impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
@@ -7913,7 +7939,7 @@ impl BackendController {
                     Ok(list) => (Ok(list), false),
                     Err(err) => {
                         let forbidden = err.is_forbidden();
-                        (Err(err.to_string()), forbidden)
+                        (Err(safe_bot_memory_load_error(&err)), forbidden)
                     }
                 },
                 None => (Err("Nara 서버에 연결되지 않았습니다.".to_string()), false),
@@ -10868,12 +10894,7 @@ impl BackendController {
                     })
                     .await;
             }
-            let result = res.map_err(|e| match e {
-                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
-                    "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
-                }
-                error => error.to_string(),
-            });
+            let result = res.map_err(|e| safe_room_read_error(&e));
             let can_read_page = result.is_ok();
             let message = match revision {
                 Some(revision) => BackendMsg::RoomRead {
@@ -17744,6 +17765,50 @@ Idle: 2
         assert_eq!(
             sanitized,
             "그룹을 저장하지 못했어요. 그룹 이름이 너무 길어요"
+        );
+    }
+
+    #[test]
+    fn auto_refetch_errors_mask_malformed_json_html_and_secrets() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        let secret = "sk-secret-token-value-12345";
+        for err in [
+            http(500, &format!("<html>trace {secret}</html>")),
+            http(502, &format!("{{bad-json {secret}")),
+            http(
+                400,
+                &format!(r#"{{"error":{{"code":"internal","message":"Bearer {secret}"}}}}"#),
+            ),
+            http(
+                403,
+                &format!(r#"{{"error":{{"code":"forbidden","message":"{secret}"}}}}"#),
+            ),
+        ] {
+            let room_msg = safe_room_read_error(&err);
+            let mem_msg = safe_bot_memory_load_error(&err);
+            assert!(!room_msg.contains(secret), "{room_msg}");
+            assert!(!mem_msg.contains(secret), "{mem_msg}");
+            assert!(!room_msg.contains("<html"), "{room_msg}");
+            assert!(!mem_msg.contains("<html"), "{mem_msg}");
+        }
+        assert_eq!(
+            safe_room_read_error(&http(500, "{broken")),
+            "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(500, "{broken")),
+            "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_room_read_error(&DeskError::SessionRevoked),
+            "세션이 만료되었습니다. 다시 연결해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(403, "forbidden raw")),
+            "메모리 접근 권한이 없습니다."
         );
     }
 

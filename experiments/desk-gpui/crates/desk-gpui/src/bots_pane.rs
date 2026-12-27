@@ -2910,7 +2910,7 @@ pub struct BotsPane {
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
-    room_members_saving_request: Option<u64>,
+    room_members_saving_requests: HashMap<String, u64>,
     room_members_next_save_id: u64,
     room_members_error: Option<String>,
     room_name_edit: Option<RoomNameEdit>,
@@ -3144,7 +3144,7 @@ impl BotsPane {
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
-            room_members_saving_request: None,
+            room_members_saving_requests: HashMap::new(),
             room_members_next_save_id: 0,
             room_members_error: None,
             room_name_edit: None,
@@ -4746,12 +4746,16 @@ impl BotsPane {
         self.room_progress_by_room.remove(room_id);
         self.room_send_mode_by_room.remove(room_id);
         if self.selection.active_room_id() == Some(room_id) {
+            self.close_room_members_editor();
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
             self.error_message =
                 Some("이 방은 보관되어 보낼 수 없어요. 다른 대상을 선택해 주세요.".to_string());
         } else {
+            if self.room_members_editor_room_id.as_deref() == Some(room_id) {
+                self.close_room_members_editor();
+            }
             self.composer_drafts.purge_target_in_current_scope(
                 &crate::project_home_starters::DraftTargetKey::Room(room_id.to_string()),
             );
@@ -4780,9 +4784,13 @@ impl BotsPane {
         if let Some(active) = self.selection.active_room_id()
             && !self.rooms.iter().any(|r| r.room_id == active)
         {
+            self.close_room_members_editor();
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
+        } else if editor_targets_removed_room(self.room_members_editor_room_id.as_deref(), &self.rooms)
+        {
+            self.close_room_members_editor();
         }
         cx.notify();
     }
@@ -6121,13 +6129,12 @@ impl BotsPane {
         self.room_members_editor_open = false;
         self.room_members_editor_room_id = None;
         self.room_members_draft_ids.clear();
-        self.room_members_saving_request = None;
         self.room_members_error = None;
         self.room_name_edit = None;
     }
 
     pub(crate) fn save_room_members(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
-        if self.room_members_saving_request.is_some() {
+        if is_room_members_saving(&self.room_members_saving_requests, &room.room_id) {
             return;
         }
         let Some(edit) = &self.room_name_edit else {
@@ -6137,7 +6144,8 @@ impl BotsPane {
             RoomEdit::Send(req) => {
                 self.room_members_next_save_id = self.room_members_next_save_id.wrapping_add(1);
                 let request_id = self.room_members_next_save_id;
-                self.room_members_saving_request = Some(request_id);
+                self.room_members_saving_requests
+                    .insert(room.room_id.clone(), request_id);
                 self.room_members_error = None;
                 (self.callbacks.on_update_room)(room.room_id.clone(), req, request_id);
             }
@@ -6157,17 +6165,21 @@ impl BotsPane {
         refused: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.room_members_editor_open
-            || self.room_members_saving_request != Some(request_id)
-            || self.room_members_editor_room_id.as_deref() != Some(room_id)
-        {
+        if !finish_room_members_save_tracking(
+            &mut self.room_members_saving_requests,
+            room_id,
+            request_id,
+        ) {
             return;
         }
-        match refused {
-            None => self.close_room_members_editor(),
-            Some(reason) => {
-                self.room_members_saving_request = None;
-                self.room_members_error = Some(reason);
+        if self.room_members_editor_open
+            && self.room_members_editor_room_id.as_deref() == Some(room_id)
+        {
+            match refused {
+                None => self.close_room_members_editor(),
+                Some(reason) => {
+                    self.room_members_error = Some(reason);
+                }
             }
         }
         cx.notify();
@@ -6997,7 +7009,7 @@ impl BotsPane {
         self.read_only_send = false;
         self.inline_a2ui_submissions.release();
         self.busy = false;
-        self.room_members_saving_request = None;
+        self.room_members_saving_requests.clear();
         self.memory_panel.pending_realtime_refresh = false;
         self.browser_state_by_bot.clear();
         self.committing_room_card_ids.clear();
@@ -14432,6 +14444,8 @@ impl BotsPane {
             .child(member_pills);
 
         if editor_open {
+            let is_saving_members =
+                is_room_members_saving(&self.room_members_saving_requests, &room.room_id);
             let mut draft_chips = render_wrap_row_tight();
             for (ix, bot) in self
                 .bots
@@ -14443,6 +14457,7 @@ impl BotsPane {
                 .enumerate()
             {
                 let bot_id = bot.bot_id.clone();
+                let chip_room_id = room.room_id.clone();
                 let pos = self
                     .room_members_draft_ids
                     .iter()
@@ -14476,7 +14491,6 @@ impl BotsPane {
                     .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::PILL))
                     .bg(rgb(chip_bg))
-                    .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
@@ -14486,16 +14500,26 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .gap(px(space::legacy::PX5))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.room_members_saving_request.is_some() {
-                            return;
-                        }
-                        toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
-                        cx.notify();
-                    }))
+                    .when(!is_saving_members, |d| {
+                        d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if is_room_members_saving(
+                                    &this.room_members_saving_requests,
+                                    &chip_room_id,
+                                ) {
+                                    return;
+                                }
+                                toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .child(render_resolved_bot_avatar(
-                        &avatar, palette, None, 15.0, chip_bg,
+                        &avatar,
+                        palette,
+                        None,
+                        crate::theme::component_size::ICON_MD,
+                        chip_bg,
                     ))
                     .child(
                         div()
@@ -14527,6 +14551,7 @@ impl BotsPane {
                 .filter(|(_, id)| !self.bots.iter().any(|b| &b.bot_id == *id))
             {
                 let bot_id = missing_id.clone();
+                let chip_room_id = room.room_id.clone();
                 let chip_bg = palette.s3;
                 let avatar = resolve_bot_avatar(None, &bot_id, palette.agents.len());
                 let label = format!("{}. {} · 없어짐", ix + 1, bot_id);
@@ -14539,22 +14564,31 @@ impl BotsPane {
                         .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::PILL))
                         .bg(rgb(chip_bg))
-                        .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(palette.active_border())
                         .flex()
                         .items_center()
                         .gap(px(space::legacy::PX5))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.room_members_saving_request.is_some() {
-                                return;
-                            }
-                            toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
-                            cx.notify();
-                        }))
+                        .when(!is_saving_members, |d| {
+                            d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if is_room_members_saving(
+                                        &this.room_members_saving_requests,
+                                        &chip_room_id,
+                                    ) {
+                                        return;
+                                    }
+                                    toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .child(render_resolved_bot_avatar(
-                            &avatar, palette, None, 15.0, chip_bg,
+                            &avatar,
+                            palette,
+                            None,
+                            crate::theme::component_size::ICON_MD,
+                            chip_bg,
                         ))
                         .child(
                             div()
@@ -14569,7 +14603,6 @@ impl BotsPane {
                 );
             }
 
-            let is_saving_members = self.room_members_saving_request.is_some();
             let can_save_members = self.connected
                 && !gate_blocked
                 && !is_running
@@ -14654,16 +14687,22 @@ impl BotsPane {
                                     .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_room_members_editor();
-                                        cx.notify();
+                                    .text_color(rgb(if is_saving_members {
+                                        palette.fg3
+                                    } else {
+                                        palette.fg2
                                     }))
+                                    .when(!is_saving_members, |d| {
+                                        d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_room_members_editor();
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
                                     .child("취소"),
                             )
                             .child(
@@ -22723,6 +22762,26 @@ pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
     }
 }
 
+fn is_room_members_saving(saving: &HashMap<String, u64>, room_id: &str) -> bool {
+    saving.contains_key(room_id)
+}
+
+fn finish_room_members_save_tracking(
+    saving: &mut HashMap<String, u64>,
+    room_id: &str,
+    request_id: u64,
+) -> bool {
+    if saving.get(room_id) != Some(&request_id) {
+        return false;
+    }
+    saving.remove(room_id);
+    true
+}
+
+fn editor_targets_removed_room(editor_room_id: Option<&str>, rooms: &[RoomSummary]) -> bool {
+    editor_room_id.is_some_and(|rid| !rooms.iter().any(|r| r.room_id == rid))
+}
+
 pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
     let cleaned: Vec<String> = member_ids
         .iter()
@@ -28548,5 +28607,29 @@ mod bot_tone_picker_tests {
         assert!(!try_begin_busy(&mut busy));
         busy = false;
         assert!(try_begin_busy(&mut busy));
+    }
+
+    #[test]
+    fn room_members_save_lock_persists_across_editor_close_reopen_and_room_removal() {
+        let mut saving = HashMap::new();
+        saving.insert("room-a".to_string(), 7);
+        assert!(is_room_members_saving(&saving, "room-a"));
+        assert!(!is_room_members_saving(&saving, "room-b"));
+
+        let rooms_without_a = vec![RoomSummary {
+            room_id: "room-b".to_string(),
+            ..Default::default()
+        }];
+        assert!(editor_targets_removed_room(Some("room-a"), &rooms_without_a));
+        assert!(!editor_targets_removed_room(Some("room-b"), &rooms_without_a));
+        assert!(!editor_targets_removed_room(None, &rooms_without_a));
+
+        assert!(!finish_room_members_save_tracking(&mut saving, "room-a", 6));
+        assert!(is_room_members_saving(&saving, "room-a"));
+        assert!(!finish_room_members_save_tracking(&mut saving, "room-b", 7));
+        assert!(is_room_members_saving(&saving, "room-a"));
+
+        assert!(finish_room_members_save_tracking(&mut saving, "room-a", 7));
+        assert!(!is_room_members_saving(&saving, "room-a"));
     }
 }

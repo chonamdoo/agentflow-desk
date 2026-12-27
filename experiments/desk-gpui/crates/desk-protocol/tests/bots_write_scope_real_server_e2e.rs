@@ -549,11 +549,7 @@ where
 async fn real_server_emits_bot_memory_realtime_notices() {
     let root_guard = temp_dir("realtime-memory-notices");
     let root = &root_guard.0;
-    let dirs = [
-        root.join("data"),
-        root.join("lock"),
-        root.join("user-home"),
-    ];
+    let dirs = [root.join("data"), root.join("lock"), root.join("user-home")];
     for dir in &dirs {
         fs::create_dir_all(dir).expect("mkdir");
     }
