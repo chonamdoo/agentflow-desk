@@ -1,5 +1,7 @@
 use crate::theme::dim;
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{render_fixed_column_sm, render_fixed_row_between};
+use desk_ui_kit::lang_format;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,7 +18,7 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::provider_accounts_view::{
-    ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name, validate_account_alias,
+    ACCOUNT_ENDPOINT_PROVIDER_KINDS, localized_provider_name, validate_account_alias,
 };
 use crate::theme::{
     ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
@@ -41,6 +43,7 @@ pub struct RenameAliasTarget {
 
 #[derive(Debug, Clone)]
 pub struct AddAccountModalState {
+    pub display_lang: NaraDisplayLang,
     pub registry: ProviderRegistry,
     pub provider_idx: usize,
     pub host_kind: HostDeploymentKind,
@@ -58,6 +61,7 @@ pub struct AddAccountModalState {
 impl Default for AddAccountModalState {
     fn default() -> Self {
         Self {
+            display_lang: NaraDisplayLang::Ko,
             registry: ProviderRegistry::default(),
             provider_idx: 0,
             host_kind: HostDeploymentKind::LocalOther,
@@ -211,6 +215,7 @@ impl AddAccountModalState {
     }
 
     pub fn set_auth_mode(&mut self, mode: ProviderAccountAuthMode) {
+        let lang = self.display_lang;
         if self.is_local_http() {
             self.auth_mode = ProviderAccountAuthMode::LocalNone;
             return;
@@ -218,8 +223,13 @@ impl AddAccountModalState {
         if self.host_kind == HostDeploymentKind::CloudVm
             && mode == ProviderAccountAuthMode::SubscriptionCli
         {
-            self.error_message =
-                Some("원격 클라우드 호스트에서는 API 키 방식을 사용해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "원격 클라우드 호스트에서는 API 키 방식을 사용해 주세요.",
+                    "On a remote cloud host, use an API key.",
+                )
+                .to_string(),
+            );
             return;
         }
         self.auth_mode = mode;
@@ -243,29 +253,38 @@ impl AddAccountModalState {
     }
 
     pub fn build_rename_request(&mut self) -> Result<(String, Option<String>), String> {
+        let lang = self.display_lang;
         self.label_composer.unmark_text();
-        let target = self
-            .rename_target
-            .as_ref()
-            .ok_or_else(|| "별칭을 바꿀 계정을 찾지 못했습니다.".to_string())?;
+        let target = self.rename_target.as_ref().ok_or_else(|| {
+            lang.text(
+                "별칭을 바꿀 계정을 찾지 못했습니다.",
+                "Couldn't find the account to rename.",
+            )
+            .to_string()
+        })?;
         let same_provider = self.same_provider_accounts(&target.provider_kind);
         let target_item = same_provider
             .iter()
             .copied()
             .find(|item| item.account.id == target.account_id);
-        let (validated_alias, _) =
-            validate_account_alias(self.label_composer.text(), target_item, &same_provider)?;
+        let (validated_alias, _) = validate_account_alias(
+            self.label_composer.text(),
+            target_item,
+            &same_provider,
+            lang,
+        )?;
         Ok((target.account_id.clone(), validated_alias))
     }
 
     pub fn build_request(&mut self) -> Result<CreateProviderAccountRequest, String> {
+        let lang = self.display_lang;
         self.label_composer.unmark_text();
         self.api_key_composer.unmark_text();
         self.endpoint_composer.unmark_text();
         let kind = self.provider_kind();
         let same_provider = self.same_provider_accounts(&kind);
         let (validated_alias, _) =
-            validate_account_alias(self.label_composer.text(), None, &same_provider)?;
+            validate_account_alias(self.label_composer.text(), None, &same_provider, lang)?;
         let auth_mode = if self.is_local_http() {
             ProviderAccountAuthMode::LocalNone
         } else {
@@ -274,7 +293,9 @@ impl AddAccountModalState {
         let api_key = if auth_mode == ProviderAccountAuthMode::ApiKey {
             let trimmed = self.api_key_composer.text().trim().to_string();
             if trimmed.is_empty() {
-                return Err("API 키를 입력해 주세요.".to_string());
+                return Err(lang
+                    .text("API 키를 입력해 주세요.", "Enter an API key.")
+                    .to_string());
             }
             Some(trimmed)
         } else {
@@ -865,6 +886,7 @@ impl gpui::Element for AccountFieldInputHook {
 
 impl Render for AddAccountModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.state.display_lang;
         let is_focused = self.focus_handle.is_focused(window);
         let submitting = self.state.submitting;
         let caret_visible = CursorBlink::sync(
@@ -880,7 +902,7 @@ impl Render for AddAccountModal {
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
         let provider_label =
-            display_provider_name(&self.state.registry, &self.state.provider_kind());
+            localized_provider_name(&self.state.registry, &self.state.provider_kind(), lang);
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
         let is_rename = self.state.is_rename_mode();
@@ -918,9 +940,9 @@ impl Render for AddAccountModal {
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(if is_rename {
-                                "계정 별칭 바꾸기"
+                                lang.text("계정 별칭 바꾸기", "Change account alias")
                             } else {
-                                "프로바이더 계정 추가"
+                                lang.text("프로바이더 계정 추가", "Add provider account")
                             }),
                     )
                     .child(
@@ -956,7 +978,7 @@ impl Render for AddAccountModal {
                     .w_full()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg2))
-                    .child("표시 이름만 바뀌며 로그인·계정 ID·초안에는 영향을 주지 않습니다. 비워 두고 저장하면 기본 이름으로 돌아갑니다."),
+                    .child(lang.text("표시 이름만 바뀌며 로그인·계정 ID·초안에는 영향을 주지 않습니다. 비워 두고 저장하면 기본 이름으로 돌아갑니다.", "Only the display name changes. Sign-in, account ID, and drafts aren't affected. Save it empty to go back to the default name.")),
             );
         } else {
             body = body.child(
@@ -985,7 +1007,11 @@ impl Render for AddAccountModal {
                                 this.state.cycle_provider();
                                 cx.notify();
                             }))
-                            .child(format!("프로바이더: {provider_label}")),
+                            .child(lang_format!(
+                                lang,
+                                "프로바이더: {provider_label}",
+                                "Provider: {provider_label}"
+                            )),
                     )
                     .when(!self.state.is_local_http(), |row| {
                         row.child(
@@ -1019,9 +1045,9 @@ impl Render for AddAccountModal {
                                     cx.notify();
                                 }))
                                 .child(if is_cloud {
-                                    "CLI 로그인 (로컬 전용)"
+                                    lang.text("CLI 로그인 (로컬 전용)", "CLI sign-in (local only)")
                                 } else {
-                                    "CLI 로그인 (격리)"
+                                    lang.text("CLI 로그인 (격리)", "CLI sign-in (isolated)")
                                 }),
                         )
                         .child(
@@ -1045,7 +1071,9 @@ impl Render for AddAccountModal {
                                     this.state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
                                     cx.notify();
                                 }))
-                                .child("API 키 (시크릿 저장)"),
+                                .child(
+                                    lang.text("API 키 (시크릿 저장)", "API key (stored as secret)"),
+                                ),
                         )
                     }),
             );
@@ -1064,7 +1092,7 @@ impl Render for AddAccountModal {
                     .border_color(rgba(palette.line))
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("클라우드 서버에서는 API 키 방식을 권장합니다. 소유자 전용(0600) 시크릿 저장소에 별도로 보관됩니다."),
+                    .child(lang.text("클라우드 서버에서는 API 키 방식을 권장합니다. 소유자 전용(0600) 시크릿 저장소에 별도로 보관됩니다.", "On a cloud server, an API key is recommended. It is kept in a separate secret store that only the owner can read (0600).")),
             );
         }
 
@@ -1076,7 +1104,7 @@ impl Render for AddAccountModal {
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
-                        .child("계정 이름"),
+                        .child(lang.text("계정 이름", "Account name")),
                 )
                 .child(
                     div()
@@ -1103,7 +1131,10 @@ impl Render for AddAccountModal {
                             modal: cx.entity().clone(),
                             field: AddAccountField::Label,
                             palette,
-                            placeholder: "예: 계정 2 (비워 두면 기본 번호 사용)",
+                            placeholder: lang.text(
+                                "예: 계정 2 (비워 두면 기본 번호 사용)",
+                                "e.g. Account 2 (leave empty to use the default number)",
+                            ),
                             text: self.state.label_composer.text().to_string(),
                             masked: false,
                             selected: self.state.label_composer.selected_range(),
@@ -1119,50 +1150,54 @@ impl Render for AddAccountModal {
             && !self.state.is_local_http()
         {
             let key_active = self.state.active_field == AddAccountField::ApiKey;
-            body = body.child(
-                render_fixed_column_sm()
-                    .child(
-                        div()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("API 키 (저장 후 비공개)"),
-                    )
-                    .child(
-                        div()
-                            .id("add-account-key-field")
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(if key_active && is_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.switch_field(AddAccountField::ApiKey, window, cx);
+            body =
+                body.child(
+                    render_fixed_column_sm()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child(lang.text(
+                                    "API 키 (저장 후 비공개)",
+                                    "API key (hidden after saving)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("add-account-key-field")
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(if key_active && is_focused {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                })
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.switch_field(AddAccountField::ApiKey, window, cx);
+                                    }),
+                                )
+                                .child(AccountFieldInputHook {
+                                    modal: cx.entity().clone(),
+                                    field: AddAccountField::ApiKey,
+                                    palette,
+                                    placeholder: lang.text("키 붙여넣기", "Paste key"),
+                                    text: self.state.api_key_composer.text().to_string(),
+                                    masked: true,
+                                    selected: self.state.api_key_composer.selected_range(),
+                                    marked: self.state.api_key_composer.marked_range(),
+                                    is_active: key_active,
+                                    modal_focused: caret_visible,
                                 }),
-                            )
-                            .child(AccountFieldInputHook {
-                                modal: cx.entity().clone(),
-                                field: AddAccountField::ApiKey,
-                                palette,
-                                placeholder: "키 붙여넣기",
-                                text: self.state.api_key_composer.text().to_string(),
-                                masked: true,
-                                selected: self.state.api_key_composer.selected_range(),
-                                marked: self.state.api_key_composer.marked_range(),
-                                is_active: key_active,
-                                modal_focused: caret_visible,
-                            }),
-                    ),
-            );
+                        ),
+                );
         }
 
         if !is_rename && self.state.needs_endpoint() {
@@ -1174,7 +1209,7 @@ impl Render for AddAccountModal {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("엔드포인트 URL (선택)"),
+                            .child(lang.text("엔드포인트 URL (선택)", "Endpoint URL (optional)")),
                     )
                     .child(
                         div()
@@ -1259,7 +1294,7 @@ impl Render for AddAccountModal {
                         .text_color(rgb(palette.fg2))
                         .cursor_pointer()
                         .on_click(move |_, _, _| on_close_footer())
-                        .child("취소"),
+                        .child(lang.text("취소", "Cancel")),
                 )
                 .child(
                     div()
@@ -1278,14 +1313,14 @@ impl Render for AddAccountModal {
                         }))
                         .child(if submitting {
                             if is_rename {
-                                "저장 중…"
+                                lang.text("저장 중…", "Saving…")
                             } else {
-                                "추가 중…"
+                                lang.text("추가 중…", "Adding…")
                             }
                         } else if is_rename {
-                            "저장"
+                            lang.text("저장", "Save")
                         } else {
-                            "추가"
+                            lang.text("추가", "Add")
                         }),
                 ),
         )

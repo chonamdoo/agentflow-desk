@@ -3,6 +3,8 @@ use crate::ui_components::{
     render_column_tight_clamped, render_mono_label_strong, render_sunk_chip_bar,
     render_sunk_compact_card, render_wrap_row, render_wrap_row_between_fit, render_wrap_row_tight,
 };
+use crate::usage_settings_save::usage_save_reason_copy;
+use desk_ui_kit::lang_format;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,8 +39,8 @@ use crate::ui_components::nara::{
     nara_num_with_body,
 };
 use crate::ui_components::{
-    format_provider_display_name, quota_measured_at_label_ko, quota_meter_color_hex,
-    quota_period_name, quota_reading, quota_reset_countdown_ko, quota_reset_label,
+    format_provider_display_name, quota_measured_at_label, quota_meter_color_hex,
+    quota_period_label, quota_period_name, quota_reading, quota_reset_countdown, quota_reset_label,
     quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
 };
 
@@ -112,13 +114,12 @@ impl ReportRangePreset {
         Self::NinetyDays,
     ];
 
-    /// Korean button label for the range preset.
-    pub const fn label_ko(self) -> &'static str {
+    pub const fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Today => "오늘",
-            Self::SevenDays => "7일",
-            Self::ThirtyDays => "30일",
-            Self::NinetyDays => "90일",
+            Self::Today => lang.text("오늘", "Today"),
+            Self::SevenDays => lang.text("7일", "7 days"),
+            Self::ThirtyDays => lang.text("30일", "30 days"),
+            Self::NinetyDays => lang.text("90일", "90 days"),
         }
     }
 
@@ -142,11 +143,10 @@ pub enum ReportChartMetric {
 }
 
 impl ReportChartMetric {
-    /// Korean toggle label for the chart metric.
-    pub const fn label_ko(self) -> &'static str {
+    pub const fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Cost => "비용 ($)",
-            Self::Tokens => "토큰",
+            Self::Cost => lang.text("비용 ($)", "Cost ($)"),
+            Self::Tokens => lang.text("토큰", "Tokens"),
         }
     }
 }
@@ -351,6 +351,7 @@ pub fn effective_day_range<'a>(
 pub fn evaluate_budget_progress(
     entry: &UsageBudgetEntry,
     _report: Option<&UsageReportResponse>,
+    lang: NaraDisplayLang,
 ) -> (f64, f64, &'static str, StatusTone) {
     if !entry.budget.enabled {
         let spent = entry.spent_usd.unwrap_or(0.0).max(0.0);
@@ -360,10 +361,15 @@ pub fn evaluate_budget_progress(
         } else {
             0.0
         });
-        return (spent, percent, "비활성", StatusTone::Idle);
+        return (spent, percent, lang.text("비활성", "Off"), StatusTone::Idle);
     }
     if entry.spent_usd.is_none() && entry.percent.is_none() && entry.state.is_none() {
-        return (0.0, 0.0, "미집계", StatusTone::Idle);
+        return (
+            0.0,
+            0.0,
+            lang.text("미집계", "Not tracked"),
+            StatusTone::Idle,
+        );
     }
     let spent = entry.spent_usd.unwrap_or(0.0).max(0.0);
     let limit = entry.budget.limit_usd;
@@ -380,9 +386,19 @@ pub fn evaluate_budget_progress(
         "ok"
     });
     match state {
-        "exceeded" => (spent, percent, "한도 초과", StatusTone::Failed),
-        "warning" => (spent, percent, "주의 도달", StatusTone::Needs),
-        _ => (spent, percent, "정상", StatusTone::Done),
+        "exceeded" => (
+            spent,
+            percent,
+            lang.text("한도 초과", "Over limit"),
+            StatusTone::Failed,
+        ),
+        "warning" => (
+            spent,
+            percent,
+            lang.text("주의 도달", "Near limit"),
+            StatusTone::Needs,
+        ),
+        _ => (spent, percent, lang.text("정상", "OK"), StatusTone::Done),
     }
 }
 
@@ -1067,6 +1083,7 @@ impl ReportsPane {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         let (is_save, is_load) = self.settings_tracker.classify(request_gen, saved);
         if !is_save && !is_load {
             return;
@@ -1094,8 +1111,14 @@ impl ReportsPane {
                 if saved {
                     self.settings_tracker.on_save_succeeded();
                     self.last_loaded_at = None;
-                    self.notice =
-                        Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
+                    self.notice = Some((
+                        lang.text(
+                            "예산 및 사용량 설정이 저장되었습니다.",
+                            "Saved budget and usage settings.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
                     self.request_budgets();
                 } else if is_save {
                     self.request_budgets();
@@ -1105,7 +1128,15 @@ impl ReportsPane {
             }
             Err(err) => {
                 if saved {
-                    self.notice = Some((format!("설정 저장 실패: {err}"), true));
+                    self.notice = Some((
+                        lang_format!(
+                            lang,
+                            "설정 저장 실패: {}",
+                            "Couldn't save settings: {}",
+                            usage_save_reason_copy(&err, lang)
+                        ),
+                        true,
+                    ));
                 } else if self.settings_resp.is_none() {
                     self.last_loaded_at = None;
                 }
@@ -1192,13 +1223,20 @@ impl ReportsPane {
         result: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         self.exporting_csv = false;
         match result {
             Ok(path) => {
-                self.notice = Some((format!("CSV 저장 완료: {path}"), false));
+                self.notice = Some((
+                    lang_format!(lang, "CSV 저장 완료: {path}", "Saved CSV: {path}"),
+                    false,
+                ));
             }
             Err(err) => {
-                self.notice = Some((format!("CSV 내보내기 실패: {err}"), true));
+                self.notice = Some((
+                    lang_format!(lang, "CSV 내보내기 실패: {err}", "CSV export failed: {err}"),
+                    true,
+                ));
             }
         }
         cx.notify();
@@ -1213,13 +1251,18 @@ impl ReportsPane {
     }
 
     pub(crate) fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.saving_settings {
             return;
         }
         let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
         if !limit.is_finite() || limit <= 0.0 {
             self.notice = Some((
-                "예산 한도는 0보다 큰 달러 금액으로 입력해 주세요.".to_string(),
+                lang.text(
+                    "예산 한도는 0보다 큰 달러 금액으로 입력해 주세요.",
+                    "Enter a budget limit in dollars greater than 0.",
+                )
+                .to_string(),
                 true,
             ));
             cx.notify();
@@ -1829,6 +1872,7 @@ fn render_daily_bar_chart(
     selected_day: Option<&str>,
     pane: Option<Entity<ReportsPane>>,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Div {
     if by_day.is_empty() {
         return div()
@@ -1838,7 +1882,10 @@ fn render_daily_bar_chart(
             .justify_center()
             .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.fg3))
-            .child("선택한 기간의 일별 사용량 기록이 없습니다.");
+            .child(lang.text(
+                "선택한 기간의 일별 사용량 기록이 없습니다.",
+                "No daily usage in the selected period.",
+            ));
     }
 
     let max_val = by_day
@@ -1978,7 +2025,7 @@ fn render_breakdown_rows(
             .justify_center()
             .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.fg3))
-            .child("세부 분류 항목이 없습니다.");
+            .child(lang.text("세부 분류 항목이 없습니다.", "No breakdown items."));
     }
 
     let mut list = render_column_tight_clamped();
@@ -2083,8 +2130,10 @@ fn render_breakdown_rows(
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
-                        .child(format!(
+                        .child(lang_format!(
+                            lang,
                             "{} · {}턴",
+                            "{} · {} turns",
                             format_tokens_compact(bucket.totals.total_tokens),
                             bucket.totals.turns
                         )),
@@ -2416,6 +2465,7 @@ fn report_quota_reading(
     window: &UsageRateLimitWindowRecord,
     warn_percent: i64,
     now: i64,
+    lang: NaraDisplayLang,
 ) -> (Option<u8>, &'static str, StatusTone) {
     quota_reading(
         if window.stale {
@@ -2426,6 +2476,7 @@ fn report_quota_reading(
         window.used_percent,
         is_rate_limit_expired_at(window, now),
         warn_percent as f64,
+        lang,
     )
 }
 
@@ -2458,12 +2509,20 @@ fn render_rate_limits_section(
         .flex_wrap()
         .gap(px(space::S1_5U));
     if limits_error.is_none() && windows.is_empty() {
-        header_right =
-            header_right.child(status_pill(palette, "•", "확인 안 됨", StatusTone::Idle));
+        header_right = header_right.child(status_pill(
+            palette,
+            "•",
+            lang.text("확인 안 됨", "Not checked"),
+            StatusTone::Idle,
+        ));
     }
     header_right = header_right.child(neutral_chip(
         palette,
-        format!("사용 {warn_percent}%부터 경고"),
+        lang_format!(
+            lang,
+            "사용 {warn_percent}%부터 경고",
+            "Warns from {warn_percent}% used"
+        ),
     ));
 
     let card = div()
@@ -2485,7 +2544,7 @@ fn render_rate_limits_section(
                         .text_size(px(type_scale::legacy::T13))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("계정별 남은 한도"),
+                        .child(lang.text("계정별 남은 한도", "Remaining limit by account")),
                 )
                 .child(header_right),
         );
@@ -2501,7 +2560,11 @@ fn render_rate_limits_section(
                 .border_color(palette.danger_border())
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.failed))
-                .child(format!("한도 정보를 불러오지 못했습니다: {err}")),
+                .child(lang_format!(
+                    lang,
+                    "한도 정보를 불러오지 못했습니다: {err}",
+                    "Couldn't load limits: {err}"
+                )),
         );
     }
 
@@ -2516,7 +2579,7 @@ fn render_rate_limits_section(
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
-                .child("아직 확인된 한도 정보가 없습니다. 프로바이더가 한도를 알려주면 여기에 표시됩니다."),
+                .child(lang.text("아직 확인된 한도 정보가 없습니다. 프로바이더가 한도를 알려주면 여기에 표시됩니다.", "No limits confirmed yet. They appear here once a provider reports them.")),
         );
     }
 
@@ -2593,27 +2656,33 @@ pub(crate) fn render_quota_grid_for_lang(
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child("주간 한도 미확인"),
+                    .child(lang.text("주간 한도 미확인", "Weekly limit unknown")),
             );
         }
         for w in items {
-            let (_, period) = quota_period_name(&w.window_id);
-            let (remaining, label, tone) = report_quota_reading(w, warn_percent, now);
+            let period = quota_period_label(&w.window_id, lang);
+            let (remaining, label, tone) = report_quota_reading(w, warn_percent, now, lang);
             let pill_text = match remaining {
-                Some(p) if tone == StatusTone::Failed && p > 0 => format!("{p}% 남음 · {label}"),
-                Some(p) => format!("{p}% 남음"),
-                None if tone == StatusTone::Needs => "주의 · 남은 양 미확인".to_string(),
+                Some(p) if tone == StatusTone::Failed && p > 0 => {
+                    lang_format!(lang, "{p}% 남음 · {label}", "{p}% left · {label}")
+                }
+                Some(p) => lang_format!(lang, "{p}% 남음", "{p}% left"),
+                None if tone == StatusTone::Needs => lang
+                    .text("주의 · 남은 양 미확인", "Low · amount left unknown")
+                    .to_string(),
                 None => label.to_string(),
             };
             let reset_line = w.resets_at.as_deref().and_then(|raw| {
-                quota_reset_countdown_ko(raw, now)
-                    .or_else(|| quota_reset_label(raw, None).map(|r| format!("{r} 초기화")))
+                quota_reset_countdown(raw, now, lang).or_else(|| {
+                    quota_reset_label(raw, None)
+                        .map(|r| lang_format!(lang, "{r} 초기화", "Resets {r}"))
+                })
             });
             let measured_line = w
                 .used_percent_at
                 .as_deref()
                 .or(Some(w.observed_at.as_str()))
-                .and_then(|raw| quota_measured_at_label_ko(raw, None));
+                .and_then(|raw| quota_measured_at_label(raw, None, lang));
             let bar_hex = quota_meter_color_hex(remaining, tone == StatusTone::Failed, palette);
             let pill_tone = if bar_hex == palette.failed {
                 StatusTone::Failed
@@ -2759,7 +2828,7 @@ pub fn render_reports_inner(
         let preset_val = *p;
         let mut chip = render_segmented_chip(
             ("reports-preset", ix),
-            p.label_ko(),
+            p.label(lang),
             *p == snap.preset,
             palette,
         );
@@ -2785,9 +2854,9 @@ pub fn render_reports_inner(
     let mut export_btn = render_segmented_chip(
         "reports-export-csv-btn",
         if exporting {
-            "CSV 내보내는 중…"
+            lang.text("CSV 내보내는 중…", "Exporting CSV…")
         } else {
-            "CSV 내보내기"
+            lang.text("CSV 내보내기", "Export CSV")
         },
         false,
         palette,
@@ -2842,7 +2911,7 @@ pub fn render_reports_inner(
                     12.0,
                     Hsla::from(rgb(palette.fg2)),
                 ))
-                .child("새로고침"),
+                .child(lang.text("새로고침", "Refresh")),
         );
     }
 
@@ -2867,7 +2936,7 @@ pub fn render_reports_inner(
                         (this.callbacks.on_back_to_settings)();
                     });
                 })
-                .child("← 설정"),
+                .child(lang.text("← 설정", "← Settings")),
         );
     }
     title_left = title_left
@@ -2876,7 +2945,7 @@ pub fn render_reports_inner(
                 .text_size(px(type_scale::legacy::T16_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
-                .child("사용량 · 리포트"),
+                .child(lang.text("사용량 · 리포트", "Usage & reports")),
         )
         .child(neutral_chip(
             palette,
@@ -2896,7 +2965,7 @@ pub fn render_reports_inner(
 
     let mut proj_all_chip = render_segmented_chip(
         "reports-proj-all",
-        "전체 프로젝트",
+        lang.text("전체 프로젝트", "All projects"),
         snap.selected_project_id.is_none(),
         palette,
     );
@@ -2914,7 +2983,7 @@ pub fn render_reports_inner(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .whitespace_nowrap()
-                .child("프로젝트"),
+                .child(lang.text("프로젝트", "Project")),
         )
         .child(proj_all_chip);
     for (ix, proj) in snap.projects.iter().enumerate() {
@@ -2945,7 +3014,7 @@ pub fn render_reports_inner(
         let dim = *d;
         let mut chip = render_segmented_chip(
             ("reports-dim", ix),
-            d.label_ko(),
+            lang.text(d.label_ko(), d.label_en()),
             dim == snap.dimension,
             palette,
         );
@@ -2965,13 +3034,13 @@ pub fn render_reports_inner(
 
     let mut cost_chip = render_segmented_chip(
         "reports-metric-cost",
-        ReportChartMetric::Cost.label_ko(),
+        ReportChartMetric::Cost.label(lang),
         snap.metric == ReportChartMetric::Cost,
         palette,
     );
     let mut tok_chip = render_segmented_chip(
         "reports-metric-tokens",
-        ReportChartMetric::Tokens.label_ko(),
+        ReportChartMetric::Tokens.label(lang),
         snap.metric == ReportChartMetric::Tokens,
         palette,
     );
@@ -3019,9 +3088,12 @@ pub fn render_reports_inner(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child(if report_loading {
-                            "일별 추이 및 세부 내역 (불러오는 중…)"
+                            lang.text(
+                                "일별 추이 및 세부 내역 (불러오는 중…)",
+                                "Daily trend and breakdown (loading…)",
+                            )
                         } else {
-                            "일별 추이 및 세부 내역"
+                            lang.text("일별 추이 및 세부 내역", "Daily trend and breakdown")
                         }),
                 )
                 .child(
@@ -3047,16 +3119,19 @@ pub fn render_reports_inner(
             snap.selected_day,
             pane_entity.clone(),
             palette,
+            lang,
         ));
     if let Some(day) = snap.selected_day {
         let day_summary = match selected_day_bucket {
-            Some(bucket) => format!(
+            Some(bucket) => lang_format!(
+                lang,
                 "선택한 날짜: {day} · 비용 {} · 토큰 {} · {}턴",
+                "Selected day: {day} · Cost {} · Tokens {} · {} turns",
                 format_usd(bucket.totals.cost_usd),
                 format_tokens_compact(bucket.totals.total_tokens),
                 format_grouped_int(bucket.totals.turns),
             ),
-            None => format!("선택한 날짜: {day}"),
+            None => lang_format!(lang, "선택한 날짜: {day}", "Selected day: {day}"),
         };
         let mut clear_btn = div()
             .id("reports-clear-selected-day")
@@ -3072,7 +3147,7 @@ pub fn render_reports_inner(
             .text_size(px(type_scale::XS2))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(palette.fg))
-            .child("전체 기간 보기");
+            .child(lang.text("전체 기간 보기", "View full period"));
         if let Some(pane) = pane_entity.clone() {
             clear_btn = clear_btn.cursor_pointer().on_click(move |_, _, app| {
                 pane.update(app, |this, cx| {
@@ -3133,7 +3208,7 @@ pub fn render_reports_inner(
                 .text_size(px(type_scale::legacy::T13))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child("예산 · 알림"),
+                .child(lang.text("예산 · 알림", "Budgets & alerts")),
         );
     if !adding_budget && let Some(pane) = pane_entity.clone() {
         budgets_header = budgets_header.child(
@@ -3155,7 +3230,7 @@ pub fn render_reports_inner(
                         cx.notify();
                     });
                 })
-                .child("+ 예산 추가"),
+                .child(lang.text("+ 예산 추가", "+ Add budget")),
         );
     }
 
@@ -3185,22 +3260,27 @@ pub fn render_reports_inner(
                 .border_color(palette.danger_border())
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.failed))
-                .child(format!("예산 정보를 불러오지 못했습니다: {err}")),
+                .child(lang_format!(
+                    lang,
+                    "예산 정보를 불러오지 못했습니다: {err}",
+                    "Couldn't load budgets: {err}"
+                )),
         );
     } else if snap.budgets.is_empty() && !adding_budget {
         budgets_card = budgets_card.child(
             div()
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg3))
-                .child("설정된 예산 한도가 없습니다."),
+                .child(lang.text("설정된 예산 한도가 없습니다.", "No budget limits set.")),
         );
     }
 
     for (ix, entry) in snap.budgets.iter().enumerate() {
-        let (spent, pct, state_label, tone) = evaluate_budget_progress(entry, Some(snap.report));
+        let (spent, pct, state_label, tone) =
+            evaluate_budget_progress(entry, Some(snap.report), lang);
         let has_server_spend = entry.spent_usd.is_some() || entry.percent.is_some();
         let scope_name = match entry.budget.project_id.as_deref() {
-            None => "전체 프로젝트".to_string(),
+            None => lang.text("전체 프로젝트", "All projects").to_string(),
             Some(pid) => snap
                 .projects
                 .iter()
@@ -3209,9 +3289,9 @@ pub fn render_reports_inner(
                 .unwrap_or_else(|| pid.to_string()),
         };
         let period_label = if entry.budget.period == "monthly" {
-            "월간"
+            lang.text("월간", "Monthly")
         } else {
-            "일간"
+            lang.text("일간", "Daily")
         };
         let fill_ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
         let bar_hex = palette.tone_hex(tone);
@@ -3255,9 +3335,9 @@ pub fn render_reports_inner(
                             });
                         })
                         .child(if entry.budget.enabled {
-                            "끄기"
+                            lang.text("끄기", "Turn off")
                         } else {
-                            "켜기"
+                            lang.text("켜기", "Turn on")
                         }),
                 )
                 .child(
@@ -3308,8 +3388,10 @@ pub fn render_reports_inner(
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(format!(
+                                .child(lang_format!(
+                                    lang,
                                     "{scope_name} · {period_label} · 경고 {}%",
+                                    "{scope_name} · {period_label} · Warn {}%",
                                     entry.budget.warn_at_percent
                                 )),
                         )
@@ -3342,7 +3424,12 @@ pub fn render_reports_inner(
                                 format_usd(entry.budget.limit_usd)
                             )
                         } else {
-                            format!("미집계 / {}", format_usd(entry.budget.limit_usd))
+                            lang_format!(
+                                lang,
+                                "미집계 / {}",
+                                "Not tracked / {}",
+                                format_usd(entry.budget.limit_usd)
+                            )
                         }),
                 ),
         );
@@ -3354,7 +3441,7 @@ pub fn render_reports_inner(
     {
         let mut scope_all = render_segmented_chip(
             "budget-scope-all",
-            "전체",
+            lang.text("전체", "All"),
             live_ref.draft_budget_project_id.is_none(),
             palette,
         );
@@ -3397,7 +3484,7 @@ pub fn render_reports_inner(
             .child(
                 render_segmented_chip(
                     "budget-period-daily",
-                    "일간",
+                    lang.text("일간", "Daily"),
                     live_ref.draft_budget_period == "daily",
                     palette,
                 )
@@ -3411,7 +3498,7 @@ pub fn render_reports_inner(
             .child(
                 render_segmented_chip(
                     "budget-period-monthly",
-                    "월간",
+                    lang.text("월간", "Monthly"),
                     live_ref.draft_budget_period == "monthly",
                     palette,
                 )
@@ -3450,7 +3537,7 @@ pub fn render_reports_inner(
                             cx.notify();
                         });
                     })
-                    .child("취소"),
+                    .child(lang.text("취소", "Cancel")),
             )
             .child(
                 div()
@@ -3471,9 +3558,9 @@ pub fn render_reports_inner(
                         });
                     })
                     .child(if saving_settings {
-                        "저장 중…"
+                        lang.text("저장 중…", "Saving…")
                     } else {
-                        "저장"
+                        lang.text("저장", "Save")
                     }),
             );
 
@@ -3513,7 +3600,10 @@ pub fn render_reports_inner(
                     div()
                         .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg2))
-                        .child("호출 한도 경고 임계치 (%)"),
+                        .child(lang.text(
+                            "호출 한도 경고 임계치 (%)",
+                            "Call limit warning threshold (%)",
+                        )),
                 )
                 .child(
                     div()
@@ -3542,7 +3632,7 @@ pub fn render_reports_inner(
                                         }
                                     });
                                 })
-                                .child("적용"),
+                                .child(lang.text("적용", "Apply")),
                         ),
                 ),
         );
@@ -3598,7 +3688,7 @@ pub fn render_reports_inner(
                     .text_size(px(type_scale::legacy::T13))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child("세션별 사용량 상세"),
+                    .child(lang.text("세션별 사용량 상세", "Usage by session")),
             );
         if let Some(sid) = live_ref.selected_session_id
             && let Some(pane) = pane_entity.clone()
@@ -3623,7 +3713,7 @@ pub fn render_reports_inner(
                             (this.callbacks.on_open_session)(sid_owned);
                         });
                     })
-                    .child("대화 열기 →"),
+                    .child(lang.text("대화 열기 →", "Open chat →")),
             );
         }
 
@@ -3653,7 +3743,11 @@ pub fn render_reports_inner(
                     .border_color(palette.danger_border())
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.failed))
-                    .child(format!("세션 사용량을 불러오지 못했습니다: {err}")),
+                    .child(lang_format!(
+                        lang,
+                        "세션 사용량을 불러오지 못했습니다: {err}",
+                        "Couldn't load session usage: {err}"
+                    )),
             );
         } else if let Some(su) = live_ref.session_usage {
             session_card = session_card.child(
@@ -3676,7 +3770,7 @@ pub fn render_reports_inner(
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
-                                    .child(format!("{}턴", su.turns)),
+                                    .child(lang_format!(lang, "{}턴", "{} turns", su.turns)),
                             ),
                     )
                     .child(
@@ -3684,8 +3778,8 @@ pub fn render_reports_inner(
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
-                            .child(format!(
-                                "입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 추론 {}",
+                            .child(lang_format!(lang,
+                                "입력 {} · 출력 {} · 캐시 읽기 {} · 캐시 쓰기 {} · 추론 {}", "Input {} · Output {} · Cache read {} · Cache write {} · Reasoning {}",
                                 format_tokens_compact(su.totals.input_tokens),
                                 format_tokens_compact(su.totals.output_tokens),
                                 format_tokens_compact(su.totals.cache_read_tokens),
@@ -3700,9 +3794,12 @@ pub fn render_reports_inner(
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(if live_ref.session_loading {
-                        "세션 사용량을 불러오는 중…"
+                        lang.text("세션 사용량을 불러오는 중…", "Loading session usage…")
                     } else {
-                        "세션을 선택하면 턴·토큰·비용 세부 내역을 확인할 수 있습니다."
+                        lang.text(
+                            "세션을 선택하면 턴·토큰·비용 세부 내역을 확인할 수 있습니다.",
+                            "Select a session to see its turns, tokens, and cost.",
+                        )
                     }),
             );
         }
@@ -3730,7 +3827,12 @@ pub fn render_reports_inner(
                 .text_size(px(type_scale::legacy::T13))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child(format!("모델 단가표 ({}개)", snap.bundled_prices.len())),
+                .child(lang_format!(
+                    lang,
+                    "모델 단가표 ({}개)",
+                    "Model prices ({})",
+                    snap.bundled_prices.len()
+                )),
         );
     if let Some(pane) = pane_entity {
         prices_header = prices_header.child(
@@ -3753,9 +3855,9 @@ pub fn render_reports_inner(
                     });
                 })
                 .child(if show_prices {
-                    "접기"
+                    lang.text("접기", "Hide")
                 } else {
-                    "단가 보기"
+                    lang.text("단가 보기", "View prices")
                 }),
         );
     }
@@ -3779,7 +3881,10 @@ pub fn render_reports_inner(
                 div()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
-                    .child("등록된 기준 단가 정보가 없습니다."),
+                    .child(lang.text(
+                        "등록된 기준 단가 정보가 없습니다.",
+                        "No reference prices registered.",
+                    )),
             );
         } else {
             let mut chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
@@ -3850,7 +3955,11 @@ pub fn render_reports_inner(
                     .border_color(palette.danger_border())
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.failed))
-                    .child(format!("리포트를 불러오지 못했습니다: {err}")),
+                    .child(lang_format!(
+                        lang,
+                        "리포트를 불러오지 못했습니다: {err}",
+                        "Couldn't load the report: {err}"
+                    )),
             );
         }
         if let Some(proj_summary) = live_ref.project_usage {
@@ -3878,15 +3987,21 @@ pub fn render_reports_inner(
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("프로젝트 누적: {proj_name}")),
+                            .child(lang_format!(
+                                lang,
+                                "프로젝트 누적: {proj_name}",
+                                "Project total: {proj_name}"
+                            )),
                     )
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
-                            .child(format!(
+                            .child(lang_format!(
+                                lang,
                                 "{} · {} · {}턴",
+                                "{} · {} · {} turns",
                                 format_usd(proj_summary.totals.cost_usd),
                                 format_tokens_compact(proj_summary.totals.total_tokens),
                                 proj_summary.turns
@@ -3972,6 +4087,7 @@ pub fn render_reports_surface(
 
 impl Render for ReportsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let is_focused = self.focus_handle.is_focused(window);
         let blink_visible = CursorBlink::sync(self, |v| &mut v.cursor_blink, is_focused, cx);
@@ -4004,7 +4120,7 @@ impl Render for ReportsPane {
                 pane: pane_entity.clone(),
                 field: BudgetInputField::LimitUsd,
                 palette,
-                placeholder: "한도 USD",
+                placeholder: lang.text("한도 USD", "Limit USD"),
                 text: self.limit_input.text().to_string(),
                 selected: self.limit_input.selected_range(),
                 marked: self.limit_input.marked_range(),
@@ -4041,7 +4157,7 @@ impl Render for ReportsPane {
                 pane: pane_entity.clone(),
                 field: BudgetInputField::WarnPercent,
                 palette,
-                placeholder: "경고 %",
+                placeholder: lang.text("경고 %", "Warn %"),
                 text: self.warn_input.text().to_string(),
                 selected: self.warn_input.selected_range(),
                 marked: self.warn_input.marked_range(),
@@ -4294,7 +4410,11 @@ mod tests {
             spent_usd: Some(90.0),
             ..Default::default()
         };
-        let (spent, pct, label, tone) = evaluate_budget_progress(&warn_entry, Some(&report));
+        let (spent, pct, label, tone) = evaluate_budget_progress(
+            &warn_entry,
+            Some(&report),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(spent, 90.0);
         assert_eq!(pct, 90.0);
         assert_eq!(label, "주의 도달");
@@ -4313,7 +4433,11 @@ mod tests {
             ..Default::default()
         };
         let (untracked_spent, untracked_pct, untracked_label, untracked_tone) =
-            evaluate_budget_progress(&daily_missing_spend, Some(&report));
+            evaluate_budget_progress(
+                &daily_missing_spend,
+                Some(&report),
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            );
         assert_eq!(untracked_spent, 0.0);
         assert_eq!(untracked_pct, 0.0);
         assert_eq!(untracked_label, "미집계");
@@ -4331,7 +4455,11 @@ mod tests {
             spent_usd: Some(25.0),
             ..Default::default()
         };
-        let (_, _, ok_label, ok_tone) = evaluate_budget_progress(&daily_ok, Some(&report));
+        let (_, _, ok_label, ok_tone) = evaluate_budget_progress(
+            &daily_ok,
+            Some(&report),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(ok_label, "정상");
         assert_eq!(ok_tone, StatusTone::Done);
 
@@ -4349,7 +4477,12 @@ mod tests {
             stale: false,
         };
         assert_eq!(
-            report_quota_reading(&win, 85, now_secs),
+            report_quota_reading(
+                &win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (Some(8), "주의", StatusTone::Needs)
         );
 
@@ -4359,7 +4492,12 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            report_quota_reading(&expired_status_win, 85, now_secs),
+            report_quota_reading(
+                &expired_status_win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
@@ -4370,7 +4508,12 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            report_quota_reading(&expired_time_win, 85, now_secs),
+            report_quota_reading(
+                &expired_time_win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
@@ -4380,7 +4523,12 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            report_quota_reading(&unobserved_win, 85, now_secs),
+            report_quota_reading(
+                &unobserved_win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (None, "확인 안 됨", StatusTone::Idle)
         );
 
@@ -4390,7 +4538,12 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            report_quota_reading(&warning_no_pct_win, 85, now_secs),
+            report_quota_reading(
+                &warning_no_pct_win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (None, "주의", StatusTone::Needs)
         );
 
@@ -4400,7 +4553,12 @@ mod tests {
             ..win.clone()
         };
         assert_eq!(
-            report_quota_reading(&limited_no_pct_win, 85, now_secs),
+            report_quota_reading(
+                &limited_no_pct_win,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (None, "사용 제한", StatusTone::Failed)
         );
         let limited = UsageRateLimitWindowRecord {
@@ -4408,7 +4566,12 @@ mod tests {
             ..limited_no_pct_win.clone()
         };
         assert_eq!(
-            report_quota_reading(&limited, 85, now_secs),
+            report_quota_reading(
+                &limited,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             (Some(20), "사용 제한", StatusTone::Failed)
         );
         let older = UsageRateLimitWindowRecord {
@@ -4453,7 +4616,13 @@ mod tests {
             ..win
         };
         assert_eq!(
-            report_quota_reading(&almost_exhausted, 85, now_secs).0,
+            report_quota_reading(
+                &almost_exhausted,
+                85,
+                now_secs,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .0,
             Some(1)
         );
 
@@ -4587,8 +4756,14 @@ mod tests {
             },
         }];
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
-        let mut chart =
-            render_daily_bar_chart(&one_day, ReportChartMetric::Cost, None, None, palette);
+        let mut chart = render_daily_bar_chart(
+            &one_day,
+            ReportChartMetric::Cost,
+            None,
+            None,
+            palette,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(chart.style().display, Some(gpui::Display::Flex));
     }
 
@@ -4608,7 +4783,11 @@ mod tests {
             percent: Some(250.0),
             state: Some("exceeded".to_string()),
         };
-        let (spent, pct, label, tone) = evaluate_budget_progress(&disabled_over, None);
+        let (spent, pct, label, tone) = evaluate_budget_progress(
+            &disabled_over,
+            None,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(spent, 25.0);
         assert_eq!(pct, 250.0);
         assert_eq!(label, "비활성");

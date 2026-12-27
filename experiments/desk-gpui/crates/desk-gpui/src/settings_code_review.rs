@@ -1,3 +1,5 @@
+use crate::ui_components::nara::NaraDisplayLang;
+use desk_ui_kit::lang_format;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -128,6 +130,7 @@ impl Default for CodeReviewCallbacks {
 
 #[derive(Debug, Clone, Default)]
 pub struct CodeReviewSettingsState {
+    pub display_lang: NaraDisplayLang,
     pub selected_project_id: String,
     pub status: Option<AfReviewStatusResponse>,
     pub draft_override_project_id: Option<String>,
@@ -260,8 +263,9 @@ impl CodeReviewSettingsState {
     }
 
     pub fn account_blockers(&self) -> Vec<String> {
+        let lang = self.display_lang;
         match (self.active_draft(), self.status.as_ref()) {
-            (Some(draft), Some(status)) => get_draft_account_blockers(&draft, status),
+            (Some(draft), Some(status)) => get_draft_account_blockers(&draft, status, lang),
             _ => Vec::new(),
         }
     }
@@ -317,6 +321,7 @@ impl CodeReviewSettingsState {
         request_seq: Option<u64>,
         result: Result<AfReviewStatusResponse, AfReviewApiError>,
     ) {
+        let lang = self.display_lang;
         if project_id != self.selected_project_id {
             return;
         }
@@ -359,7 +364,7 @@ impl CodeReviewSettingsState {
                             draft.revision = fresh_rev;
                             self.policy_error = None;
                             self.save_success_msg = Some(
-                                "최신 판을 불러왔으며 입력 중인 초안을 유지했습니다.".to_string(),
+                                lang.text("최신 판을 불러왔으며 입력 중인 초안을 유지했습니다.", "Loaded the latest version and kept the draft you were editing.").to_string(),
                             );
                         } else if self.policy_error.as_ref().is_some_and(|e| e.is_conflict) {
                             self.policy_error = None;
@@ -373,7 +378,7 @@ impl CodeReviewSettingsState {
                 if self.status.is_none() {
                     self.load_error = Some(err.message.clone());
                 } else {
-                    self.policy_error = Some(format_review_refresh_error(&err));
+                    self.policy_error = Some(format_review_refresh_error(&err, lang));
                 }
             }
         }
@@ -767,6 +772,7 @@ impl CodeReviewSettingsState {
         request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
     ) {
+        let lang = self.display_lang;
         if project_id != self.selected_project_id {
             return;
         }
@@ -782,8 +788,18 @@ impl CodeReviewSettingsState {
             Ok(res) if !res.ok => {
                 self.policy_error = Some(FormattedReviewPolicyError {
                     code: "mutation_refused".to_string(),
-                    title: "리뷰 정책을 저장하지 못했습니다".to_string(),
-                    detail: "서버가 변경 완료(ok=true)를 확인하지 않았습니다.".to_string(),
+                    title: lang
+                        .text(
+                            "리뷰 정책을 저장하지 못했습니다",
+                            "Couldn't save the review policy",
+                        )
+                        .to_string(),
+                    detail: lang
+                        .text(
+                            "서버가 변경 완료(ok=true)를 확인하지 않았습니다.",
+                            "The server didn't confirm the change (ok=true).",
+                        )
+                        .to_string(),
                     is_conflict: false,
                     is_kit_too_old: false,
                 });
@@ -807,10 +823,13 @@ impl CodeReviewSettingsState {
                     self.draft_override = None;
                 }
                 self.policy_error = None;
-                self.save_success_msg = Some("리뷰 정책을 저장했습니다.".to_string());
+                self.save_success_msg = Some(
+                    lang.text("리뷰 정책을 저장했습니다.", "Saved the review policy.")
+                        .to_string(),
+                );
             }
             Err(err) => {
-                self.policy_error = Some(format_review_policy_error(&err));
+                self.policy_error = Some(format_review_policy_error(&err, lang));
             }
         }
     }
@@ -821,6 +840,7 @@ impl CodeReviewSettingsState {
         request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
     ) {
+        let lang = self.display_lang;
         if project_id != self.selected_project_id {
             return;
         }
@@ -836,8 +856,18 @@ impl CodeReviewSettingsState {
             Ok(res) if !res.ok => {
                 self.policy_error = Some(FormattedReviewPolicyError {
                     code: "mutation_refused".to_string(),
-                    title: "독립 승인 하한을 변경하지 못했습니다".to_string(),
-                    detail: "서버가 하한 변경 완료(ok=true)를 확인하지 않았습니다.".to_string(),
+                    title: lang
+                        .text(
+                            "독립 승인 하한을 변경하지 못했습니다",
+                            "Couldn't change the independent approval minimum",
+                        )
+                        .to_string(),
+                    detail: lang
+                        .text(
+                            "서버가 하한 변경 완료(ok=true)를 확인하지 않았습니다.",
+                            "The server didn't confirm the minimum change (ok=true).",
+                        )
+                        .to_string(),
                     is_conflict: false,
                     is_kit_too_old: false,
                 });
@@ -850,10 +880,16 @@ impl CodeReviewSettingsState {
                 self.status = Some(res.status);
                 self.loaded_project_id = Some(project_id.to_string());
                 self.policy_error = None;
-                self.save_success_msg = Some("독립 승인 하한을 변경했습니다.".to_string());
+                self.save_success_msg = Some(
+                    lang.text(
+                        "독립 승인 하한을 변경했습니다.",
+                        "Changed the independent approval minimum.",
+                    )
+                    .to_string(),
+                );
             }
             Err(err) => {
-                self.policy_error = Some(format_review_policy_error(&err));
+                self.policy_error = Some(format_review_policy_error(&err, lang));
             }
         }
     }
@@ -1160,6 +1196,7 @@ fn clean_candidate(candidate: &ReviewCandidate) -> ReviewCandidate {
 pub fn get_draft_account_blockers(
     draft: &CodeReviewPolicyDraft,
     status: &AfReviewStatusResponse,
+    lang: NaraDisplayLang,
 ) -> Vec<String> {
     let mut blockers = Vec::new();
     let mut check_candidate = |label: String, candidate: &ReviewCandidate| {
@@ -1174,7 +1211,10 @@ pub fn get_draft_account_blockers(
     for slot in &draft.slots {
         check_candidate(slot.id.clone(), &slot.primary);
         for (idx, backup) in slot.backups.iter().enumerate() {
-            check_candidate(format!("{} 대체 #{}", slot.id, idx + 1), backup);
+            check_candidate(
+                lang_format!(lang, "{} 대체 #{}", "{} backup #{}", slot.id, idx + 1),
+                backup,
+            );
         }
     }
     blockers
@@ -1424,12 +1464,15 @@ pub fn remove_slot_backup(
     next
 }
 
-pub fn format_subscription_tier(usable_account_count: usize) -> ReviewSubscriptionSummary {
+pub fn format_subscription_tier(
+    usable_account_count: usize,
+    lang: NaraDisplayLang,
+) -> ReviewSubscriptionSummary {
     if usable_account_count == 0 {
         return ReviewSubscriptionSummary {
             tier: ReviewSubscriptionTier::Zero,
-            label: "구독 0개".to_string(),
-            summary: "사용 가능한 리뷰어 구독이 없습니다. 프로바이더 계정을 연결한 뒤 리뷰 정책을 저장하세요."
+            label: lang.text("구독 0개", "0 subscriptions").to_string(),
+            summary: lang.text("사용 가능한 리뷰어 구독이 없습니다. 프로바이더 계정을 연결한 뒤 리뷰 정책을 저장하세요.", "No reviewer subscription is available. Connect a provider account, then save the review policy.")
                 .to_string(),
             tone: StatusTone::Failed,
         };
@@ -1437,36 +1480,36 @@ pub fn format_subscription_tier(usable_account_count: usize) -> ReviewSubscripti
     if usable_account_count == 1 {
         return ReviewSubscriptionSummary {
             tier: ReviewSubscriptionTier::Single,
-            label: "단일 구독 (1개)".to_string(),
-            summary: "단일 구독으로 순차 또는 단일 슬롯 리뷰를 구성할 수 있습니다. 단일 슬롯의 실제 동시성은 항상 1입니다."
+            label: lang.text("단일 구독 (1개)", "Single subscription (1)").to_string(),
+            summary: lang.text("단일 구독으로 순차 또는 단일 슬롯 리뷰를 구성할 수 있습니다. 단일 슬롯의 실제 동시성은 항상 1입니다.", "One subscription can run sequential or single-slot reviews. A single slot always runs one review at a time.")
                 .to_string(),
             tone: StatusTone::Needs,
         };
     }
     ReviewSubscriptionSummary {
         tier: ReviewSubscriptionTier::Multi,
-        label: format!("복수 구독 ({usable_account_count}개)"),
+        label: lang_format!(lang, "복수 구독 ({usable_account_count}개)", "Multiple subscriptions ({usable_account_count})"),
         summary:
-            "복수 구독을 슬롯별 주 후보와 명시적 대체 후보로 배치해 병렬 리뷰를 실행할 수 있습니다."
+            lang.text("복수 구독을 슬롯별 주 후보와 명시적 대체 후보로 배치해 병렬 리뷰를 실행할 수 있습니다.", "You can run parallel reviews by assigning subscriptions to slots as primary and explicit backup reviewers.")
                 .to_string(),
         tone: StatusTone::Done,
     }
 }
 
-pub fn format_lock_reasons(status: &AfReviewStatusResponse) -> Vec<String> {
+pub fn format_lock_reasons(status: &AfReviewStatusResponse, lang: NaraDisplayLang) -> Vec<String> {
     let mut reasons = Vec::new();
     if !status.supports_policy_config {
         reasons.push(
-            "프로젝트 kit가 afdesk/9 확장 정책을 지원하지 않아 저장이 잠겨 있습니다.".to_string(),
+            lang.text("프로젝트 kit가 afdesk/9 확장 정책을 지원하지 않아 저장이 잠겨 있습니다.", "Saving is locked because the project kit doesn't support the afdesk/9 extended policy.").to_string(),
         );
     }
     if status.usable_count == 0 {
         reasons
-            .push("사용 가능한 리뷰어 구독이 0개이므로 병렬 전환과 실행이 제한됩니다.".to_string());
+            .push(lang.text("사용 가능한 리뷰어 구독이 0개이므로 병렬 전환과 실행이 제한됩니다.", "There are 0 usable reviewer subscriptions, so switching to parallel and running are limited.").to_string());
     }
     if status.stack_conflict {
         reasons.push(
-            "스택별 리뷰 정책이 서로 달라 통합 저장 전까지 af start가 거부됩니다.".to_string(),
+            lang.text("스택별 리뷰 정책이 서로 달라 통합 저장 전까지 af start가 거부됩니다.", "Review policies differ by stack, so af start is refused until you save one combined policy.").to_string(),
         );
     }
     if let Some(err) = status
@@ -1475,7 +1518,11 @@ pub fn format_lock_reasons(status: &AfReviewStatusResponse) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        reasons.push(format!("정책 해석 오류: {err}"));
+        reasons.push(lang_format!(
+            lang,
+            "정책 해석 오류: {err}",
+            "Policy parse error: {err}"
+        ));
     }
     if let Some(degraded) = status
         .degraded_reason
@@ -1483,12 +1530,19 @@ pub fn format_lock_reasons(status: &AfReviewStatusResponse) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        reasons.push(format!("축소 상태 사유: {degraded}"));
+        reasons.push(lang_format!(
+            lang,
+            "축소 상태 사유: {degraded}",
+            "Reduced mode reason: {degraded}"
+        ));
     }
     reasons
 }
 
-fn classify_window_limit(window: &RateLimitWindow) -> Option<ReviewLifecycleBadge> {
+fn classify_window_limit(
+    window: &RateLimitWindow,
+    lang: NaraDisplayLang,
+) -> Option<ReviewLifecycleBadge> {
     if window.status == "ok" || window.stale {
         return None;
     }
@@ -1499,12 +1553,18 @@ fn classify_window_limit(window: &RateLimitWindow) -> Option<ReviewLifecycleBadg
         return None;
     }
     let reset_note = match window.resets_at.as_deref() {
-        Some(ts) if !ts.trim().is_empty() => format!("다음 조회 기준 {ts}"),
-        _ => "초기화 시각 미확인".to_string(),
+        Some(ts) if !ts.trim().is_empty() => {
+            lang_format!(lang, "다음 조회 기준 {ts}", "Next check at {ts}")
+        }
+        _ => lang
+            .text("초기화 시각 미확인", "Reset time unknown")
+            .to_string(),
     };
     let pct = match window.used_percent {
-        Some(used) => format!("사용 {}%", used.round() as i64),
-        None => "한도 상태 보고됨".to_string(),
+        Some(used) => lang_format!(lang, "사용 {}%", "{}% used", used.round() as i64),
+        None => lang
+            .text("한도 상태 보고됨", "Limit state reported")
+            .to_string(),
     };
     let is_limited = window.status == "limited";
     Some(ReviewLifecycleBadge {
@@ -1514,10 +1574,18 @@ fn classify_window_limit(window: &RateLimitWindow) -> Option<ReviewLifecycleBadg
             ReviewLifecycleKind::QuotaWeekly
         },
         label: match (is_five_hour, is_limited) {
-            (true, true) => "5시간 한도 소진".to_string(),
-            (true, false) => "5시간 한도 임박".to_string(),
-            (false, true) => "주간 한도 소진".to_string(),
-            (false, false) => "주간 한도 임박".to_string(),
+            (true, true) => lang
+                .text("5시간 한도 소진", "5-hour limit used up")
+                .to_string(),
+            (true, false) => lang
+                .text("5시간 한도 임박", "5-hour limit close")
+                .to_string(),
+            (false, true) => lang
+                .text("주간 한도 소진", "Weekly limit used up")
+                .to_string(),
+            (false, false) => lang
+                .text("주간 한도 임박", "Weekly limit close")
+                .to_string(),
         },
         detail: Some(format!("{pct} · {reset_note}")),
         tone: if is_limited {
@@ -1534,6 +1602,7 @@ pub fn classify_unit_lifecycle_badges(
     windows: &[RateLimitWindow],
     project_held: bool,
     active_run_reviews: &[&AfBoardRunReview],
+    lang: NaraDisplayLang,
 ) -> Vec<ReviewLifecycleBadge> {
     let provider = normalize_provider_key(&unit.provider);
     let mut badges: Vec<ReviewLifecycleBadge> = Vec::new();
@@ -1553,7 +1622,7 @@ pub fn classify_unit_lifecycle_badges(
                 .flat_map(|a| a.status.quota_snapshot.windows.iter()),
         )
     {
-        if let Some(badge) = classify_window_limit(window)
+        if let Some(badge) = classify_window_limit(window, lang)
             && seen.insert(badge.kind)
         {
             badges.push(badge);
@@ -1587,9 +1656,9 @@ pub fn classify_unit_lifecycle_badges(
         seen.insert(ReviewLifecycleKind::Cancelled);
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::Cancelled,
-            label: "취소·비활성 계정".to_string(),
+            label: lang.text("취소·비활성 계정", "Canceled or disabled account").to_string(),
             detail: Some(
-                "비활성화되었거나 해제된 계정으로 이전 응답은 채택되지 않습니다.".to_string(),
+                lang.text("비활성화되었거나 해제된 계정으로 이전 응답은 채택되지 않습니다.", "This account was disabled or disconnected, so its earlier responses aren't used.").to_string(),
             ),
             tone: StatusTone::Idle,
         });
@@ -1597,17 +1666,17 @@ pub fn classify_unit_lifecycle_badges(
     if has_auth_lost {
         seen.insert(ReviewLifecycleKind::AuthLost);
         let detail = match unit_reason {
-            Some(raw) => format!(
-                "인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다. ({raw})"
+            Some(raw) => lang_format!(lang,
+                "인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다. ({raw})", "The sign-in was removed or needs checking. Only new attempts after signing in again count. ({raw})"
             ),
             None => {
-                "인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다."
+                lang.text("인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다.", "The sign-in was removed or needs checking. Only new attempts after signing in again count.")
                     .to_string()
             }
         };
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::AuthLost,
-            label: "권한 상실".to_string(),
+            label: lang.text("권한 상실", "Access lost").to_string(),
             detail: Some(detail),
             tone: StatusTone::Failed,
         });
@@ -1615,8 +1684,14 @@ pub fn classify_unit_lifecycle_badges(
         seen.insert(ReviewLifecycleKind::Reauth);
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::Reauth,
-            label: "재인증 필요".to_string(),
-            detail: Some("로그인 만료가 임박해 재인증이 필요합니다.".to_string()),
+            label: lang.text("재인증 필요", "Sign-in needed").to_string(),
+            detail: Some(
+                lang.text(
+                    "로그인 만료가 임박해 재인증이 필요합니다.",
+                    "The sign-in expires soon, so you need to sign in again.",
+                )
+                .to_string(),
+            ),
             tone: StatusTone::Needs,
         });
     }
@@ -1632,15 +1707,27 @@ pub fn classify_unit_lifecycle_badges(
             {
                 badges.push(ReviewLifecycleBadge {
                     kind: ReviewLifecycleKind::FailingOver,
-                    label: "대체 중".to_string(),
-                    detail: Some("지정된 대체 후보 순서대로 새 시도를 진행 중입니다.".to_string()),
+                    label: lang.text("대체 중", "Using backup").to_string(),
+                    detail: Some(
+                        lang.text(
+                            "지정된 대체 후보 순서대로 새 시도를 진행 중입니다.",
+                            "A new attempt is running in the backup order you set.",
+                        )
+                        .to_string(),
+                    ),
                     tone: StatusTone::Running,
                 });
             } else if verdict.contains("cancel") && seen.insert(ReviewLifecycleKind::Cancelled) {
                 badges.push(ReviewLifecycleBadge {
                     kind: ReviewLifecycleKind::Cancelled,
-                    label: "시도 취소됨".to_string(),
-                    detail: Some("취소된 시도는 승인으로 집계되지 않습니다.".to_string()),
+                    label: lang.text("시도 취소됨", "Attempt canceled").to_string(),
+                    detail: Some(
+                        lang.text(
+                            "취소된 시도는 승인으로 집계되지 않습니다.",
+                            "A canceled attempt doesn't count as an approval.",
+                        )
+                        .to_string(),
+                    ),
                     tone: StatusTone::Idle,
                 });
             } else if (verdict.contains("hold") || verdict.contains("wait"))
@@ -1648,8 +1735,14 @@ pub fn classify_unit_lifecycle_badges(
             {
                 badges.push(ReviewLifecycleBadge {
                     kind: ReviewLifecycleKind::Held,
-                    label: "보류 중".to_string(),
-                    detail: Some("한도 확인 또는 대체 후보 대기로 보류 상태입니다.".to_string()),
+                    label: lang.text("보류 중", "On hold").to_string(),
+                    detail: Some(
+                        lang.text(
+                            "한도 확인 또는 대체 후보 대기로 보류 상태입니다.",
+                            "On hold while waiting for a limit check or a backup reviewer.",
+                        )
+                        .to_string(),
+                    ),
                     tone: StatusTone::Needs,
                 });
             }
@@ -1659,9 +1752,13 @@ pub fn classify_unit_lifecycle_badges(
     if project_held && seen.insert(ReviewLifecycleKind::Held) {
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::Held,
-            label: "보류".to_string(),
+            label: lang.text("보류", "On hold").to_string(),
             detail: Some(
-                "프로젝트 또는 전체 보류 상태에서는 새 리뷰 시도를 시작하지 않습니다.".to_string(),
+                lang.text(
+                    "프로젝트 또는 전체 보류 상태에서는 새 리뷰 시도를 시작하지 않습니다.",
+                    "New review attempts don't start while the project or everything is on hold.",
+                )
+                .to_string(),
             ),
             tone: StatusTone::Refusal,
         });
@@ -1670,25 +1767,44 @@ pub fn classify_unit_lifecycle_badges(
     if badges.is_empty() && unit.usable {
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::Resume,
-            label: "재개·실행 가능".to_string(),
+            label: lang.text("재개·실행 가능", "Ready to run").to_string(),
             detail: Some(
-                "소유자 계정과 샌드박스 조건이 확인되어 바로 검토할 수 있습니다.".to_string(),
+                lang.text(
+                    "소유자 계정과 샌드박스 조건이 확인되어 바로 검토할 수 있습니다.",
+                    "The owner's account and sandbox are confirmed, so a review can start now.",
+                )
+                .to_string(),
             ),
             tone: StatusTone::Done,
         });
     } else if badges.is_empty() && !unit.usable {
         let reason_key = unit_reason.unwrap_or(if unit.disabled { "disabled" } else { "unknown" });
         let reason_ko = match reason_key {
-            "disabled" => "설정에서 비활성화된 프로바이더입니다.",
-            "not_pinned" => "프로젝트 kit에 고정(pinned)되지 않아 리뷰어로 실행할 수 없습니다.",
-            "no_launcher" => "프로바이더 실행기(CLI)가 확인되지 않았습니다.",
-            "no_backend" => "샌드박스 실행 백엔드가 준비되지 않았습니다.",
-            "unknown" => "프로바이더 실행 가능 여부를 확인할 수 없습니다.",
-            _ => "리뷰어 실행 조건 미충족",
+            "disabled" => lang.text(
+                "설정에서 비활성화된 프로바이더입니다.",
+                "This provider is turned off in Settings.",
+            ),
+            "not_pinned" => lang.text(
+                "프로젝트 kit에 고정(pinned)되지 않아 리뷰어로 실행할 수 없습니다.",
+                "It isn't pinned in the project kit, so it can't run as a reviewer.",
+            ),
+            "no_launcher" => lang.text(
+                "프로바이더 실행기(CLI)가 확인되지 않았습니다.",
+                "The provider's launcher (CLI) wasn't found.",
+            ),
+            "no_backend" => lang.text(
+                "샌드박스 실행 백엔드가 준비되지 않았습니다.",
+                "The sandbox backend isn't ready.",
+            ),
+            "unknown" => lang.text(
+                "프로바이더 실행 가능 여부를 확인할 수 없습니다.",
+                "Can't tell whether this provider can run.",
+            ),
+            _ => lang.text("리뷰어 실행 조건 미충족", "Reviewer conditions not met"),
         };
         badges.push(ReviewLifecycleBadge {
             kind: ReviewLifecycleKind::Unavailable,
-            label: "사용 불가".to_string(),
+            label: lang.text("사용 불가", "Unavailable").to_string(),
             detail: Some(format!("{reason_ko} ({reason_key})")),
             tone: StatusTone::Idle,
         });
@@ -1697,53 +1813,95 @@ pub fn classify_unit_lifecycle_badges(
     badges
 }
 
-pub fn format_review_policy_error(err: &AfReviewApiError) -> FormattedReviewPolicyError {
+pub fn format_review_policy_error(
+    err: &AfReviewApiError,
+    lang: NaraDisplayLang,
+) -> FormattedReviewPolicyError {
     let code = err.code_str().to_string();
     let raw_message = err.message.clone();
     match code.as_str() {
         "kit_too_old" => FormattedReviewPolicyError {
             code,
-            title: "구버전 kit에서는 확장 리뷰 정책을 저장할 수 없습니다".to_string(),
-            detail: format!("프로젝트 kit에 afdesk/9 지원이 필요합니다. ({raw_message})"),
+            title: lang
+                .text(
+                    "구버전 kit에서는 확장 리뷰 정책을 저장할 수 없습니다",
+                    "An older kit can't save the extended review policy",
+                )
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "프로젝트 kit에 afdesk/9 지원이 필요합니다. ({raw_message})",
+                "The project kit needs afdesk/9 support. ({raw_message})"
+            ),
             is_conflict: false,
             is_kit_too_old: true,
         },
         "review_revision_conflict" => FormattedReviewPolicyError {
             code,
-            title: "다른 기기나 세션에서 리뷰 정책이 먼저 변경되었습니다".to_string(),
-            detail: format!(
-                "입력 중인 초안은 덮어쓰지 않고 유지했습니다. 최신 판을 다시 불러온 뒤 반영하세요. ({raw_message})"
+            title: lang
+                .text(
+                    "다른 기기나 세션에서 리뷰 정책이 먼저 변경되었습니다",
+                    "The review policy was changed first on another device or session",
+                )
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "입력 중인 초안은 덮어쓰지 않고 유지했습니다. 최신 판을 다시 불러온 뒤 반영하세요. ({raw_message})",
+                "Your draft was kept and not overwritten. Reload the latest version, then apply your changes. ({raw_message})"
             ),
             is_conflict: true,
             is_kit_too_old: false,
         },
         "stack_conflict" => FormattedReviewPolicyError {
             code,
-            title: "스택별 리뷰 정책이 서로 다릅니다".to_string(),
-            detail: format!(
-                "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요. ({raw_message})"
+            title: lang
+                .text(
+                    "스택별 리뷰 정책이 서로 다릅니다",
+                    "Review policies differ by stack",
+                )
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요. ({raw_message})",
+                "Check the latest policy and save the whole policy again so every stack uses the same one. ({raw_message})"
             ),
             is_conflict: true,
             is_kit_too_old: false,
         },
         "review_policy_required" => FormattedReviewPolicyError {
             code,
-            title: "확장 정책을 지원하는 실행기가 필요합니다".to_string(),
+            title: lang
+                .text(
+                    "확장 정책을 지원하는 실행기가 필요합니다",
+                    "A launcher that supports the extended policy is needed",
+                )
+                .to_string(),
             detail: raw_message,
             is_conflict: false,
             is_kit_too_old: true,
         },
         "unauthorized_account" => FormattedReviewPolicyError {
             code,
-            title: "허용되지 않은 계정입니다".to_string(),
-            detail: format!("소유자에게 허용된 실행기 계정만 선택할 수 있습니다. ({raw_message})"),
+            title: lang
+                .text("허용되지 않은 계정입니다", "This account isn't allowed")
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "소유자에게 허용된 실행기 계정만 선택할 수 있습니다. ({raw_message})",
+                "You can only choose launcher accounts allowed for the owner. ({raw_message})"
+            ),
             is_conflict: false,
             is_kit_too_old: false,
         },
         "duplicate_primary_candidate" | "duplicate_slot_candidate" | "duplicate_slot_id" => {
             FormattedReviewPolicyError {
                 code,
-                title: "중복된 슬롯 또는 리뷰어 후보가 있습니다".to_string(),
+                title: lang
+                    .text(
+                        "중복된 슬롯 또는 리뷰어 후보가 있습니다",
+                        "There are duplicate slots or reviewers",
+                    )
+                    .to_string(),
                 detail: raw_message,
                 is_conflict: false,
                 is_kit_too_old: false,
@@ -1752,7 +1910,12 @@ pub fn format_review_policy_error(err: &AfReviewApiError) -> FormattedReviewPoli
         "unsupported_combination" | "invalid_model" | "invalid_effort" => {
             FormattedReviewPolicyError {
                 code,
-                title: "실행기에서 지원하지 않는 모델 또는 추론 강도 조합입니다".to_string(),
+                title: lang
+                    .text(
+                        "실행기에서 지원하지 않는 모델 또는 추론 강도 조합입니다",
+                        "The launcher doesn't support this model or reasoning effort",
+                    )
+                    .to_string(),
                 detail: raw_message,
                 is_conflict: false,
                 is_kit_too_old: false,
@@ -1760,7 +1923,12 @@ pub fn format_review_policy_error(err: &AfReviewApiError) -> FormattedReviewPoli
         }
         _ => FormattedReviewPolicyError {
             code,
-            title: "리뷰 정책을 저장하지 못했습니다".to_string(),
+            title: lang
+                .text(
+                    "리뷰 정책을 저장하지 못했습니다",
+                    "Couldn't save the review policy",
+                )
+                .to_string(),
             detail: raw_message,
             is_conflict: false,
             is_kit_too_old: false,
@@ -1768,29 +1936,53 @@ pub fn format_review_policy_error(err: &AfReviewApiError) -> FormattedReviewPoli
     }
 }
 
-pub fn format_review_refresh_error(err: &AfReviewApiError) -> FormattedReviewPolicyError {
+pub fn format_review_refresh_error(
+    err: &AfReviewApiError,
+    lang: NaraDisplayLang,
+) -> FormattedReviewPolicyError {
     let code = err.code_str().to_string();
     let raw_message = err.message.clone();
     match code.as_str() {
         "kit_too_old" => FormattedReviewPolicyError {
             code,
-            title: "구버전 kit에서 리뷰 상태를 확인할 수 없습니다".to_string(),
-            detail: format!("프로젝트 kit에 afdesk/9 지원이 필요합니다. ({raw_message})"),
+            title: lang
+                .text(
+                    "구버전 kit에서 리뷰 상태를 확인할 수 없습니다",
+                    "An older kit can't show the review status",
+                )
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "프로젝트 kit에 afdesk/9 지원이 필요합니다. ({raw_message})",
+                "The project kit needs afdesk/9 support. ({raw_message})"
+            ),
             is_conflict: false,
             is_kit_too_old: true,
         },
         "stack_conflict" => FormattedReviewPolicyError {
             code,
-            title: "스택별 리뷰 정책이 서로 다릅니다".to_string(),
-            detail: format!(
-                "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요. ({raw_message})"
+            title: lang
+                .text(
+                    "스택별 리뷰 정책이 서로 다릅니다",
+                    "Review policies differ by stack",
+                )
+                .to_string(),
+            detail: lang_format!(
+                lang,
+                "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요. ({raw_message})",
+                "Check the latest policy and save the whole policy again so every stack uses the same one. ({raw_message})"
             ),
             is_conflict: true,
             is_kit_too_old: false,
         },
         _ => FormattedReviewPolicyError {
             code,
-            title: "리뷰 상태를 다시 불러오지 못했습니다".to_string(),
+            title: lang
+                .text(
+                    "리뷰 상태를 다시 불러오지 못했습니다",
+                    "Couldn't reload the review status",
+                )
+                .to_string(),
             detail: raw_message,
             is_conflict: false,
             is_kit_too_old: false,
@@ -1972,6 +2164,7 @@ pub fn render_code_review_settings<T: 'static>(
     access_state: impl Fn(&mut T) -> &mut CodeReviewSettingsState + Copy + 'static,
     read_caps: impl Fn(&T) -> Option<Capabilities> + Copy + 'static,
 ) -> AnyElement {
+    let lang = inputs.state.display_lang;
     let palette = inputs.palette;
     let caps = inputs.capabilities;
     let parallel_available = is_capability_available(caps, CapabilityId::AfParallelReview);
@@ -1979,23 +2172,23 @@ pub fn render_code_review_settings<T: 'static>(
     if !parallel_available {
         let reason_text = match resolve_capability_state(caps, CapabilityId::AfParallelReview) {
             Some(CapabilityState::Unavailable { reason }) => capability_reason_ko(reason),
-            None => "서버 기능 확인 중",
-            Some(CapabilityState::Available) => "사용 가능",
+            None => lang.text("서버 기능 확인 중", "Checking server features"),
+            Some(CapabilityState::Available) => lang.text("사용 가능", "Available"),
         };
         return render_section_stack()
             .id("code-review-settings")
             .child(
                 section_card(
-                    "코드 리뷰",
-                    "저장소별 병렬 리뷰 정책을 서버(af)에서 직접 조회하고 수정합니다.",
+                    lang.text("코드 리뷰", "Code review"),
+                    lang.text("저장소별 병렬 리뷰 정책을 서버(af)에서 직접 조회하고 수정합니다.", "View and edit each repository's parallel review policy directly on the server (af)."),
                     palette,
                 )
                 .child(tone_well(
                     "code-review-capability-disabled",
                     StatusTone::Idle,
-                    "병렬 코드 리뷰 설정이 아직 열려 있지 않습니다",
-                    Some(format!(
-                        "연결된 Nara에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다. ({reason_text})"
+                    lang.text("병렬 코드 리뷰 설정이 아직 열려 있지 않습니다", "Parallel code review settings aren't open yet"),
+                    Some(lang_format!(lang,
+                        "연결된 Nara에서 af.parallel_review 기능이 활성화되면 이 화면에서 프로젝트별 리뷰 정책을 구성할 수 있습니다. ({reason_text})", "When af.parallel_review is enabled on the connected Nara, you can set review policies for each project here. ({reason_text})"
                     )),
                     palette,
                 )),
@@ -2012,8 +2205,11 @@ pub fn render_code_review_settings<T: 'static>(
     let mut root = render_section_stack().id("code-review-settings");
 
     let mut project_card = section_card(
-        "프로젝트 및 정책 상태",
-        "저장소별 병렬 리뷰 정책을 서버(af)에서 직접 조회하고 수정합니다.",
+        lang.text("프로젝트 및 정책 상태", "Project and policy status"),
+        lang.text(
+            "저장소별 병렬 리뷰 정책을 서버(af)에서 직접 조회하고 수정합니다.",
+            "View and edit each repository's parallel review policy directly on the server (af).",
+        ),
         palette,
     );
 
@@ -2021,10 +2217,13 @@ pub fn render_code_review_settings<T: 'static>(
         project_card = project_card.child(tone_well(
             "code-review-no-projects",
             StatusTone::Idle,
-            "등록된 프로젝트가 없습니다",
+            lang.text("등록된 프로젝트가 없습니다", "No projects registered"),
             Some(
-                "프로젝트를 먼저 등록하면 코드 리뷰 정책과 리뷰어 슬롯을 구성할 수 있습니다."
-                    .to_string(),
+                lang.text(
+                    "프로젝트를 먼저 등록하면 코드 리뷰 정책과 리뷰어 슬롯을 구성할 수 있습니다.",
+                    "Register a project first to set its code review policy and reviewer slots.",
+                )
+                .to_string(),
             ),
             palette,
         ));
@@ -2066,9 +2265,9 @@ pub fn render_code_review_settings<T: 'static>(
         chip_button(
             "code-review-refresh-btn",
             if state.loading {
-                "불러오는 중..."
+                lang.text("불러오는 중...", "Loading…")
             } else {
-                "새로고침"
+                lang.text("새로고침", "Refresh")
             },
             false,
             active_project_id.is_empty() || state.loading || state.saving,
@@ -2104,7 +2303,7 @@ pub fn render_code_review_settings<T: 'static>(
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
-                    .child("대상 프로젝트"),
+                    .child(lang.text("대상 프로젝트", "Project")),
             )
             .child(project_row),
     );
@@ -2115,7 +2314,10 @@ pub fn render_code_review_settings<T: 'static>(
         project_card = project_card.child(tone_well(
             "code-review-load-error",
             StatusTone::Failed,
-            "코드 리뷰 설정을 불러오지 못했습니다",
+            lang.text(
+                "코드 리뷰 설정을 불러오지 못했습니다",
+                "Couldn't load code review settings",
+            ),
             Some(load_err.clone()),
             palette,
         ));
@@ -2123,7 +2325,10 @@ pub fn render_code_review_settings<T: 'static>(
         project_card = project_card.child(tone_well(
             "code-review-loading",
             StatusTone::Idle,
-            "서버(af)에서 프로젝트 리뷰 정책을 확인하는 중입니다.",
+            lang.text(
+                "서버(af)에서 프로젝트 리뷰 정책을 확인하는 중입니다.",
+                "Checking the project's review policy on the server (af).",
+            ),
             None,
             palette,
         ));
@@ -2131,14 +2336,14 @@ pub fn render_code_review_settings<T: 'static>(
 
     if let Some(status) = state.status.as_ref() {
         let draft = state.active_draft();
-        let sub_tier = format_subscription_tier(status.usable_account_total());
+        let sub_tier = format_subscription_tier(status.usable_account_total(), lang);
         let effective_parallel = status.resolved_effective_max_parallel();
         let runner_cap = status.resolved_runner_max_parallel_cap();
         let independent_providers = status.resolved_independent_provider_count();
         let floor_label = if status.floor == ReviewFloor::Single.as_str() {
-            "단일 하한"
+            lang.text("단일 하한", "single minimum")
         } else {
-            "교차 제공자 하한"
+            lang.text("교차 제공자 하한", "cross-provider minimum")
         };
         let quorum_tone = if independent_providers as u64 >= status.required {
             StatusTone::Done
@@ -2157,14 +2362,20 @@ pub fn render_code_review_settings<T: 'static>(
             .child(status_pill(
                 palette,
                 "◐",
-                format!("실제 동시성 {effective_parallel} (실행기 상한 {runner_cap})"),
+                lang_format!(
+                    lang,
+                    "실제 동시성 {effective_parallel} (실행기 상한 {runner_cap})",
+                    "Actual parallel runs {effective_parallel} (launcher limit {runner_cap})"
+                ),
                 StatusTone::Running,
             ))
             .child(status_pill(
                 palette,
                 badge_glyph(quorum_tone),
-                format!(
+                lang_format!(
+                    lang,
                     "독립 제공자 {independent_providers} / 정족수 {} ({floor_label})",
+                    "Independent providers {independent_providers} / quorum {} ({floor_label})",
                     status.required
                 ),
                 quorum_tone,
@@ -2179,7 +2390,7 @@ pub fn render_code_review_settings<T: 'static>(
             summary_badges = summary_badges.child(status_pill(
                 palette,
                 "•",
-                format!("판 {rev}"),
+                lang_format!(lang, "판 {rev}", "Version {rev}"),
                 StatusTone::Idle,
             ));
         }
@@ -2197,9 +2408,10 @@ pub fn render_code_review_settings<T: 'static>(
                     .id("code-review-single-slot-notice")
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
-                    .child(
+                    .child(lang.text(
                         "슬롯이 1개일 때는 병렬 켜짐 여부와 무관하게 실제 동시성 1로 실행됩니다.",
-                    ),
+                        "With one slot, reviews run one at a time even when parallel is on.",
+                    )),
             );
         }
 
@@ -2209,15 +2421,21 @@ pub fn render_code_review_settings<T: 'static>(
                 tone_well(
                     "code-review-zero-sub-banner",
                     StatusTone::Failed,
-                    "사용 가능한 구독이 없습니다",
-                    Some("사용 가능한 구독이 없어 리뷰어 실행을 시작할 수 없습니다.".to_string()),
+                    lang.text("사용 가능한 구독이 없습니다", "No usable subscriptions"),
+                    Some(
+                        lang.text(
+                            "사용 가능한 구독이 없어 리뷰어 실행을 시작할 수 없습니다.",
+                            "No subscription is usable, so reviewers can't start.",
+                        )
+                        .to_string(),
+                    ),
                     palette,
                 )
                 .child(
                     render_wrap_row().child(
                         chip_button(
                             "code-review-open-accounts-btn",
-                            "프로바이더 계정 연결",
+                            lang.text("프로바이더 계정 연결", "Connect provider account"),
                             false,
                             false,
                             palette,
@@ -2234,16 +2452,16 @@ pub fn render_code_review_settings<T: 'static>(
             project_card = project_card.child(tone_well(
                 "code-review-kit-locked-banner",
                 StatusTone::Needs,
-                "구버전 kit에서는 계정별 확장 리뷰 정책을 저장할 수 없습니다",
+                lang.text("구버전 kit에서는 계정별 확장 리뷰 정책을 저장할 수 없습니다", "An older kit can't save per-account extended review policies"),
                 Some(
-                    "프로젝트 kit가 afdesk/9를 지원해야 저장이 활성화됩니다. 구버전 kit에는 거짓 저장 성공을 표시하지 않습니다."
+                    lang.text("프로젝트 kit가 afdesk/9를 지원해야 저장이 활성화됩니다. 구버전 kit에는 거짓 저장 성공을 표시하지 않습니다.", "Saving opens once the project kit supports afdesk/9. An older kit never shows a false save success.")
                         .to_string(),
                 ),
                 palette,
             ));
         }
 
-        let lock_reasons = format_lock_reasons(status);
+        let lock_reasons = format_lock_reasons(status, lang);
         if !lock_reasons.is_empty() {
             let mut lock_box = render_sunk_section_card(palette)
                 .id("code-review-lock-reasons")
@@ -2254,7 +2472,7 @@ pub fn render_code_review_settings<T: 'static>(
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
-                        .child("잠금·제약 사유"),
+                        .child(lang.text("잠금·제약 사유", "Locks and limits")),
                 );
             for reason in lock_reasons {
                 lock_box = lock_box.child(
@@ -2269,16 +2487,17 @@ pub fn render_code_review_settings<T: 'static>(
 
         let has_conflict_err = state.policy_error.as_ref().is_some_and(|e| e.is_conflict);
         if status.stack_conflict || has_conflict_err {
-            let (title, detail) =
-                if let Some(err) = state.policy_error.as_ref().filter(|e| e.is_conflict) {
-                    (err.title.clone(), err.detail.clone())
-                } else {
-                    (
-                        "스택별 리뷰 정책 충돌이 감지되었습니다".to_string(),
-                        "각 스택의 현재 값을 확인한 뒤 이 판으로 전체 정책을 다시 저장해야 합니다."
+            let (title, detail) = if let Some(err) =
+                state.policy_error.as_ref().filter(|e| e.is_conflict)
+            {
+                (err.title.clone(), err.detail.clone())
+            } else {
+                (
+                        lang.text("스택별 리뷰 정책 충돌이 감지되었습니다", "Review policies conflict between stacks").to_string(),
+                        lang.text("각 스택의 현재 값을 확인한 뒤 이 판으로 전체 정책을 다시 저장해야 합니다.", "Check each stack's current values, then save the whole policy again with this version.")
                             .to_string(),
                     )
-                };
+            };
             let mut conflict_box = tone_well(
                 "code-review-conflict-banner",
                 StatusTone::Failed,
@@ -2292,13 +2511,15 @@ pub fn render_code_review_settings<T: 'static>(
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(format!(
+                        .child(lang_format!(
+                            lang,
                             "스택 {}: 병렬 {} · 최대 라운드 {} · 슬롯 {}개",
+                            "Stack {}: parallel {} · up to {} rounds · {} slots",
                             sp.stack,
                             if sp.policy.parallel {
-                                "켜짐"
+                                lang.text("켜짐", "on")
                             } else {
-                                "꺼짐"
+                                lang.text("꺼짐", "off")
                             },
                             sp.policy.max_rounds,
                             sp.policy.slots.len()
@@ -2312,7 +2533,10 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             "code-review-reload-keep-draft-btn",
-                            "최신 판 다시 불러오기 (초안 유지)",
+                            lang.text(
+                                "최신 판 다시 불러오기 (초안 유지)",
+                                "Reload latest version (keep draft)",
+                            ),
                             true,
                             state.loading || state.saving,
                             palette,
@@ -2338,7 +2562,7 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             "code-review-reload-conflict-btn",
-                            "서버 정책으로 덮어쓰기",
+                            lang.text("서버 정책으로 덮어쓰기", "Overwrite with server policy"),
                             false,
                             state.loading || state.saving,
                             palette,
@@ -2399,14 +2623,28 @@ pub fn render_code_review_settings<T: 'static>(
     let max_rounds = status.resolved_max_rounds();
 
     let parallel_help = if !supports_policy {
-        "afdesk/9 지원 kit에서만 전환할 수 있습니다.".to_string()
+        lang.text(
+            "afdesk/9 지원 kit에서만 전환할 수 있습니다.",
+            "You can only switch this with a kit that supports afdesk/9.",
+        )
+        .to_string()
     } else if status.usable_count == 0 {
-        "사용 가능한 구독이 1개 이상일 때 선택할 수 있습니다.".to_string()
+        lang.text(
+            "사용 가능한 구독이 1개 이상일 때 선택할 수 있습니다.",
+            "You can choose this with at least 1 usable subscription.",
+        )
+        .to_string()
     } else if draft.slots.len() <= 1 {
-        "병렬을 켜도 슬롯이 1개면 실제 동시성은 1입니다.".to_string()
+        lang.text(
+            "병렬을 켜도 슬롯이 1개면 실제 동시성은 1입니다.",
+            "With one slot, reviews run one at a time even when parallel is on.",
+        )
+        .to_string()
     } else {
-        format!(
+        lang_format!(
+            lang,
             "켜면 슬롯 수({})와 실행기 상한({runner_cap}) 중 작은 값으로 동시 실행합니다.",
+            "When on, it runs as many at once as the smaller of the slots ({}) and the launcher limit ({runner_cap}).",
             draft.slots.len()
         )
     };
@@ -2420,7 +2658,7 @@ pub fn render_code_review_settings<T: 'static>(
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
-                        .child("병렬 리뷰 실행"),
+                        .child(lang.text("병렬 리뷰 실행", "Run reviews in parallel")),
                 )
                 .child(
                     div()
@@ -2434,7 +2672,7 @@ pub fn render_code_review_settings<T: 'static>(
                 .child(
                     chip_button(
                         "code-review-parallel-on",
-                        "병렬 켜짐",
+                        lang.text("병렬 켜짐", "Parallel"),
                         draft.parallel,
                         parallel_disabled,
                         palette,
@@ -2449,7 +2687,7 @@ pub fn render_code_review_settings<T: 'static>(
                 .child(
                     chip_button(
                         "code-review-parallel-off",
-                        "순차 (꺼짐)",
+                        lang.text("순차 (꺼짐)", "Sequential (off)"),
                         !draft.parallel,
                         parallel_disabled,
                         palette,
@@ -2468,7 +2706,7 @@ pub fn render_code_review_settings<T: 'static>(
         round_pills = round_pills.child(
             chip_button(
                 format!("code-review-max-rounds-{round}"),
-                format!("{round}라운드"),
+                lang_format!(lang, "{round}라운드", "{round} rounds"),
                 draft.max_rounds == round,
                 !policy_editable,
                 palette,
@@ -2490,14 +2728,14 @@ pub fn render_code_review_settings<T: 'static>(
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
-                        .child("최대 리뷰 라운드"),
+                        .child(lang.text("최대 리뷰 라운드", "Maximum review rounds")),
                 )
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(format!(
-                            "리뷰어 슬롯 수({}개)와 독립된 상한({min_rounds}~{max_rounds}라운드)입니다.",
+                        .child(lang_format!(lang,
+                            "리뷰어 슬롯 수({}개)와 독립된 상한({min_rounds}~{max_rounds}라운드)입니다.", "This limit ({min_rounds}–{max_rounds} rounds) is separate from the number of reviewer slots ({}).",
                             draft.slots.len()
                         )),
                 ),
@@ -2514,16 +2752,16 @@ pub fn render_code_review_settings<T: 'static>(
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
-                        .child("독립 승인 정족수 하한"),
+                        .child(lang.text("독립 승인 정족수 하한", "Independent approval quorum minimum")),
                 )
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(if is_single_floor {
-                            "현재 단일 승인(1) 하한입니다. 교차 제공자 정족수(2)로 복구할 수 있습니다."
+                            lang.text("현재 단일 승인(1) 하한입니다. 교차 제공자 정족수(2)로 복구할 수 있습니다.", "The minimum is now a single approval (1). You can restore the cross-provider quorum (2).")
                         } else {
-                            "현재 교차 제공자 정족수(2) 하한입니다. 같은 제공자 계정 중복 승인은 1건으로만 집계됩니다."
+                            lang.text("현재 교차 제공자 정족수(2) 하한입니다. 같은 제공자 계정 중복 승인은 1건으로만 집계됩니다.", "The minimum is now a cross-provider quorum (2). Approvals from accounts of the same provider count as 1.")
                         }),
                 ),
         )
@@ -2531,9 +2769,9 @@ pub fn render_code_review_settings<T: 'static>(
             chip_button(
                 "code-review-floor-toggle-btn",
                 if is_single_floor {
-                    "교차 제공자(2)로 복구"
+                    lang.text("교차 제공자(2)로 복구", "Restore cross-provider (2)")
                 } else {
-                    "단일(1) 하한으로 낮추기"
+                    lang.text("단일(1) 하한으로 낮추기", "Lower minimum to single (1)")
                 },
                 is_single_floor,
                 floor_disabled,
@@ -2548,8 +2786,8 @@ pub fn render_code_review_settings<T: 'static>(
         );
 
     let mut execution_card = section_card(
-        "실행 방식 및 라운드·정족수",
-        "병렬 여부와 최대 라운드(1~3)는 리뷰어 슬롯 수와 별도로 설정합니다.",
+        lang.text("실행 방식 및 라운드·정족수", "Run mode, rounds, and quorum"),
+        lang.text("병렬 여부와 최대 라운드(1~3)는 리뷰어 슬롯 수와 별도로 설정합니다.", "Parallel mode and the maximum rounds (1–3) are set separately from the number of reviewer slots."),
         palette,
     )
     .id("code-review-execution-section")
@@ -2561,12 +2799,12 @@ pub fn render_code_review_settings<T: 'static>(
         let floor_cb = callbacks.on_set_floor.clone();
         let (title, detail) = match target_floor {
             ReviewFloor::Single => (
-                "독립 승인 하한을 단일(1)로 낮출까요?",
-                "단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다.",
+                lang.text("독립 승인 하한을 단일(1)로 낮출까요?", "Lower the independent approval minimum to single (1)?"),
+                lang.text("단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다.", "A single minimum applies to every workflow in this project and lets one provider's approval pass."),
             ),
             ReviewFloor::CrossProvider => (
-                "독립 승인 하한을 교차 제공자(2)로 복구할까요?",
-                "교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다.",
+                lang.text("독립 승인 하한을 교차 제공자(2)로 복구할까요?", "Restore the independent approval minimum to cross-provider (2)?"),
+                lang.text("교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다.", "The cross-provider minimum needs 2 independent approvals from different providers."),
             ),
         };
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -2606,7 +2844,7 @@ pub fn render_code_review_settings<T: 'static>(
                 }
                 cx.notify();
             }))
-            .child("확인");
+            .child(lang.text("확인", "Confirm"));
 
         execution_card = execution_card.child(
             tone_well(
@@ -2624,7 +2862,7 @@ pub fn render_code_review_settings<T: 'static>(
                 render_wrap_row().child(confirm_btn).child(
                     chip_button(
                         "code-review-floor-cancel-btn",
-                        "취소",
+                        lang.text("취소", "Cancel"),
                         false,
                         state.saving,
                         palette,
@@ -2664,8 +2902,8 @@ pub fn render_code_review_settings<T: 'static>(
     });
 
     let mut lifecycle_card = section_card(
-        "구독·계정별 한도 및 실행 상태",
-        "5시간·주간 한도, 취소, 권한 상실, 대체 중, 보류, 재인증, 재개 상태를 서버 기준 그대로 구분해 표시합니다.",
+        lang.text("구독·계정별 한도 및 실행 상태", "Limits and run state by subscription and account"),
+        lang.text("5시간·주간 한도, 취소, 권한 상실, 대체 중, 보류, 재인증, 재개 상태를 서버 기준 그대로 구분해 표시합니다.", "Shows 5-hour and weekly limits, cancellations, lost access, backups, holds, sign-ins, and resumes exactly as the server reports them."),
         palette,
     )
     .id("code-review-lifecycle-section");
@@ -2677,13 +2915,17 @@ pub fn render_code_review_settings<T: 'static>(
             &state.rate_windows,
             project_held,
             &active_run_reviews,
+            lang,
         );
         let account_opts = get_unit_account_options(Some(unit), &state.accounts);
         let accounts_text = if account_opts.is_empty() {
-            "허용된 계정 없음".to_string()
+            lang.text("허용된 계정 없음", "No allowed account")
+                .to_string()
         } else {
-            format!(
+            lang_format!(
+                lang,
                 "계정 {}",
+                "Account {}",
                 account_opts
                     .iter()
                     .map(|a| a.label.as_str())
@@ -2731,7 +2973,11 @@ pub fn render_code_review_settings<T: 'static>(
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child(format!("서버 사유: {raw_reason}")),
+                    .child(lang_format!(
+                        lang,
+                        "서버 사유: {raw_reason}",
+                        "Server reason: {raw_reason}"
+                    )),
             );
         }
         for badge in badges {
@@ -2750,8 +2996,8 @@ pub fn render_code_review_settings<T: 'static>(
     root = root.child(lifecycle_card);
 
     let mut slots_card = section_card(
-        "리뷰어 슬롯 및 명시적 대체 순서",
-        "각 슬롯의 주 후보(제공자·계정·모델·추론 강도)와 소진·권한 상실 시 사용할 명시적 대체 후보 순서를 지정합니다.",
+        lang.text("리뷰어 슬롯 및 명시적 대체 순서", "Reviewer slots and backup order"),
+        lang.text("각 슬롯의 주 후보(제공자·계정·모델·추론 강도)와 소진·권한 상실 시 사용할 명시적 대체 후보 순서를 지정합니다.", "Set each slot's primary reviewer (provider, account, model, reasoning effort) and the backup order to use when limits run out or access is lost."),
         palette,
     )
     .id("code-review-slots-section");
@@ -2763,15 +3009,15 @@ pub fn render_code_review_settings<T: 'static>(
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child(format!(
-                        "구성된 슬롯 {}개 · 자동 계정 순환 금지(명시된 대체 순서만 사용)",
+                    .child(lang_format!(lang,
+                        "구성된 슬롯 {}개 · 자동 계정 순환 금지(명시된 대체 순서만 사용)", "{} slots set · accounts never rotate automatically (only the backup order you set is used)",
                         draft.slots.len()
                     )),
             )
             .child(
                 chip_button(
                     "code-review-slot-add-btn",
-                    "+ 리뷰어 슬롯 추가",
+                    lang.text("+ 리뷰어 슬롯 추가", "+ Add reviewer slot"),
                     false,
                     add_slot_disabled,
                     palette,
@@ -2803,7 +3049,10 @@ pub fn render_code_review_settings<T: 'static>(
             .or_else(|| {
                 (!slot.primary.account_id.is_empty()).then(|| slot.primary.account_id.clone())
             })
-            .unwrap_or_else(|| "허용된 계정 없음".to_string());
+            .unwrap_or_else(|| {
+                lang.text("허용된 계정 없음", "No allowed account")
+                    .to_string()
+            });
         let model_label = slot
             .primary
             .model
@@ -2816,12 +3065,12 @@ pub fn render_code_review_settings<T: 'static>(
                     .unwrap_or(mid)
                     .to_string()
             })
-            .unwrap_or_else(|| "기본 모델".to_string());
+            .unwrap_or_else(|| lang.text("기본 모델", "Default model").to_string());
         let effort_label = slot
             .primary
             .effort
             .clone()
-            .unwrap_or_else(|| "기본 강도".to_string());
+            .unwrap_or_else(|| lang.text("기본 강도", "Default effort").to_string());
 
         let remove_disabled = !policy_editable || slot_count <= 1;
         let account_disabled =
@@ -2845,13 +3094,13 @@ pub fn render_code_review_settings<T: 'static>(
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
-                                    .child("주 리뷰어"),
+                                    .child(lang.text("주 리뷰어", "Primary reviewer")),
                             ),
                     )
                     .child(
                         chip_button(
                             format!("code-review-slot-remove-{slot_idx}"),
-                            "제거",
+                            lang.text("제거", "Remove"),
                             false,
                             remove_disabled,
                             palette,
@@ -2869,7 +3118,7 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             format!("code-review-slot-{slot_idx}-provider"),
-                            format!("제공자: {}", slot.primary.provider),
+                            lang_format!(lang, "제공자: {}", "Provider: {}", slot.primary.provider),
                             false,
                             !policy_editable || status.units.len() <= 1,
                             palette,
@@ -2887,7 +3136,7 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             format!("code-review-slot-{slot_idx}-account"),
-                            format!("계정: {account_label}"),
+                            lang_format!(lang, "계정: {account_label}", "Account: {account_label}"),
                             false,
                             account_disabled,
                             palette,
@@ -2902,7 +3151,7 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             format!("code-review-slot-{slot_idx}-model"),
-                            format!("모델: {model_label}"),
+                            lang_format!(lang, "모델: {model_label}", "Model: {model_label}"),
                             false,
                             model_disabled,
                             palette,
@@ -2917,7 +3166,11 @@ pub fn render_code_review_settings<T: 'static>(
                     .child(
                         chip_button(
                             format!("code-review-slot-{slot_idx}-effort"),
-                            format!("추론 강도: {effort_label}"),
+                            lang_format!(
+                                lang,
+                                "추론 강도: {effort_label}",
+                                "Reasoning effort: {effort_label}"
+                            ),
                             false,
                             effort_disabled,
                             palette,
@@ -2948,12 +3201,17 @@ pub fn render_code_review_settings<T: 'static>(
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
-                            .child(format!("대체 후보 순서 ({}개)", slot.backups.len())),
+                            .child(lang_format!(
+                                lang,
+                                "대체 후보 순서 ({}개)",
+                                "Backup order ({})",
+                                slot.backups.len()
+                            )),
                     )
                     .child(
                         chip_button(
                             format!("code-review-slot-{slot_idx}-backup-add"),
-                            "+ 대체 후보 추가",
+                            lang.text("+ 대체 후보 추가", "+ Add backup"),
                             false,
                             backup_add_disabled,
                             palette,
@@ -2983,7 +3241,10 @@ pub fn render_code_review_settings<T: 'static>(
                 .find(|a| a.id == backup.account_id)
                 .map(|a| a.label.clone())
                 .or_else(|| (!backup.account_id.is_empty()).then(|| backup.account_id.clone()))
-                .unwrap_or_else(|| "허용된 계정 없음".to_string());
+                .unwrap_or_else(|| {
+                    lang.text("허용된 계정 없음", "No allowed account")
+                        .to_string()
+                });
             let b_model_label = backup
                 .model
                 .as_deref()
@@ -2995,11 +3256,11 @@ pub fn render_code_review_settings<T: 'static>(
                         .unwrap_or(mid)
                         .to_string()
                 })
-                .unwrap_or_else(|| "기본 모델".to_string());
+                .unwrap_or_else(|| lang.text("기본 모델", "Default model").to_string());
             let b_effort_label = backup
                 .effort
                 .clone()
-                .unwrap_or_else(|| "기본 강도".to_string());
+                .unwrap_or_else(|| lang.text("기본 강도", "Default effort").to_string());
 
             let up_disabled = !policy_editable || backup_idx == 0;
             let down_disabled = !policy_editable || backup_idx + 1 >= backup_len;
@@ -3070,7 +3331,7 @@ pub fn render_code_review_settings<T: 'static>(
                                         format!(
                                             "code-review-backup-{slot_idx}-{backup_idx}-remove"
                                         ),
-                                        "삭제",
+                                        lang.text("삭제", "Delete"),
                                         false,
                                         !policy_editable,
                                         palette,
@@ -3093,7 +3354,7 @@ pub fn render_code_review_settings<T: 'static>(
                         .child(
                             chip_button(
                                 format!("code-review-backup-{slot_idx}-{backup_idx}-provider"),
-                                format!("제공자: {}", backup.provider),
+                                lang_format!(lang, "제공자: {}", "Provider: {}", backup.provider),
                                 false,
                                 !policy_editable || status.units.len() <= 1,
                                 palette,
@@ -3112,7 +3373,7 @@ pub fn render_code_review_settings<T: 'static>(
                         .child(
                             chip_button(
                                 format!("code-review-backup-{slot_idx}-{backup_idx}-account"),
-                                format!("계정: {b_acc_label}"),
+                                lang_format!(lang, "계정: {b_acc_label}", "Account: {b_acc_label}"),
                                 false,
                                 b_acc_disabled,
                                 palette,
@@ -3127,7 +3388,11 @@ pub fn render_code_review_settings<T: 'static>(
                         .child(
                             chip_button(
                                 format!("code-review-backup-{slot_idx}-{backup_idx}-model"),
-                                format!("모델: {b_model_label}"),
+                                lang_format!(
+                                    lang,
+                                    "모델: {b_model_label}",
+                                    "Model: {b_model_label}"
+                                ),
                                 false,
                                 b_model_disabled,
                                 palette,
@@ -3142,7 +3407,11 @@ pub fn render_code_review_settings<T: 'static>(
                         .child(
                             chip_button(
                                 format!("code-review-backup-{slot_idx}-{backup_idx}-effort"),
-                                format!("추론 강도: {b_effort_label}"),
+                                lang_format!(
+                                    lang,
+                                    "추론 강도: {b_effort_label}",
+                                    "Reasoning effort: {b_effort_label}"
+                                ),
                                 false,
                                 b_effort_disabled,
                                 palette,
@@ -3171,7 +3440,10 @@ pub fn render_code_review_settings<T: 'static>(
         slots_card = slots_card.child(tone_well(
             "code-review-account-blocked-banner",
             StatusTone::Needs,
-            "허용된 계정이 없는 프로바이더가 포함되어 있어 저장할 수 없습니다",
+            lang.text(
+                "허용된 계정이 없는 프로바이더가 포함되어 있어 저장할 수 없습니다",
+                "It can't be saved because a provider has no allowed account",
+            ),
             Some(blockers.join(", ")),
             palette,
         ));
@@ -3194,7 +3466,7 @@ pub fn render_code_review_settings<T: 'static>(
             .child(
                 chip_button(
                     "code-review-reset-btn",
-                    "변경 취소",
+                    lang.text("변경 취소", "Discard changes"),
                     false,
                     !dirty || state.saving,
                     palette,
@@ -3210,9 +3482,9 @@ pub fn render_code_review_settings<T: 'static>(
                 primary_button(
                     "code-review-save-btn",
                     if state.saving {
-                        "저장 중..."
+                        lang.text("저장 중...", "Saving…")
                     } else {
-                        "정책 저장"
+                        lang.text("정책 저장", "Save policy")
                     },
                     can_save,
                     palette,
@@ -3749,7 +4021,8 @@ mod tests {
             profile: Some("default".to_string()),
             policy: old_kit.policy.clone().unwrap(),
         }];
-        let reasons = format_lock_reasons(&old_kit);
+        let reasons =
+            format_lock_reasons(&old_kit, crate::ui_components::nara::NaraDisplayLang::Ko);
         assert!(reasons.iter().any(|r| r.contains("afdesk/9")));
         assert!(reasons.iter().any(|r| r.contains("unexpected field")));
         assert!(reasons.iter().any(|r| r.contains("kit_too_old")));
@@ -3840,8 +4113,14 @@ mod tests {
                 seq: Some(1),
             }],
         };
-        let badges =
-            classify_unit_lifecycle_badges(&unit, &accounts, &windows, true, &[&run_review]);
+        let badges = classify_unit_lifecycle_badges(
+            &unit,
+            &accounts,
+            &windows,
+            true,
+            &[&run_review],
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         let kinds: HashSet<ReviewLifecycleKind> = badges.iter().map(|b| b.kind).collect();
         assert!(kinds.contains(&ReviewLifecycleKind::Quota5h));
         assert!(kinds.contains(&ReviewLifecycleKind::QuotaWeekly));
@@ -3879,11 +4158,24 @@ mod tests {
             account_labels: vec!["Codex".to_string()],
             account_ids: Some(vec!["acc-2".to_string()]),
         };
-        let reauth_badges =
-            classify_unit_lifecycle_badges(&codex_unit, &reauth_accounts, &[], false, &[]);
+        let reauth_badges = classify_unit_lifecycle_badges(
+            &codex_unit,
+            &reauth_accounts,
+            &[],
+            false,
+            &[],
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(reauth_badges[0].kind, ReviewLifecycleKind::Reauth);
 
-        let resume_badges = classify_unit_lifecycle_badges(&codex_unit, &[], &[], false, &[]);
+        let resume_badges = classify_unit_lifecycle_badges(
+            &codex_unit,
+            &[],
+            &[],
+            false,
+            &[],
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(resume_badges[0].kind, ReviewLifecycleKind::Resume);
 
         let unpinned_unit = AfReviewUnit {
@@ -3891,7 +4183,14 @@ mod tests {
             reason: Some("not_pinned".to_string()),
             ..codex_unit
         };
-        let unavail_badges = classify_unit_lifecycle_badges(&unpinned_unit, &[], &[], false, &[]);
+        let unavail_badges = classify_unit_lifecycle_badges(
+            &unpinned_unit,
+            &[],
+            &[],
+            false,
+            &[],
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(unavail_badges[0].kind, ReviewLifecycleKind::Unavailable);
         assert!(
             unavail_badges[0]
@@ -3913,15 +4212,15 @@ mod tests {
         assert!(efforts_with_max.iter().any(|e| e == "max"));
 
         assert_eq!(
-            format_subscription_tier(0).tier,
+            format_subscription_tier(0, crate::ui_components::nara::NaraDisplayLang::Ko).tier,
             ReviewSubscriptionTier::Zero
         );
         assert_eq!(
-            format_subscription_tier(1).tier,
+            format_subscription_tier(1, crate::ui_components::nara::NaraDisplayLang::Ko).tier,
             ReviewSubscriptionTier::Single
         );
         assert_eq!(
-            format_subscription_tier(2).tier,
+            format_subscription_tier(2, crate::ui_components::nara::NaraDisplayLang::Ko).tier,
             ReviewSubscriptionTier::Multi
         );
 

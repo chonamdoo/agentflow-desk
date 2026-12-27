@@ -22,6 +22,7 @@ pub const SETTINGS_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraSettings, SET
     "long-text", LongText, settings_long_text, || sv(&["id:settings-idle-compaction-section", LONG_ERROR]), None;
     "blocked", Blocked, settings_blocked, || sv(&["id:settings-idle-compaction-section", "40부터 90까지의 정수를 넣어 주세요."]), None;
     "busy", Busy, settings_busy, || sv(&["표시 언어", "쉬는 대화 미리 압축", "저장 중"]), None;
+    "english", Dense, settings_english, || sv(&["id:settings-idle-compaction-section", "Display language", "Idle compaction", "Min 70%", "!text:쉬는 대화 미리 압축", "!text:최소 70%"]), None;
 );
 
 fn sample_projects() -> Vec<Project> {
@@ -116,6 +117,22 @@ fn settings_omitted(fx: &mut FixtureCx) -> GalleryView {
         json!({
             "appearance": { "language": "ko" },
             "compaction": { "autoCompactThresholdPercent": 60 }
+        }),
+        super::all_available_caps(),
+        |_| {},
+    )
+}
+
+fn settings_english(fx: &mut FixtureCx) -> GalleryView {
+    build_nara_settings_pane(
+        fx,
+        json!({
+            "appearance": { "language": "en" },
+            "compaction": {
+                "autoCompactThresholdPercent": 80,
+                "idleCompactEnabled": true,
+                "idleCompactMinUsedPercent": 70
+            }
         }),
         super::all_available_caps(),
         |_| {},

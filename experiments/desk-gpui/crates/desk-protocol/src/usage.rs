@@ -814,6 +814,17 @@ impl UsageBreakdownDimension {
             Self::AfTask => "작업",
         }
     }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Provider => "Provider",
+            Self::Model => "Model",
+            Self::Project => "Project",
+            Self::Day => "Daily",
+            Self::AfRun => "Runs",
+            Self::AfTask => "Tasks",
+        }
+    }
 }
 
 /// Request payload for `POST /api/usage/breakdown`.

@@ -10,6 +10,7 @@ use serde_json::json;
 use super::{gallery_entries, rt, sv};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, DiffViewMode, InspectorTab};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["diff_pane.rs", "diff_pane/code_analysis.rs"];
 const LONG_ERROR: &str = "https://git.internal.example.com/repos/agentflow/compare/main...agy/release-check diff 계산 중 시간 초과가 발생했습니다.";
@@ -18,6 +19,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(DiffInspector, SOURCES;
     "typical", Typical, typical, || sv(&["src/lib.rs", "폴더", "변경"]), None;
     "empty", Empty, empty, || sv(&["파일을 찾아보려면 프로젝트를 선택하세요."]), None;
     "dense", Dense, dense, || sv(&["src/lib.rs", "src/ui.rs", "README.md"]), None;
+    "english", Dense, english, || sv(&["src/lib.rs", "Files", "Changes", "!text:폴더", "!text:변경"]), None;
     "blocked", Blocked, blocked, || sv(&["원격 저장소 상태를 가져오지 못했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["변경", LONG_ERROR]), None;
 );
@@ -111,7 +113,16 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
-    build_pane(fx, |p, cx| {
+    dense_in(fx, NaraDisplayLang::Ko)
+}
+
+fn english(fx: &mut FixtureCx) -> GalleryView {
+    dense_in(fx, NaraDisplayLang::En)
+}
+
+fn dense_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
+    build_pane(fx, move |p, cx| {
+        p.set_display_lang(lang, cx);
         seed_diff(
             p,
             "sess-diff-2",

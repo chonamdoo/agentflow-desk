@@ -636,6 +636,7 @@ fn measure_shell_quota(
             20.0,
             palette.done,
             palette,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         )
         .on_children_prepainted(move |children, _, _| *captured.borrow_mut() = children);
         let mut host = div()

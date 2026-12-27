@@ -474,7 +474,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
 
     let pane = cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(&rt), factory_stop.clone()));
     let raw_409 = r#"http error 409: {"error":{"code":"vision_required","message":"A non-empty VISION.md document is required before enabling software_factory or dark_factory mode"}}"#;
-    let formatted = format_factory_error(raw_409);
+    let formatted = format_factory_error(raw_409, crate::ui_components::nara::NaraDisplayLang::Ko);
     if formatted.kind != FactoryErrorKind::VisionRequired {
         failures.push("vision_required error was not classified as VisionRequired".to_string());
     }
@@ -794,6 +794,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 "대기 중",
                 StatusTone::Idle,
                 palette,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
             );
             let (_, ft_parts) = measure_direct_children(factory_title_group, 320.0, window, cx);
             if ft_parts.len() != 2 {
@@ -912,8 +913,12 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 ("제외 범위", false),
                 ("품질 기준", true),
             ] {
-                let hdr =
-                    FactoryIncidentsPane::render_vision_checklist_card_header(title, ok, palette);
+                let hdr = FactoryIncidentsPane::render_vision_checklist_card_header(
+                    title,
+                    ok,
+                    palette,
+                    crate::ui_components::nara::NaraDisplayLang::Ko,
+                );
                 let (_, hdr_parts) = measure_direct_children(hdr, 160.0, window, cx);
                 if hdr_parts.len() != 2 {
                     failures.push(format!("checklist header {title}: expected 2 items"));
@@ -1352,10 +1357,10 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             pane.read(cx).spend_today_usd()
         ));
     }
-    if pane.read(cx).spend_today_summary_ko().as_deref() != Some("오늘 사용 $22.50 / $20.00") {
+    if pane.read(cx).spend_today_summary().as_deref() != Some("오늘 사용 $22.50 / $20.00") {
         failures.push(format!(
-            "expected spend_today_summary_ko Some(\"오늘 사용 $22.50 / $20.00\"), got {:?}",
-            pane.read(cx).spend_today_summary_ko()
+            "expected spend_today_summary Some(\"오늘 사용 $22.50 / $20.00\"), got {:?}",
+            pane.read(cx).spend_today_summary()
         ));
     }
     if !pane.read(cx).is_daily_budget_exceeded() {
@@ -2322,7 +2327,7 @@ pub fn run() {
             pane.read_with(cx, |p, _| {
                 assert_eq!(p.spend_today_usd(), Some(22.5));
                 assert_eq!(
-                    p.spend_today_summary_ko().as_deref(),
+                    p.spend_today_summary().as_deref(),
                     Some("오늘 사용 $22.50 / $20.00")
                 );
                 assert!(p.is_daily_budget_exceeded());
@@ -2383,7 +2388,7 @@ pub fn run() {
             }
             pane.read_with(cx, |p, _| {
                 assert_eq!(
-                    p.spend_today_summary_ko().as_deref(),
+                    p.spend_today_summary().as_deref(),
                     Some("오늘 사용 $24.00 / $20.00")
                 );
                 assert!(p.is_daily_budget_exceeded());
@@ -2441,7 +2446,7 @@ pub fn run() {
             }
             pane.read_with(cx, |p, _| {
                 assert_eq!(
-                    p.spend_today_summary_ko().as_deref(),
+                    p.spend_today_summary().as_deref(),
                     Some("오늘 사용 $24.00 / $40.00")
                 );
                 assert!(!p.is_daily_budget_exceeded());
@@ -2456,7 +2461,7 @@ pub fn run() {
                 );
                 assert_eq!(original.resolved_target(), Some("owner/repo#42"));
                 assert_eq!(
-                    FactoryIncidentsPane::incident_row_summary_text(original),
+                    FactoryIncidentsPane::incident_row_summary_text(original, crate::ui_components::nara::NaraDisplayLang::Ko),
                     "실서버 장애 초안 요약 보존 점검 · owner/repo#42"
                 );
             })

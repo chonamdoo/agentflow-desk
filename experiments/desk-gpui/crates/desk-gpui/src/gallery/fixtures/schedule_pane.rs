@@ -8,6 +8,7 @@ use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::schedule_pane::{CivilDate, SchedulePane, SchedulePaneCallbacks, ScheduleViewMode};
+use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["schedule_pane.rs"];
 const LONG_TITLE: &str = "긴스케줄제목-배포전회귀검증및보안감사결과종합요약리포트작성-20261208";
@@ -17,6 +18,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SchedulePane, SOURCES;
     "typical", Typical, typical, || sv(&["새 스케줄", "아침 스탠드업 요약"]), None;
     "empty", Empty, empty, || sv(&["새 스케줄", "예정된 스케줄이 없습니다"]), None;
     "dense", Dense, dense, || sv(&["새 스케줄", "아침 스탠드업 요약", "야간 빌드 점검"]), None;
+    "english", Dense, english, || sv(&["New schedule", "아침 스탠드업 요약", "!text:새 스케줄"]), None;
     "blocked", Blocked, blocked, || sv(&["새 스케줄", "캘린더 일정을 불러오지 못했습니다.", "id:schedule-error-retry", "불러오지 못함", "예정된 실행을 불러오지 못했습니다.", "!text:일정 없음", "!text:예정된 스케줄이 없습니다", "!id:schedule-sidebar-empty-cta"]), None;
     "long-text", LongText, long_text, || sv(&["새 스케줄", LONG_TITLE]), None;
 );
@@ -98,11 +100,23 @@ fn build_pane(
     view_mode: ScheduleViewMode,
     resp: ScheduleCalendarResponse,
 ) -> GalleryView {
+    build_pane_in(fx, NaraDisplayLang::Ko, has_bots, error, view_mode, resp)
+}
+
+fn build_pane_in(
+    fx: &mut FixtureCx,
+    lang: NaraDisplayLang,
+    has_bots: bool,
+    error: Option<&str>,
+    view_mode: ScheduleViewMode,
+    resp: ScheduleCalendarResponse,
+) -> GalleryView {
     let theme = fx.theme;
     let today = CivilDate::new(2026, 12, 8);
     let err = error.map(str::to_string);
     let entity = fx.app.new(|cx| {
         let mut pane = SchedulePane::new(cx, noop_callbacks());
+        pane.display_lang = lang;
         pane.set_theme(theme, cx);
         pane.set_has_bots(has_bots, cx);
         pane.seed_preview_calendar(today, today, 540, view_mode, resp, cx);
@@ -162,8 +176,17 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
-    build_pane(
+    dense_in(fx, NaraDisplayLang::Ko)
+}
+
+fn english(fx: &mut FixtureCx) -> GalleryView {
+    dense_in(fx, NaraDisplayLang::En)
+}
+
+fn dense_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
+    build_pane_in(
         fx,
+        lang,
         true,
         None,
         ScheduleViewMode::Week,

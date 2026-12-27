@@ -1,9 +1,11 @@
 use crate::theme::{border, component_size, dim};
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     render_fill_column, render_fill_column_compact, render_fill_column_dense,
     render_row_title_semibold, render_surface_card_column, render_wrap_row_between,
     render_wrap_row_between_fit,
 };
+use desk_ui_kit::lang_format;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -53,11 +55,11 @@ pub enum AutomationsTab {
 impl AutomationsTab {
     pub const ALL: [Self; 3] = [Self::List, Self::Runs, Self::ImportExport];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::List => "자동화 목록",
-            Self::Runs => "실행 이력",
-            Self::ImportExport => "내보내기 · 가져오기",
+            Self::List => lang.text("자동화 목록", "Automations"),
+            Self::Runs => lang.text("실행 이력", "Run history"),
+            Self::ImportExport => lang.text("내보내기 · 가져오기", "Export · Import"),
         }
     }
 }
@@ -74,12 +76,12 @@ pub enum TriggerKindFilter {
 impl TriggerKindFilter {
     pub const ALL: [Self; 4] = [Self::All, Self::Cron, Self::Event, Self::Manual];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::All => "전체",
-            Self::Cron => "예약(Cron)",
-            Self::Event => "이벤트",
-            Self::Manual => "수동",
+            Self::All => lang.text("전체", "All"),
+            Self::Cron => lang.text("예약(Cron)", "Schedule (Cron)"),
+            Self::Event => lang.text("이벤트", "Event"),
+            Self::Manual => lang.text("수동", "Manual"),
         }
     }
 
@@ -120,13 +122,13 @@ impl RunStatusFilter {
         Self::Failed,
     ];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::All => "전체",
-            Self::Running => "실행 중",
-            Self::Queued => "대기 중",
-            Self::Skipped => "건너뜀",
-            Self::Failed => "실패",
+            Self::All => lang.text("전체", "All"),
+            Self::Running => lang.text("실행 중", "Running"),
+            Self::Queued => lang.text("대기 중", "Queued"),
+            Self::Skipped => lang.text("건너뜀", "Skipped"),
+            Self::Failed => lang.text("실패", "Failed"),
         }
     }
 
@@ -158,12 +160,12 @@ impl ActionKind {
         Self::Triage,
     ];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Prompt => "프롬프트",
-            Self::StartSession => "세션 시작",
-            Self::MessagePm => "PM 메시지",
-            Self::Triage => "이슈 분류",
+            Self::Prompt => lang.text("프롬프트", "Prompt"),
+            Self::StartSession => lang.text("세션 시작", "Start session"),
+            Self::MessagePm => lang.text("PM 메시지", "Message PM"),
+            Self::Triage => lang.text("이슈 분류", "Issue triage"),
         }
     }
 
@@ -202,18 +204,28 @@ pub(crate) enum AutoField {
 
 const AUTO_FIELD_COUNT: usize = 14;
 
-fn parse_run_automation_value(val: Value) -> Result<RunAutomationOutcome, String> {
+fn parse_run_automation_value(
+    val: Value,
+    lang: NaraDisplayLang,
+) -> Result<RunAutomationOutcome, String> {
     if let Ok(outcome) = serde_json::from_value::<RunAutomationOutcome>(val.clone()) {
         return Ok(outcome);
     }
-    let run = serde_json::from_value::<AutomationRunRecord>(val)
-        .map_err(|err| format!("실행 응답 해석 실패: {err}"))?;
+    let run = serde_json::from_value::<AutomationRunRecord>(val).map_err(|err| {
+        lang_format!(
+            lang,
+            "실행 응답 해석 실패: {err}",
+            "Couldn't read the run response: {err}"
+        )
+    })?;
     let session_id = run.session_id.clone();
     Ok(RunAutomationOutcome::Started { run, session_id })
 }
 
 const ACTION_KIND: &str = "동작 종류";
+const ACTION_KIND_EN: &str = "Action type";
 const DELETED_NOTICE: &str = "자동화가 삭제되어 목록을 새로 고쳤습니다.";
+const DELETED_NOTICE_EN: &str = "The automation was deleted, so the list was refreshed.";
 
 fn is_not_found_error(err: &desk_protocol::DeskError) -> bool {
     matches!(
@@ -222,18 +234,18 @@ fn is_not_found_error(err: &desk_protocol::DeskError) -> bool {
     )
 }
 
-fn format_upcoming_entry_label(item: &Value) -> (String, String, bool) {
+fn format_upcoming_entry_label(item: &Value, lang: NaraDisplayLang) -> (String, String, bool) {
     let name = item
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| item.get("automationId").and_then(Value::as_str))
-        .unwrap_or("자동화")
+        .unwrap_or(lang.text("자동화", "Automation"))
         .to_string();
     let at = item
         .get("at")
         .and_then(Value::as_str)
-        .unwrap_or("예정 시각 미상")
+        .unwrap_or(lang.text("예정 시각 미상", "Time unknown"))
         .to_string();
     let skipped = item
         .get("skipped")
@@ -256,38 +268,55 @@ fn extended_guards_allowed(caps: Option<&Capabilities>) -> bool {
     is_capability_available(caps, CapabilityId::AutomationsExtendedGuards)
 }
 
-fn event_label_ko(event: &str) -> &'static str {
+fn event_label(event: &str, lang: NaraDisplayLang) -> &'static str {
     match canonical_automation_event_name(event) {
-        "session.finished" => "세션이 작업을 마쳤을 때",
-        "session.failed" => "세션이 실패했을 때",
-        "session.needs_input" => "세션이 내 답을 기다릴 때",
-        "session.pr_feedback" => "세션의 PR에 수정이 필요할 때",
-        "pr.opened" => "PR이 열렸을 때",
-        "pr.merged" => "PR이 병합됐을 때",
-        "pr.checks_failed" => "PR 검사가 실패했을 때",
-        "pr.review_requested" => "PR 리뷰를 요청받았을 때",
-        "issue.opened" => "이슈가 열렸을 때",
-        "issue.labeled" => "이슈에 라벨이 붙었을 때",
-        "issue.commented" => "이슈에 댓글이 달렸을 때",
-        _ => "기타 이벤트",
+        "session.finished" => lang.text("세션이 작업을 마쳤을 때", "When a session finishes"),
+        "session.failed" => lang.text("세션이 실패했을 때", "When a session fails"),
+        "session.needs_input" => lang.text(
+            "세션이 내 답을 기다릴 때",
+            "When a session waits for my answer",
+        ),
+        "session.pr_feedback" => lang.text(
+            "세션의 PR에 수정이 필요할 때",
+            "When a session's PR needs changes",
+        ),
+        "pr.opened" => lang.text("PR이 열렸을 때", "When a PR is opened"),
+        "pr.merged" => lang.text("PR이 병합됐을 때", "When a PR is merged"),
+        "pr.checks_failed" => lang.text("PR 검사가 실패했을 때", "When PR checks fail"),
+        "pr.review_requested" => {
+            lang.text("PR 리뷰를 요청받았을 때", "When a PR review is requested")
+        }
+        "issue.opened" => lang.text("이슈가 열렸을 때", "When an issue is opened"),
+        "issue.labeled" => lang.text("이슈에 라벨이 붙었을 때", "When an issue is labeled"),
+        "issue.commented" => lang.text("이슈에 댓글이 달렸을 때", "When an issue gets a comment"),
+        _ => lang.text("기타 이벤트", "Other event"),
     }
 }
 
-fn overlap_policy_label_ko(policy: &str) -> &'static str {
+fn overlap_policy_label(policy: &str, lang: NaraDisplayLang) -> &'static str {
     match policy {
-        "skip-if-running" => "실행 중이면 건너뜀",
-        "queue" => "대기열에 추가",
-        "run-anyway" => "함께 실행",
-        _ => "실행 중이면 건너뜀",
+        "skip-if-running" => lang.text("실행 중이면 건너뜀", "Skip if already running"),
+        "queue" => lang.text("대기열에 추가", "Add to queue"),
+        "run-anyway" => lang.text("함께 실행", "Run alongside"),
+        _ => lang.text("실행 중이면 건너뜀", "Skip if already running"),
     }
 }
 
-fn filter_field_label_ko(key: &str) -> &'static str {
+fn filter_field_label(key: &str, lang: NaraDisplayLang) -> &'static str {
     match key {
-        "labels" => "라벨 필터 (쉼표 구분, 예: bug, ready)",
-        "authors" => "작성자 필터 (쉼표 구분, 예: alice, bob)",
-        "branches" => "브랜치 필터 (쉼표 구분, 예: main, release)",
-        _ => "필터",
+        "labels" => lang.text(
+            "라벨 필터 (쉼표 구분, 예: bug, ready)",
+            "Label filter (comma separated, e.g. bug, ready)",
+        ),
+        "authors" => lang.text(
+            "작성자 필터 (쉼표 구분, 예: alice, bob)",
+            "Author filter (comma separated, e.g. alice, bob)",
+        ),
+        "branches" => lang.text(
+            "브랜치 필터 (쉼표 구분, 예: main, release)",
+            "Branch filter (comma separated, e.g. main, release)",
+        ),
+        _ => lang.text("필터", "Filter"),
     }
 }
 
@@ -317,12 +346,18 @@ fn was_typed(field: &str, stored: &str) -> bool {
 }
 
 /// Parses an automation import JSON payload supporting single objects, arrays, or `{ automations: [...] }`.
-pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomationRequest>, String> {
+pub fn parse_import_automations_payload(
+    raw: &str,
+    lang: NaraDisplayLang,
+) -> Result<Vec<CreateAutomationRequest>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("가져올 JSON을 입력해 주세요.".to_string());
+        return Err(lang
+            .text("가져올 JSON을 입력해 주세요.", "Enter the JSON to import.")
+            .to_string());
     }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("JSON 구문 오류: {e}"))?;
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| lang_format!(lang, "JSON 구문 오류: {e}", "JSON syntax error: {e}"))?;
     let items: Vec<Value> = if let Some(arr) = val.as_array() {
         arr.clone()
     } else if let Some(arr) = val.get("automations").and_then(Value::as_array) {
@@ -330,10 +365,20 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
     } else if val.is_object() {
         vec![val]
     } else {
-        return Err("JSON 객체 또는 배열 형식이어야 합니다.".to_string());
+        return Err(lang
+            .text(
+                "JSON 객체 또는 배열 형식이어야 합니다.",
+                "The JSON must be an object or an array.",
+            )
+            .to_string());
     };
     if items.is_empty() {
-        return Err("가져올 자동화 항목이 없습니다.".to_string());
+        return Err(lang
+            .text(
+                "가져올 자동화 항목이 없습니다.",
+                "There are no automations to import.",
+            )
+            .to_string());
     }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -342,7 +387,13 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "각 자동화에는 name 필드가 필요합니다.".to_string())?
+            .ok_or_else(|| {
+                lang.text(
+                    "각 자동화에는 name 필드가 필요합니다.",
+                    "Every automation needs a name field.",
+                )
+                .to_string()
+            })?
             .to_string();
         out.push(CreateAutomationRequest {
             name,
@@ -371,7 +422,7 @@ pub fn parse_import_automations_payload(raw: &str) -> Result<Vec<CreateAutomatio
 }
 
 /// Formats a trigger specification into a concise Korean summary badge string.
-pub fn format_trigger_summary(trigger: &Value) -> String {
+pub fn format_trigger_summary(trigger: &Value, lang: NaraDisplayLang) -> String {
     let kind = trigger
         .get("type")
         .and_then(Value::as_str)
@@ -383,7 +434,7 @@ pub fn format_trigger_summary(trigger: &Value) -> String {
                 .or_else(|| trigger.get("expression"))
                 .and_then(Value::as_str)
                 .unwrap_or("* * * * *");
-            format!("예약 · {expr}")
+            lang_format!(lang, "예약 · {expr}", "Schedule · {expr}")
         }
         "event" => {
             let ev = trigger
@@ -393,12 +444,16 @@ pub fn format_trigger_summary(trigger: &Value) -> String {
                 .unwrap_or("event");
             let filter_count = AutomationEventFilter::from_trigger_value(trigger).active_count(ev);
             if filter_count > 0 {
-                format!("이벤트 · {ev} (필터 {filter_count}개)")
+                lang_format!(
+                    lang,
+                    "이벤트 · {ev} (필터 {filter_count}개)",
+                    "Event · {ev} ({filter_count} filters)"
+                )
             } else {
-                format!("이벤트 · {ev}")
+                lang_format!(lang, "이벤트 · {ev}", "Event · {ev}")
             }
         }
-        _ => "수동 실행".to_string(),
+        _ => lang.text("수동 실행", "Manual run").to_string(),
     }
 }
 
@@ -514,31 +569,31 @@ fn with_prompt(action: &Value, prompt: &str) -> Value {
     next
 }
 
-fn kept_label(key: &str) -> &str {
+fn kept_label(key: &str, lang: NaraDisplayLang) -> &str {
     match key {
-        "type" => "종류",
-        "event" => "이벤트",
-        "filter" => "필터",
-        "timezone" => "시간대",
-        "message" => "메시지",
-        "instructions" => "지시",
-        "policy" => "정책",
-        "title" => "제목",
-        "provider" => "프로바이더",
-        "model" => "모델",
-        "effort" => "추론 강도",
-        "autonomy" => "권한",
-        "projectId" => "프로젝트",
-        "overlapPolicy" => "겹칠 때",
-        "maxConcurrent" => "동시 실행",
-        "maxPerDay" => "하루 최대",
-        "quietHours" => "조용한 시간",
-        "catchUpMissed" => "놓친 실행 보충",
+        "type" => lang.text("종류", "Type"),
+        "event" => lang.text("이벤트", "Event"),
+        "filter" => lang.text("필터", "Filter"),
+        "timezone" => lang.text("시간대", "Time zone"),
+        "message" => lang.text("메시지", "Message"),
+        "instructions" => lang.text("지시", "Instructions"),
+        "policy" => lang.text("정책", "Policy"),
+        "title" => lang.text("제목", "Title"),
+        "provider" => lang.text("프로바이더", "Provider"),
+        "model" => lang.text("모델", "Model"),
+        "effort" => lang.text("추론 강도", "Reasoning effort"),
+        "autonomy" => lang.text("권한", "Permission"),
+        "projectId" => lang.text("프로젝트", "Project"),
+        "overlapPolicy" => lang.text("겹칠 때", "When overlapping"),
+        "maxConcurrent" => lang.text("동시 실행", "Concurrent runs"),
+        "maxPerDay" => lang.text("하루 최대", "Daily maximum"),
+        "quietHours" => lang.text("조용한 시간", "Quiet hours"),
+        "catchUpMissed" => lang.text("놓친 실행 보충", "Catch up missed runs"),
         other => other,
     }
 }
 
-fn kept_values(value: &Value, editable: &[&str]) -> String {
+fn kept_values(value: &Value, editable: &[&str], lang: NaraDisplayLang) -> String {
     let Some(fields) = value.as_object() else {
         return String::new();
     };
@@ -546,7 +601,7 @@ fn kept_values(value: &Value, editable: &[&str]) -> String {
         .iter()
         .filter(|(key, value)| !editable.contains(&key.as_str()) && !value.is_null())
         .map(|(key, value)| {
-            let label = kept_label(key);
+            let label = kept_label(key, lang);
             match value.as_str() {
                 Some(text) => format!("{label}: {text}"),
                 None => format!("{label}: {value}"),
@@ -670,6 +725,7 @@ impl AutomationDraft {
         &self,
         base_guards: &Value,
         extended_guards: bool,
+        lang: NaraDisplayLang,
     ) -> Result<AutomationGuardsConfig, String> {
         let mut cfg = AutomationGuardsConfig::from_value(base_guards);
         cfg.overlap_policy = self.overlap_policy.clone();
@@ -678,11 +734,20 @@ impl AutomationDraft {
             cfg.max_concurrent = if max_conc.is_empty() {
                 None
             } else {
-                let n = max_conc
-                    .parse::<u64>()
-                    .map_err(|_| "동시 실행 상한은 1 이상의 정수여야 합니다.".to_string())?;
+                let n = max_conc.parse::<u64>().map_err(|_| {
+                    lang.text(
+                        "동시 실행 상한은 1 이상의 정수여야 합니다.",
+                        "The concurrent run limit must be a whole number of 1 or more.",
+                    )
+                    .to_string()
+                })?;
                 if n < 1 {
-                    return Err("동시 실행 상한은 1 이상의 정수여야 합니다.".to_string());
+                    return Err(lang
+                        .text(
+                            "동시 실행 상한은 1 이상의 정수여야 합니다.",
+                            "The concurrent run limit must be a whole number of 1 or more.",
+                        )
+                        .to_string());
                 }
                 Some(n)
             };
@@ -690,11 +755,20 @@ impl AutomationDraft {
             cfg.max_per_day = if max_day.is_empty() {
                 None
             } else {
-                let n = max_day
-                    .parse::<u64>()
-                    .map_err(|_| "하루 최대 실행 수는 1 이상의 정수여야 합니다.".to_string())?;
+                let n = max_day.parse::<u64>().map_err(|_| {
+                    lang.text(
+                        "하루 최대 실행 수는 1 이상의 정수여야 합니다.",
+                        "The daily run limit must be a whole number of 1 or more.",
+                    )
+                    .to_string()
+                })?;
                 if n < 1 {
-                    return Err("하루 최대 실행 수는 1 이상의 정수여야 합니다.".to_string());
+                    return Err(lang
+                        .text(
+                            "하루 최대 실행 수는 1 이상의 정수여야 합니다.",
+                            "The daily run limit must be a whole number of 1 or more.",
+                        )
+                        .to_string());
                 }
                 Some(n)
             };
@@ -702,7 +776,12 @@ impl AutomationDraft {
                 let start = self.guard_quiet_start.trim();
                 let end = self.guard_quiet_end.trim();
                 if !is_valid_hhmm(start) || !is_valid_hhmm(end) {
-                    return Err("조용한 시간은 HH:MM 형식(00:00~23:59)이어야 합니다.".to_string());
+                    return Err(lang
+                        .text(
+                            "조용한 시간은 HH:MM 형식(00:00~23:59)이어야 합니다.",
+                            "Quiet hours must use the HH:MM format (00:00–23:59).",
+                        )
+                        .to_string());
                 }
                 let tz = cfg.quiet_hours.and_then(|q| q.timezone);
                 Some(AutomationQuietHours {
@@ -781,9 +860,12 @@ impl AutomationDraft {
         &self,
         base: Option<&AutomationRecord>,
         extended_guards: bool,
+        lang: NaraDisplayLang,
     ) -> Result<(), String> {
         if self.name.trim().is_empty() {
-            return Err("자동화 이름을 입력해 주세요.".to_string());
+            return Err(lang
+                .text("자동화 이름을 입력해 주세요.", "Enter an automation name.")
+                .to_string());
         }
         let before = base.map(Self::of);
         let trigger_or_action_changed = before
@@ -793,7 +875,12 @@ impl AutomationDraft {
             && self.action_kind == Some(ActionKind::Triage)
             && self.kind != Some(TriggerKindFilter::Event)
         {
-            return Err("분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.".to_string());
+            return Err(lang
+                .text(
+                    "분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.",
+                    "The triage action only works with an event condition.",
+                )
+                .to_string());
         }
         let msg_changed = before.as_ref().is_none_or(|b| {
             self.action_kind != b.action_kind || was_typed(&self.message, &b.message)
@@ -802,7 +889,12 @@ impl AutomationDraft {
             && self.action_kind == Some(ActionKind::MessagePm)
             && self.message.trim().is_empty()
         {
-            return Err("PM에게 보낼 메시지를 입력해 주세요.".to_string());
+            return Err(lang
+                .text(
+                    "PM에게 보낼 메시지를 입력해 주세요.",
+                    "Enter the message to send to the PM.",
+                )
+                .to_string());
         }
         let check_guards = match (&before, base) {
             (Some(b), Some(rec)) if self.guards_touched(b, extended_guards) => Some(&rec.guards),
@@ -810,11 +902,16 @@ impl AutomationDraft {
             _ => return Ok(()),
         };
         let empty = json!({});
-        let _ = self.parse_guards_config(check_guards.unwrap_or(&empty), extended_guards)?;
+        let _ = self.parse_guards_config(check_guards.unwrap_or(&empty), extended_guards, lang)?;
         Ok(())
     }
 
-    fn edits(&self, base: &AutomationRecord, extended_guards: bool) -> UpdateAutomationRequest {
+    fn edits(
+        &self,
+        base: &AutomationRecord,
+        extended_guards: bool,
+        lang: NaraDisplayLang,
+    ) -> UpdateAutomationRequest {
         let before = Self::of(base);
         let trigger = if self.kind != before.kind {
             self.kind.map(|kind| match kind {
@@ -858,7 +955,7 @@ impl AutomationDraft {
             }
         };
         let guards = if self.guards_touched(&before, extended_guards) {
-            self.parse_guards_config(&base.guards, extended_guards)
+            self.parse_guards_config(&base.guards, extended_guards, lang)
                 .ok()
                 .map(|cfg| cfg.apply_to_value(&base.guards, extended_guards))
         } else {
@@ -876,7 +973,12 @@ impl AutomationDraft {
         }
     }
 
-    fn creation(&self, target: Value, extended_guards: bool) -> CreateAutomationRequest {
+    fn creation(
+        &self,
+        target: Value,
+        extended_guards: bool,
+        lang: NaraDisplayLang,
+    ) -> CreateAutomationRequest {
         let kind = self.kind.unwrap_or(TriggerKindFilter::Manual);
         let trigger = match kind {
             TriggerKindFilter::Event => self.build_event_trigger(&json!({})),
@@ -884,7 +986,7 @@ impl AutomationDraft {
         };
         let action = self.build_action_from_kind(self.action_kind.unwrap_or(ActionKind::Prompt));
         let guards = if self.guards_touched_for_create(extended_guards) {
-            self.parse_guards_config(&json!({}), extended_guards)
+            self.parse_guards_config(&json!({}), extended_guards, lang)
                 .map(|cfg| cfg.apply_to_value(&json!({}), extended_guards))
                 .unwrap_or_else(|_| json!({}))
         } else {
@@ -907,6 +1009,7 @@ impl AutomationDraft {
         base: &AutomationRecord,
         latest: &AutomationRecord,
         extended_guards: bool,
+        lang: NaraDisplayLang,
     ) -> (Self, Vec<&'static str>) {
         fn pick<T: Clone + PartialEq>(
             mine: &T,
@@ -933,7 +1036,7 @@ impl AutomationDraft {
                 &before.name,
                 &now.name,
                 was_typed(&self.name, &before.name),
-                "이름",
+                lang.text("이름", "Name"),
                 &mut clashes,
             ),
             description: pick(
@@ -941,7 +1044,7 @@ impl AutomationDraft {
                 &before.description,
                 &now.description,
                 was_typed(&self.description, &before.description),
-                "설명",
+                lang.text("설명", "Description"),
                 &mut clashes,
             ),
             enabled: pick(
@@ -949,7 +1052,7 @@ impl AutomationDraft {
                 &before.enabled,
                 &now.enabled,
                 self.enabled != before.enabled,
-                "켜짐",
+                lang.text("켜짐", "Enabled"),
                 &mut clashes,
             ),
             kind: self.kind,
@@ -991,7 +1094,7 @@ impl AutomationDraft {
                     &before.cron,
                     &now.cron,
                     was_typed(&self.cron, &before.cron),
-                    "조건",
+                    lang.text("조건", "Condition"),
                     &mut clashes,
                 );
             } else if self.kind == Some(TriggerKindFilter::Event) {
@@ -1030,11 +1133,11 @@ impl AutomationDraft {
                     was_typed(&self.filter_branches, &before.filter_branches),
                 );
                 if trig_clash {
-                    clashes.push("조건");
+                    clashes.push(lang.text("조건", "Condition"));
                 }
             }
         } else if latest.trigger != base.trigger {
-            clashes.push("조건");
+            clashes.push(lang.text("조건", "Condition"));
         }
         let action_kind_edited = self.action_kind != before.action_kind;
         let prompt_edited = before.action_kind.is_some_and(ActionKind::takes_prompt)
@@ -1049,7 +1152,7 @@ impl AutomationDraft {
                 || self.triage_auto_start != before.triage_auto_start);
         if action_kind_edited {
             if latest.action != base.action {
-                clashes.push("동작");
+                clashes.push(lang.text("동작", "Action"));
             }
         } else if !prompt_edited && !msg_edited && !instr_edited && !policy_edited {
             next.action_kind = now.action_kind;
@@ -1066,7 +1169,7 @@ impl AutomationDraft {
             next.triage_comment = now.triage_comment;
             next.triage_close_rejected = now.triage_close_rejected;
             next.triage_auto_start = now.triage_auto_start;
-            clashes.push(ACTION_KIND);
+            clashes.push(lang.text(ACTION_KIND, ACTION_KIND_EN));
         } else if (msg_edited && now.action_kind != Some(ActionKind::MessagePm))
             || ((instr_edited || policy_edited) && now.action_kind != Some(ActionKind::Triage))
         {
@@ -1087,7 +1190,7 @@ impl AutomationDraft {
             if self.triage_auto_start == before.triage_auto_start {
                 next.triage_auto_start = now.triage_auto_start;
             }
-            clashes.push(ACTION_KIND);
+            clashes.push(lang.text(ACTION_KIND, ACTION_KIND_EN));
         } else {
             next.action_kind = now.action_kind;
             if prompt_edited {
@@ -1096,7 +1199,7 @@ impl AutomationDraft {
                     &before.prompt,
                     &now.prompt,
                     true,
-                    "요청",
+                    lang.text("요청", "Request"),
                     &mut clashes,
                 );
             } else {
@@ -1108,7 +1211,7 @@ impl AutomationDraft {
                     &before.message,
                     &now.message,
                     true,
-                    "메시지",
+                    lang.text("메시지", "Message"),
                     &mut clashes,
                 );
             } else {
@@ -1145,7 +1248,7 @@ impl AutomationDraft {
                     triage_clash = true;
                 }
                 if triage_clash {
-                    clashes.push("동작");
+                    clashes.push(lang.text("동작", "Action"));
                 }
             } else {
                 next.instructions = now.instructions;
@@ -1238,7 +1341,7 @@ impl AutomationDraft {
                 next.guard_catch_up_missed = now.guard_catch_up_missed;
             }
             if guard_clash {
-                clashes.push("보호 설정");
+                clashes.push(lang.text("보호 설정", "Safeguards"));
             }
         }
         (next, clashes)
@@ -1259,13 +1362,17 @@ fn with_edits(base: &AutomationRecord, edits: UpdateAutomationRequest) -> Automa
 fn post_rebase_invalid_triage(
     merged: &AutomationDraft,
     latest: &AutomationRecord,
+    lang: NaraDisplayLang,
 ) -> Option<&'static str> {
     let now = AutomationDraft::of(latest);
     if merged.action_kind == Some(ActionKind::Triage)
         && merged.kind != Some(TriggerKindFilter::Event)
         && (merged.action_kind != now.action_kind || merged.kind != now.kind)
     {
-        return Some("분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.");
+        return Some(lang.text(
+            "분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.",
+            "The triage action only works with an event condition.",
+        ));
     }
     None
 }
@@ -1288,26 +1395,27 @@ async fn send_edits(
     base: &AutomationRecord,
     draft: &AutomationDraft,
     extended_guards: bool,
+    lang: NaraDisplayLang,
 ) -> Result<EditOutcome, desk_protocol::DeskError> {
     let nothing = UpdateAutomationRequest::default();
-    if draft.edits(base, extended_guards) == nothing {
+    if draft.edits(base, extended_guards, lang) == nothing {
         return Ok(EditOutcome::Unchanged);
     }
     let latest = client.get_automation(&base.id).await?;
-    let (merged, labels) = draft.rebase(base, &latest, extended_guards);
+    let (merged, labels) = draft.rebase(base, &latest, extended_guards, lang);
     if !labels.is_empty() {
         return Ok(EditOutcome::Clash {
             latest: Box::new(latest),
             labels,
         });
     }
-    if let Some(message) = post_rebase_invalid_triage(&merged, &latest) {
+    if let Some(message) = post_rebase_invalid_triage(&merged, &latest, lang) {
         return Ok(EditOutcome::Invalid {
             latest: Box::new(latest),
             message,
         });
     }
-    let edits = merged.edits(&latest, extended_guards);
+    let edits = merged.edits(&latest, extended_guards, lang);
     let saved = if edits == nothing {
         latest
     } else {
@@ -1316,22 +1424,22 @@ async fn send_edits(
     Ok(EditOutcome::Saved(Box::new(saved)))
 }
 
-fn clash_message(labels: &[&str]) -> String {
+fn clash_message(labels: &[&str], lang: NaraDisplayLang) -> String {
     let values: Vec<&str> = labels
         .iter()
         .copied()
-        .filter(|label| *label != ACTION_KIND)
+        .filter(|label| *label != lang.text(ACTION_KIND, ACTION_KIND_EN))
         .collect();
     let mut parts = Vec::new();
     if !values.is_empty() {
-        parts.push(format!(
-            "편집하는 동안 다른 곳에서 {} 값을 바꿨습니다. 아직 저장하지 않았습니다. 내용을 확인하고 다시 저장하면 이 화면의 값으로 바뀝니다.",
+        parts.push(lang_format!(lang,
+            "편집하는 동안 다른 곳에서 {} 값을 바꿨습니다. 아직 저장하지 않았습니다. 내용을 확인하고 다시 저장하면 이 화면의 값으로 바뀝니다.", "{} changed elsewhere while you were editing. Nothing is saved yet. Check the values and save again to use the ones on this screen.",
             values.join(", ")
         ));
     }
     if values.len() != labels.len() {
         parts.push(
-            "다른 곳에서 동작 종류를 바꿔서 여기서 쓴 요청은 저장할 수 없습니다. 아직 저장하지 않았습니다. 다시 저장하면 요청을 뺀 나머지만 저장됩니다."
+            lang.text("다른 곳에서 동작 종류를 바꿔서 여기서 쓴 요청은 저장할 수 없습니다. 아직 저장하지 않았습니다. 다시 저장하면 요청을 뺀 나머지만 저장됩니다.", "The action type changed elsewhere, so the request written here can't be saved. Nothing is saved yet. Save again to save everything except the request.")
                 .to_string(),
         );
     }
@@ -1339,15 +1447,15 @@ fn clash_message(labels: &[&str]) -> String {
 }
 
 /// Maps an automation run status to a Korean label and semantic [`StatusTone`].
-pub fn run_status_badge(status: &str) -> (&'static str, StatusTone) {
+pub fn run_status_badge(status: &str, lang: NaraDisplayLang) -> (&'static str, StatusTone) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "running" => ("실행 중", StatusTone::Running),
-        "queued" => ("대기 중", StatusTone::Needs),
-        "succeeded" | "completed" | "done" => ("완료", StatusTone::Done),
-        "skipped" => ("건너뜀", StatusTone::Refusal),
-        "cancelled" => ("취소됨", StatusTone::Idle),
-        "failed" | "error" => ("실패", StatusTone::Failed),
-        _ => ("대기", StatusTone::Idle),
+        "running" => (lang.text("실행 중", "Running"), StatusTone::Running),
+        "queued" => (lang.text("대기 중", "Queued"), StatusTone::Needs),
+        "succeeded" | "completed" | "done" => (lang.text("완료", "Done"), StatusTone::Done),
+        "skipped" => (lang.text("건너뜀", "Skipped"), StatusTone::Refusal),
+        "cancelled" => (lang.text("취소됨", "Canceled"), StatusTone::Idle),
+        "failed" | "error" => (lang.text("실패", "Failed"), StatusTone::Failed),
+        _ => (lang.text("대기", "Waiting"), StatusTone::Idle),
     }
 }
 
@@ -1372,6 +1480,7 @@ fn same_client(a: Option<&DeskClient>, b: Option<&DeskClient>) -> bool {
 /// Native GPUI Automations management pane with CRUD, run history, JSON export/import, and project settings.
 pub struct AutomationsPane {
     pub focus_handle: FocusHandle,
+    pub display_lang: NaraDisplayLang,
     theme_mode: ThemeMode,
     runtime: Arc<Runtime>,
     client: Option<DeskClient>,
@@ -1451,6 +1560,7 @@ impl AutomationsPane {
         guard_quiet_end_composer.replace_text_in_range(None, DEFAULT_QUIET_END);
         Self {
             focus_handle: cx.focus_handle(),
+            display_lang: NaraDisplayLang::Ko,
             theme_mode: ThemeMode::Dark,
             runtime,
             client: None,
@@ -1705,7 +1815,11 @@ impl AutomationsPane {
                                 && !list.iter().any(|item| item.id == editing.id)
                             {
                                 pane.close_editor();
-                                pane.error_message = Some(DELETED_NOTICE.to_string());
+                                pane.error_message = Some(
+                                    pane.display_lang
+                                        .text(DELETED_NOTICE, DELETED_NOTICE_EN)
+                                        .to_string(),
+                                );
                             }
                             pane.automations = list;
                         }
@@ -1726,8 +1840,14 @@ impl AutomationsPane {
                             }
                             Some(Ok(_)) => {
                                 pane.upcoming.clear();
-                                pane.upcoming_error =
-                                    Some("예정 실행 응답 형식이 올바르지 않습니다.".to_string());
+                                pane.upcoming_error = Some(
+                                    pane.display_lang
+                                        .text(
+                                            "예정 실행 응답 형식이 올바르지 않습니다.",
+                                            "The upcoming runs response has an unexpected format.",
+                                        )
+                                        .to_string(),
+                                );
                             }
                             Some(Err(err)) => {
                                 pane.upcoming.clear();
@@ -2051,8 +2171,9 @@ impl AutomationsPane {
         base: &AutomationRecord,
         latest: AutomationRecord,
     ) -> Vec<&'static str> {
+        let lang = self.display_lang;
         let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
-        let (next, labels) = self.draft().rebase(base, &latest, ext_guards);
+        let (next, labels) = self.draft().rebase(base, &latest, ext_guards, lang);
         self.show_draft(next);
         self.editing = Some(latest);
         labels
@@ -2088,7 +2209,8 @@ impl AutomationsPane {
                             Ok(fresh) => {
                                 let labels = pane.adopt_latest(&base, fresh);
                                 if !labels.is_empty() {
-                                    pane.editor_notice = Some(clash_message(&labels));
+                                    pane.editor_notice =
+                                        Some(clash_message(&labels, pane.display_lang));
                                 }
                             }
                             Err((true, _)) => {
@@ -2108,8 +2230,9 @@ impl AutomationsPane {
     }
 
     fn leave_deleted(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         self.close_editor();
-        self.error_message = Some(DELETED_NOTICE.to_string());
+        self.error_message = Some(lang.text(DELETED_NOTICE, DELETED_NOTICE_EN).to_string());
         self.refresh(cx);
     }
 
@@ -2123,23 +2246,36 @@ impl AutomationsPane {
     }
 
     pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.saving {
             return;
         }
         if self.edit_loading {
-            self.status_message = Some("최신 자동화 정의를 불러오는 중입니다.".to_string());
+            self.status_message = Some(
+                lang.text(
+                    "최신 자동화 정의를 불러오는 중입니다.",
+                    "Loading the latest automation definition.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.editor_notice = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.editor_notice = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let draft = self.draft();
         let base = self.editing.clone();
         let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
-        if let Err(msg) = draft.validate_for_save(base.as_ref(), ext_guards) {
+        if let Err(msg) = draft.validate_for_save(base.as_ref(), ext_guards, lang) {
             self.editor_notice = Some(msg);
             cx.notify();
             return;
@@ -2157,9 +2293,9 @@ impl AutomationsPane {
         let (sent, sent_base) = (draft.clone(), base.clone());
         self.runtime.spawn(async move {
             let res = match &base {
-                Some(base) => send_edits(&client, base, &draft, ext_guards).await,
+                Some(base) => send_edits(&client, base, &draft, ext_guards, lang).await,
                 None => client
-                    .create_automation(&draft.creation(target, ext_guards))
+                    .create_automation(&draft.creation(target, ext_guards, lang))
                     .await
                     .map(|created| EditOutcome::Saved(Box::new(created))),
             };
@@ -2189,12 +2325,15 @@ impl AutomationsPane {
         res: Result<EditOutcome, desk_protocol::DeskError>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         self.saving = false;
         let (saved, done) = match (res, &base) {
             (Ok(EditOutcome::Clash { latest, labels }), Some(base)) => {
                 let now = self.adopt_latest(base, *latest);
-                self.editor_notice =
-                    Some(clash_message(if now.is_empty() { &labels } else { &now }));
+                self.editor_notice = Some(clash_message(
+                    if now.is_empty() { &labels } else { &now },
+                    lang,
+                ));
                 return;
             }
             (Ok(EditOutcome::Clash { .. }), None) => return,
@@ -2207,9 +2346,18 @@ impl AutomationsPane {
                 self.editor_notice = Some(message.to_string());
                 return;
             }
-            (Ok(EditOutcome::Saved(saved)), Some(_)) => (Some(*saved), "자동화를 수정했습니다."),
-            (Ok(EditOutcome::Saved(saved)), None) => (Some(*saved), "새 자동화를 만들었습니다."),
-            (Ok(EditOutcome::Unchanged), _) => (base.clone(), "바뀐 내용이 없습니다."),
+            (Ok(EditOutcome::Saved(saved)), Some(_)) => (
+                Some(*saved),
+                lang.text("자동화를 수정했습니다.", "Automation updated."),
+            ),
+            (Ok(EditOutcome::Saved(saved)), None) => (
+                Some(*saved),
+                lang.text("새 자동화를 만들었습니다.", "Automation created."),
+            ),
+            (Ok(EditOutcome::Unchanged), _) => (
+                base.clone(),
+                lang.text("바뀐 내용이 없습니다.", "Nothing changed."),
+            ),
             (Err(err), Some(_)) if is_not_found_error(&err) => {
                 self.leave_deleted(cx);
                 return;
@@ -2223,15 +2371,15 @@ impl AutomationsPane {
             Some(saved) if self.draft() != sent => {
                 let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
                 let written = match &base {
-                    Some(base) => with_edits(base, sent.edits(base, ext_guards)),
+                    Some(base) => with_edits(base, sent.edits(base, ext_guards, lang)),
                     None => saved.clone(),
                 };
                 let labels = self.adopt_latest(&written, saved);
                 let mut text =
-                    "저장을 누른 뒤에 더 입력한 내용은 아직 저장하지 않았습니다. 다시 저장해 주세요."
+                    lang.text("저장을 누른 뒤에 더 입력한 내용은 아직 저장하지 않았습니다. 다시 저장해 주세요.", "What you typed after pressing Save is not saved yet. Save again.")
                         .to_string();
                 if !labels.is_empty() {
-                    text = format!("{text} {}", clash_message(&labels));
+                    text = format!("{text} {}", clash_message(&labels, lang));
                 }
                 self.editor_notice = Some(text);
                 self.refresh(cx);
@@ -2250,19 +2398,28 @@ impl AutomationsPane {
         res: Result<EditOutcome, desk_protocol::DeskError>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         let failure = match res {
             Ok(EditOutcome::Saved(_) | EditOutcome::Unchanged) => None,
-            Ok(EditOutcome::Clash { .. }) => Some(format!(
-                "닫은 자동화 '{name}'은(는) 다른 곳에서 먼저 바뀌어 저장하지 않았습니다."
+            Ok(EditOutcome::Clash { .. }) => Some(lang_format!(
+                lang,
+                "닫은 자동화 '{name}'은(는) 다른 곳에서 먼저 바뀌어 저장하지 않았습니다.",
+                "The closed automation '{name}' was not saved because it changed elsewhere first."
             )),
-            Ok(EditOutcome::Invalid { message, .. }) => Some(format!(
-                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {message}"
+            Ok(EditOutcome::Invalid { message, .. }) => Some(lang_format!(
+                lang,
+                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {message}",
+                "Couldn't save the closed automation '{name}': {message}"
             )),
-            Err(err) if is_not_found_error(&err) => Some(format!(
-                "닫은 자동화 '{name}'이(가) 삭제되어 바꾼 내용을 저장하지 못했습니다."
+            Err(err) if is_not_found_error(&err) => Some(lang_format!(
+                lang,
+                "닫은 자동화 '{name}'이(가) 삭제되어 바꾼 내용을 저장하지 못했습니다.",
+                "The closed automation '{name}' was deleted, so your changes were not saved."
             )),
-            Err(err) => Some(format!(
-                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {err}"
+            Err(err) => Some(lang_format!(
+                lang,
+                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {err}",
+                "Couldn't save the closed automation '{name}': {err}"
             )),
         };
         if let Some(failure) = failure {
@@ -2310,6 +2467,7 @@ impl AutomationsPane {
     }
 
     fn run_now(&mut self, id: String, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -2325,7 +2483,7 @@ impl AutomationsPane {
                     .await
                     .map_err(|e| e.to_string()),
                 None => match client.run_automation(&id).await {
-                    Ok(val) => parse_run_automation_value(val),
+                    Ok(val) => parse_run_automation_value(val, lang),
                     Err(e) => Err(e.to_string()),
                 },
             };
@@ -2343,33 +2501,33 @@ impl AutomationsPane {
                             pane.error_message = None;
                             pane.status_message =
                                 Some(if session_id.is_some() || run.session_id.is_some() {
-                                    format!(
-                                        "실행 시작됨 ({}) — 실행 기록에서 세션을 열 수 있습니다.",
+                                    lang_format!(pane.display_lang,
+                                        "실행 시작됨 ({}) — 실행 기록에서 세션을 열 수 있습니다.", "Run started ({}) — open its session from the run history.",
                                         run.id
                                     )
                                 } else {
-                                    format!("실행 시작됨 ({})", run.id)
+                                    lang_format!(pane.display_lang, "실행 시작됨 ({})", "Run started ({})", run.id)
                                 });
                             pane.reload(cx);
                         }
                         Ok(RunAutomationOutcome::Queued { run, .. }) => {
                             pane.error_message = None;
-                            pane.status_message = Some(format!("대기열 추가됨 ({})", run.id));
+                            pane.status_message = Some(lang_format!(pane.display_lang, "대기열 추가됨 ({})", "Added to queue ({})", run.id));
                             pane.reload(cx);
                         }
                         Ok(RunAutomationOutcome::Skipped { run }) => {
                             pane.error_message = None;
-                            pane.status_message = Some(format!("실행 건너뜀 ({})", run.id));
+                            pane.status_message = Some(lang_format!(pane.display_lang, "실행 건너뜀 ({})", "Run skipped ({})", run.id));
                             pane.reload(cx);
                         }
                         Ok(RunAutomationOutcome::Joined { session_id }) => {
                             pane.error_message = None;
-                            pane.status_message = Some(format!("기존 세션 합류 ({session_id})"));
+                            pane.status_message = Some(lang_format!(pane.display_lang, "기존 세션 합류 ({session_id})", "Joined the existing session ({session_id})"));
                             pane.reload(cx);
                         }
                         Ok(RunAutomationOutcome::Conflict { .. }) => {
                             pane.error_message =
-                                Some("이미 실행 중인 자동화 작업과 충돌했습니다.".to_string());
+                                Some(pane.display_lang.text("이미 실행 중인 자동화 작업과 충돌했습니다.", "This automation is already running, so the request conflicted.").to_string());
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
@@ -2403,7 +2561,12 @@ impl AutomationsPane {
                     pane.busy = false;
                     match res {
                         Ok(created) => {
-                            pane.status_message = Some(format!("복제됨: {}", created.name));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "복제됨: {}",
+                                "Duplicated: {}",
+                                created.name
+                            ));
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -2447,7 +2610,11 @@ impl AutomationsPane {
                                 pane.close_editor();
                             }
                             pane.automations.retain(|item| item.id != deleted_id);
-                            pane.status_message = Some("자동화를 삭제했습니다.".to_string());
+                            pane.status_message = Some(
+                                pane.display_lang
+                                    .text("자동화를 삭제했습니다.", "Automation deleted.")
+                                    .to_string(),
+                            );
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -2482,7 +2649,11 @@ impl AutomationsPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
-                            pane.status_message = Some("실행을 취소했습니다.".to_string());
+                            pane.status_message = Some(
+                                pane.display_lang
+                                    .text("실행을 취소했습니다.", "Run canceled.")
+                                    .to_string(),
+                            );
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -2522,9 +2693,19 @@ impl AutomationsPane {
                         Ok(ps) => {
                             pane.project_settings = Some(ps);
                             pane.status_message = Some(if enabled {
-                                "이 프로젝트 자동화를 켰습니다.".to_string()
+                                pane.display_lang
+                                    .text(
+                                        "이 프로젝트 자동화를 켰습니다.",
+                                        "Automations are on for this project.",
+                                    )
+                                    .to_string()
                             } else {
-                                "이 프로젝트 자동화를 일시 중지했습니다.".to_string()
+                                pane.display_lang
+                                    .text(
+                                        "이 프로젝트 자동화를 일시 중지했습니다.",
+                                        "Automations are paused for this project.",
+                                    )
+                                    .to_string()
                             });
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -2583,6 +2764,7 @@ impl AutomationsPane {
         cx: &mut Context<Self>,
         done: Option<async_channel::Sender<()>>,
     ) {
+        let lang = self.display_lang;
         if self.transfer_busy {
             return;
         }
@@ -2590,7 +2772,13 @@ impl AutomationsPane {
         self.error_message = None;
         let Some(client) = self.client.clone() else {
             self.exported = None;
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -2605,14 +2793,18 @@ impl AutomationsPane {
             let res = match client.export_automations().await {
                 Ok(export) => {
                     let saved = tokio::task::spawn_blocking(move || {
-                        save_automations_gated(folder.as_deref(), export, &gate, ctx_gen)
+                        save_automations_gated(folder.as_deref(), export, &gate, ctx_gen, lang)
                     })
                     .await;
                     match saved {
                         Ok(Ok(Some(saved))) => Ok(saved),
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => Err(err),
-                        Err(err) => Err(format!("파일을 저장하지 못했어요. ({err})")),
+                        Err(err) => Err(lang_format!(
+                            lang,
+                            "파일을 저장하지 못했어요. ({err})",
+                            "Couldn't save the file. ({err})"
+                        )),
                     }
                 }
                 Err(err) => {
@@ -2636,9 +2828,9 @@ impl AutomationsPane {
                         match res {
                             Ok(saved) => {
                                 if saved.count == 0 && !saved.skipped.is_empty() {
-                                    pane.error_message = Some(saved.notice());
+                                    pane.error_message = Some(saved.notice(pane.display_lang));
                                 } else {
-                                    pane.status_message = Some(saved.notice());
+                                    pane.status_message = Some(saved.notice(pane.display_lang));
                                 }
                                 pane.exported = Some(saved);
                             }
@@ -2663,15 +2855,20 @@ impl AutomationsPane {
     }
 
     fn copy_export_path(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(path) = self.exported.as_ref().and_then(|saved| saved.path.as_ref()) else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-        self.status_message = Some("파일 경로를 복사했어요.".to_string());
+        self.status_message = Some(
+            lang.text("파일 경로를 복사했어요.", "File path copied.")
+                .to_string(),
+        );
         cx.notify();
     }
 
     pub(crate) fn execute_import_json(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.transfer_busy {
             return;
         }
@@ -2679,8 +2876,10 @@ impl AutomationsPane {
         let json_payload = if is_absolute_zip_path(&typed) {
             None
         } else {
-            match parse_import_automations_payload(&typed).and_then(|_| {
-                serde_json::from_str(&typed).map_err(|err| format!("JSON 구문 오류: {err}"))
+            match parse_import_automations_payload(&typed, lang).and_then(|_| {
+                serde_json::from_str(&typed).map_err(|err| {
+                    lang_format!(lang, "JSON 구문 오류: {err}", "JSON syntax error: {err}")
+                })
             }) {
                 Ok(payload) => Some(payload),
                 Err(err) => {
@@ -2692,7 +2891,13 @@ impl AutomationsPane {
         };
         self.status_message = None;
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -2707,7 +2912,7 @@ impl AutomationsPane {
                 Some(payload) => payload,
                 None => {
                     let loaded =
-                        tokio::task::spawn_blocking(move || saved_file_payload(&typed)).await;
+                        tokio::task::spawn_blocking(move || saved_file_payload(&typed, lang)).await;
                     match loaded {
                         Ok(Some(Ok(payload))) => payload,
                         Ok(Some(Err(err))) => {
@@ -2719,15 +2924,25 @@ impl AutomationsPane {
                         Ok(None) => {
                             if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
                                 let _ = tx
-                                    .send(Err("파일 경로가 올바르지 않습니다.".to_string()))
+                                    .send(Err(lang
+                                        .text(
+                                            "파일 경로가 올바르지 않습니다.",
+                                            "The file path is not valid.",
+                                        )
+                                        .to_string()))
                                     .await;
                             }
                             return;
                         }
                         Err(err) => {
                             if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
-                                let _ =
-                                    tx.send(Err(format!("파일을 읽지 못했어요. ({err})"))).await;
+                                let _ = tx
+                                    .send(Err(lang_format!(
+                                        lang,
+                                        "파일을 읽지 못했어요. ({err})",
+                                        "Couldn't read the file. ({err})"
+                                    )))
+                                    .await;
                             }
                             return;
                         }
@@ -2741,7 +2956,7 @@ impl AutomationsPane {
                 .import_automations(&raw_payload)
                 .await
                 .map_err(|err| err.to_string())
-                .and_then(|answer| import_result(&answer));
+                .and_then(|answer| import_result(&answer, lang));
             if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
                 let _ = tx.send(res).await;
             }
@@ -2897,6 +3112,7 @@ impl AutomationsPane {
     }
 
     fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let lang = self.display_lang;
         let on_schedule = self.callbacks.on_open_schedule.clone();
         let mut tabs = div()
             .flex()
@@ -2942,7 +3158,7 @@ impl AutomationsPane {
                         this.active_tab = tab;
                         cx.notify();
                     }))
-                    .child(tab.label_ko()),
+                    .child(tab.label(lang)),
             );
         }
 
@@ -2974,7 +3190,10 @@ impl AutomationsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2_5U))
-                            .child(render_row_title_semibold(palette).child("자동화 관리"))
+                            .child(
+                                render_row_title_semibold(palette)
+                                    .child(lang.text("자동화 관리", "Manage automations")),
+                            )
                             .child(self.probe_children("auto-tabs", tabs)),
                     ),
                 )
@@ -3002,7 +3221,7 @@ impl AutomationsPane {
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| on_schedule())
-                                    .child("← 스케줄 달력"),
+                                    .child(lang.text("← 스케줄 달력", "← Schedule calendar")),
                             )
                             .child(
                                 div()
@@ -3028,7 +3247,7 @@ impl AutomationsPane {
                                         12.0,
                                         Hsla::from(rgb(palette.fg2)),
                                     ))
-                                    .child("새로고침"),
+                                    .child(lang.text("새로고침", "Refresh")),
                             )
                             .child(
                                 div()
@@ -3047,7 +3266,7 @@ impl AutomationsPane {
                                         this.active_tab = AutomationsTab::List;
                                         this.open_create_editor(cx);
                                     }))
-                                    .child("+ 새 자동화"),
+                                    .child(lang.text("+ 새 자동화", "+ New automation")),
                             ),
                     ),
                 ),
@@ -3059,11 +3278,12 @@ impl AutomationsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let project_label = self
             .active_project_name
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("활성 프로젝트 없음");
+            .unwrap_or(lang.text("활성 프로젝트 없음", "No active project"));
         let enabled = self
             .project_settings
             .as_ref()
@@ -3091,7 +3311,7 @@ impl AutomationsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("프로젝트 자동화 설정 · {project_label}")),
+                            .child(lang_format!(lang, "프로젝트 자동화 설정 · {project_label}", "Project automation settings · {project_label}")),
                     )
                     .child(
                         div()
@@ -3099,11 +3319,11 @@ impl AutomationsPane {
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(if !has_project {
-                                "프로젝트를 선택하면 이 프로젝트의 자동화 실행 스위치를 제어할 수 있습니다."
+                                lang.text("프로젝트를 선택하면 이 프로젝트의 자동화 실행 스위치를 제어할 수 있습니다.", "Select a project to control whether its automations run.")
                             } else if enabled {
-                                "이 프로젝트의 예약·이벤트 자동화가 활성화되어 있습니다."
+                                lang.text("이 프로젝트의 예약·이벤트 자동화가 활성화되어 있습니다.", "Scheduled and event automations are on for this project.")
                             } else {
-                                "이 프로젝트의 모든 자동화가 일시 중지되어 있습니다."
+                                lang.text("이 프로젝트의 모든 자동화가 일시 중지되어 있습니다.", "All automations are paused for this project.")
                             }),
                     ),
             )
@@ -3117,7 +3337,7 @@ impl AutomationsPane {
                         status_pill(
                             palette,
                             if enabled { "●" } else { "○" },
-                            if enabled { "켜짐" } else { "멈춤" },
+                            if enabled { lang.text("켜짐", "On") } else { lang.text("멈춤", "Paused") },
                             if enabled {
                                 StatusTone::Done
                             } else {
@@ -3146,9 +3366,9 @@ impl AutomationsPane {
                                     this.toggle_project_setting(!enabled, cx);
                                 }))
                                 .child(if enabled {
-                                    "프로젝트 끄기"
+                                    lang.text("프로젝트 끄기", "Turn off for project")
                                 } else {
-                                    "프로젝트 켜기"
+                                    lang.text("프로젝트 켜기", "Turn on for project")
                                 }),
                         )
                     }),
@@ -3181,16 +3401,17 @@ impl AutomationsPane {
         auto: &AutomationRecord,
         palette: &'static ThemePalette,
     ) -> Option<gpui::Div> {
+        let lang = self.display_lang;
         let kind = trigger_kind(&auto.trigger);
         let trigger = if self.draft_trigger_type != kind {
             String::new()
         } else {
             match kind {
                 Some(TriggerKindFilter::Event) => {
-                    kept_values(&auto.trigger, &["type", "event", "filter"])
+                    kept_values(&auto.trigger, &["type", "event", "filter"], lang)
                 }
-                Some(_) => kept_values(&auto.trigger, &["type", CRON_KEYS[0], CRON_KEYS[1]]),
-                None => kept_values(&auto.trigger, &[]),
+                Some(_) => kept_values(&auto.trigger, &["type", CRON_KEYS[0], CRON_KEYS[1]], lang),
+                None => kept_values(&auto.trigger, &[], lang),
             }
         };
         let action_kind = ActionKind::from_action(&auto.action);
@@ -3199,13 +3420,15 @@ impl AutomationsPane {
         } else {
             match action_kind {
                 Some(ActionKind::Prompt | ActionKind::StartSession) => {
-                    kept_values(&auto.action, &["type", prompt_key(&auto.action)])
+                    kept_values(&auto.action, &["type", prompt_key(&auto.action)], lang)
                 }
-                Some(ActionKind::MessagePm) => kept_values(&auto.action, &["type", "message"]),
+                Some(ActionKind::MessagePm) => {
+                    kept_values(&auto.action, &["type", "message"], lang)
+                }
                 Some(ActionKind::Triage) => {
-                    kept_values(&auto.action, &["type", "instructions", "policy"])
+                    kept_values(&auto.action, &["type", "instructions", "policy"], lang)
                 }
-                None => kept_values(&auto.action, &[]),
+                None => kept_values(&auto.action, &[], lang),
             }
         };
         let guards = if extended_guards_allowed(self.capabilities.as_ref()) {
@@ -3218,15 +3441,19 @@ impl AutomationsPane {
                     "quietHours",
                     "catchUpMissed",
                 ],
+                lang,
             )
         } else {
-            kept_values(&auto.guards, &["overlapPolicy"])
+            kept_values(&auto.guards, &["overlapPolicy"], lang)
         };
         let rows = [
-            ("조건", trigger),
-            ("동작", action),
-            ("대상", kept_values(&auto.target, &[])),
-            ("보호 설정", guards),
+            (lang.text("조건", "Condition"), trigger),
+            (lang.text("동작", "Action"), action),
+            (
+                lang.text("대상", "Target"),
+                kept_values(&auto.target, &[], lang),
+            ),
+            (lang.text("보호 설정", "Safeguards"), guards),
         ];
         rows.iter().any(|(_, value)| !value.is_empty()).then(|| {
             div()
@@ -3240,7 +3467,7 @@ impl AutomationsPane {
                 .gap(px(space::S1U))
                 .child(
                     self.render_note(
-                        "아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다."
+                        lang.text("아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다.", "These values can't be edited on this screen. Saving keeps them as they are.")
                             .to_string(),
                     )
                     .text_color(rgb(palette.fg3)),
@@ -3260,10 +3487,11 @@ impl AutomationsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let title = if self.editing.is_some() {
-            "자동화 수정"
+            lang.text("자동화 수정", "Edit automation")
         } else {
-            "새 자동화 만들기"
+            lang.text("새 자동화 만들기", "New automation")
         };
         let (save_bg, save_fg) = primary_action_style(palette, !self.saving);
 
@@ -3305,77 +3533,86 @@ impl AutomationsPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick_trigger(kind, cx);
                     }))
-                    .child(kind.label_ko()),
+                    .child(kind.label(lang)),
             );
         }
 
-        let mut card = div()
-            .w_full()
-            .p(px(space::S3_5U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.surface_card))
-            .border_1()
-            .border_color(palette.active_border())
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
-            .child(
-                render_wrap_row_between()
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("auto-draft-enabled")
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flip_enabled(cx);
-                            }))
-                            .child(match (self.editing.is_some(), self.draft_enabled) {
-                                (true, true) => "활성화: 켜짐",
-                                (true, false) => "활성화: 꺼짐",
-                                (false, true) => "생성 후 활성화: 켜짐",
-                                (false, false) => "생성 후 활성화: 꺼짐",
-                            }),
+        let mut card =
+            div()
+                .w_full()
+                .p(px(space::S3_5U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(palette.active_border())
+                .flex()
+                .flex_col()
+                .gap(px(space::S2_5U))
+                .child(
+                    render_wrap_row_between()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .id("auto-draft-enabled")
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::PILL))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flip_enabled(cx);
+                                }))
+                                .child(match (self.editing.is_some(), self.draft_enabled) {
+                                    (true, true) => lang.text("활성화: 켜짐", "Enabled: on"),
+                                    (true, false) => lang.text("활성화: 꺼짐", "Enabled: off"),
+                                    (false, true) => lang
+                                        .text("생성 후 활성화: 켜짐", "Enable after creating: on"),
+                                    (false, false) => lang
+                                        .text("생성 후 활성화: 꺼짐", "Enable after creating: off"),
+                                }),
+                        ),
+                )
+                .child(self.render_input_box(
+                    "auto-field-name",
+                    AutoField::Name,
+                    lang.text(
+                        "자동화 이름 (예: 야간 회귀 점검)",
+                        "Automation name (e.g. nightly regression check)",
                     ),
-            )
-            .child(self.render_input_box(
-                "auto-field-name",
-                AutoField::Name,
-                "자동화 이름 (예: 야간 회귀 점검)",
-                window,
-                palette,
-                cx,
-            ))
-            .child(self.render_input_box(
-                "auto-field-desc",
-                AutoField::Description,
-                "설명 (선택)",
-                window,
-                palette,
-                cx,
-            ))
-            .child(trig_row);
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_input_box(
+                    "auto-field-desc",
+                    AutoField::Description,
+                    lang.text("설명 (선택)", "Description (optional)"),
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(trig_row);
 
         let locked = self.edit_loading || self.saving;
         if self.draft_trigger_type == Some(TriggerKindFilter::Cron) {
             card = card.child(self.render_input_box(
                 "auto-field-cron",
                 AutoField::Cron,
-                "Cron 표현식 (예: 0 9 * * 1-5)",
+                lang.text(
+                    "Cron 표현식 (예: 0 9 * * 1-5)",
+                    "Cron expression (e.g. 0 9 * * 1-5)",
+                ),
                 window,
                 palette,
                 cx,
@@ -3412,7 +3649,7 @@ impl AutomationsPane {
                                     this.pick_event(ev, cx);
                                 }))
                         })
-                        .child(format!("{} ({ev})", event_label_ko(ev))),
+                        .child(format!("{} ({ev})", event_label(ev, lang))),
                 );
             }
             card = card.child(
@@ -3426,7 +3663,7 @@ impl AutomationsPane {
                             .text_size(px(type_scale::XS3))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("실행 이벤트"),
+                            .child(lang.text("실행 이벤트", "Trigger event")),
                     )
                     .child(event_row),
             );
@@ -3441,7 +3678,7 @@ impl AutomationsPane {
                     card = card.child(self.render_input_box(
                         id,
                         field,
-                        filter_field_label_ko(key),
+                        filter_field_label(key, lang),
                         window,
                         palette,
                         cx,
@@ -3483,7 +3720,7 @@ impl AutomationsPane {
                                 this.pick_action(kind, cx);
                             }))
                     })
-                    .child(kind.label_ko()),
+                    .child(kind.label(lang)),
             );
         }
         card = card.child(
@@ -3497,7 +3734,7 @@ impl AutomationsPane {
                         .text_size(px(type_scale::XS3))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
-                        .child("동작 종류"),
+                        .child(lang.text("동작 종류", "Action type")),
                 )
                 .child(action_row),
         );
@@ -3506,7 +3743,7 @@ impl AutomationsPane {
             card = card.child(self.render_input_box(
                 "auto-field-prompt",
                 AutoField::Prompt,
-                "실행 프롬프트 / 지시사항",
+                lang.text("실행 프롬프트 / 지시사항", "Prompt / instructions"),
                 window,
                 palette,
                 cx,
@@ -3517,7 +3754,7 @@ impl AutomationsPane {
             card = card.child(self.render_input_box(
                 "auto-field-message",
                 AutoField::Message,
-                "PM에게 보낼 메시지",
+                lang.text("PM에게 보낼 메시지", "Message for the PM"),
                 window,
                 palette,
                 cx,
@@ -3531,15 +3768,19 @@ impl AutomationsPane {
                 .items_center()
                 .gap(px(space::S1_5U));
             for (ix, (flag, label, on)) in [
-                ("comment", "이슈에 댓글 달기", self.draft_triage_comment),
+                (
+                    "comment",
+                    lang.text("이슈에 댓글 달기", "Comment on the issue"),
+                    self.draft_triage_comment,
+                ),
                 (
                     "closeRejected",
-                    "거절된 이슈 닫기",
+                    lang.text("거절된 이슈 닫기", "Close rejected issues"),
                     self.draft_triage_close_rejected,
                 ),
                 (
                     "autoStart",
-                    "준비된 이슈 자동 시작",
+                    lang.text("준비된 이슈 자동 시작", "Start ready issues automatically"),
                     self.draft_triage_auto_start,
                 ),
             ]
@@ -3582,7 +3823,7 @@ impl AutomationsPane {
             card = card.child(policy_row).child(self.render_input_box(
                 "auto-field-instructions",
                 AutoField::Instructions,
-                "분류 지침 (선택)",
+                lang.text("분류 지침 (선택)", "Triage guidelines (optional)"),
                 window,
                 palette,
                 cx,
@@ -3622,7 +3863,7 @@ impl AutomationsPane {
                                 this.pick_overlap_policy(policy, cx);
                             }))
                     })
-                    .child(overlap_policy_label_ko(policy)),
+                    .child(overlap_policy_label(policy, lang)),
             );
         }
 
@@ -3639,7 +3880,10 @@ impl AutomationsPane {
                     .text_size(px(type_scale::XS3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
-                    .child("보호 설정 (중복 실행 방지)"),
+                    .child(lang.text(
+                        "보호 설정 (중복 실행 방지)",
+                        "Safeguards (prevent duplicate runs)",
+                    )),
             )
             .child(overlap_row);
 
@@ -3650,7 +3894,10 @@ impl AutomationsPane {
                 .child(self.render_input_box(
                     "auto-field-guard-max-concurrent",
                     AutoField::GuardMaxConcurrent,
-                    "동시 실행 상한 (정수 ≥ 1, 비우면 기본값)",
+                    lang.text(
+                        "동시 실행 상한 (정수 ≥ 1, 비우면 기본값)",
+                        "Concurrent run limit (whole number ≥ 1, empty for default)",
+                    ),
                     window,
                     palette,
                     cx,
@@ -3658,7 +3905,10 @@ impl AutomationsPane {
                 .child(self.render_input_box(
                     "auto-field-guard-max-per-day",
                     AutoField::GuardMaxPerDay,
-                    "하루 최대 실행 수 (정수 ≥ 1, 비우면 무제한)",
+                    lang.text(
+                        "하루 최대 실행 수 (정수 ≥ 1, 비우면 무제한)",
+                        "Daily run limit (whole number ≥ 1, empty for no limit)",
+                    ),
                     window,
                     palette,
                     cx,
@@ -3695,9 +3945,9 @@ impl AutomationsPane {
                                     }))
                                 })
                                 .child(if quiet_on {
-                                    "● 조용한 시간 켜짐"
+                                    lang.text("● 조용한 시간 켜짐", "● Quiet hours on")
                                 } else {
-                                    "○ 조용한 시간 꺼짐"
+                                    lang.text("○ 조용한 시간 꺼짐", "○ Quiet hours off")
                                 }),
                         )
                         .child(
@@ -3730,9 +3980,9 @@ impl AutomationsPane {
                                     }))
                                 })
                                 .child(if catch_up_on {
-                                    "● 놓친 실행 보충"
+                                    lang.text("● 놓친 실행 보충", "● Catch up missed runs")
                                 } else {
-                                    "○ 놓친 실행 건너뜀"
+                                    lang.text("○ 놓친 실행 건너뜀", "○ Skip missed runs")
                                 }),
                         ),
                 );
@@ -3741,7 +3991,10 @@ impl AutomationsPane {
                     .child(self.render_input_box(
                         "auto-field-guard-quiet-start",
                         AutoField::GuardQuietStart,
-                        "조용한 시간 시작 (HH:MM, 예: 22:00)",
+                        lang.text(
+                            "조용한 시간 시작 (HH:MM, 예: 22:00)",
+                            "Quiet hours start (HH:MM, e.g. 22:00)",
+                        ),
                         window,
                         palette,
                         cx,
@@ -3749,7 +4002,10 @@ impl AutomationsPane {
                     .child(self.render_input_box(
                         "auto-field-guard-quiet-end",
                         AutoField::GuardQuietEnd,
-                        "조용한 시간 종료 (HH:MM, 예: 07:00)",
+                        lang.text(
+                            "조용한 시간 종료 (HH:MM, 예: 07:00)",
+                            "Quiet hours end (HH:MM, e.g. 07:00)",
+                        ),
                         window,
                         palette,
                         cx,
@@ -3763,14 +4019,15 @@ impl AutomationsPane {
                 && trigger_kind(&auto.trigger) != Some(kind)
             {
                 card = card.child(
-                    self.render_note(format!(
+                    self.render_note(lang_format!(
+                        lang,
                         "저장하면 지금 조건({})이 새 조건({})으로 바뀝니다.",
-                        kept_values(&auto.trigger, &[]),
-                        format_trigger_summary(&new_trigger(
-                            kind,
-                            self.cron_composer.text().trim(),
-                            &self.draft_event
-                        ))
+                        "Saving replaces the current condition ({}) with the new one ({}).",
+                        kept_values(&auto.trigger, &[], lang),
+                        format_trigger_summary(
+                            &new_trigger(kind, self.cron_composer.text().trim(), &self.draft_event),
+                            lang
+                        )
                     ))
                     .text_color(rgb(palette.needs)),
                 );
@@ -3791,7 +4048,10 @@ impl AutomationsPane {
                             .id("auto-editor-loading")
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("최신 자동화 정의를 불러오는 중…"),
+                            .child(lang.text(
+                                "최신 자동화 정의를 불러오는 중…",
+                                "Loading the latest automation definition…",
+                            )),
                     )
                 })
                 .child(
@@ -3811,7 +4071,7 @@ impl AutomationsPane {
                             this.close_editor();
                             cx.notify();
                         }))
-                        .child("취소"),
+                        .child(lang.text("취소", "Cancel")),
                 )
                 .child(
                     div()
@@ -3829,9 +4089,9 @@ impl AutomationsPane {
                                 .on_click(cx.listener(|this, _, _, cx| this.save_editor(cx)))
                         })
                         .child(if self.edit_loading {
-                            "불러오는 중…"
+                            lang.text("불러오는 중…", "Loading…")
                         } else {
-                            "저장"
+                            lang.text("저장", "Save")
                         }),
                 ),
         )
@@ -3843,6 +4103,7 @@ impl AutomationsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = div()
             .w_full()
             .flex()
@@ -3887,7 +4148,7 @@ impl AutomationsPane {
                         this.trigger_filter = f;
                         cx.notify();
                     }))
-                    .child(f.label_ko()),
+                    .child(f.label(lang)),
             );
         }
         col = col.child(self.probe_children("auto-trig-filters", filter_row));
@@ -3916,14 +4177,14 @@ impl AutomationsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("등록된 자동화가 없습니다."),
+                            .child(lang.text("등록된 자동화가 없습니다.", "No automations yet.")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(
-                                "상단의 + 새 자동화 버튼으로 예약 또는 수동 자동화를 추가하세요.",
+                                lang.text("상단의 + 새 자동화 버튼으로 예약 또는 수동 자동화를 추가하세요.", "Use + New automation at the top to add a scheduled or manual automation."),
                             ),
                     ),
             );
@@ -3938,12 +4199,12 @@ impl AutomationsPane {
             let id_del = auto.id.clone();
             let auto_edit = auto.clone();
             let next_enabled = !auto.enabled;
-            let trig_summary = format_trigger_summary(&auto.trigger);
+            let trig_summary = format_trigger_summary(&auto.trigger, lang);
             let desc = auto
                 .description
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("설명 없음")
+                .unwrap_or(lang.text("설명 없음", "No description"))
                 .to_string();
 
             col = col.child(
@@ -3980,7 +4241,11 @@ impl AutomationsPane {
                                         status_pill(
                                             palette,
                                             if auto.enabled { "●" } else { "○" },
-                                            if auto.enabled { "활성" } else { "비활성" },
+                                            if auto.enabled {
+                                                lang.text("활성", "On")
+                                            } else {
+                                                lang.text("비활성", "Off")
+                                            },
                                             if auto.enabled {
                                                 StatusTone::Done
                                             } else {
@@ -4036,7 +4301,7 @@ impl AutomationsPane {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.run_now(id_run.clone(), cx);
                                     }))
-                                    .child("지금 실행"),
+                                    .child(lang.text("지금 실행", "Run now")),
                             )
                             .child(
                                 div()
@@ -4055,7 +4320,11 @@ impl AutomationsPane {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_enabled(id_toggle.clone(), next_enabled, cx);
                                     }))
-                                    .child(if auto.enabled { "끄기" } else { "켜기" }),
+                                    .child(if auto.enabled {
+                                        lang.text("끄기", "Turn off")
+                                    } else {
+                                        lang.text("켜기", "Turn on")
+                                    }),
                             )
                             .child(
                                 div()
@@ -4074,7 +4343,7 @@ impl AutomationsPane {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_edit_editor(&auto_edit, cx);
                                     }))
-                                    .child("편집"),
+                                    .child(lang.text("편집", "Edit")),
                             )
                             .child(
                                 div()
@@ -4093,7 +4362,7 @@ impl AutomationsPane {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.duplicate_item(id_dup.clone(), cx);
                                     }))
-                                    .child("복제"),
+                                    .child(lang.text("복제", "Duplicate")),
                             )
                             .child(
                                 div()
@@ -4111,7 +4380,7 @@ impl AutomationsPane {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.delete_item(id_del.clone(), cx);
                                     }))
-                                    .child("삭제"),
+                                    .child(lang.text("삭제", "Delete")),
                             ),
                     ),
             );
@@ -4120,6 +4389,7 @@ impl AutomationsPane {
     }
 
     fn render_runs_tab(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+        let lang = self.display_lang;
         let mut filter_row = div()
             .flex()
             .flex_wrap()
@@ -4153,7 +4423,7 @@ impl AutomationsPane {
                         this.run_filter = f;
                         cx.notify();
                     }))
-                    .child(f.label_ko()),
+                    .child(f.label(lang)),
             );
         }
 
@@ -4181,7 +4451,12 @@ impl AutomationsPane {
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child(format!("예정된 실행 ({})", self.upcoming.len())),
+                        .child(lang_format!(
+                            lang,
+                            "예정된 실행 ({})",
+                            "Upcoming runs ({})",
+                            self.upcoming.len()
+                        )),
                 );
             if let Some(ref err) = self.upcoming_error {
                 upcoming_box = upcoming_box.child(
@@ -4195,11 +4470,14 @@ impl AutomationsPane {
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
-                        .child("예정된 자동화 실행이 없습니다."),
+                        .child(lang.text(
+                            "예정된 자동화 실행이 없습니다.",
+                            "No upcoming automation runs.",
+                        )),
                 );
             } else {
                 for (ux, item) in self.upcoming.iter().enumerate() {
-                    let (name, at, skipped) = format_upcoming_entry_label(item);
+                    let (name, at, skipped) = format_upcoming_entry_label(item, lang);
                     let trailing = div()
                         .flex()
                         .items_center()
@@ -4212,7 +4490,12 @@ impl AutomationsPane {
                                 .child(at),
                         )
                         .when(skipped, |d| {
-                            d.child(status_pill(palette, "•", "건너뜀 예정", StatusTone::Idle))
+                            d.child(status_pill(
+                                palette,
+                                "•",
+                                lang.text("건너뜀 예정", "Will be skipped"),
+                                StatusTone::Idle,
+                            ))
                         })
                         .into_any_element();
                     upcoming_box =
@@ -4256,13 +4539,13 @@ impl AutomationsPane {
                     .text_center()
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
-                    .child("표시할 실행 이력이 없습니다."),
+                    .child(lang.text("표시할 실행 이력이 없습니다.", "No run history to show.")),
             );
         }
 
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         for (ix, run) in visible.into_iter().enumerate() {
-            let (status_label, tone) = run_status_badge(&run.status);
+            let (status_label, tone) = run_status_badge(&run.status, lang);
             let can_cancel = matches!(
                 run.status.trim().to_ascii_lowercase().as_str(),
                 "queued" | "running"
@@ -4285,35 +4568,35 @@ impl AutomationsPane {
             let flow_steps = match run.status.trim().to_ascii_lowercase().as_str() {
                 "running" => Some([
                     NaraFlowStep {
-                        label: "대기".to_string(),
+                        label: lang.text("대기", "Queued").to_string(),
                         owner: run.triggered_by.clone(),
                         state: PartState::Done,
                     },
                     NaraFlowStep {
-                        label: "실행".to_string(),
-                        owner: "자동화".to_string(),
+                        label: lang.text("실행", "Run").to_string(),
+                        owner: lang.text("자동화", "Automation").to_string(),
                         state: PartState::Running,
                     },
                     NaraFlowStep {
-                        label: "완료".to_string(),
-                        owner: "결과".to_string(),
+                        label: lang.text("완료", "Done").to_string(),
+                        owner: lang.text("결과", "Result").to_string(),
                         state: PartState::Idle,
                     },
                 ]),
                 "failed" | "error" => Some([
                     NaraFlowStep {
-                        label: "대기".to_string(),
+                        label: lang.text("대기", "Queued").to_string(),
                         owner: run.triggered_by.clone(),
                         state: PartState::Done,
                     },
                     NaraFlowStep {
-                        label: "실행".to_string(),
-                        owner: "자동화".to_string(),
+                        label: lang.text("실행", "Run").to_string(),
+                        owner: lang.text("자동화", "Automation").to_string(),
                         state: PartState::Failed,
                     },
                     NaraFlowStep {
-                        label: "완료".to_string(),
-                        owner: "결과".to_string(),
+                        label: lang.text("완료", "Done").to_string(),
+                        owner: lang.text("결과", "Result").to_string(),
                         state: PartState::Idle,
                     },
                 ]),
@@ -4393,7 +4676,7 @@ impl AutomationsPane {
                                         .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_click(move |_, _, _| open_session_cb(sid.clone()))
-                                        .child("세션 열기 →"),
+                                        .child(lang.text("세션 열기 →", "Open session →")),
                                 )
                             })
                             .when(can_cancel, |d| {
@@ -4413,7 +4696,7 @@ impl AutomationsPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cancel_run(run_id_cancel.clone(), cx);
                                         }))
-                                        .child("실행 취소"),
+                                        .child(lang.text("실행 취소", "Cancel run")),
                                 )
                             }),
                     ),
@@ -4428,14 +4711,21 @@ impl AutomationsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.transfer_busy);
         let lines = self
             .exported
             .as_ref()
-            .map(SavedAutomations::lines)
+            .map(|saved| saved.lines(lang))
             .filter(|lines| !lines.is_empty())
             .unwrap_or_else(|| {
-                vec!["모든 자동화를 ZIP 파일 하나로 묶어 다운로드 폴더에 저장해요.".to_string()]
+                vec![
+                    lang.text(
+                        "모든 자동화를 ZIP 파일 하나로 묶어 다운로드 폴더에 저장해요.",
+                        "Saves every automation as one ZIP file in the Downloads folder.",
+                    )
+                    .to_string(),
+                ]
             });
         let has_file = self
             .exported
@@ -4456,7 +4746,7 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("자동화 내보내기"),
+                                    .child(lang.text("자동화 내보내기", "Export automations")),
                             )
                             .child(
                                 div()
@@ -4483,7 +4773,7 @@ impl AutomationsPane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.save_export(cx);
                                             }))
-                                            .child("파일로 저장"),
+                                            .child(lang.text("파일로 저장", "Save to file")),
                                     )
                                     .children(has_file.then(|| {
                                         div()
@@ -4501,7 +4791,7 @@ impl AutomationsPane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.copy_export_path(cx);
                                             }))
-                                            .child("경로 복사")
+                                            .child(lang.text("경로 복사", "Copy path"))
                                     })),
                             ),
                     )
@@ -4536,12 +4826,15 @@ impl AutomationsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("자동화 가져오기"),
+                            .child(lang.text("자동화 가져오기", "Import automations")),
                     )
                     .child(self.render_input_box(
                         "auto-field-import",
                         AutoField::ImportJson,
-                        "저장한 ZIP 파일의 전체 경로나 자동화 JSON을 붙여 넣어 주세요.",
+                        lang.text(
+                            "저장한 ZIP 파일의 전체 경로나 자동화 JSON을 붙여 넣어 주세요.",
+                            "Paste the full path of a saved ZIP file or the automation JSON.",
+                        ),
                         window,
                         palette,
                         cx,
@@ -4573,7 +4866,7 @@ impl AutomationsPane {
                                             cx.notify();
                                         }
                                     }))
-                                    .child("클립보드 붙여넣기"),
+                                    .child(lang.text("클립보드 붙여넣기", "Paste clipboard")),
                             )
                             .child(
                                 div()
@@ -4590,7 +4883,7 @@ impl AutomationsPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.execute_import_json(cx);
                                     }))
-                                    .child("가져오기 실행"),
+                                    .child(lang.text("가져오기 실행", "Import")),
                             ),
                     ),
             )
@@ -4715,6 +5008,7 @@ impl EntityInputHandler for AutomationsPane {
 
 impl Render for AutomationsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -4749,7 +5043,13 @@ impl Render for AutomationsPane {
         let closed_failures: Vec<String> = self
             .closed_failures
             .iter()
-            .map(|failure| format!("{failure} 새로고침을 누르면 이 알림이 사라집니다."))
+            .map(|failure| {
+                lang_format!(
+                    lang,
+                    "{failure} 새로고침을 누르면 이 알림이 사라집니다.",
+                    "{failure} Press Refresh to dismiss this notice."
+                )
+            })
             .collect();
         for err in self
             .editor_notice
@@ -4989,18 +5289,20 @@ mod tests {
     #[test]
     fn parse_import_accepts_bundle_array_and_single_object() {
         let bundle = r#"{"automations":[{"name":"Nightly","enabled":true,"trigger":{"type":"cron","cron":"0 9 * * *"}}]}"#;
-        let parsed = parse_import_automations_payload(bundle).unwrap();
+        let parsed = parse_import_automations_payload(bundle, NaraDisplayLang::Ko).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "Nightly");
         assert!(parsed[0].enabled);
 
         let single = r#"{"name":"One","trigger":{"type":"manual"}}"#;
-        let single_parsed = parse_import_automations_payload(single).unwrap();
+        let single_parsed = parse_import_automations_payload(single, NaraDisplayLang::Ko).unwrap();
         assert_eq!(single_parsed.len(), 1);
         assert_eq!(single_parsed[0].name, "One");
 
-        assert!(parse_import_automations_payload("").is_err());
-        assert!(parse_import_automations_payload(r#"{"automations":[]}"#).is_err());
+        assert!(parse_import_automations_payload("", NaraDisplayLang::Ko).is_err());
+        assert!(
+            parse_import_automations_payload(r#"{"automations":[]}"#, NaraDisplayLang::Ko).is_err()
+        );
     }
 
     #[test]
@@ -5009,7 +5311,7 @@ mod tests {
         assert!(!TriggerKindFilter::Event.matches(&json!({ "type": "cron" })));
         assert!(RunStatusFilter::Failed.matches("cancelled"));
         assert!(RunStatusFilter::Running.matches("running"));
-        assert_eq!(run_status_badge("queued").0, "대기 중");
+        assert_eq!(run_status_badge("queued", NaraDisplayLang::Ko).0, "대기 중");
     }
 
     #[test]
@@ -5043,25 +5345,28 @@ mod tests {
             "run": { "id": "r-1", "automationId": "a-1", "status": "running" }
         });
         assert!(matches!(
-            parse_run_automation_value(started).unwrap(),
+            parse_run_automation_value(started, NaraDisplayLang::Ko).unwrap(),
             RunAutomationOutcome::Started { .. }
         ));
         let conflict = json!({ "status": "conflict", "existing": [] });
         assert!(matches!(
-            parse_run_automation_value(conflict).unwrap(),
+            parse_run_automation_value(conflict, NaraDisplayLang::Ko).unwrap(),
             RunAutomationOutcome::Conflict { .. }
         ));
         let bare = json!({ "id": "r-2", "automationId": "a-1", "status": "running" });
         assert!(matches!(
-            parse_run_automation_value(bare).unwrap(),
+            parse_run_automation_value(bare, NaraDisplayLang::Ko).unwrap(),
             RunAutomationOutcome::Started { .. }
         ));
-        assert!(parse_run_automation_value(json!("invalid")).is_err());
-        let (name, at, skipped) = format_upcoming_entry_label(&json!({
-            "name": "Morning Sync",
-            "at": "2026-12-22T09:00:00Z",
-            "skipped": true
-        }));
+        assert!(parse_run_automation_value(json!("invalid"), NaraDisplayLang::Ko).is_err());
+        let (name, at, skipped) = format_upcoming_entry_label(
+            &json!({
+                "name": "Morning Sync",
+                "at": "2026-12-22T09:00:00Z",
+                "skipped": true
+            }),
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(name, "Morning Sync");
         assert_eq!(at, "2026-12-22T09:00:00Z");
         assert!(skipped);
@@ -5079,15 +5384,21 @@ mod tests {
             json!({ "type": "event", "event": "pr.checks_failed" })
         );
         assert_eq!(
-            format_trigger_summary(&json!({ "type": "event", "event": "github.issue.opened" })),
+            format_trigger_summary(
+                &json!({ "type": "event", "event": "github.issue.opened" }),
+                NaraDisplayLang::Ko
+            ),
             "이벤트 · issue.opened"
         );
         assert_eq!(
-            format_trigger_summary(&json!({
-                "type": "event",
-                "event": "pr.checks_failed",
-                "filter": { "branches": ["main"], "labels": ["ci"] }
-            })),
+            format_trigger_summary(
+                &json!({
+                    "type": "event",
+                    "event": "pr.checks_failed",
+                    "filter": { "branches": ["main"], "labels": ["ci"] }
+                }),
+                NaraDisplayLang::Ko
+            ),
             "이벤트 · pr.checks_failed (필터 2개)"
         );
     }
@@ -5135,12 +5446,15 @@ mod tests {
         assert!(draft.guard_quiet_enabled);
         assert!(draft.guard_catch_up_missed);
 
-        assert_eq!(draft.edits(&base, true), UpdateAutomationRequest::default());
+        assert_eq!(
+            draft.edits(&base, true, NaraDisplayLang::Ko),
+            UpdateAutomationRequest::default()
+        );
 
         draft.filter_authors = "alice, bob".to_string();
         draft.triage_close_rejected = true;
         draft.guard_max_per_day = "8".to_string();
-        let patch = draft.edits(&base, true);
+        let patch = draft.edits(&base, true, NaraDisplayLang::Ko);
         let trig = patch.trigger.unwrap();
         assert_eq!(trig["futureTrigger"], json!(1));
         assert_eq!(trig["filter"]["custom"], json!(["x"]));
@@ -5181,20 +5495,36 @@ mod tests {
             guard_quiet_end: DEFAULT_QUIET_END.to_string(),
             guard_catch_up_missed: false,
         };
-        assert!(base_create.validate_for_save(None, true).is_err());
+        assert!(
+            base_create
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
 
         let mut manual_triage = base_create.clone();
         manual_triage.kind = Some(TriggerKindFilter::Manual);
-        assert!(manual_triage.validate_for_save(None, true).is_err());
+        assert!(
+            manual_triage
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
 
         let mut msg_draft = base_create.clone();
         msg_draft.kind = Some(TriggerKindFilter::Event);
         msg_draft.action_kind = Some(ActionKind::MessagePm);
-        assert!(msg_draft.validate_for_save(None, true).is_err());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
         msg_draft.message = "ping pm".to_string();
-        assert!(msg_draft.validate_for_save(None, true).is_ok());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_ok()
+        );
 
-        let req = msg_draft.creation(json!({ "projectId": "p-1" }), true);
+        let req = msg_draft.creation(json!({ "projectId": "p-1" }), true, NaraDisplayLang::Ko);
         assert_eq!(
             req.trigger,
             json!({ "type": "event", "event": "pr.checks_failed" })
@@ -5206,16 +5536,32 @@ mod tests {
         assert_eq!(req.guards, json!({}));
 
         msg_draft.guard_max_concurrent = "0".to_string();
-        assert!(msg_draft.validate_for_save(None, true).is_err());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
         msg_draft.guard_max_concurrent = "2".to_string();
         msg_draft.guard_max_per_day = "0".to_string();
-        assert!(msg_draft.validate_for_save(None, true).is_err());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
         msg_draft.guard_max_per_day = "5".to_string();
         msg_draft.guard_quiet_enabled = true;
         msg_draft.guard_quiet_start = "bad".to_string();
-        assert!(msg_draft.validate_for_save(None, true).is_err());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_err()
+        );
         msg_draft.guard_quiet_start = "23:00".to_string();
-        assert!(msg_draft.validate_for_save(None, true).is_ok());
+        assert!(
+            msg_draft
+                .validate_for_save(None, true, NaraDisplayLang::Ko)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -5255,7 +5601,7 @@ mod tests {
         let mut mine = AutomationDraft::of(&base);
         mine.filter_branches = "release".to_string();
         mine.guard_max_concurrent = "2".to_string();
-        let (_, clashes) = mine.rebase(&base, &latest, true);
+        let (_, clashes) = mine.rebase(&base, &latest, true, NaraDisplayLang::Ko);
         assert!(clashes.contains(&"조건"));
         assert!(clashes.contains(&"보호 설정"));
     }
@@ -5276,27 +5622,33 @@ mod tests {
         let mut mine = AutomationDraft::of(&base_session);
         mine.name = "after".to_string();
         mine.prompt = "mine".to_string();
-        let (rebased, clashes) = mine.rebase(&base_session, &remote_triage, true);
+        let (rebased, clashes) =
+            mine.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
         assert_eq!(clashes, vec![ACTION_KIND]);
         assert_eq!(rebased.action_kind, Some(ActionKind::Triage));
         assert_eq!(rebased.instructions, "theirs");
         assert_eq!(rebased.prompt, "mine");
-        let second_edits = rebased.edits(&remote_triage, true);
+        let second_edits = rebased.edits(&remote_triage, true, NaraDisplayLang::Ko);
         assert_eq!(second_edits.name.as_deref(), Some("after"));
         assert!(second_edits.action.is_none());
 
         let mut user_switched = AutomationDraft::of(&base_session);
         user_switched.action_kind = Some(ActionKind::MessagePm);
         user_switched.message = "hi".to_string();
-        let (_, switch_clashes) = user_switched.rebase(&base_session, &remote_triage, true);
+        let (_, switch_clashes) =
+            user_switched.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
         assert_eq!(switch_clashes, vec!["동작"]);
 
         let mut remote_prompt_kind = base_session.clone();
         remote_prompt_kind.action = json!({ "type": "prompt", "prompt": "ask" });
         let mut mine_prompt = AutomationDraft::of(&base_session);
         mine_prompt.prompt = "updated".to_string();
-        let (merged_kind, kind_clashes) =
-            mine_prompt.rebase(&base_session, &remote_prompt_kind, true);
+        let (merged_kind, kind_clashes) = mine_prompt.rebase(
+            &base_session,
+            &remote_prompt_kind,
+            true,
+            NaraDisplayLang::Ko,
+        );
         assert!(kind_clashes.is_empty());
         assert_eq!(merged_kind.action_kind, Some(ActionKind::Prompt));
         assert_eq!(merged_kind.prompt, "updated");
@@ -5330,7 +5682,8 @@ mod tests {
         let mut local_fields = AutomationDraft::of(&base_triage);
         local_fields.triage_comment = false;
         local_fields.overlap_policy = "queue".to_string();
-        let (merged, merged_clashes) = local_fields.rebase(&base_triage, &remote_fields, true);
+        let (merged, merged_clashes) =
+            local_fields.rebase(&base_triage, &remote_fields, true, NaraDisplayLang::Ko);
         assert!(merged_clashes.is_empty());
         assert!(!merged.triage_comment);
         assert!(merged.triage_auto_start);
@@ -5343,7 +5696,7 @@ mod tests {
         assert_eq!(merged.guard_quiet_end, "05:00");
         assert!(merged.guard_catch_up_missed);
 
-        let patch = merged.edits(&remote_fields, true);
+        let patch = merged.edits(&remote_fields, true, NaraDisplayLang::Ko);
         let act = patch.action.unwrap();
         assert_eq!(act["instructions"], json!("remote instructions"));
         assert_eq!(act["policy"]["comment"], json!(false));
@@ -5375,7 +5728,8 @@ mod tests {
 
         let mut mine = AutomationDraft::of(&base_session);
         mine.prompt = "mine".to_string();
-        let (mut after_clash, clashes) = mine.rebase(&base_session, &remote_triage, true);
+        let (mut after_clash, clashes) =
+            mine.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
         assert_eq!(clashes, vec![ACTION_KIND]);
         assert_eq!(after_clash.action_kind, Some(ActionKind::Triage));
         assert_eq!(after_clash.prompt, "mine");
@@ -5383,11 +5737,11 @@ mod tests {
         after_clash.instructions = "my triage".to_string();
         after_clash.triage_auto_start = true;
         let (second_merged, second_clashes) =
-            after_clash.rebase(&remote_triage, &remote_triage, true);
+            after_clash.rebase(&remote_triage, &remote_triage, true, NaraDisplayLang::Ko);
         assert!(second_clashes.is_empty());
         assert_eq!(second_merged.instructions, "my triage");
         assert!(second_merged.triage_auto_start);
-        let second_patch = second_merged.edits(&remote_triage, true);
+        let second_patch = second_merged.edits(&remote_triage, true, NaraDisplayLang::Ko);
         let act = second_patch.action.unwrap();
         assert_eq!(act["instructions"], json!("my triage"));
         assert_eq!(act["policy"]["autoStart"], json!(true));
@@ -5405,15 +5759,24 @@ mod tests {
         let mut mine_msg = AutomationDraft::of(&base_msg);
         mine_msg.name = "msg-2".to_string();
         mine_msg.message = "new msg".to_string();
-        let (msg_after_clash, msg_clashes) = mine_msg.rebase(&base_msg, &remote_session, true);
+        let (msg_after_clash, msg_clashes) =
+            mine_msg.rebase(&base_msg, &remote_session, true, NaraDisplayLang::Ko);
         assert_eq!(msg_clashes, vec![ACTION_KIND]);
         assert_eq!(msg_after_clash.action_kind, Some(ActionKind::StartSession));
         let (msg_second, msg_second_clashes) =
-            msg_after_clash.rebase(&remote_session, &remote_session, true);
+            msg_after_clash.rebase(&remote_session, &remote_session, true, NaraDisplayLang::Ko);
         assert!(msg_second_clashes.is_empty());
-        assert!(msg_second.edits(&remote_session, true).action.is_none());
+        assert!(
+            msg_second
+                .edits(&remote_session, true, NaraDisplayLang::Ko)
+                .action
+                .is_none()
+        );
         assert_eq!(
-            msg_second.edits(&remote_session, true).name.as_deref(),
+            msg_second
+                .edits(&remote_session, true, NaraDisplayLang::Ko)
+                .name
+                .as_deref(),
             Some("msg-2")
         );
 
@@ -5435,22 +5798,30 @@ mod tests {
         mine_triage.name = "tri-2".to_string();
         mine_triage.instructions = "edited".to_string();
         mine_triage.triage_auto_start = true;
-        let (tri_after_clash, tri_clashes) =
-            mine_triage.rebase(&base_triage, &remote_sess_from_triage, true);
+        let (tri_after_clash, tri_clashes) = mine_triage.rebase(
+            &base_triage,
+            &remote_sess_from_triage,
+            true,
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(tri_clashes, vec![ACTION_KIND]);
         assert_eq!(tri_after_clash.action_kind, Some(ActionKind::StartSession));
-        let (tri_second, tri_second_clashes) =
-            tri_after_clash.rebase(&remote_sess_from_triage, &remote_sess_from_triage, true);
+        let (tri_second, tri_second_clashes) = tri_after_clash.rebase(
+            &remote_sess_from_triage,
+            &remote_sess_from_triage,
+            true,
+            NaraDisplayLang::Ko,
+        );
         assert!(tri_second_clashes.is_empty());
         assert!(
             tri_second
-                .edits(&remote_sess_from_triage, true)
+                .edits(&remote_sess_from_triage, true, NaraDisplayLang::Ko)
                 .action
                 .is_none()
         );
         assert_eq!(
             tri_second
-                .edits(&remote_sess_from_triage, true)
+                .edits(&remote_sess_from_triage, true, NaraDisplayLang::Ko)
                 .name
                 .as_deref(),
             Some("tri-2")
@@ -5459,11 +5830,20 @@ mod tests {
         let mut round_trip = AutomationDraft::of(&base_session);
         round_trip.name = "renamed".to_string();
         round_trip.triage_auto_start = true;
-        let (rt_merged, rt_clashes) = round_trip.rebase(&base_session, &base_session, true);
+        let (rt_merged, rt_clashes) =
+            round_trip.rebase(&base_session, &base_session, true, NaraDisplayLang::Ko);
         assert!(rt_clashes.is_empty());
-        assert!(rt_merged.edits(&base_session, true).action.is_none());
+        assert!(
+            rt_merged
+                .edits(&base_session, true, NaraDisplayLang::Ko)
+                .action
+                .is_none()
+        );
         assert_eq!(
-            rt_merged.edits(&base_session, true).name.as_deref(),
+            rt_merged
+                .edits(&base_session, true, NaraDisplayLang::Ko)
+                .name
+                .as_deref(),
             Some("renamed")
         );
 
@@ -5472,15 +5852,21 @@ mod tests {
         let mut user_triage = AutomationDraft::of(&base_session);
         user_triage.action_kind = Some(ActionKind::Triage);
         let (invalid_merged, invalid_clashes) =
-            user_triage.rebase(&base_session, &remote_manual, true);
+            user_triage.rebase(&base_session, &remote_manual, true, NaraDisplayLang::Ko);
         assert!(invalid_clashes.is_empty());
-        assert!(post_rebase_invalid_triage(&invalid_merged, &remote_manual).is_some());
+        assert!(
+            post_rebase_invalid_triage(&invalid_merged, &remote_manual, NaraDisplayLang::Ko)
+                .is_some()
+        );
 
         let mut legacy_triage_cron = base_triage.clone();
         legacy_triage_cron.trigger = json!({ "type": "cron", "expression": "0 9 * * 1" });
         let mut legacy_rename = AutomationDraft::of(&legacy_triage_cron);
         legacy_rename.name = "legacy-renamed".to_string();
-        assert!(post_rebase_invalid_triage(&legacy_rename, &legacy_triage_cron).is_none());
+        assert!(
+            post_rebase_invalid_triage(&legacy_rename, &legacy_triage_cron, NaraDisplayLang::Ko)
+                .is_none()
+        );
 
         let mut zero_day_record = base_session.clone();
         zero_day_record.guards = json!({ "overlapPolicy": "skip-if-running", "maxPerDay": 0 });
@@ -5488,12 +5874,12 @@ mod tests {
         overlap_only.overlap_policy = "queue".to_string();
         assert!(
             overlap_only
-                .validate_for_save(Some(&zero_day_record), false)
+                .validate_for_save(Some(&zero_day_record), false, NaraDisplayLang::Ko)
                 .is_ok()
         );
         assert!(
             overlap_only
-                .validate_for_save(Some(&zero_day_record), true)
+                .validate_for_save(Some(&zero_day_record), true, NaraDisplayLang::Ko)
                 .is_err()
         );
     }

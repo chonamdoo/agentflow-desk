@@ -1,4 +1,5 @@
 use super::{reassigned_after_approval, saved_captions, typed_value};
+use crate::ui_components::nara::NaraDisplayLang;
 use serde_json::json;
 
 #[test]
@@ -13,19 +14,27 @@ fn each_button_sends_the_name_the_server_reads() {
         ("approve", "acme/app", "targetRepo"),
     ] {
         assert_eq!(
-            typed_value(action, &format!(" {typed} "), "this-draft"),
+            typed_value(
+                action,
+                &format!(" {typed} "),
+                "this-draft",
+                NaraDisplayLang::Ko
+            ),
             Ok(Some((field, typed.to_string()))),
             "{action}"
         );
     }
     for action in ["approve", "publish", "evaluate-reopen", "split"] {
         assert_eq!(
-            typed_value(action, "  ", "this-draft"),
+            typed_value(action, "  ", "this-draft", NaraDisplayLang::Ko),
             Ok(None),
             "{action}"
         );
     }
-    assert_eq!(typed_value("publish", "acme/app", "this-draft"), Ok(None));
+    assert_eq!(
+        typed_value("publish", "acme/app", "this-draft", NaraDisplayLang::Ko),
+        Ok(None)
+    );
 }
 
 #[test]
@@ -40,7 +49,7 @@ fn a_button_without_its_value_sends_nothing() {
         ("tracking", ""),
     ] {
         assert!(
-            typed_value(action, typed, "this-draft").is_err(),
+            typed_value(action, typed, "this-draft", NaraDisplayLang::Ko).is_err(),
             "{action} {typed:?}"
         );
     }
@@ -48,8 +57,24 @@ fn a_button_without_its_value_sends_nothing() {
 
 #[test]
 fn an_assignee_the_server_would_cut_is_not_sent() {
-    assert!(typed_value("tracking", &"가".repeat(80), "this-draft").is_ok());
-    assert!(typed_value("tracking", &"가".repeat(81), "this-draft").is_err());
+    assert!(
+        typed_value(
+            "tracking",
+            &"가".repeat(80),
+            "this-draft",
+            NaraDisplayLang::Ko
+        )
+        .is_ok()
+    );
+    assert!(
+        typed_value(
+            "tracking",
+            &"가".repeat(81),
+            "this-draft",
+            NaraDisplayLang::Ko
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -85,5 +110,5 @@ fn a_draft_with_nothing_saved_shows_no_extra_words() {
             "lastReopenDecision": null
         }
     });
-    assert!(saved_captions(&fresh).is_empty());
+    assert!(saved_captions(&fresh, NaraDisplayLang::Ko).is_empty());
 }

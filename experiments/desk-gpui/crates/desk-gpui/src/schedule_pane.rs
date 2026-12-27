@@ -1,5 +1,7 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{render_fill_column, render_fill_column_compact, render_row_between};
+use desk_ui_kit::lang_format;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +28,15 @@ const MS_PER_DAY: i64 = 86_400_000;
 const WEEK_CARD_VISIBLE_LIMIT: usize = 4;
 const MONTH_CHIP_VISIBLE_LIMIT: usize = 2;
 const MONTH_ROW_HEIGHT_PX: f32 = dim::legacy::D90;
-const WEEKDAY_LABELS_KO: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
+const WEEKDAY_LABELS: [(&str, &str); 7] = [
+    ("월", "Mon"),
+    ("화", "Tue"),
+    ("수", "Wed"),
+    ("목", "Thu"),
+    ("금", "Fri"),
+    ("토", "Sat"),
+    ("일", "Sun"),
+];
 
 /// Active calendar granularity in the Schedule view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,11 +50,11 @@ pub enum ScheduleViewMode {
 impl ScheduleViewMode {
     pub const ALL: [Self; 3] = [Self::Day, Self::Week, Self::Month];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Day => "일간",
-            Self::Week => "주간",
-            Self::Month => "월간",
+            Self::Day => lang.text("일간", "Day"),
+            Self::Week => lang.text("주간", "Week"),
+            Self::Month => lang.text("월간", "Month"),
         }
     }
 }
@@ -106,8 +116,9 @@ pub fn weekday_mon0(date: CivilDate) -> u8 {
 }
 
 /// Returns the Korean short weekday name for a Monday-based weekday index.
-pub fn weekday_label_ko(mon0: u8) -> &'static str {
-    WEEKDAY_LABELS_KO[(mon0 as usize) % WEEKDAY_LABELS_KO.len()]
+pub fn weekday_label(mon0: u8, lang: NaraDisplayLang) -> &'static str {
+    let (ko, en) = WEEKDAY_LABELS[(mon0 as usize) % WEEKDAY_LABELS.len()];
+    lang.text(ko, en)
 }
 
 pub fn is_leap_year(year: i32) -> bool {
@@ -209,31 +220,52 @@ pub fn visible_range_utc_ms(
 }
 
 /// Formats the Korean top-bar range heading for Day, Week, or Month mode.
-pub fn format_range_heading_ko(mode: ScheduleViewMode, anchor: CivilDate) -> String {
+pub fn format_range_heading(
+    mode: ScheduleViewMode,
+    anchor: CivilDate,
+    lang: NaraDisplayLang,
+) -> String {
     match mode {
-        ScheduleViewMode::Day => format!(
+        ScheduleViewMode::Day => lang_format!(
+            lang,
             "{}년 {}월 {}일 ({})",
+            "{}-{:02}-{:02} ({})",
             anchor.year,
             anchor.month,
             anchor.day,
-            weekday_label_ko(weekday_mon0(anchor))
+            weekday_label(weekday_mon0(anchor), lang)
         ),
         ScheduleViewMode::Week => {
             let start = week_start_monday(anchor);
             let end = add_days(start, 6);
             if start.year == end.year {
-                format!(
+                lang_format!(
+                    lang,
                     "{}년 {}월 {}일 – {}월 {}일",
-                    start.year, start.month, start.day, end.month, end.day
+                    "{}-{:02}-{:02} – {:02}-{:02}",
+                    start.year,
+                    start.month,
+                    start.day,
+                    end.month,
+                    end.day
                 )
             } else {
-                format!(
+                lang_format!(
+                    lang,
                     "{}년 {}월 {}일 – {}년 {}월 {}일",
-                    start.year, start.month, start.day, end.year, end.month, end.day
+                    "{}-{:02}-{:02} – {}-{:02}-{:02}",
+                    start.year,
+                    start.month,
+                    start.day,
+                    end.year,
+                    end.month,
+                    end.day
                 )
             }
         }
-        ScheduleViewMode::Month => format!("{}년 {}월", anchor.year, anchor.month),
+        ScheduleViewMode::Month => {
+            lang_format!(lang, "{}년 {}월", "{}-{:02}", anchor.year, anchor.month)
+        }
     }
 }
 
@@ -244,18 +276,25 @@ pub fn format_local_hhmm(utc_ms: i64, tz_offset_minutes: i32) -> String {
 }
 
 /// Formats an upcoming schedule timestamp relative to `today` in natural Korean.
-pub fn format_upcoming_time_ko(utc_ms: i64, today: CivilDate, tz_offset_minutes: i32) -> String {
+pub fn format_upcoming_time(
+    utc_ms: i64,
+    today: CivilDate,
+    tz_offset_minutes: i32,
+    lang: NaraDisplayLang,
+) -> String {
     let (date, hh, mm) = local_date_time_from_utc_ms(utc_ms, tz_offset_minutes);
     if date == today {
-        format!("오늘 {hh:02}:{mm:02}")
+        lang_format!(lang, "오늘 {hh:02}:{mm:02}", "Today {hh:02}:{mm:02}")
     } else if date == add_days(today, 1) {
-        format!("내일 {hh:02}:{mm:02}")
+        lang_format!(lang, "내일 {hh:02}:{mm:02}", "Tomorrow {hh:02}:{mm:02}")
     } else {
-        format!(
+        lang_format!(
+            lang,
             "{}월 {}일 ({}) {hh:02}:{mm:02}",
+            "{:02}-{:02} ({}) {hh:02}:{mm:02}",
             date.month,
             date.day,
-            weekday_label_ko(weekday_mon0(date))
+            weekday_label(weekday_mon0(date), lang)
         )
     }
 }
@@ -270,13 +309,16 @@ pub fn slice_day_overflow<T>(items: &[T], limit: usize) -> (&[T], usize) {
 }
 
 /// Maps wire occurrence status strings to glyph, Korean label, and ADR-0008 status tone.
-pub fn occurrence_status_spec(status: &str) -> (&'static str, &'static str, StatusTone) {
+pub fn occurrence_status_spec(
+    status: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     match status.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "succeeded" => ("✓", "완료", StatusTone::Done),
-        "running" | "active" => ("●", "실행 중", StatusTone::Running),
-        "failed" | "error" => ("✕", "실패", StatusTone::Failed),
-        "paused" => ("⏸", "일시정지", StatusTone::Failed),
-        _ => ("◷", "예정", StatusTone::Needs),
+        "completed" | "done" | "succeeded" => ("✓", lang.text("완료", "Done"), StatusTone::Done),
+        "running" | "active" => ("●", lang.text("실행 중", "Running"), StatusTone::Running),
+        "failed" | "error" => ("✕", lang.text("실패", "Failed"), StatusTone::Failed),
+        "paused" => ("⏸", lang.text("일시정지", "Paused"), StatusTone::Failed),
+        _ => ("◷", lang.text("예정", "Scheduled"), StatusTone::Needs),
     }
 }
 
@@ -312,16 +354,21 @@ fn device_offset() -> Option<i32> {
     })
 }
 
-fn time_basis(minutes: i32, detected: bool) -> String {
+fn time_basis(minutes: i32, detected: bool, lang: NaraDisplayLang) -> String {
     let sign = if minutes < 0 { "-" } else { "+" };
     let offset = minutes.unsigned_abs();
     let basis = if detected {
-        "이 기기의 시간"
+        lang.text("이 기기의 시간", "this device's time")
     } else {
-        "기기 시간을 확인할 수 없어 기본 시간"
+        lang.text(
+            "기기 시간을 확인할 수 없어 기본 시간",
+            "default time because the device time zone is unavailable",
+        )
     };
-    format!(
+    lang_format!(
+        lang,
         "{basis}(UTC{sign}{:02}:{:02})으로 표시합니다. 예약의 원래 시간대는 편집에서 확인하세요.",
+        "Shown in {basis} (UTC{sign}{:02}:{:02}). Open Edit to see the schedule's own time zone.",
         offset / 60,
         offset % 60
     )
@@ -376,27 +423,36 @@ impl CalendarAvailability {
         if covered { Self::Ready } else { Self::Loading }
     }
 
-    fn empty_cell_label(self) -> &'static str {
+    fn empty_cell_label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Loading => "불러오는 중",
-            Self::Failed => "불러오지 못함",
-            Self::Ready => "일정 없음",
+            Self::Loading => lang.text("불러오는 중", "Loading"),
+            Self::Failed => lang.text("불러오지 못함", "Couldn't load"),
+            Self::Ready => lang.text("일정 없음", "Nothing scheduled"),
         }
     }
 
-    fn empty_day_label(self) -> &'static str {
+    fn empty_day_label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Loading => "일정을 불러오는 중...",
-            Self::Failed => "이 날짜의 일정을 불러오지 못했습니다.",
-            Self::Ready => "이 날짜에 예정되거나 실행된 스케줄이 없습니다.",
+            Self::Loading => lang.text("일정을 불러오는 중...", "Loading schedule…"),
+            Self::Failed => lang.text(
+                "이 날짜의 일정을 불러오지 못했습니다.",
+                "Couldn't load the schedule for this date.",
+            ),
+            Self::Ready => lang.text(
+                "이 날짜에 예정되거나 실행된 스케줄이 없습니다.",
+                "Nothing is scheduled or has run on this date.",
+            ),
         }
     }
 
-    fn empty_upcoming_label(self) -> &'static str {
+    fn empty_upcoming_label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Loading => "일정을 불러오는 중...",
-            Self::Failed => "예정된 실행을 불러오지 못했습니다.",
-            Self::Ready => "예정된 다음 실행이 없습니다.",
+            Self::Loading => lang.text("일정을 불러오는 중...", "Loading schedule…"),
+            Self::Failed => lang.text(
+                "예정된 실행을 불러오지 못했습니다.",
+                "Couldn't load upcoming runs.",
+            ),
+            Self::Ready => lang.text("예정된 다음 실행이 없습니다.", "No upcoming runs."),
         }
     }
 }
@@ -404,6 +460,7 @@ impl CalendarAvailability {
 /// Interactive AgentFlow Schedule Calendar supporting Day/Week/Month views and Upcoming runs.
 pub struct SchedulePane {
     pub focus_handle: FocusHandle,
+    pub display_lang: NaraDisplayLang,
     theme_mode: ThemeMode,
     view_mode: ScheduleViewMode,
     anchor_date: CivilDate,
@@ -438,6 +495,7 @@ impl SchedulePane {
         let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), tz_offset_minutes);
         Self {
             focus_handle: cx.focus_handle(),
+            display_lang: NaraDisplayLang::Ko,
             theme_mode: ThemeMode::Dark,
             view_mode: ScheduleViewMode::Week,
             anchor_date: today,
@@ -694,11 +752,15 @@ impl SchedulePane {
     }
 
     fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
-        let heading = format_range_heading_ko(self.view_mode, self.anchor_date);
+        let lang = self.display_lang;
+        let heading = format_range_heading(self.view_mode, self.anchor_date, lang);
         let hint = if self.offset_detected {
-            "이 기기의 시간으로 표시합니다."
+            lang.text(
+                "이 기기의 시간으로 표시합니다.",
+                "Shown in this device's time.",
+            )
         } else {
-            "기본 시간으로 표시합니다."
+            lang.text("기본 시간으로 표시합니다.", "Shown in default time.")
         };
         let (cta_bg, cta_fg) = primary_action_style(palette, true);
         let on_new = self.callbacks.on_new_schedule.clone();
@@ -750,7 +812,7 @@ impl SchedulePane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_view_mode(mode, cx);
                     }))
-                    .child(mode.label_ko()),
+                    .child(mode.label(lang)),
             );
         }
 
@@ -820,7 +882,7 @@ impl SchedulePane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.jump_today(cx);
                                     }))
-                                    .child("오늘"),
+                                    .child(lang.text("오늘", "Today")),
                             )
                             .child(
                                 div()
@@ -913,7 +975,7 @@ impl SchedulePane {
                             .on_click(move |_, _, _| {
                                 on_automations();
                             })
-                            .child("자동화 관리 →"),
+                            .child(lang.text("자동화 관리 →", "Manage automations →")),
                     )
                     .child(
                         div()
@@ -934,7 +996,7 @@ impl SchedulePane {
                                 on_new();
                             })
                             .child(icon_svg(IconName::Plus, 12.0, Hsla::from(cta_fg)))
-                            .child("새 스케줄"),
+                            .child(lang.text("새 스케줄", "New schedule")),
                     ),
             )
     }
@@ -945,6 +1007,7 @@ impl SchedulePane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let week_start = week_start_monday(self.anchor_date);
         let availability = self.availability();
         let mut grid = div()
@@ -984,11 +1047,11 @@ impl SchedulePane {
                         .px(px(space::S1U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
-                        .child(availability.empty_cell_label()),
+                        .child(availability.empty_cell_label(lang)),
                 );
             } else {
                 for (item_ix, occ) in visible.iter().enumerate() {
-                    let (glyph, _, tone) = occurrence_status_spec(&occ.status);
+                    let (glyph, _, tone) = occurrence_status_spec(&occ.status, lang);
                     let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
                     let avatar = resolve_bot_avatar(
                         occ.bot_avatar_key.as_deref(),
@@ -1085,7 +1148,11 @@ impl SchedulePane {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_day(col_date, cx);
                             }))
-                            .child(format!("+{overflow}개 더 보기")),
+                            .child(lang_format!(
+                                lang,
+                                "+{overflow}개 더 보기",
+                                "+{overflow} more"
+                            )),
                     );
                 }
             }
@@ -1141,7 +1208,7 @@ impl SchedulePane {
                                         } else {
                                             rgb(palette.fg3)
                                         })
-                                        .child(weekday_label_ko(col_ix as u8)),
+                                        .child(weekday_label(col_ix as u8, lang)),
                                 )
                                 .child(
                                     div()
@@ -1198,6 +1265,7 @@ impl SchedulePane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let day_items = grouped
             .get(&self.anchor_date)
             .map(Vec::as_slice)
@@ -1236,7 +1304,7 @@ impl SchedulePane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child(availability.empty_day_label()),
+                            .child(availability.empty_day_label(lang)),
                     )
                     .when(availability == CalendarAvailability::Ready, move |card| {
                         card.child(
@@ -1254,16 +1322,16 @@ impl SchedulePane {
                                     on_new();
                                 })
                                 .child(if has_bots {
-                                    "+ 새 스케줄 만들기"
+                                    lang.text("+ 새 스케줄 만들기", "+ New schedule")
                                 } else {
-                                    "+ 봇 만들기"
+                                    lang.text("+ 봇 만들기", "+ New bot")
                                 }),
                         )
                     }),
             );
         } else {
             for (ix, occ) in day_items.iter().enumerate() {
-                let (glyph, status_label, tone) = occurrence_status_spec(&occ.status);
+                let (glyph, status_label, tone) = occurrence_status_spec(&occ.status, lang);
                 let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
                 let is_paused = self.is_routine_paused(&occ.bot_id, &occ.routine_id);
                 let avatar = resolve_bot_avatar(
@@ -1395,7 +1463,7 @@ impl SchedulePane {
                                             11.0,
                                             Hsla::from(rgb(palette.fg2)),
                                         ))
-                                        .child("지금 실행"),
+                                        .child(lang.text("지금 실행", "Run now")),
                                 )
                                 .child(
                                     div()
@@ -1431,7 +1499,11 @@ impl SchedulePane {
                                             11.0,
                                             Hsla::from(rgb(palette.fg3)),
                                         ))
-                                        .child(if is_paused { "재개" } else { "일시정지" }),
+                                        .child(if is_paused {
+                                            lang.text("재개", "Resume")
+                                        } else {
+                                            lang.text("일시정지", "Pause")
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1459,7 +1531,7 @@ impl SchedulePane {
                                             11.0,
                                             Hsla::from(rgb(palette.fg3)),
                                         ))
-                                        .child("편집"),
+                                        .child(lang.text("편집", "Edit")),
                                 )
                                 .when(!del_armed, |d| {
                                     let arm_bot = del_bot.clone();
@@ -1494,7 +1566,7 @@ impl SchedulePane {
                                                 11.0,
                                                 Hsla::from(danger_fg),
                                             ))
-                                            .child("삭제"),
+                                            .child(lang.text("삭제", "Delete")),
                                     )
                                 })
                                 .when(del_armed, |d| {
@@ -1521,7 +1593,7 @@ impl SchedulePane {
                                                     cx,
                                                 );
                                             }))
-                                            .child("삭제 확인"),
+                                            .child(lang.text("삭제 확인", "Confirm delete")),
                                     )
                                     .child(
                                         div()
@@ -1540,7 +1612,7 @@ impl SchedulePane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_delete_routine(cx);
                                             }))
-                                            .child("취소"),
+                                            .child(lang.text("취소", "Cancel")),
                                     )
                                 }),
                         ),
@@ -1567,6 +1639,7 @@ impl SchedulePane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let (grid_start, _, total_days) = month_grid_bounds(self.anchor_date);
         let week_count = total_days / 7;
 
@@ -1576,7 +1649,8 @@ impl SchedulePane {
             .flex()
             .gap(px(space::S1_5U))
             .pb(px(space::S1_5U));
-        for label in WEEKDAY_LABELS_KO {
+        for (ko, en) in WEEKDAY_LABELS {
+            let label = lang.text(ko, en);
             header_row = header_row.child(
                 div()
                     .flex_1()
@@ -1689,7 +1763,7 @@ impl SchedulePane {
                     );
 
                 for occ in visible {
-                    let (_, _, tone) = occurrence_status_spec(&occ.status);
+                    let (_, _, tone) = occurrence_status_spec(&occ.status, lang);
                     let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
                     cell = cell.child(
                         div()
@@ -1755,6 +1829,7 @@ impl SchedulePane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let mut header = div()
             .w_full()
             .flex_shrink_0()
@@ -1776,7 +1851,7 @@ impl SchedulePane {
                             .text_size(px(type_scale::legacy::T13))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("예정된 실행"),
+                            .child(lang.text("예정된 실행", "Upcoming runs")),
                     )
                     .when(!self.upcoming.is_empty(), |d| {
                         d.child(
@@ -1819,203 +1894,173 @@ impl SchedulePane {
         let availability = self.availability();
         let confirmed_empty =
             !self.loading && availability == CalendarAvailability::Ready && !self.has_schedules();
-        let body = if confirmed_empty {
-            let on_new = self.callbacks.on_new_schedule.clone();
-            let (cta_bg, cta_fg) = primary_action_style(palette, true);
-            div()
-                .flex_1()
-                .p(px(space::legacy::PX18))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(space::S2_5U))
-                .child(
-                    div()
-                        .size(px(space::legacy::PX36))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.s2))
-                        .border(px(border::HAIRLINE))
-                        .border_color(rgba(palette.line))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::Calendar,
-                            16.0,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .text_center()
-                        .child("예정된 스케줄이 없습니다"),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
-                        .text_center()
-                        .child("봇에 반복 루틴을 등록하면 여기에 일정이 표시됩니다."),
-                )
-                .child(
-                    div()
-                        .id("schedule-sidebar-empty-cta")
-                        .mt(px(space::S1U))
-                        .px(px(space::S3U))
-                        .py(px(space::legacy::PX7))
-                        .rounded(px(radius::MD))
-                        .bg(cta_bg)
-                        .text_color(cta_fg)
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            on_new();
-                        })
-                        .child(if self.has_bots {
-                            "+ 새 스케줄 만들기"
-                        } else {
-                            "+ 봇 만들기"
-                        }),
-                )
-        } else if self.upcoming.is_empty() {
-            let mut paused_col = div()
-                .w_full()
-                .p(px(space::S3U))
-                .flex()
-                .flex_col()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(if self.loading {
-                            CalendarAvailability::Loading.empty_upcoming_label()
-                        } else {
-                            availability.empty_upcoming_label()
-                        }),
-                );
+        let body =
+            if confirmed_empty {
+                let on_new = self.callbacks.on_new_schedule.clone();
+                let (cta_bg, cta_fg) = primary_action_style(palette, true);
+                div()
+                    .flex_1()
+                    .p(px(space::legacy::PX18))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .size(px(space::legacy::PX36))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .border(px(border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_svg(
+                                IconName::Calendar,
+                                16.0,
+                                Hsla::from(rgb(palette.fg3)),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .text_center()
+                            .child(lang.text("예정된 스케줄이 없습니다", "No upcoming schedules")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .text_center()
+                            .child(lang.text(
+                                "봇에 반복 루틴을 등록하면 여기에 일정이 표시됩니다.",
+                                "Add a recurring routine to a bot and it will appear here.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("schedule-sidebar-empty-cta")
+                            .mt(px(space::S1U))
+                            .px(px(space::S3U))
+                            .py(px(space::legacy::PX7))
+                            .rounded(px(radius::MD))
+                            .bg(cta_bg)
+                            .text_color(cta_fg)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                on_new();
+                            })
+                            .child(if self.has_bots {
+                                lang.text("+ 새 스케줄 만들기", "+ New schedule")
+                            } else {
+                                lang.text("+ 봇 만들기", "+ New bot")
+                            }),
+                    )
+            } else if self.upcoming.is_empty() {
+                let mut paused_col = div()
+                    .w_full()
+                    .p(px(space::S3U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(if self.loading {
+                                CalendarAvailability::Loading.empty_upcoming_label(lang)
+                            } else {
+                                availability.empty_upcoming_label(lang)
+                            }),
+                    );
 
-            for (ix, routine) in self.routines.iter().enumerate() {
-                let edit_cb = self.callbacks.on_edit_routine.clone();
-                let pause_cb = self.callbacks.on_toggle_pause.clone();
-                let bot_id = routine.bot_id.clone();
-                let routine_id = routine.routine_id.clone();
-                let pause_bot = routine.bot_id.clone();
-                let pause_rt = routine.routine_id.clone();
-                let is_paused = self.is_routine_paused(&routine.bot_id, &routine.routine_id);
-                let del_armed = self.is_pending_delete(&routine.bot_id, &routine.routine_id);
-                let del_bot = routine.bot_id.clone();
-                let del_rt = routine.routine_id.clone();
-                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-                let avatar = resolve_bot_avatar(
-                    routine.bot_avatar_key.as_deref(),
-                    &routine.bot_id,
-                    palette.agents.len(),
-                );
-                let subtitle = if is_paused {
-                    format!("일시정지 · {}", routine.bot_name)
-                } else if routine.schedule_summary.trim().is_empty() {
-                    routine.bot_name.clone()
-                } else {
-                    format!("{} · {}", routine.schedule_summary, routine.bot_name)
-                };
-                paused_col = paused_col.child(
-                    div()
-                        .id(("schedule-routine-fallback", ix))
-                        .w_full()
-                        .p(px(space::legacy::PX9))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border(px(border::HAIRLINE))
-                        .border_color(rgba(palette.line))
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1_5U))
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            edit_cb(bot_id.clone(), routine_id.clone());
-                        })
-                        .child(
-                            render_row_between()
-                                .child(
-                                    render_fill_column_compact()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.fg2))
-                                                .child(routine.title.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.fg4))
-                                                .child(subtitle),
-                                        ),
-                                )
-                                .child(render_resolved_bot_avatar(
-                                    &avatar, palette, None, 22.0, palette.s2,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(space::S1U))
-                                .child(
-                                    div()
-                                        .id(("schedule-fallback-pause", ix))
-                                        .px(px(space::legacy::PX7))
-                                        .py(px(space::legacy::PX2_5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s1))
-                                        .hover(|s| s.bg(rgb(palette.s3)))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::legacy::PX3))
-                                        .text_size(px(type_scale::XS3))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            pause_cb(
-                                                pause_bot.clone(),
-                                                pause_rt.clone(),
-                                                !is_paused,
-                                            );
-                                        })
-                                        .child(if is_paused { "재개" } else { "일시정지" }),
-                                )
-                                .when(!del_armed, |d| {
-                                    let arm_bot = del_bot.clone();
-                                    let arm_rt = del_rt.clone();
-                                    d.child(
+                for (ix, routine) in self.routines.iter().enumerate() {
+                    let edit_cb = self.callbacks.on_edit_routine.clone();
+                    let pause_cb = self.callbacks.on_toggle_pause.clone();
+                    let bot_id = routine.bot_id.clone();
+                    let routine_id = routine.routine_id.clone();
+                    let pause_bot = routine.bot_id.clone();
+                    let pause_rt = routine.routine_id.clone();
+                    let is_paused = self.is_routine_paused(&routine.bot_id, &routine.routine_id);
+                    let del_armed = self.is_pending_delete(&routine.bot_id, &routine.routine_id);
+                    let del_bot = routine.bot_id.clone();
+                    let del_rt = routine.routine_id.clone();
+                    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+                    let avatar = resolve_bot_avatar(
+                        routine.bot_avatar_key.as_deref(),
+                        &routine.bot_id,
+                        palette.agents.len(),
+                    );
+                    let subtitle = if is_paused {
+                        lang_format!(lang, "일시정지 · {}", "Paused · {}", routine.bot_name)
+                    } else if routine.schedule_summary.trim().is_empty() {
+                        routine.bot_name.clone()
+                    } else {
+                        format!("{} · {}", routine.schedule_summary, routine.bot_name)
+                    };
+                    paused_col = paused_col.child(
+                        div()
+                            .id(("schedule-routine-fallback", ix))
+                            .w_full()
+                            .p(px(space::legacy::PX9))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border(px(border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1_5U))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                edit_cb(bot_id.clone(), routine_id.clone());
+                            })
+                            .child(
+                                render_row_between()
+                                    .child(
+                                        render_fill_column_compact()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::legacy::T12))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg2))
+                                                    .child(routine.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .text_color(rgb(palette.fg4))
+                                                    .child(subtitle),
+                                            ),
+                                    )
+                                    .child(render_resolved_bot_avatar(
+                                        &avatar, palette, None, 22.0, palette.s2,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(space::S1U))
+                                    .child(
                                         div()
-                                            .id(("schedule-fallback-delete", ix))
+                                            .id(("schedule-fallback-pause", ix))
                                             .px(px(space::legacy::PX7))
                                             .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
-                                            .hover(|s| s.bg(danger_bg))
+                                            .hover(|s| s.bg(rgb(palette.s3)))
                                             .border_1()
                                             .border_color(rgba(palette.line))
                                             .flex()
@@ -2023,296 +2068,256 @@ impl SchedulePane {
                                             .gap(px(space::legacy::PX3))
                                             .text_size(px(type_scale::XS3))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(danger_fg)
+                                            .text_color(rgb(palette.fg2))
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                this.arm_delete_routine(
-                                                    arm_bot.clone(),
-                                                    arm_rt.clone(),
-                                                    cx,
+                                                pause_cb(
+                                                    pause_bot.clone(),
+                                                    pause_rt.clone(),
+                                                    !is_paused,
                                                 );
-                                            }))
-                                            .child("삭제"),
-                                    )
-                                })
-                                .when(del_armed, |d| {
-                                    let confirm_bot = del_bot.clone();
-                                    let confirm_rt = del_rt.clone();
-                                    d.child(
-                                        div()
-                                            .id(("schedule-fallback-delete-confirm", ix))
-                                            .px(px(space::legacy::PX7))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::SM))
-                                            .bg(danger_bg)
-                                            .border_1()
-                                            .border_color(danger_border)
-                                            .text_size(px(type_scale::XS3))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(danger_fg)
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.confirm_delete_routine(
-                                                    confirm_bot.clone(),
-                                                    confirm_rt.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("삭제 확인"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("schedule-fallback-delete-cancel", ix))
-                                            .px(px(space::S1_5U))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s1))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg3))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.cancel_delete_routine(cx);
-                                            }))
-                                            .child("취소"),
-                                    )
-                                }),
-                        ),
-                );
-            }
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(render_block_scroll_viewport(
-                    "schedule-upcoming-scroll",
-                    &self.upcoming_scroll,
-                    paused_col,
-                ))
-        } else {
-            let mut list_col = div()
-                .w_full()
-                .p(px(space::S2_5U))
-                .flex()
-                .flex_col()
-                .gap(px(space::S1_5U));
-
-            for (ix, item) in self.upcoming.iter().enumerate() {
-                let normalized_status = item.status.trim().to_ascii_lowercase();
-                let dot_hex = match normalized_status.as_str() {
-                    "failed" | "error" | "missed" => palette.failed,
-                    "running" | "waiting" | "pending" | "upcoming" => palette.needs,
-                    "done" | "completed" | "skipped" | "paused" => palette.fg4,
-                    _ => palette.fg,
-                };
-                let time_ko = format_upcoming_time_ko(
-                    item.scheduled_at_ms,
-                    self.today,
-                    self.tz_offset_minutes,
-                );
-                let schedule_line = if item.schedule_summary.trim().is_empty() {
-                    time_ko
-                } else {
-                    format!("{time_ko} · {}", item.schedule_summary)
-                };
-                let avatar = resolve_bot_avatar(
-                    item.bot_avatar_key.as_deref(),
-                    &item.bot_id,
-                    palette.agents.len(),
-                );
-                let edit_cb = self.callbacks.on_edit_routine.clone();
-                let run_cb = self.callbacks.on_run_routine.clone();
-                let pause_cb = self.callbacks.on_toggle_pause.clone();
-                let bot_id = item.bot_id.clone();
-                let routine_id = item.routine_id.clone();
-                let run_bot = item.bot_id.clone();
-                let run_rt = item.routine_id.clone();
-                let pause_bot = item.bot_id.clone();
-                let pause_rt = item.routine_id.clone();
-                let is_paused = self.is_routine_paused(&item.bot_id, &item.routine_id);
-                let del_armed = self.is_pending_delete(&item.bot_id, &item.routine_id);
-                let del_bot = item.bot_id.clone();
-                let del_rt = item.routine_id.clone();
-                let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-
-                list_col = list_col.child(
-                    div()
-                        .id(("schedule-upcoming-item", ix))
-                        .w_full()
-                        .p(px(space::legacy::PX9))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.s2))
-                        .hover(|s| s.bg(rgb(palette.s3)))
-                        .border(px(border::HAIRLINE))
-                        .border_color(rgba(palette.line))
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1_5U))
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            edit_cb(bot_id.clone(), routine_id.clone());
-                        })
-                        .child(
-                            render_row_between()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .items_start()
-                                        .gap(px(space::S2U))
-                                        .child(
-                                            div()
-                                                .mt(px(space::legacy::PX5))
-                                                .size(px(nara_layout::STATUS_DOT_PX))
-                                                .flex_shrink_0()
-                                                .rounded(px(radius::PILL))
-                                                .bg(rgb(dot_hex)),
-                                        )
-                                        .child(
-                                            render_fill_column_compact()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(type_scale::legacy::T12))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(palette.fg))
-                                                        .child(item.title.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(type_scale::XS2))
-                                                        .text_color(rgb(palette.fg3))
-                                                        .child(schedule_line),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(type_scale::XS3))
-                                                        .text_color(rgb(palette.fg4))
-                                                        .child(item.bot_name.clone()),
-                                                ),
-                                        ),
-                                )
-                                .child(render_resolved_bot_avatar(
-                                    &avatar, palette, None, 22.0, palette.s2,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .pt(px(space::S1U))
-                                .border_t_1()
-                                .border_color(rgba(palette.line))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(space::S1U))
-                                .child(
-                                    div()
-                                        .id(("schedule-upcoming-run", ix))
-                                        .px(px(space::legacy::PX7))
-                                        .py(px(space::legacy::PX2_5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s1))
-                                        .hover(|s| s.bg(rgb(palette.s3)))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::legacy::PX3))
-                                        .text_size(px(type_scale::XS3))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            run_cb(run_bot.clone(), run_rt.clone());
-                                        })
-                                        .child(icon_svg(
-                                            IconName::Play,
-                                            10.0,
-                                            Hsla::from(rgb(palette.fg3)),
-                                        ))
-                                        .child("지금 실행"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("schedule-upcoming-pause", ix))
-                                        .px(px(space::legacy::PX7))
-                                        .py(px(space::legacy::PX2_5))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s1))
-                                        .hover(|s| s.bg(rgb(palette.s3)))
-                                        .border_1()
-                                        .border_color(rgba(palette.line))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::legacy::PX3))
-                                        .text_size(px(type_scale::XS3))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            pause_cb(
-                                                pause_bot.clone(),
-                                                pause_rt.clone(),
-                                                !is_paused,
-                                            );
-                                        })
-                                        .child(icon_svg(
-                                            if is_paused {
-                                                IconName::Play
+                                            .child(if is_paused {
+                                                lang.text("재개", "Resume")
                                             } else {
-                                                IconName::Pause
-                                            },
-                                            10.0,
-                                            Hsla::from(rgb(palette.fg3)),
-                                        ))
-                                        .child(if is_paused { "재개" } else { "일시정지" }),
-                                )
-                                .when(!del_armed, |d| {
-                                    let arm_bot = del_bot.clone();
-                                    let arm_rt = del_rt.clone();
-                                    d.child(
+                                                lang.text("일시정지", "Pause")
+                                            }),
+                                    )
+                                    .when(!del_armed, |d| {
+                                        let arm_bot = del_bot.clone();
+                                        let arm_rt = del_rt.clone();
+                                        d.child(
+                                            div()
+                                                .id(("schedule-fallback-delete", ix))
+                                                .px(px(space::legacy::PX7))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s1))
+                                                .hover(|s| s.bg(danger_bg))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::legacy::PX3))
+                                                .text_size(px(type_scale::XS3))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.arm_delete_routine(
+                                                        arm_bot.clone(),
+                                                        arm_rt.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lang.text("삭제", "Delete")),
+                                        )
+                                    })
+                                    .when(del_armed, |d| {
+                                        let confirm_bot = del_bot.clone();
+                                        let confirm_rt = del_rt.clone();
+                                        d.child(
+                                            div()
+                                                .id(("schedule-fallback-delete-confirm", ix))
+                                                .px(px(space::legacy::PX7))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .text_size(px(type_scale::XS3))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.confirm_delete_routine(
+                                                        confirm_bot.clone(),
+                                                        confirm_rt.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lang.text("삭제 확인", "Confirm delete")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("schedule-fallback-delete-cancel", ix))
+                                                .px(px(space::S1_5U))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s1))
+                                                .hover(|s| s.bg(rgb(palette.s3)))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS3))
+                                                .text_color(rgb(palette.fg3))
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_delete_routine(cx);
+                                                }))
+                                                .child(lang.text("취소", "Cancel")),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(
+                    render_block_scroll_viewport(
+                        "schedule-upcoming-scroll",
+                        &self.upcoming_scroll,
+                        paused_col,
+                    ),
+                )
+            } else {
+                let mut list_col = div()
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1_5U));
+
+                for (ix, item) in self.upcoming.iter().enumerate() {
+                    let normalized_status = item.status.trim().to_ascii_lowercase();
+                    let dot_hex = match normalized_status.as_str() {
+                        "failed" | "error" | "missed" => palette.failed,
+                        "running" | "waiting" | "pending" | "upcoming" => palette.needs,
+                        "done" | "completed" | "skipped" | "paused" => palette.fg4,
+                        _ => palette.fg,
+                    };
+                    let time_ko = format_upcoming_time(
+                        item.scheduled_at_ms,
+                        self.today,
+                        self.tz_offset_minutes,
+                        lang,
+                    );
+                    let schedule_line = if item.schedule_summary.trim().is_empty() {
+                        time_ko
+                    } else {
+                        format!("{time_ko} · {}", item.schedule_summary)
+                    };
+                    let avatar = resolve_bot_avatar(
+                        item.bot_avatar_key.as_deref(),
+                        &item.bot_id,
+                        palette.agents.len(),
+                    );
+                    let edit_cb = self.callbacks.on_edit_routine.clone();
+                    let run_cb = self.callbacks.on_run_routine.clone();
+                    let pause_cb = self.callbacks.on_toggle_pause.clone();
+                    let bot_id = item.bot_id.clone();
+                    let routine_id = item.routine_id.clone();
+                    let run_bot = item.bot_id.clone();
+                    let run_rt = item.routine_id.clone();
+                    let pause_bot = item.bot_id.clone();
+                    let pause_rt = item.routine_id.clone();
+                    let is_paused = self.is_routine_paused(&item.bot_id, &item.routine_id);
+                    let del_armed = self.is_pending_delete(&item.bot_id, &item.routine_id);
+                    let del_bot = item.bot_id.clone();
+                    let del_rt = item.routine_id.clone();
+                    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+
+                    list_col = list_col.child(
+                        div()
+                            .id(("schedule-upcoming-item", ix))
+                            .w_full()
+                            .p(px(space::legacy::PX9))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border(px(border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1_5U))
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| {
+                                edit_cb(bot_id.clone(), routine_id.clone());
+                            })
+                            .child(
+                                render_row_between()
+                                    .child(
                                         div()
-                                            .id(("schedule-upcoming-delete", ix))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(space::S2U))
+                                            .child(
+                                                div()
+                                                    .mt(px(space::legacy::PX5))
+                                                    .size(px(nara_layout::STATUS_DOT_PX))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(radius::PILL))
+                                                    .bg(rgb(dot_hex)),
+                                            )
+                                            .child(
+                                                render_fill_column_compact()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(type_scale::legacy::T12))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(palette.fg))
+                                                            .child(item.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(type_scale::XS2))
+                                                            .text_color(rgb(palette.fg3))
+                                                            .child(schedule_line),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(type_scale::XS3))
+                                                            .text_color(rgb(palette.fg4))
+                                                            .child(item.bot_name.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(render_resolved_bot_avatar(
+                                        &avatar, palette, None, 22.0, palette.s2,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt(px(space::S1U))
+                                    .border_t_1()
+                                    .border_color(rgba(palette.line))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .id(("schedule-upcoming-run", ix))
                                             .px(px(space::legacy::PX7))
                                             .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
-                                            .hover(|s| s.bg(danger_bg))
+                                            .hover(|s| s.bg(rgb(palette.s3)))
                                             .border_1()
                                             .border_color(rgba(palette.line))
                                             .flex()
@@ -2320,98 +2325,173 @@ impl SchedulePane {
                                             .gap(px(space::legacy::PX3))
                                             .text_size(px(type_scale::XS3))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(danger_fg)
+                                            .text_color(rgb(palette.fg2))
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                this.arm_delete_routine(
-                                                    arm_bot.clone(),
-                                                    arm_rt.clone(),
-                                                    cx,
-                                                );
-                                            }))
+                                                run_cb(run_bot.clone(), run_rt.clone());
+                                            })
                                             .child(icon_svg(
-                                                IconName::Trash,
+                                                IconName::Play,
                                                 10.0,
-                                                Hsla::from(danger_fg),
+                                                Hsla::from(rgb(palette.fg3)),
                                             ))
-                                            .child("삭제"),
-                                    )
-                                })
-                                .when(del_armed, |d| {
-                                    let confirm_bot = del_bot.clone();
-                                    let confirm_rt = del_rt.clone();
-                                    d.child(
-                                        div()
-                                            .id(("schedule-upcoming-delete-confirm", ix))
-                                            .px(px(space::legacy::PX7))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::SM))
-                                            .bg(danger_bg)
-                                            .border_1()
-                                            .border_color(danger_border)
-                                            .text_size(px(type_scale::XS3))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(danger_fg)
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.confirm_delete_routine(
-                                                    confirm_bot.clone(),
-                                                    confirm_rt.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("삭제 확인"),
+                                            .child(lang.text("지금 실행", "Run now")),
                                     )
                                     .child(
                                         div()
-                                            .id(("schedule-upcoming-delete-cancel", ix))
-                                            .px(px(space::S1_5U))
+                                            .id(("schedule-upcoming-pause", ix))
+                                            .px(px(space::legacy::PX7))
                                             .py(px(space::legacy::PX2_5))
                                             .rounded(px(radius::SM))
                                             .bg(rgb(palette.s1))
                                             .hover(|s| s.bg(rgb(palette.s3)))
                                             .border_1()
                                             .border_color(rgba(palette.line))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::legacy::PX3))
                                             .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg3))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.fg2))
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                this.cancel_delete_routine(cx);
-                                            }))
-                                            .child("취소"),
+                                                pause_cb(
+                                                    pause_bot.clone(),
+                                                    pause_rt.clone(),
+                                                    !is_paused,
+                                                );
+                                            })
+                                            .child(icon_svg(
+                                                if is_paused {
+                                                    IconName::Play
+                                                } else {
+                                                    IconName::Pause
+                                                },
+                                                10.0,
+                                                Hsla::from(rgb(palette.fg3)),
+                                            ))
+                                            .child(if is_paused {
+                                                lang.text("재개", "Resume")
+                                            } else {
+                                                lang.text("일시정지", "Pause")
+                                            }),
                                     )
-                                }),
-                        ),
-                );
-            }
+                                    .when(!del_armed, |d| {
+                                        let arm_bot = del_bot.clone();
+                                        let arm_rt = del_rt.clone();
+                                        d.child(
+                                            div()
+                                                .id(("schedule-upcoming-delete", ix))
+                                                .px(px(space::legacy::PX7))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s1))
+                                                .hover(|s| s.bg(danger_bg))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::legacy::PX3))
+                                                .text_size(px(type_scale::XS3))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.arm_delete_routine(
+                                                        arm_bot.clone(),
+                                                        arm_rt.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon_svg(
+                                                    IconName::Trash,
+                                                    10.0,
+                                                    Hsla::from(danger_fg),
+                                                ))
+                                                .child(lang.text("삭제", "Delete")),
+                                        )
+                                    })
+                                    .when(del_armed, |d| {
+                                        let confirm_bot = del_bot.clone();
+                                        let confirm_rt = del_rt.clone();
+                                        d.child(
+                                            div()
+                                                .id(("schedule-upcoming-delete-confirm", ix))
+                                                .px(px(space::legacy::PX7))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .text_size(px(type_scale::XS3))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.confirm_delete_routine(
+                                                        confirm_bot.clone(),
+                                                        confirm_rt.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lang.text("삭제 확인", "Confirm delete")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("schedule-upcoming-delete-cancel", ix))
+                                                .px(px(space::S1_5U))
+                                                .py(px(space::legacy::PX2_5))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s1))
+                                                .hover(|s| s.bg(rgb(palette.s3)))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS3))
+                                                .text_color(rgb(palette.fg3))
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_delete_routine(cx);
+                                                }))
+                                                .child(lang.text("취소", "Cancel")),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
 
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(render_block_scroll_viewport(
-                    "schedule-upcoming-scroll",
-                    &self.upcoming_scroll,
-                    list_col,
-                ))
-        };
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(
+                    render_block_scroll_viewport(
+                        "schedule-upcoming-scroll",
+                        &self.upcoming_scroll,
+                        list_col,
+                    ),
+                )
+            };
 
         let mut sidebar = div()
             .min_h_0()
@@ -2514,6 +2594,7 @@ impl Focusable for SchedulePane {
 
 impl Render for SchedulePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let measured_w = if self.container_width_px > 10.0 {
             self.container_width_px
@@ -2585,14 +2666,16 @@ impl Render for SchedulePane {
                         .bg(rgb(palette.s2))
                         .text_size(px(type_scale::BODY))
                         .text_color(rgb(palette.fg))
-                        .child(div().flex_1().min_w_0().child(format!(
+                        .child(div().flex_1().min_w_0().child(lang_format!(
+                            lang,
                             "시간 표시 기준 · {}",
-                            time_basis(self.tz_offset_minutes, self.offset_detected)
+                            "Time shown · {}",
+                            time_basis(self.tz_offset_minutes, self.offset_detected, lang)
                         )))
                         .child(
                             crate::ui_components::render_secondary_button(
                                 "schedule-help-close",
-                                "닫기",
+                                lang.text("닫기", "Close"),
                                 palette,
                             )
                             .track_focus(&self.time_close)
@@ -2643,7 +2726,7 @@ impl Render for SchedulePane {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reload_current_range(cx);
                             }))
-                            .child("다시 시도"),
+                            .child(lang.text("다시 시도", "Try again")),
                     ),
             );
         }
@@ -2719,11 +2802,11 @@ mod tests {
     fn monday_week_and_month_grid_math_align_properly() {
         let sun = CivilDate::new(2026, 11, 29);
         assert_eq!(weekday_mon0(sun), 6);
-        assert_eq!(weekday_label_ko(weekday_mon0(sun)), "일");
+        assert_eq!(weekday_label(weekday_mon0(sun), NaraDisplayLang::Ko), "일");
         let mon = week_start_monday(sun);
         assert_eq!(mon, CivilDate::new(2026, 11, 23));
         assert_eq!(weekday_mon0(mon), 0);
-        assert_eq!(weekday_label_ko(weekday_mon0(mon)), "월");
+        assert_eq!(weekday_label(weekday_mon0(mon), NaraDisplayLang::Ko), "월");
 
         let (grid_start, grid_end, total_days) = month_grid_bounds(CivilDate::new(2026, 11, 29));
         assert_eq!(grid_start, CivilDate::new(2026, 10, 26));
@@ -2742,19 +2825,23 @@ mod tests {
     fn korean_range_headings_and_local_time_formatting_match_spec() {
         let anchor = CivilDate::new(2026, 11, 29);
         assert_eq!(
-            format_range_heading_ko(ScheduleViewMode::Day, anchor),
+            format_range_heading(ScheduleViewMode::Day, anchor, NaraDisplayLang::Ko),
             "2026년 11월 29일 (일)"
         );
         assert_eq!(
-            format_range_heading_ko(ScheduleViewMode::Week, anchor),
+            format_range_heading(ScheduleViewMode::Week, anchor, NaraDisplayLang::Ko),
             "2026년 11월 23일 – 11월 29일"
         );
         assert_eq!(
-            format_range_heading_ko(ScheduleViewMode::Month, anchor),
+            format_range_heading(ScheduleViewMode::Month, anchor, NaraDisplayLang::Ko),
             "2026년 11월"
         );
         assert_eq!(
-            format_range_heading_ko(ScheduleViewMode::Week, CivilDate::new(2026, 12, 31)),
+            format_range_heading(
+                ScheduleViewMode::Week,
+                CivilDate::new(2026, 12, 31),
+                NaraDisplayLang::Ko
+            ),
             "2026년 12월 28일 – 2027년 1월 3일"
         );
 
@@ -2762,15 +2849,30 @@ mod tests {
         let kst_0930 = kst_midnight + (9 * 60 + 30) * MS_PER_MINUTE;
         assert_eq!(format_local_hhmm(kst_0930, 540), "09:30");
         assert_eq!(
-            format_upcoming_time_ko(kst_0930, CivilDate::new(2026, 11, 29), 540),
+            format_upcoming_time(
+                kst_0930,
+                CivilDate::new(2026, 11, 29),
+                540,
+                NaraDisplayLang::Ko
+            ),
             "오늘 09:30"
         );
         assert_eq!(
-            format_upcoming_time_ko(kst_0930 + MS_PER_DAY, CivilDate::new(2026, 11, 29), 540),
+            format_upcoming_time(
+                kst_0930 + MS_PER_DAY,
+                CivilDate::new(2026, 11, 29),
+                540,
+                NaraDisplayLang::Ko
+            ),
             "내일 09:30"
         );
         assert_eq!(
-            format_upcoming_time_ko(kst_0930 + 2 * MS_PER_DAY, CivilDate::new(2026, 11, 29), 540),
+            format_upcoming_time(
+                kst_0930 + 2 * MS_PER_DAY,
+                CivilDate::new(2026, 11, 29),
+                540,
+                NaraDisplayLang::Ko
+            ),
             "12월 1일 (화) 09:30"
         );
 
@@ -2804,9 +2906,9 @@ mod tests {
             CivilDate::new(2026, 12, 29)
         );
         assert_eq!(ScheduleViewMode::default(), ScheduleViewMode::Week);
-        assert_eq!(ScheduleViewMode::Day.label_ko(), "일간");
-        assert_eq!(ScheduleViewMode::Week.label_ko(), "주간");
-        assert_eq!(ScheduleViewMode::Month.label_ko(), "월간");
+        assert_eq!(ScheduleViewMode::Day.label(NaraDisplayLang::Ko), "일간");
+        assert_eq!(ScheduleViewMode::Week.label(NaraDisplayLang::Ko), "주간");
+        assert_eq!(ScheduleViewMode::Month.label(NaraDisplayLang::Ko), "월간");
     }
 
     #[test]
@@ -2830,8 +2932,8 @@ mod tests {
         assert_eq!(parse_utc_offset_hhmm("+0000"), Some(0));
         assert_eq!(parse_utc_offset_hhmm("bad"), None);
 
-        assert!(time_basis(540, true).contains("UTC+09:00"));
-        assert!(time_basis(-210, true).contains("UTC-03:30"));
+        assert!(time_basis(540, true, NaraDisplayLang::Ko).contains("UTC+09:00"));
+        assert!(time_basis(-210, true, NaraDisplayLang::Ko).contains("UTC-03:30"));
     }
 
     #[test]
@@ -2880,9 +2982,18 @@ mod tests {
         }
 
         for state in [Loading, Failed] {
-            assert_ne!(state.empty_cell_label(), Ready.empty_cell_label());
-            assert_ne!(state.empty_day_label(), Ready.empty_day_label());
-            assert_ne!(state.empty_upcoming_label(), Ready.empty_upcoming_label());
+            assert_ne!(
+                state.empty_cell_label(NaraDisplayLang::Ko),
+                Ready.empty_cell_label(NaraDisplayLang::Ko)
+            );
+            assert_ne!(
+                state.empty_day_label(NaraDisplayLang::Ko),
+                Ready.empty_day_label(NaraDisplayLang::Ko)
+            );
+            assert_ne!(
+                state.empty_upcoming_label(NaraDisplayLang::Ko),
+                Ready.empty_upcoming_label(NaraDisplayLang::Ko)
+            );
         }
     }
 
@@ -2925,7 +3036,10 @@ mod time_basis_tests {
                 i32::from(hour) * 60 + i32::from(minute),
                 minutes.rem_euclid(1440)
             );
-            assert!(time_basis(minutes, true).contains(&format!("UTC{sign}{hh:02}:{mm:02}")));
+            assert!(
+                time_basis(minutes, true, NaraDisplayLang::Ko)
+                    .contains(&format!("UTC{sign}{hh:02}:{mm:02}"))
+            );
         }
     }
 
@@ -2934,6 +3048,6 @@ mod time_basis_tests {
         for text in ["+0한", "-1401", "+1460", "+1260", "++100", "UTC", "-1500"] {
             assert_eq!(parse_utc_offset_hhmm(text), None);
         }
-        assert!(time_basis(540, false).contains("기본 시간(UTC+09:00)"));
+        assert!(time_basis(540, false, NaraDisplayLang::Ko).contains("기본 시간(UTC+09:00)"));
     }
 }

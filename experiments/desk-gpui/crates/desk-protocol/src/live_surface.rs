@@ -141,6 +141,45 @@ pub fn live_surface_error_message_ko(err: &DeskError) -> String {
     }
 }
 
+pub fn live_surface_error_message_en(err: &DeskError) -> String {
+    match classify_live_surface_error(err) {
+        LiveSurfaceApiErrorKind::InUse => {
+            "Another chat is already using this device. Close that screen and try again."
+        }
+        LiveSurfaceApiErrorKind::SessionArchived => {
+            "The live screen can't open in an archived chat."
+        }
+        LiveSurfaceApiErrorKind::ProjectArchived => {
+            "The live screen can't open in an archived project."
+        }
+        LiveSurfaceApiErrorKind::SurfaceClosed => "The live screen is already closed.",
+        LiveSurfaceApiErrorKind::Forbidden => {
+            "This session isn't allowed to control the live screen."
+        }
+        LiveSurfaceApiErrorKind::Unauthorized => {
+            "The live screen connection expired or isn't allowed. Reconnect."
+        }
+        LiveSurfaceApiErrorKind::NotFound => "The live screen or chat was not found.",
+        LiveSurfaceApiErrorKind::InvalidInput => "The live screen request is not valid.",
+        LiveSurfaceApiErrorKind::RateLimited => {
+            "The limit on live screens open at the same time was reached."
+        }
+        LiveSurfaceApiErrorKind::ServerShuttingDown => {
+            "The server is shutting down, so the live screen can't open."
+        }
+        LiveSurfaceApiErrorKind::Other => match err {
+            DeskError::Transport(_) => {
+                "Couldn't connect to the live screen server. Try again shortly."
+            }
+            DeskError::Protocol(_) | DeskError::Decode(_) => {
+                "The live screen response has an unexpected format."
+            }
+            _ => "Couldn't load the live screen. Try again.",
+        },
+    }
+    .to_owned()
+}
+
 pub fn sanitize_live_surface_message(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;

@@ -208,9 +208,7 @@ use crate::global_search_modal::{
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
-use crate::mcp_install_modal::{
-    McpInstallCallbacks, McpInstallModal, McpInstallPaste,
-};
+use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste};
 use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
@@ -270,10 +268,12 @@ use crate::thread_pane::{
     ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     BotChatToolEventPayload, BotMentionCandidate, HoverPausableTimer, render_block_scroll_viewport,
     render_delete_blocker_banner, render_modal_scrim,
 };
+use desk_ui_kit::lang_format;
 
 actions!(
     desk_app,
@@ -759,17 +759,21 @@ fn status_bar_meter_windows(
 }
 
 fn format_status_bar_window_label(win: &StatusBarQuotaWindow) -> String {
-    win.window_label_ko.trim_end_matches(" 남음").to_string()
+    subscription_rail::window_period(win).to_string()
 }
 
-fn status_bar_window_tooltip(win_label: &str, win: &StatusBarQuotaWindow) -> Option<String> {
+fn status_bar_window_tooltip(
+    win_label: &str,
+    win: &StatusBarQuotaWindow,
+    lang: NaraDisplayLang,
+) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(countdown) = win.resets_countdown_ko.as_deref() {
+    if let Some(countdown) = win.resets_countdown.as_deref() {
         parts.push(countdown.to_string());
     } else if let Some(reset) = win.resets_at_short.as_deref() {
-        parts.push(format!("{reset} 초기화"));
+        parts.push(lang_format!(lang, "{reset} 초기화", "Resets {reset}"));
     }
-    if let Some(measured) = win.measured_at_ko.as_deref() {
+    if let Some(measured) = win.measured_at.as_deref() {
         parts.push(measured.to_string());
     }
     if parts.is_empty() {
@@ -813,6 +817,7 @@ fn format_status_bar_usage_pill(
     session_usage: Option<&UsageSessionSummary>,
     today_usage: Option<&TokenCountsSummary>,
     width_tier: StatusBarWidthTier,
+    lang: NaraDisplayLang,
 ) -> StatusBarUsagePillContent {
     if center_mode == CenterMode::Project && active_session_id.is_some() {
         if let Some(su) = session_usage {
@@ -821,7 +826,7 @@ fn format_status_bar_usage_pill(
             let label = if width_tier == StatusBarWidthTier::Narrow {
                 format!("{tokens} · {cost}")
             } else {
-                format!("세션 {tokens} · {cost}")
+                lang_format!(lang, "세션 {tokens} · {cost}", "Session {tokens} · {cost}")
             };
             return StatusBarUsagePillContent {
                 label,
@@ -830,9 +835,9 @@ fn format_status_bar_usage_pill(
         }
         return StatusBarUsagePillContent {
             label: if width_tier == StatusBarWidthTier::Narrow {
-                "세션 · 리포트".to_string()
+                lang.text("세션 · 리포트", "Session · reports").to_string()
             } else {
-                "사용량 · 리포트".to_string()
+                lang.text("사용량 · 리포트", "Usage · reports").to_string()
             },
             has_data: false,
         };
@@ -842,9 +847,9 @@ fn format_status_bar_usage_pill(
         let tokens = format_tokens_compact(totals.total_tokens);
         let cost = format_usd(totals.cost_usd);
         let label = if width_tier == StatusBarWidthTier::Narrow {
-            format!("오늘 {cost}")
+            lang_format!(lang, "오늘 {cost}", "Today {cost}")
         } else {
-            format!("오늘 {tokens} · {cost}")
+            lang_format!(lang, "오늘 {tokens} · {cost}", "Today {tokens} · {cost}")
         };
         return StatusBarUsagePillContent {
             label,
@@ -853,7 +858,7 @@ fn format_status_bar_usage_pill(
     }
 
     StatusBarUsagePillContent {
-        label: "사용량 · 리포트".to_string(),
+        label: lang.text("사용량 · 리포트", "Usage · reports").to_string(),
         has_data: false,
     }
 }
@@ -5766,12 +5771,10 @@ impl DeskApp {
                         mcp_confirm_backend.install_mcp_marketplace(request_id, req);
                     }),
                     on_test_custom: Arc::new(move |form_rev, req| {
-                        mcp_custom_test_backend
-                            .preview_test_custom_mcp_marketplace(form_rev, req);
+                        mcp_custom_test_backend.preview_test_custom_mcp_marketplace(form_rev, req);
                     }),
                     on_confirm_custom_install: Arc::new(move |request_id, req| {
-                        mcp_custom_confirm_backend
-                            .install_custom_mcp_marketplace(request_id, req);
+                        mcp_custom_confirm_backend.install_custom_mcp_marketplace(request_id, req);
                     }),
                     on_save_oauth_token: Arc::new(move |request_id, install_id, req| {
                         mcp_oauth_save_backend.save_mcp_oauth_token(request_id, install_id, req);
@@ -10583,7 +10586,10 @@ impl DeskApp {
             self.setup_state.reset_for_new_connection();
             self.hydration.connections_hydrated = false;
             self.hydration.mcp_marketplace_hydrated = false;
-            self.provider_accounts_state = Default::default();
+            self.provider_accounts_state = ProviderAccountsViewState {
+                display_lang: self.display_lang,
+                ..Default::default()
+            };
             self.open_subscription = None;
             self.pending_auth_expired_sessions.clear();
             self.pending_account_reauth_recheck = None;
@@ -16966,9 +16972,7 @@ impl DeskApp {
                             return;
                         }
                         self.mcp_install_modal.update(cx, |modal, cx| {
-                            let id = request_id
-                                .or(modal.state.in_flight_submit_id)
-                                .unwrap_or(0);
+                            let id = request_id.or(modal.state.in_flight_submit_id).unwrap_or(0);
                             if modal.state.on_submit_error(id, err) {
                                 cx.notify();
                             }
@@ -16989,10 +16993,8 @@ impl DeskApp {
                             self.close_mcp_install_modal_and_clear_secrets(cx);
                         }
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
-                            pane.status_message = Some(format!(
-                                "{} OAuth 토큰을 저장했습니다.",
-                                installed.title_ko
-                            ));
+                            pane.status_message =
+                                Some(format!("{} OAuth 토큰을 저장했습니다.", installed.title_ko));
                             pane.warning_message = warn_banner;
                             pane.error_message = None;
                             pane.loading = true;
@@ -17867,6 +17869,9 @@ impl DeskApp {
             BackendMsg::OpenAddAccountModal(connection) => {
                 self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
+                let display_lang = self.display_lang;
+                self.add_account_modal
+                    .update(cx, |modal, _| modal.state.display_lang = display_lang);
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();
                 let existing_accounts = self.provider_accounts_state.accounts.clone();
@@ -17891,6 +17896,9 @@ impl DeskApp {
                     return;
                 };
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
+                let display_lang = self.display_lang;
+                self.add_account_modal
+                    .update(cx, |modal, _| modal.state.display_lang = display_lang);
                 let account_registry = self.provider_registry.clone();
                 let existing_accounts = self.provider_accounts_state.accounts.clone();
                 self.show_add_account_modal = true;
@@ -20254,13 +20262,17 @@ where
         .collect()
 }
 
-fn settings_estop_control(surface: &SurfaceState, active: bool) -> (bool, &'static str) {
+fn settings_estop_control(
+    surface: &SurfaceState,
+    active: bool,
+    lang: NaraDisplayLang,
+) -> (bool, &'static str) {
     let enabled = surface.can_mutate();
     let label = match (active, enabled) {
-        (false, true) => "전체 정지",
-        (true, true) => "전체 정지 해제",
-        (false, false) => "전체 정지 불가",
-        (true, false) => "전체 정지 해제 불가",
+        (false, true) => lang.text("전체 정지", "Global stop"),
+        (true, true) => lang.text("전체 정지 해제", "Clear global stop"),
+        (false, false) => lang.text("전체 정지 불가", "Can't stop"),
+        (true, false) => lang.text("전체 정지 해제 불가", "Can't clear the stop"),
     };
     (enabled, label)
 }
@@ -21052,6 +21064,11 @@ impl DeskApp {
         let resolved = self.settings_pane.read(cx).display_lang;
         if self.display_lang != resolved {
             self.display_lang = resolved;
+            self.provider_accounts_state.display_lang = resolved;
+            self.add_account_modal.update(cx, |modal, cx| {
+                modal.state.display_lang = resolved;
+                cx.notify();
+            });
             self.task_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
@@ -21061,6 +21078,20 @@ impl DeskApp {
                 cx.notify();
             });
             self.diff_pane.update(cx, |pane, cx| {
+                pane.set_display_lang(resolved, cx);
+            });
+            self.live_surface_panel.update(cx, |panel, cx| {
+                panel.set_display_lang(resolved, cx);
+            });
+            self.schedule_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.automations_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.factory_incidents_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
             });
@@ -24834,6 +24865,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let settings = self.factory_settings.as_ref();
         let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
@@ -24886,9 +24918,9 @@ impl DeskApp {
                 cx.notify();
             }))
             .child(if enabled {
-                "다크 팩토리 끄기"
+                lang.text("다크 팩토리 끄기", "Turn off dark factory")
             } else {
-                "다크 팩토리 켜기"
+                lang.text("다크 팩토리 켜기", "Turn on dark factory")
             });
 
         let mut card = div()
@@ -24927,7 +24959,7 @@ impl DeskApp {
                                             .text_size(px(type_scale::legacy::T13))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
-                                            .child("다크 팩토리"),
+                                            .child(lang.text("다크 팩토리", "Dark factory")),
                                     )
                                     .child(status_badge),
                             )
@@ -24935,7 +24967,7 @@ impl DeskApp {
                                 div()
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.text_tertiary))
-                                    .child("프로젝트의 자율 작업(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
+                                    .child(lang.text("프로젝트의 자율 작업(소프트웨어·다크 팩토리) 사용 여부를 설정합니다.", "Set whether this project uses autonomous work (software and dark factory).")),
                             ),
                     )
                     .child(toggle_button),
@@ -25267,6 +25299,7 @@ impl DeskApp {
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let body = div()
             .flex_1()
             .min_w_0()
@@ -25307,11 +25340,17 @@ impl DeskApp {
             });
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
-        let (can_toggle, estop_label) = settings_estop_control(&self.surface_state, estop_active);
+        let (can_toggle, estop_label) =
+            settings_estop_control(&self.surface_state, estop_active, lang);
         let estop_badge = if estop_active {
-            status_pill(palette, "●", "중지됨", StatusTone::Failed)
+            status_pill(
+                palette,
+                "●",
+                lang.text("중지됨", "Stopped"),
+                StatusTone::Failed,
+            )
         } else {
-            status_pill(palette, "●", "정상", StatusTone::Done)
+            status_pill(palette, "●", lang.text("정상", "OK"), StatusTone::Done)
         };
 
         let provider_accounts_section =
@@ -25575,14 +25614,14 @@ impl DeskApp {
                                                 .text_size(px(type_scale::legacy::T13))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
-                                                .child("외부 채널 · 소셜 연결"),
+                                                .child(lang.text("외부 채널 · 소셜 연결", "External channels and social")),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.text_tertiary))
-                                        .child("Slack · Discord · Telegram · Gmail · X · Threads · LinkedIn 연동 및 연결 상태 관리"),
+                                        .child(lang.text("Slack · Discord · Telegram · Gmail · X · Threads · LinkedIn 연동 및 연결 상태 관리", "Connect Slack, Discord, Telegram, Gmail, X, Threads, and LinkedIn, and manage their status")),
                                 ),
                         )
                         .child(
@@ -25603,147 +25642,165 @@ impl DeskApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.switch_session_submode(CenterMode::Connections, window, cx);
                                 }))
-                                .child("연결 관리 →"),
+                                .child(lang.text("연결 관리 →", "Manage connections →")),
                         ),
                 )
                 .child(channel_chips)
         });
 
-        let shortcuts_card = (page == SettingsPage::Native(SettingsTab::General)).then(|| {
-            let shortcut_rows: Vec<(&'static str, String)> = vec![
-                (
-                    "검색 · 명령",
-                    crate::theme::SHORTCUT_SEARCH_HINT.to_string(),
-                ),
-                (
-                    "새 작업 시작",
-                    crate::theme::SHORTCUT_NEW_SESSION_HINT.to_string(),
-                ),
-                (
-                    "사이드바 토글",
-                    crate::theme::SHORTCUT_SIDEBAR_HINT.to_string(),
-                ),
-                ("화면 전환", crate::theme::primary_shortcut_hint("1–6")),
-                (
-                    "복사 · 붙여넣기",
-                    format!(
-                        "{} / {}",
-                        crate::theme::SHORTCUT_COPY_HINT,
-                        crate::theme::SHORTCUT_PASTE_HINT
+        let shortcuts_card =
+            (page == SettingsPage::Native(SettingsTab::General)).then(|| {
+                let shortcut_rows: Vec<(&'static str, String)> = vec![
+                    (
+                        lang.text("검색 · 명령", "Search · commands"),
+                        crate::theme::SHORTCUT_SEARCH_HINT.to_string(),
                     ),
-                ),
-                ("대화 내 찾기", crate::theme::SHORTCUT_FIND_HINT.to_string()),
-                ("테마 전환", crate::theme::SHORTCUT_THEME_HINT.to_string()),
-                (
-                    "웹 콘솔 열기",
-                    crate::theme::SHORTCUT_WEB_UI_HINT.to_string(),
-                ),
-                ("앱 종료", crate::theme::SHORTCUT_QUIT_HINT.to_string()),
-            ];
-            let mut rows_col = div().w_full().flex().flex_col().gap(px(space::S1U));
-            for (label, hint) in shortcut_rows {
-                rows_col = rows_col.child(
-                    div()
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::SM))
-                        .bg(rgb(palette.surface_sunk))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S3U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.text_secondary))
-                                .child(label),
-                        )
-                        .child(crate::theme::kbd_chip(palette, hint)),
-                );
-            }
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                .flex_shrink_0()
-                .p(px(space::S4U))
-                .rounded(px(radius::XL))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .shadow(palette.lift_1())
-                .flex()
-                .flex_col()
-                .gap(px(space::S2_5U))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S3U))
-                        .child(
-                            render_fill_column_dense()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S2U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T13))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.text_primary))
-                                                .child("키보드 단축키"),
-                                        )
-                                        .child(crate::theme::neutral_chip(
-                                            palette,
-                                            crate::theme::ACTIVE_OS_SHORTCUT_LABEL,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child(format!(
-                                            "현재 운영체제({}) 기준으로 자동 적용됩니다.",
-                                            crate::theme::ACTIVE_OS_SHORTCUT_LABEL
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-open-web-shortcuts")
-                                .flex_shrink_0()
-                                .px(px(space::S2_5U))
-                                .py(px(space::legacy::PX5_5))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.surface_elevated))
-                                .hover(|s| {
-                                    s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
-                                })
-                                .active(|s| {
-                                    s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
-                                })
-                                .border_1()
-                                .border_color(rgba(palette.border_strong))
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_primary))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.choose_settings_page(
-                                        SettingsPage::Native(SettingsTab::Shortcuts),
-                                        cx,
-                                    );
-                                }))
-                                .child("전체 단축키 보기"),
+                    (
+                        lang.text("새 작업 시작", "Start new work"),
+                        crate::theme::SHORTCUT_NEW_SESSION_HINT.to_string(),
+                    ),
+                    (
+                        lang.text("사이드바 토글", "Toggle sidebar"),
+                        crate::theme::SHORTCUT_SIDEBAR_HINT.to_string(),
+                    ),
+                    (
+                        lang.text("화면 전환", "Switch view"),
+                        crate::theme::primary_shortcut_hint("1–6"),
+                    ),
+                    (
+                        lang.text("복사 · 붙여넣기", "Copy · paste"),
+                        format!(
+                            "{} / {}",
+                            crate::theme::SHORTCUT_COPY_HINT,
+                            crate::theme::SHORTCUT_PASTE_HINT
                         ),
-                )
-                .child(rows_col)
-        });
+                    ),
+                    (
+                        lang.text("대화 내 찾기", "Find in chat"),
+                        crate::theme::SHORTCUT_FIND_HINT.to_string(),
+                    ),
+                    (
+                        lang.text("테마 전환", "Switch theme"),
+                        crate::theme::SHORTCUT_THEME_HINT.to_string(),
+                    ),
+                    (
+                        lang.text("웹 콘솔 열기", "Open web console"),
+                        crate::theme::SHORTCUT_WEB_UI_HINT.to_string(),
+                    ),
+                    (
+                        lang.text("앱 종료", "Quit app"),
+                        crate::theme::SHORTCUT_QUIT_HINT.to_string(),
+                    ),
+                ];
+                let mut rows_col = div().w_full().flex().flex_col().gap(px(space::S1U));
+                for (label, hint) in shortcut_rows {
+                    rows_col = rows_col.child(
+                        div()
+                            .w_full()
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX5))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.surface_sunk))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S3U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(label),
+                            )
+                            .child(crate::theme::kbd_chip(palette, hint)),
+                    );
+                }
+                div()
+                    .relative()
+                    .w_full()
+                    .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
+                    .flex_shrink_0()
+                    .p(px(space::S4U))
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .shadow(palette.lift_1())
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S3U))
+                            .child(
+                                render_fill_column_dense()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::S2U))
+                                            .child(
+                                                div()
+                                                    .text_size(px(type_scale::legacy::T13))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.text_primary))
+                                                    .child(lang.text(
+                                                        "키보드 단축키",
+                                                        "Keyboard shortcuts",
+                                                    )),
+                                            )
+                                            .child(crate::theme::neutral_chip(
+                                                palette,
+                                                crate::theme::ACTIVE_OS_SHORTCUT_LABEL,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(lang_format!(
+                                                lang,
+                                                "현재 운영체제({}) 기준으로 자동 적용됩니다.",
+                                                "Matches your current operating system ({}).",
+                                                crate::theme::ACTIVE_OS_SHORTCUT_LABEL
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-open-web-shortcuts")
+                                    .flex_shrink_0()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5_5))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.surface_elevated))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
+                                    })
+                                    .active(|s| {
+                                        s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
+                                    })
+                                    .border_1()
+                                    .border_color(rgba(palette.border_strong))
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_settings_page(
+                                            SettingsPage::Native(SettingsTab::Shortcuts),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(lang.text("전체 단축키 보기", "View all shortcuts")),
+                            ),
+                    )
+                    .child(rows_col)
+            });
 
         let wf_target_project = self
             .active_project_id
@@ -25755,8 +25812,14 @@ impl DeskApp {
         let coding_workflow_card = (page == SettingsPage::Flow).then(|| {
             let can_open = wf_target_project.is_some();
             let subtitle = match &wf_target_project {
-                Some((_, name)) => format!("{name} 프로젝트의 작업 흐름 단계와 YAML을 편집합니다."),
-                None => "프로젝트를 먼저 추가해 주세요.".to_string(),
+                Some((_, name)) => lang_format!(
+                    lang,
+                    "{name} 프로젝트의 작업 흐름 단계와 YAML을 편집합니다.",
+                    "Edit the workflow stages and YAML of the {name} project."
+                ),
+                None => lang
+                    .text("프로젝트를 먼저 추가해 주세요.", "Add a project first.")
+                    .to_string(),
             };
             let target_pid = wf_target_project.map(|(id, _)| id);
             render_settings_summary_card(palette)
@@ -25767,7 +25830,7 @@ impl DeskApp {
                                 .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
-                                .child("코딩 작업 흐름"),
+                                .child(lang.text("코딩 작업 흐름", "Coding workflow")),
                         )
                         .child(
                             div()
@@ -25820,7 +25883,7 @@ impl DeskApp {
                                     cx.notify();
                                 }))
                         })
-                        .child("작업 흐름 편집"),
+                        .child(lang.text("작업 흐름 편집", "Edit workflow")),
                 )
         });
 
@@ -25832,13 +25895,13 @@ impl DeskApp {
                 status_pill(
                     palette,
                     "●",
-                    format!("연결됨 {device_count}대"),
+                    lang_format!(lang, "연결됨 {device_count}대", "{device_count} connected"),
                     StatusTone::Done,
                 )
             } else if ts_enabled {
-                status_pill(palette, "●", "Tailscale 활성", StatusTone::Done)
+                status_pill(palette, "●", lang.text("Tailscale 활성", "Tailscale on"), StatusTone::Done)
             } else {
-                status_pill(palette, "●", "QR 페어링 대기", StatusTone::Idle)
+                status_pill(palette, "●", lang.text("QR 페어링 대기", "Waiting for QR pairing"), StatusTone::Idle)
             };
             let (pair_bg, pair_fg) = primary_action_style(palette, true);
             div()
@@ -25875,7 +25938,7 @@ impl DeskApp {
                                         .text_size(px(type_scale::legacy::T13))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
-                                        .child("모바일 기기 연결"),
+                                        .child(lang.text("모바일 기기 연결", "Connect mobile device")),
                                 )
                                 .child(status_badge),
                         )
@@ -25883,7 +25946,7 @@ impl DeskApp {
                             div()
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("QR 코드 스캔, Tailscale HTTPS 원격 접속, 페어링된 모바일 기기 관리를 엽니다."),
+                                .child(lang.text("QR 코드 스캔, Tailscale HTTPS 원격 접속, 페어링된 모바일 기기 관리를 엽니다.", "Opens QR scanning, Tailscale HTTPS remote access, and paired device management.")),
                         ),
                 )
                 .child(
@@ -25905,7 +25968,7 @@ impl DeskApp {
                         .on_click(cx.listener(|this, _, _, _cx| {
                             let _ = this.backend.ui_tx.try_send(BackendMsg::OpenMobilePairing);
                         }))
-                        .child("모바일 기기 연결"),
+                        .child(lang.text("모바일 기기 연결", "Connect mobile device")),
                 )
         });
 
@@ -25934,13 +25997,13 @@ impl DeskApp {
                                 .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
-                                .child("사용량 · 리포트"),
+                                .child(lang.text("사용량 · 리포트", "Usage & reports")),
                         )
                         .child(
                             div()
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("기간별 토큰·비용 추이, 한도 창, 예산 알림 및 CSV 내보내기"),
+                                .child(lang.text("기간별 토큰·비용 추이, 한도 창, 예산 알림 및 CSV 내보내기", "Token and cost trends, limit windows, budget alerts, and CSV export")),
                         ),
                 )
                 .child(
@@ -25962,7 +26025,7 @@ impl DeskApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(CenterMode::Reports, window, cx);
                         }))
-                        .child("리포트 열기 →"),
+                        .child(lang.text("리포트 열기 →", "Open reports →")),
                 )
         });
 
@@ -25976,13 +26039,13 @@ impl DeskApp {
                                 .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
-                                .child("에이전트 구성"),
+                                .child(lang.text("에이전트 구성", "Agent setup")),
                         )
                         .child(
                             div()
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬 편집"),
+                                .child(lang.text("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬 편집", "Edit CLAUDE.md, AGENTS.md, MCP servers, applied settings, hooks, and skills")),
                         ),
                 )
                 .child(
@@ -26002,7 +26065,7 @@ impl DeskApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(CenterMode::AgentConfig, window, cx);
                         }))
-                        .child("구성 편집 →"),
+                        .child(lang.text("구성 편집 →", "Edit setup →")),
                 )
         });
 
@@ -26015,7 +26078,7 @@ impl DeskApp {
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요."),
+                        .child(lang.text("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요.", "Offline · Reconnect, then check the latest settings.")),
                 )
             })
             .children(coding_workflow_card)
@@ -26031,7 +26094,7 @@ impl DeskApp {
                 body.child(
                     ui_components::render_secondary_button(
                         "settings-bots",
-                        "봇 프로필과 색상 관리",
+                        lang.text("봇 프로필과 색상 관리", "Manage bot profiles and colors"),
                         palette,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -26052,7 +26115,7 @@ impl DeskApp {
                                                 .text_size(px(type_scale::legacy::T13))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
-                                                .child("전체 정지"),
+                                                .child(lang.text("전체 정지", "Global stop")),
                                         )
                                         .child(estop_badge),
                                 )
@@ -26061,7 +26124,7 @@ impl DeskApp {
                                         .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.text_tertiary))
                                         .child(
-                                            "모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다.",
+                                            lang.text("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다.", "Stops automatic runs for every bot right away, or allows them again."),
                                         ),
                                 ),
                         )
@@ -26118,7 +26181,7 @@ impl DeskApp {
                     .child(
                         ui_components::render_secondary_button(
                             "settings-automations",
-                            "자동화와 예약 작업",
+                            lang.text("자동화와 예약 작업", "Automations and schedules"),
                             palette,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -26132,7 +26195,7 @@ impl DeskApp {
                     body.child(
                         ui_components::render_secondary_button(
                             "settings-project",
-                            "프로젝트 선택",
+                            lang.text("프로젝트 선택", "Choose project"),
                             palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -26150,11 +26213,13 @@ impl DeskApp {
             .children(shortcuts_card);
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
             let server = self.settings_pane.read(cx).server_version.trim();
-            let info = format!(
+            let info = lang_format!(
+                lang,
                 "Nara {} · 서버 {} · 프로젝트 {}개",
+                "Nara {} · Server {} · {} projects",
                 env!("CARGO_PKG_VERSION"),
                 if server.is_empty() {
-                    "버전 확인 불가"
+                    lang.text("버전 확인 불가", "version unknown")
                 } else {
                     server
                 },
@@ -26169,9 +26234,9 @@ impl DeskApp {
                     .flex_col()
                     .gap(px(space::S2U))
                     .child(if page == SettingsPage::Native(SettingsTab::General) {
-                        "앱 정보"
+                        lang.text("앱 정보", "About this app")
                     } else {
-                        "문제 해결 정보"
+                        lang.text("문제 해결 정보", "Troubleshooting info")
                     })
                     .child(
                         div()
@@ -26182,7 +26247,7 @@ impl DeskApp {
                     .child(
                         ui_components::render_secondary_button(
                             "settings-copy-info",
-                            "버전과 프로젝트 수 복사",
+                            lang.text("버전과 프로젝트 수 복사", "Copy version and project count"),
                             palette,
                         )
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -26526,6 +26591,7 @@ impl DeskApp {
         meters: Vec<StatusBarQuotaMeter>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let has_error = self.reconnecting();
         let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
@@ -26536,9 +26602,13 @@ impl DeskApp {
         };
         let status_copy = if let Some(dest) = self.connection_mode.remote_destination() {
             if has_error {
-                format!("원격 · {dest} (끊김)")
+                lang_format!(
+                    lang,
+                    "원격 · {dest} (끊김)",
+                    "Remote · {dest} (disconnected)"
+                )
             } else {
-                format!("원격 · {dest}")
+                lang_format!(lang, "원격 · {dest}", "Remote · {dest}")
             }
         } else {
             status_bar_connection_copy(has_error).to_owned()
@@ -26559,6 +26629,7 @@ impl DeskApp {
             session_usage,
             today_usage,
             StatusBarWidthTier::from_width(viewport_width),
+            lang,
         );
         let has_unread_dot =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
@@ -26672,6 +26743,7 @@ fn build_status_bar_element(
     on_open_reports: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_open_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
+    let lang = accounts.display_lang;
     let width_tier = StatusBarWidthTier::from_width(viewport_width);
     let bar_width = if width_tier == StatusBarWidthTier::Narrow {
         22.0
@@ -26705,7 +26777,7 @@ fn build_status_bar_element(
 
         if width_tier == StatusBarWidthTier::Narrow && accounts.summary_entry(&meter).is_some() {
             meters_strip =
-                meters_strip.child(subscription_rail::compact_meter(idx, &meter, palette));
+                meters_strip.child(subscription_rail::compact_meter(idx, &meter, palette, lang));
             continue;
         }
         let mut windows = status_bar_meter_windows(&meter).peekable();
@@ -26721,7 +26793,7 @@ fn build_status_bar_element(
             .child(div().whitespace_nowrap().child(meter.label.clone()));
 
         if windows.peek().is_some() {
-            if let Some(note) = &meter.status_label_ko {
+            if let Some(note) = &meter.status_label {
                 item = item.child(
                     div()
                         .text_color(rgb(palette.text_tertiary))
@@ -26742,12 +26814,12 @@ fn build_status_bar_element(
                 let win_label = format_status_bar_window_label(win);
                 let show_reset = width_tier == StatusBarWidthTier::Wide
                     || (width_tier == StatusBarWidthTier::Medium && win_idx == 0);
-                let severity = win.severity_label_ko.as_deref().filter(|_| {
+                let severity = win.severity_label.as_deref().filter(|_| {
                     win.is_limited
                         || win.remaining_percent.is_none()
                         || width_tier != StatusBarWidthTier::Narrow
                 });
-                if let Some(tip) = status_bar_window_tooltip(&win_label, win) {
+                if let Some(tip) = status_bar_window_tooltip(&win_label, win, lang) {
                     tip_parts.push(tip);
                 }
                 item = item.child(crate::ui_components::render_shell_quota_window(
@@ -26758,6 +26830,7 @@ fn build_status_bar_element(
                     bar_width,
                     win_color,
                     palette,
+                    lang,
                 ));
             }
             if !tip_parts.is_empty() {
@@ -26768,8 +26841,8 @@ fn build_status_bar_element(
             }
         } else {
             let pct_color = status_bar_no_window_tone_color(&meter, palette);
-            let status_text = match meter.status_label_ko.as_deref() {
-                Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
+            let status_text = match meter.status_label.as_deref() {
+                Some(text @ ("로그아웃됨" | "Signed out")) => format!("⚠ {text}"),
                 Some(text) => text.to_string(),
                 None => "—".to_string(),
             };
@@ -26946,7 +27019,7 @@ fn build_status_bar_element(
                                     rgb(palette.text_disabled)
                                 }),
                         )
-                        .child("확인"),
+                        .child(lang.text("확인", "Needs you")),
                 )
                 .child(
                     div()
@@ -26968,7 +27041,11 @@ fn build_status_bar_element(
                             rgb(palette.text_tertiary)
                         })
                         .whitespace_nowrap()
-                        .child(format!("작업 중 {working_count}")),
+                        .child(lang_format!(
+                            lang,
+                            "작업 중 {working_count}",
+                            "{working_count} working"
+                        )),
                 ),
         )
 }
@@ -28607,6 +28684,7 @@ impl Render for DeskApp {
                             this.close_app_update_guide(cx);
                         });
                     }),
+                    self.display_lang,
                 ));
             }
         }
@@ -30251,7 +30329,11 @@ mod tests {
                     (true, "전체 정지 해제", "전체 정지 해제 불가"),
                 ] {
                     assert_eq!(
-                        settings_estop_control(&surface, active),
+                        settings_estop_control(
+                            &surface,
+                            active,
+                            crate::ui_components::nara::NaraDisplayLang::Ko
+                        ),
                         (enabled, if enabled { action } else { unavailable }),
                         "{mode:?} connected={connected} active={active}"
                     );
@@ -32132,28 +32214,28 @@ mod tests {
                 provider_kind: "claude".to_string(),
                 label: "Claude".to_string(),
                 remaining_percent: Some(0),
-                status_label_ko: None,
+                status_label: None,
                 is_warning: false,
                 is_limited: true,
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
-                    window_label_ko: "주간 남음".to_string(),
+                    window_label: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
-                    resets_countdown_ko: None,
-                    measured_at_ko: None,
-                    severity_label_ko: Some("없음".to_string()),
+                    resets_countdown: None,
+                    measured_at: None,
+                    severity_label: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
                 }),
                 windows: vec![StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
-                    window_label_ko: "주간 남음".to_string(),
+                    window_label: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
-                    resets_countdown_ko: None,
-                    measured_at_ko: None,
-                    severity_label_ko: Some("없음".to_string()),
+                    resets_countdown: None,
+                    measured_at: None,
+                    severity_label: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
                 }],
@@ -32163,28 +32245,28 @@ mod tests {
                 provider_kind: "codex".to_string(),
                 label: "Codex".to_string(),
                 remaining_percent: Some(45),
-                status_label_ko: None,
+                status_label: None,
                 is_warning: false,
                 is_limited: false,
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
-                    window_label_ko: "주간 남음".to_string(),
+                    window_label: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
-                    resets_countdown_ko: None,
-                    measured_at_ko: None,
-                    severity_label_ko: None,
+                    resets_countdown: None,
+                    measured_at: None,
+                    severity_label: None,
                     is_warning: false,
                     is_limited: false,
                 }),
                 windows: vec![StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
-                    window_label_ko: "주간 남음".to_string(),
+                    window_label: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
-                    resets_countdown_ko: None,
-                    measured_at_ko: None,
-                    severity_label_ko: None,
+                    resets_countdown: None,
+                    measured_at: None,
+                    severity_label: None,
                     is_warning: false,
                     is_limited: false,
                 }],
@@ -32194,40 +32276,40 @@ mod tests {
                 provider_kind: "gemini".to_string(),
                 label: "Gemini".to_string(),
                 remaining_percent: Some(21),
-                status_label_ko: None,
+                status_label: None,
                 is_warning: true,
                 is_limited: false,
                 primary_window: Some(StatusBarQuotaWindow {
                     window_id: "weekly".to_string(),
-                    window_label_ko: "주간 남음".to_string(),
+                    window_label: "주간 남음".to_string(),
                     remaining_percent: Some(21),
                     resets_at_short: Some("12/3".to_string()),
-                    resets_countdown_ko: None,
-                    measured_at_ko: None,
-                    severity_label_ko: Some("적음".to_string()),
+                    resets_countdown: None,
+                    measured_at: None,
+                    severity_label: Some("적음".to_string()),
                     is_warning: true,
                     is_limited: false,
                 }),
                 windows: vec![
                     StatusBarQuotaWindow {
                         window_id: "5h".to_string(),
-                        window_label_ko: "5시간 남음".to_string(),
+                        window_label: "5시간 남음".to_string(),
                         remaining_percent: Some(74),
                         resets_at_short: Some("11/30 13:30".to_string()),
-                        resets_countdown_ko: None,
-                        measured_at_ko: None,
-                        severity_label_ko: None,
+                        resets_countdown: None,
+                        measured_at: None,
+                        severity_label: None,
                         is_warning: false,
                         is_limited: false,
                     },
                     StatusBarQuotaWindow {
                         window_id: "weekly".to_string(),
-                        window_label_ko: "주간 남음".to_string(),
+                        window_label: "주간 남음".to_string(),
                         remaining_percent: Some(21),
                         resets_at_short: Some("12/3".to_string()),
-                        resets_countdown_ko: None,
-                        measured_at_ko: None,
-                        severity_label_ko: Some("적음".to_string()),
+                        resets_countdown: None,
+                        measured_at: None,
+                        severity_label: Some("적음".to_string()),
                         is_warning: true,
                         is_limited: false,
                     },
@@ -32238,7 +32320,7 @@ mod tests {
                 provider_kind: "agy".to_string(),
                 label: "Antigravity".to_string(),
                 remaining_percent: None,
-                status_label_ko: Some("로그아웃됨".to_string()),
+                status_label: Some("로그아웃됨".to_string()),
                 is_warning: true,
                 is_limited: false,
                 primary_window: None,
@@ -32267,12 +32349,13 @@ mod tests {
             "5시간",
             &StatusBarQuotaWindow {
                 window_id: "5h".into(),
-                window_label_ko: "5시간 남음".into(),
+                window_label: "5시간 남음".into(),
                 remaining_percent: Some(50),
-                resets_countdown_ko: Some("초기화까지 2시간".into()),
-                measured_at_ko: Some("잰 시각 14:00".into()),
+                resets_countdown: Some("초기화까지 2시간".into()),
+                measured_at: Some("잰 시각 14:00".into()),
                 ..Default::default()
             },
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         );
         assert_eq!(
             tip.as_deref(),
@@ -32296,7 +32379,7 @@ mod tests {
         assert_eq!(status_bar_window_tone_color(gemini_weekly, dark), dark.fg3);
         let restricted_with_left = StatusBarQuotaWindow {
             window_id: "5h".into(),
-            window_label_ko: "5시간 남음".into(),
+            window_label: "5시간 남음".into(),
             remaining_percent: Some(25),
             is_limited: true,
             ..Default::default()
@@ -32307,7 +32390,7 @@ mod tests {
         );
         let exhausted = StatusBarQuotaWindow {
             window_id: "weekly".into(),
-            window_label_ko: "주간 남음".into(),
+            window_label: "주간 남음".into(),
             remaining_percent: Some(0),
             is_limited: true,
             ..Default::default()
@@ -32318,12 +32401,12 @@ mod tests {
         short_window_limited.windows[0].is_limited = true;
         short_window_limited.windows.push(StatusBarQuotaWindow {
             window_id: "account".into(),
-            window_label_ko: "계정".into(),
+            window_label: "계정".into(),
             remaining_percent: None,
-            severity_label_ko: Some("사용 제한".into()),
+            severity_label: Some("사용 제한".into()),
             resets_at_short: None,
-            resets_countdown_ko: None,
-            measured_at_ko: None,
+            resets_countdown: None,
+            measured_at: None,
             is_warning: false,
             is_limited: true,
         });
@@ -32356,6 +32439,7 @@ mod tests {
             Some(&sess_usage),
             Some(&today_usage),
             StatusBarWidthTier::Wide,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         );
         assert!(proj_pill.has_data);
         assert_eq!(proj_pill.label, "세션 124k · $0.42");
@@ -32366,6 +32450,7 @@ mod tests {
             Some(&sess_usage),
             Some(&today_usage),
             StatusBarWidthTier::Narrow,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         );
         assert_eq!(proj_narrow.label, "124k · $0.42");
 
@@ -32375,6 +32460,7 @@ mod tests {
             Some(&sess_usage),
             Some(&today_usage),
             StatusBarWidthTier::Wide,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         );
         assert!(home_pill.has_data);
         assert_eq!(home_pill.label, "오늘 1.2M · $3.18");
@@ -32385,6 +32471,7 @@ mod tests {
             None,
             None,
             StatusBarWidthTier::Wide,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         );
         assert!(!empty_pill.has_data);
         assert_eq!(empty_pill.label, "사용량 · 리포트");

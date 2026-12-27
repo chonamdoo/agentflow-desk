@@ -366,6 +366,7 @@ fn send_incident(
             action,
             body,
             typed,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         ))
 }
 

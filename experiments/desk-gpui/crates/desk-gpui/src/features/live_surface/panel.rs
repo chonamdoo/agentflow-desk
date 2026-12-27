@@ -17,7 +17,7 @@ use tokio::task::AbortHandle;
 
 use super::frame::{LiveSurfaceFrame, map_bounds_point_to_normalized};
 use super::state::{
-    LiveSurfacePanelMode, LiveSurfaceViewState, surface_kind_label_ko, surface_state_label_ko,
+    LiveSurfacePanelMode, LiveSurfaceViewState, surface_kind_label, surface_state_label,
 };
 use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
 use crate::icons::{IconName, icon_svg};
@@ -25,6 +25,8 @@ use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, border, dim, opacity, primary_action_style, radius, space,
     status_pill, type_scale,
 };
+use crate::ui_components::nara::NaraDisplayLang;
+use desk_ui_kit::lang_format;
 
 const LIST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -34,7 +36,11 @@ const DEFAULT_MAX_FPS: u8 = 15;
 pub type PanelOpenHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
 
+const DEVICE_TEXT_HINT: &str = "기기에 보낼 텍스트";
+const DEVICE_TEXT_HINT_EN: &str = "Text to send to the device";
+
 pub struct LiveSurfacePanel {
+    pub display_lang: NaraDisplayLang,
     pub state: LiveSurfaceViewState,
     frame: Option<LiveSurfaceFrame>,
     stream: Option<LiveSurfaceStream>,
@@ -61,7 +67,7 @@ pub struct LiveSurfacePanel {
 
 impl LiveSurfacePanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let text_field = cx.new(|cx| BrowserField::new("기기에 보낼 텍스트", cx));
+        let text_field = cx.new(|cx| BrowserField::new(DEVICE_TEXT_HINT, cx));
         cx.subscribe(&text_field, |this, _, _: &FieldSubmitted, cx| {
             this.send_text_from_field(cx);
         })
@@ -69,6 +75,7 @@ impl LiveSurfacePanel {
         cx.on_release(|this, cx| this.teardown_stream(cx)).detach();
 
         Self {
+            display_lang: NaraDisplayLang::Ko,
             state: LiveSurfaceViewState::default(),
             frame: None,
             stream: None,
@@ -92,6 +99,15 @@ impl LiveSurfacePanel {
             on_expand: None,
             on_collapse: None,
         }
+    }
+
+    pub fn set_display_lang(&mut self, lang: NaraDisplayLang, cx: &mut Context<Self>) {
+        self.display_lang = lang;
+        self.state.display_lang = lang;
+        self.text_field.update(cx, |field, cx| {
+            field.set_placeholder(lang.text(DEVICE_TEXT_HINT, DEVICE_TEXT_HINT_EN), cx);
+        });
+        cx.notify();
     }
 
     pub fn set_backend_context(
@@ -327,6 +343,7 @@ impl LiveSurfacePanel {
     }
 
     fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.reconnect_task.is_some()
             || self.state.active_surface_id.is_none()
             || self.deleting_surface_id == self.state.active_surface_id
@@ -337,8 +354,13 @@ impl LiveSurfacePanel {
         }
         if self.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
             self.state.state = LiveSurfaceState::Error;
-            self.state.error_message =
-                Some("실행 화면에 다시 연결하지 못했어요. 새로고침해 주세요.".to_owned());
+            self.state.error_message = Some(
+                lang.text(
+                    "실행 화면에 다시 연결하지 못했어요. 새로고침해 주세요.",
+                    "Couldn't reconnect to the live screen. Refresh it.",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -573,6 +595,7 @@ impl LiveSurfacePanel {
         cur_conn_gen: u64,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         match event {
             LiveSurfaceStreamEvent::Connected => {
                 self.state.connected = true;
@@ -629,8 +652,13 @@ impl LiveSurfacePanel {
                 return;
             }
             LiveSurfaceStreamEvent::Error(_) => {
-                self.state.error_message =
-                    Some("실행 화면 스트림 연결이 불안정해요. 다시 연결해 주세요.".to_owned());
+                self.state.error_message = Some(
+                    lang.text(
+                        "실행 화면 스트림 연결이 불안정해요. 다시 연결해 주세요.",
+                        "The live screen stream is unstable. Reconnect.",
+                    )
+                    .to_owned(),
+                );
                 self.clear_frame(cx);
                 self.state.holds_local_control_lease = false;
                 self.state.pending_claim_request = false;
@@ -873,6 +901,7 @@ impl LiveSurfacePanel {
     }
 
     fn send_text_from_field(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let field = self.text_field.read(cx);
         let text = field.text().to_owned();
         let is_composing = field.is_composing();
@@ -885,8 +914,13 @@ impl LiveSurfacePanel {
                         self.text_field
                             .update(cx, |field, cx| field.set_text("", cx));
                     } else {
-                        self.state.text_notice =
-                            Some("연결이 끊겨 입력을 보내지 못했어요.".to_owned());
+                        self.state.text_notice = Some(
+                            lang.text(
+                                "연결이 끊겨 입력을 보내지 못했어요.",
+                                "The connection dropped, so the input was not sent.",
+                            )
+                            .to_owned(),
+                        );
                     }
                 }
             }
@@ -912,12 +946,18 @@ impl LiveSurfacePanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        let lang = self.display_lang;
         if !self.state.has_live_surface_capability() {
             return None;
         }
         let active = self.state.active_surface()?;
         if self.state.mode == LiveSurfacePanelMode::Hidden {
-            let label = format!("실행 화면 열기 · {}", active.display_name);
+            let label = lang_format!(
+                lang,
+                "실행 화면 열기 · {}",
+                "Open live screen · {}",
+                active.display_name
+            );
             return Some(
                 div()
                     .id("live-surface-reopen-chip")
@@ -942,8 +982,8 @@ impl LiveSurfacePanel {
         if self.state.mode != LiveSurfacePanelMode::Pip {
             return None;
         }
-        let kind_label = surface_kind_label_ko(active.kind);
-        let state_label = surface_state_label_ko(self.state.state);
+        let kind_label = surface_kind_label(active.kind, lang);
+        let state_label = surface_state_label(self.state.state, lang);
         let title = active.display_name.clone();
         let tone = self.status_tone();
 
@@ -968,7 +1008,7 @@ impl LiveSurfacePanel {
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.text_secondary))
                 .text_center()
-                .child(self.state.placeholder_text_ko())
+                .child(self.state.placeholder_text())
         };
 
         let card = div()
@@ -1032,16 +1072,26 @@ impl LiveSurfacePanel {
                     .justify_between()
                     .gap(px(space::S1U))
                     .child(
-                        small_action_button("live-surface-pip-expand", "크게 보기", true, palette)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.expand_to_right_panel(cx);
-                            })),
+                        small_action_button(
+                            "live-surface-pip-expand",
+                            lang.text("크게 보기", "Expand"),
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expand_to_right_panel(cx);
+                        })),
                     )
                     .child(
-                        small_action_button("live-surface-pip-close", "닫기", true, palette)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismiss(cx);
-                            })),
+                        small_action_button(
+                            "live-surface-pip-close",
+                            lang.text("닫기", "Close"),
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss(cx);
+                        })),
                     ),
             );
         Some(card)
@@ -1052,11 +1102,12 @@ impl LiveSurfacePanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let lang = self.display_lang;
         let active_title = self
             .state
             .active_surface()
             .map(|s| s.display_name.clone())
-            .unwrap_or_else(|| "실시간 실행 화면".to_owned());
+            .unwrap_or_else(|| lang.text("실시간 실행 화면", "Live screen").to_owned());
         let active_subtitle = self
             .state
             .active_surface()
@@ -1065,9 +1116,9 @@ impl LiveSurfacePanel {
         let active_kind = self
             .state
             .active_surface()
-            .map(|s| surface_kind_label_ko(s.kind))
-            .unwrap_or("실행 화면");
-        let state_label = surface_state_label_ko(self.state.state);
+            .map(|s| surface_kind_label(s.kind, lang))
+            .unwrap_or(lang.text("실행 화면", "Live screen"));
+        let state_label = surface_state_label(self.state.state, lang);
         let tone = self.status_tone();
 
         let header = div()
@@ -1124,8 +1175,13 @@ impl LiveSurfacePanel {
                             .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
                     )
                     .child(
-                        small_action_button("live-surface-collapse", "PiP로 접기", true, palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.collapse_to_pip(cx))),
+                        small_action_button(
+                            "live-surface-collapse",
+                            lang.text("PiP로 접기", "Collapse to PiP"),
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.collapse_to_pip(cx))),
                     )
                     .child(
                         icon_button("live-surface-close", IconName::Close, palette)
@@ -1243,18 +1299,18 @@ impl LiveSurfacePanel {
                 .text_size(px(type_scale::UI))
                 .text_color(rgb(palette.text_secondary))
                 .text_center()
-                .child(self.state.placeholder_text_ko())
+                .child(self.state.placeholder_text())
         };
 
         let remote_control_allowed =
             self.state.can_control && self.state.has_remote_control_capability();
         let is_controlling = self.state.holds_local_control_lease;
         let control_label = if is_controlling {
-            "제어 놓기"
+            lang.text("제어 놓기", "Release control")
         } else if self.state.can_claim_control() {
-            "제어 넘겨받기"
+            lang.text("제어 넘겨받기", "Take control")
         } else {
-            "보기 전용"
+            lang.text("보기 전용", "View only")
         };
         let control_enabled = is_controlling || self.state.can_claim_control();
         let (action_bg, action_fg) = primary_action_style(palette, control_enabled);
@@ -1286,11 +1342,15 @@ impl LiveSurfacePanel {
                     })),
             )
             .child(
-                small_action_button("live-surface-delete", "종료", true, palette).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.delete_active_surface(cx);
-                    }),
-                ),
+                small_action_button(
+                    "live-surface-delete",
+                    lang.text("종료", "End"),
+                    true,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.delete_active_surface(cx);
+                })),
             );
 
         let key_bar = remote_control_allowed.then(|| {
@@ -1306,25 +1366,41 @@ impl LiveSurfacePanel {
                 .gap(px(space::S1U));
             if self.state.actions.home {
                 row = row.child(
-                    small_action_button("live-surface-key-home", "홈", can_keys, palette).on_click(
+                    small_action_button(
+                        "live-surface-key-home",
+                        lang.text("홈", "Home"),
+                        can_keys,
+                        palette,
+                    )
+                    .on_click(
                         cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Home, cx)),
                     ),
                 );
             }
             if self.state.supports_back_button() {
                 row = row.child(
-                    small_action_button("live-surface-key-back", "뒤로", can_keys, palette)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Back, cx)),
-                        ),
+                    small_action_button(
+                        "live-surface-key-back",
+                        lang.text("뒤로", "Back"),
+                        can_keys,
+                        palette,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Back, cx)),
+                    ),
                 );
             }
             if self.state.actions.enter {
                 row = row.child(
-                    small_action_button("live-surface-key-enter", "엔터", can_keys, palette)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Enter, cx)),
-                        ),
+                    small_action_button(
+                        "live-surface-key-enter",
+                        lang.text("엔터", "Enter"),
+                        can_keys,
+                        palette,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Enter, cx)),
+                    ),
                 );
             }
             row
@@ -1351,7 +1427,7 @@ impl LiveSurfacePanel {
                         .child(
                             small_action_button(
                                 "live-surface-send-text",
-                                "입력",
+                                lang.text("입력", "Send"),
                                 can_send,
                                 palette,
                             )

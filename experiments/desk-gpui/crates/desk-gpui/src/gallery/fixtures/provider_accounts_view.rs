@@ -84,8 +84,13 @@ fn subscription_rail(fx: &mut FixtureCx) -> GalleryView {
                         is_limited: remaining == Some(0),
                         ..Default::default()
                     };
-                    crate::subscription_rail::compact_meter(index, &meter, palette)
-                        .into_any_element()
+                    crate::subscription_rail::compact_meter(
+                        index,
+                        &meter,
+                        palette,
+                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                    )
+                    .into_any_element()
                 }),
         );
         centered_scroll("gallery-subscription-rail", &scroll, theme, rail)

@@ -550,7 +550,10 @@ async fn check_automation_export(
             );
             let saved = pane.exported()?;
             assert_eq!(
-                saved.lines().last().map(String::as_str),
+                saved
+                    .lines(crate::ui_components::nara::NaraDisplayLang::Ko)
+                    .last()
+                    .map(String::as_str),
                 Some("빠진 자동화: 너무 큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요")
             );
             saved.path.clone()

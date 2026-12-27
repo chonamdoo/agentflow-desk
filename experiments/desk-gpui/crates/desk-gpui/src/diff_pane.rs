@@ -7,6 +7,7 @@ use crate::ui_components::{
     render_block_scroll_viewport, render_fill_column_clip, render_mono_caption,
     render_sunk_toggle_group,
 };
+use desk_ui_kit::lang_format;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -312,6 +313,17 @@ fn sync_scope_slot(
 }
 
 impl DiffPane {
+    pub fn set_display_lang(&mut self, lang: NaraDisplayLang, cx: &mut Context<Self>) {
+        self.display_lang = lang;
+        self.browser
+            .update(cx, |panel, cx| panel.set_display_lang(lang, cx));
+        self.workbench_git.update(cx, |pane, cx| {
+            pane.display_lang = lang;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub fn new(
         cx: &mut Context<Self>,
         initial_scope: DiffScopeChoice,
@@ -1311,8 +1323,13 @@ impl DiffPane {
             while let Some(step) = steps.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     if this.live_serial == serial {
-                        this.live_status =
-                            format!(" · {}/8 · 입력 {}회", step["step"], step["sent"]);
+                        this.live_status = lang_format!(
+                            this.display_lang,
+                            " · {}/8 · 입력 {}회",
+                            " · {}/8 · {} inputs",
+                            step["step"],
+                            step["sent"]
+                        );
                         cx.notify();
                     }
                 });
@@ -1322,8 +1339,13 @@ impl DiffPane {
                 if this.live_serial == serial {
                     this.live_stop.take();
                     this.live_status = match status {
-                        Ok(n) => format!(" · 입력 {n}회"),
-                        Err(e) => format!("{} · 중단 {e}", this.live_status),
+                        Ok(n) => lang_format!(this.display_lang, " · 입력 {n}회", " · {n} inputs"),
+                        Err(e) => lang_format!(
+                            this.display_lang,
+                            "{} · 중단 {e}",
+                            "{} · stopped {e}",
+                            this.live_status
+                        ),
                     };
                     cx.notify();
                 }
@@ -1337,15 +1359,26 @@ impl DiffPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        let lang = self.display_lang;
         self.session_id.as_ref()?;
         self.live_runtime.as_ref()?;
         if self.workbench_client.as_ref()?.config().is_remote_attach() || !self.live_enabled {
             return None;
         }
         let label = if self.live_stop.is_some() {
-            format!("세션 복싱 입력 취소{}", self.live_status)
+            lang_format!(
+                lang,
+                "세션 복싱 입력 취소{}",
+                "Cancel session boxing input{}",
+                self.live_status
+            )
         } else {
-            format!("세션 복싱 영상 제어 · 최대 8회{}", self.live_status)
+            lang_format!(
+                lang,
+                "세션 복싱 영상 제어 · 최대 8회{}",
+                "Session boxing video control · up to 8 times{}",
+                self.live_status
+            )
         };
         Some(
             div()
@@ -1704,6 +1737,7 @@ impl DiffPane {
     }
 
     fn resolved_repo_label(&self) -> String {
+        let lang = self.display_lang;
         if let Some(label) = self
             .repo_label
             .as_deref()
@@ -1717,7 +1751,7 @@ impl DiffPane {
         {
             return name.to_string();
         }
-        "작업 공간".to_string()
+        lang.text("작업 공간", "Workspace").to_string()
     }
 
     fn resolved_branch(&self) -> Option<String> {
@@ -2650,6 +2684,7 @@ fn split_file_path(path: &str) -> (Option<&str>, &str) {
 
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         if self.workbench_git_dirty {
             self.sync_workbench_git(cx);
         }
@@ -2689,7 +2724,10 @@ impl Render for DiffPane {
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .text_center()
-                    .child("파일을 찾아보려면 프로젝트를 선택하세요."),
+                    .child(lang.text(
+                        "파일을 찾아보려면 프로젝트를 선택하세요.",
+                        "Select a project to browse its files.",
+                    )),
             };
             let dock_header = div()
                 .w_full()
@@ -3717,6 +3755,7 @@ impl DiffPane {
         summary: &GitStatusStripSummary,
         tree_count: usize,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut left = div()
             .flex_1()
             .min_w_0()
@@ -3763,7 +3802,12 @@ impl DiffPane {
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.done))
-                    .child(format!("스테이지 {}", summary.staged_count)),
+                    .child(lang_format!(
+                        lang,
+                        "스테이지 {}",
+                        "{} staged",
+                        summary.staged_count
+                    )),
             );
         }
         if summary.unstaged_count > 0 {
@@ -3774,7 +3818,12 @@ impl DiffPane {
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.needs))
-                    .child(format!("미스테이지 {}", summary.unstaged_count)),
+                    .child(lang_format!(
+                        lang,
+                        "미스테이지 {}",
+                        "{} unstaged",
+                        summary.unstaged_count
+                    )),
             );
         }
         if summary.diff_file_count > 0 {
@@ -3786,7 +3835,12 @@ impl DiffPane {
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg2))
-                    .child(format!("Diff {}개", summary.diff_file_count)),
+                    .child(lang_format!(
+                        lang,
+                        "Diff {}개",
+                        "{} diffs",
+                        summary.diff_file_count
+                    )),
             );
         } else if summary.staged_count == 0 && summary.unstaged_count == 0 {
             left = left.child(
@@ -3796,19 +3850,24 @@ impl DiffPane {
                     .whitespace_nowrap()
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
-                    .child("변경 없음"),
+                    .child(lang.text("변경 없음", "No changes")),
             );
         }
 
         let right_label = match self.active_tab {
             InspectorTab::Changes => {
                 let mode_label = match self.diff_view_mode {
-                    DiffViewMode::Unified => "통합",
-                    DiffViewMode::Split => "분할",
+                    DiffViewMode::Unified => lang.text("통합", "Unified"),
+                    DiffViewMode::Split => lang.text("분할", "Split"),
                 };
-                format!("{}줄 · {mode_label}", self.line_count)
+                lang_format!(
+                    lang,
+                    "{}줄 · {mode_label}",
+                    "{} lines · {mode_label}",
+                    self.line_count
+                )
             }
-            InspectorTab::Files => format!("{tree_count}항목"),
+            InspectorTab::Files => lang_format!(lang, "{tree_count}항목", "{tree_count} items"),
             _ => String::new(),
         };
 
@@ -3837,14 +3896,27 @@ impl DiffPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let tabs = [
-            (InspectorTab::Files, "inspector-tab-files", "폴더"),
-            (InspectorTab::Changes, "inspector-tab-changes", "변경"),
-            (InspectorTab::Browser, "inspector-tab-browser", "브라우저"),
+            (
+                InspectorTab::Files,
+                "inspector-tab-files",
+                lang.text("폴더", "Files"),
+            ),
+            (
+                InspectorTab::Changes,
+                "inspector-tab-changes",
+                lang.text("변경", "Changes"),
+            ),
+            (
+                InspectorTab::Browser,
+                "inspector-tab-browser",
+                lang.text("브라우저", "Browser"),
+            ),
             (
                 InspectorTab::Workbench,
                 "inspector-tab-workbench",
-                "Git · 터미널",
+                lang.text("Git · 터미널", "Git · Terminal"),
             ),
         ]
         .map(|(tab, id, label)| {
@@ -3921,6 +3993,7 @@ impl DiffPane {
         tree_rows: Vec<TreeRow>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let query = self.filter_composer.text().to_string();
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
@@ -3970,7 +4043,7 @@ impl DiffPane {
                     .child(FileFilterHook {
                         pane: cx.entity().clone(),
                         palette,
-                        placeholder: "파일 찾기",
+                        placeholder: lang.text("파일 찾기", "Find files"),
                         text: query,
                         selected: self.filter_composer.selected_range(),
                         marked: self.filter_composer.marked_range(),
@@ -4052,7 +4125,7 @@ impl DiffPane {
                         this.only_changed = !this.only_changed;
                         cx.notify();
                     }))
-                    .child("변경만"),
+                    .child(lang.text("변경만", "Changed only")),
             )
             .child(
                 div()
@@ -4086,7 +4159,7 @@ impl DiffPane {
                         this.follow_changes = !this.follow_changes;
                         cx.notify();
                     }))
-                    .child("따라가기"),
+                    .child(lang.text("따라가기", "Follow")),
             );
 
         let mut container = render_fill_column_clip().child(toolbar);
@@ -4122,15 +4195,15 @@ impl DiffPane {
                     .justify_center()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("파일 목록 불러오는 중…"),
+                    .child(lang.text("파일 목록 불러오는 중…", "Loading files…")),
             );
         }
 
         if tree_count == 0 {
             let empty_msg = if self.only_changed || has_query {
-                "일치하는 파일이 없습니다"
+                lang.text("일치하는 파일이 없습니다", "No matching files")
             } else {
-                "표시할 파일이 없습니다"
+                lang.text("표시할 파일이 없습니다", "No files to show")
             };
             return container.child(
                 div()
@@ -4176,6 +4249,7 @@ impl DiffPane {
         changed_files: &[ChangedFileSummary],
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let total = changed_files.len();
         let extra = total.saturating_sub(4);
         let mut list = div().flex().flex_col().gap(px(space::S0_5U));
@@ -4209,7 +4283,9 @@ impl DiffPane {
             let tile = nara_out_with_slots(
                 NaraOutputTile {
                     name: name.to_string(),
-                    creator: dir.unwrap_or("작업 공간").to_string(),
+                    creator: dir
+                        .unwrap_or(lang.text("작업 공간", "Workspace"))
+                        .to_string(),
                     size_label,
                     status_tag: None,
                     state: PartState::Done,
@@ -4270,7 +4346,9 @@ impl DiffPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("이 에이전트가 고친 파일"),
+                            .child(
+                                lang.text("이 에이전트가 고친 파일", "Files this agent changed"),
+                            ),
                     )
                     .child(
                         div()
@@ -4309,7 +4387,11 @@ impl DiffPane {
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.running))
-                    .child(format!("+{extra}개 더 · 변경 탭에서 보기")),
+                    .child(lang_format!(
+                        lang,
+                        "+{extra}개 더 · 변경 탭에서 보기",
+                        "+{extra} more · see Changes"
+                    )),
             );
         }
 
@@ -4322,6 +4404,7 @@ impl DiffPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let selected_path = self.selected_file_path.as_deref().unwrap_or("");
         let is_md = is_markdown_path(selected_path);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -4343,7 +4426,7 @@ impl DiffPane {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_file(cx);
             }))
-            .child("← 목록");
+            .child(lang.text("← 목록", "← List"));
 
         let mut viewer_body = div()
             .flex_1()
@@ -4389,7 +4472,7 @@ impl DiffPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_md_preview(true, cx);
                                     }))
-                                    .child("미리보기"),
+                                    .child(lang.text("미리보기", "Preview")),
                             )
                             .child(
                                 div()
@@ -4413,7 +4496,7 @@ impl DiffPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_md_preview(false, cx);
                                     }))
-                                    .child("코드"),
+                                    .child(lang.text("코드", "Code")),
                             ),
                     ),
             );
@@ -4460,7 +4543,7 @@ impl DiffPane {
                                 .text_size(px(type_scale::BODY))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
-                                .child("바이너리 파일"),
+                                .child(lang.text("바이너리 파일", "Binary file")),
                         )
                         .child(
                             div()
@@ -4479,7 +4562,7 @@ impl DiffPane {
                         .px(px(space::S6U))
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
-                        .child("빈 파일입니다"),
+                        .child(lang.text("빈 파일입니다", "This file is empty")),
                 );
             } else {
                 if file.truncated {
@@ -4492,7 +4575,10 @@ impl DiffPane {
                             .border_color(palette.tint_border(palette.needs))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.needs))
-                            .child("파일이 커서 앞부분만 표시합니다."),
+                            .child(lang.text(
+                                "파일이 커서 앞부분만 표시합니다.",
+                                "The file is large, so only the beginning is shown.",
+                            )),
                     );
                 }
                 if is_md && self.md_preview {
@@ -4597,6 +4683,7 @@ impl DiffPane {
         split_row_count: usize,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let selected_file = self.selected_file_index;
         let query = self.changes_filter_composer.text().to_string();
         let has_query = !query.trim().is_empty();
@@ -4747,7 +4834,7 @@ impl DiffPane {
                             .whitespace_nowrap()
                             .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg3))
-                            .child("변경 파일 없음"),
+                            .child(lang.text("변경 파일 없음", "No changed files")),
                     )
                     .child(icon_svg(
                         IconName::ChevronRight,
@@ -4762,7 +4849,7 @@ impl DiffPane {
             .child(
                 segment_btn(
                     "scope-session",
-                    "세션",
+                    lang.text("세션", "Session"),
                     self.scope == DiffScopeChoice::Session,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4772,7 +4859,7 @@ impl DiffPane {
             .child(
                 segment_btn(
                     "scope-uncommitted",
-                    "미커밋",
+                    lang.text("미커밋", "Uncommitted"),
                     self.scope == DiffScopeChoice::Uncommitted,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4784,7 +4871,7 @@ impl DiffPane {
             .child(
                 segment_btn(
                     "diff-mode-unified",
-                    "통합",
+                    lang.text("통합", "Unified"),
                     self.diff_view_mode == DiffViewMode::Unified,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4794,7 +4881,7 @@ impl DiffPane {
             .child(
                 segment_btn(
                     "diff-mode-split",
-                    "분할",
+                    lang.text("분할", "Split"),
                     self.diff_view_mode == DiffViewMode::Split,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4990,13 +5077,13 @@ impl DiffPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg3))
-                            .child("변경 내역 불러오는 중…"),
+                            .child(lang.text("변경 내역 불러오는 중…", "Loading changes…")),
                     ),
             );
         }
 
         if file_count == 0 {
-            return root.child(render_empty_diff(palette));
+            return root.child(render_empty_diff(palette, lang));
         }
 
         if self.file_picker_open {
@@ -5044,7 +5131,7 @@ impl DiffPane {
                         .child(FileFilterHook {
                             pane: cx.entity().clone(),
                             palette,
-                            placeholder: "변경 파일 필터…",
+                            placeholder: lang.text("변경 파일 필터…", "Filter changed files…"),
                             text: query,
                             selected: self.changes_filter_composer.selected_range(),
                             marked: self.changes_filter_composer.marked_range(),
@@ -5104,7 +5191,9 @@ impl DiffPane {
                         .items_center()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
-                        .child("일치하는 변경 파일이 없습니다"),
+                        .child(
+                            lang.text("일치하는 변경 파일이 없습니다", "No matching changed files"),
+                        ),
                 );
             } else {
                 drawer = drawer.child(
@@ -5167,7 +5256,14 @@ impl DiffPane {
                         let Some(row) = this.rows.get(ix) else {
                             continue;
                         };
-                        items.push(render_virtual_row(ix, row, this, &ctx, cx));
+                        items.push(render_virtual_row(
+                            ix,
+                            row,
+                            this,
+                            &ctx,
+                            cx,
+                            this.display_lang,
+                        ));
                     }
                     items
                 }),
@@ -5191,7 +5287,7 @@ impl DiffPane {
                         let Some(row) = this.split_rows.get(ix) else {
                             continue;
                         };
-                        items.push(render_split_row(ix, row, this, &ctx, cx));
+                        items.push(render_split_row(ix, row, this, &ctx, cx, this.display_lang));
                     }
                     items
                 }),
@@ -5626,7 +5722,7 @@ fn render_markdown_preview(
         .child(body)
 }
 
-fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
+fn render_empty_diff(palette: &'static ThemePalette, lang: NaraDisplayLang) -> gpui::Div {
     div()
         .flex_1()
         .flex()
@@ -5655,13 +5751,16 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
                 .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg2))
-                .child("변경된 파일이 없습니다"),
+                .child(lang.text("변경된 파일이 없습니다", "No files changed")),
         )
         .child(
             div()
                 .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
-                .child("에이전트가 파일을 수정하거나 체크포인트가 생성되면 여기에 표시됩니다."),
+                .child(lang.text(
+                    "에이전트가 파일을 수정하거나 체크포인트가 생성되면 여기에 표시됩니다.",
+                    "Changes appear here when an agent edits files or a checkpoint is created.",
+                )),
         )
 }
 
@@ -5944,6 +6043,7 @@ fn render_diff_binary_notice_row(
     ix: usize,
     path: &str,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id((id_prefix, ix))
@@ -5955,7 +6055,11 @@ fn render_diff_binary_notice_row(
         .bg(rgb(palette.s1))
         .text_size(px(type_scale::legacy::T12))
         .text_color(rgb(palette.fg3))
-        .child(format!("바이너리 파일: {path}"))
+        .child(lang_format!(
+            lang,
+            "바이너리 파일: {path}",
+            "Binary file: {path}"
+        ))
 }
 
 fn render_diff_hunk_header_row(
@@ -5995,6 +6099,7 @@ fn render_virtual_row(
     pane: &DiffPane,
     ctx: &DiffRowRenderCtx<'_>,
     cx: &mut Context<DiffPane>,
+    lang: NaraDisplayLang,
 ) -> gpui::Stateful<gpui::Div> {
     match row {
         VirtualDiffRow::FileHeader {
@@ -6022,7 +6127,7 @@ fn render_virtual_row(
             cx,
         ),
         VirtualDiffRow::BinaryNotice { path, .. } => {
-            render_diff_binary_notice_row("diff-row", ix, path, ctx.palette)
+            render_diff_binary_notice_row("diff-row", ix, path, ctx.palette, lang)
         }
         VirtualDiffRow::HunkHeader { header, .. } => {
             render_diff_hunk_header_row("diff-row", ix, header, ctx.palette)
@@ -6351,6 +6456,7 @@ fn render_split_row(
     pane: &DiffPane,
     ctx: &DiffRowRenderCtx<'_>,
     cx: &mut Context<DiffPane>,
+    lang: NaraDisplayLang,
 ) -> gpui::Stateful<gpui::Div> {
     match row {
         SplitDiffRow::FileHeader {
@@ -6378,7 +6484,7 @@ fn render_split_row(
             cx,
         ),
         SplitDiffRow::BinaryNotice { path, .. } => {
-            render_diff_binary_notice_row("diff-split-row", ix, path, ctx.palette)
+            render_diff_binary_notice_row("diff-split-row", ix, path, ctx.palette, lang)
         }
         SplitDiffRow::HunkHeader { header, .. } => {
             render_diff_hunk_header_row("diff-split-row", ix, header, ctx.palette)
