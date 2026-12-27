@@ -662,9 +662,12 @@ pub fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
 
 pub fn inbox_in_allowed_projects(param: usize) -> String {
     format!(
-        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
-         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
-        row_or_session_in_allowed_projects("inbox_items", param)
+        "(?{param} IS NULL OR (COALESCE(TRIM(inbox_items.project_id), '') != '' \
+         AND {} AND (inbox_items.session_id IS NULL \
+         OR COALESCE((SELECT TRIM(project_id) FROM sessions WHERE sessions.id = inbox_items.session_id), '') = '' \
+         OR {})))",
+        in_allowed_projects("inbox_items.project_id", param),
+        session_in_allowed_projects("inbox_items.session_id", param)
     )
 }
 

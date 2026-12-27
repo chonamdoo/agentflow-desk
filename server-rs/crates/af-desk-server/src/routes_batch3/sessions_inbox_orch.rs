@@ -4672,7 +4672,7 @@ pub async fn handle(
                 }
             }
             let res = run_db(ctx.db, move |db| {
-                let allowed = scope.allowed_in(db)?;
+                let allowed = scope.owned_in(db)?;
                 if dismiss {
                     db.dismiss_open_inbox_items(&ids, allowed.as_deref())
                 } else {
@@ -4742,7 +4742,7 @@ pub async fn handle(
                     &ids,
                     status,
                     Some(&body),
-                    scope.allowed_in(db)?.as_deref(),
+                    scope.owned_in(db)?.as_deref(),
                 )?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
@@ -4763,7 +4763,7 @@ pub async fn handle(
         {
             let id = try_decode_uri_component(raw_iid);
             let res = run_db(ctx.db, move |db| {
-                db.retry_inbox_item(&id, scope.allowed_in(db)?.as_deref())
+                db.retry_inbox_item(&id, scope.owned_in(db)?.as_deref())
             })
             .await;
             return Some(match res {
