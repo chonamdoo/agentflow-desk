@@ -1942,6 +1942,31 @@ async fn real_server_restart_auth_failure_before_any_visit_resumes_on_same_ident
 }
 
 #[tokio::test]
+async fn real_server_restart_logged_out_init_without_identity_resumes_on_same_identity_relogin() {
+    let fixture = LoginFixture::new("restart-missing-id");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let session = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_logged_in(false);
+    fixture.set_identity(None);
+    fixture.take_session_calls();
+    let failed = send_chat(port, &session, "logged out with no init identity", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let resumed = send_chat(port, &session, "same account after relogin", 3).await;
+    assert_eq!(resumed["turns"][2]["status"], "completed", "{resumed}");
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+    server.shutdown();
+}
+
+#[tokio::test]
 async fn real_server_cross_account_unvisited_session_never_resumes_under_other_identity() {
     let fixture = LoginFixture::new("cross-acct-unvisited");
     fixture.set_identity(Some("acct-alpha"));

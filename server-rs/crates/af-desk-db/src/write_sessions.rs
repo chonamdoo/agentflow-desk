@@ -1101,7 +1101,9 @@ impl ChatTurnModel {
         )?;
         if identity_changed {
             let reseed_key = format!("session_account_reseed:{session_id}");
+            let agy_identity_key = format!("agy_session_identity:{session_id}");
             let now = now_iso();
+            conn.execute("DELETE FROM desk_flags WHERE key = ?1", [agy_identity_key])?;
             conn.execute(
                 "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

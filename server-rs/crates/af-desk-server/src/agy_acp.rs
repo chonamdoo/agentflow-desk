@@ -186,6 +186,13 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) expected_session_identity: Option<AgyAccountIdentity>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingIdentityRejection {
+    None,
+    MissingUnverified,
+    ConfirmedDifferent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyAcpIdentityGuard {
     pub expected_identity: Option<AgyAccountIdentity>,
@@ -2030,7 +2037,7 @@ struct TurnState<F> {
     external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
     observed_identity: Option<AgyAccountIdentity>,
-    pending_identity_rejected: bool,
+    pending_identity_rejection: PendingIdentityRejection,
     resumed_session: bool,
     active_mode: Option<String>,
     active_model: Option<String>,
@@ -2094,7 +2101,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             external_mcp: None,
             session_id: None,
             observed_identity: None,
-            pending_identity_rejected: false,
+            pending_identity_rejection: PendingIdentityRejection::None,
             resumed_session: false,
             active_mode: None,
             active_model: None,
@@ -4276,7 +4283,8 @@ where
     let pending_guard;
     let (effective_plan, effective_history_needed, effective_identity_guard) =
         if let Some(expected) = pending_resume_identity {
-            let init_matches = extract_acp_non_secret_identity(&init).is_some_and(|actual| {
+            let init_identity = extract_acp_non_secret_identity(&init);
+            let init_matches = init_identity.as_ref().is_some_and(|actual| {
                 actual.subject == expected.subject && actual.organization == expected.organization
             });
             if init_matches {
@@ -4290,7 +4298,11 @@ where
                     identity_guard.or(pending_guard.as_ref()),
                 )
             } else {
-                state.pending_identity_rejected = true;
+                state.pending_identity_rejection = if init_identity.is_some() {
+                    PendingIdentityRejection::ConfirmedDifferent
+                } else {
+                    PendingIdentityRejection::MissingUnverified
+                };
                 resolved_plan = plan.clone();
                 resolved_plan.resume_session_id = None;
                 resolved_plan.fallback_prompt = None;
@@ -5341,7 +5353,12 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
-    if state.pending_identity_rejected {
+    let should_block_history = match state.pending_identity_rejection {
+        PendingIdentityRejection::None => false,
+        PendingIdentityRejection::ConfirmedDifferent => true,
+        PendingIdentityRejection::MissingUnverified => state.session_id.is_some(),
+    };
+    if should_block_history {
         if let Some(key) = source_key.as_deref() {
             tracker.reject_identity(key);
         }
@@ -5379,14 +5396,13 @@ where
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
-            let pending_identity_rejected = state.pending_identity_rejected;
             let mut output = state.finish(&stop_reason)?;
             output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
                 let track_key = format!("{cwd}:{sid}");
                 tracker.record_connected(&track_key, connection_binding, Some(sid.to_string()));
-                if history_blocked || pending_identity_rejected {
+                if history_blocked || should_block_history {
                     tracker.block_history(&track_key);
                 }
             }
