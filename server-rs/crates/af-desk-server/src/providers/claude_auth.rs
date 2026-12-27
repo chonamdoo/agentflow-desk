@@ -23,6 +23,7 @@ use crate::setup_status::{
 
 pub const CLAUDE_OFFICIAL_LOGIN_COMMAND: &str = "claude auth login";
 pub const CLAUDE_OFFICIAL_LOGIN_ARGS: &[&str] = &["auth", "login"];
+pub const CLAUDE_REMOTE_LOGIN_ARGS: &[&str] = &["auth", "login", "--claudeai"];
 pub const CLAUDE_OFFICIAL_STATUS_ARGS: &[&str] = &["auth", "status"];
 pub const CLAUDE_OFFICIAL_LOGOUT_ARGS: &[&str] = &["auth", "logout"];
 pub const CLAUDE_AUTH_STATE_FILE_NAME: &str = "claude-account-auth.json";

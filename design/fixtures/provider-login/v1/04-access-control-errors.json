@@ -14,12 +14,14 @@
     {
       "caller": "ssh_attach",
       "loginCopyCommand": "allow",
-      "loginStart": "host_terminal_or_official_only",
+      "loginStart": "allow_provider_remote_mode",
       "loginStatus": "allow",
       "loginCancel": "allow",
       "accountManage": "allow",
       "manualConversationSwitch": "allow",
-      "mirrorAuthUrlOrCode": false
+      "mirrorAuthUrlOrCode": false,
+      "ownSessionAuthArtifacts": "owner_awaiting_user_only",
+      "callbackRelay": "owner_awaiting_user_with_state_binding"
     },
     {
       "caller": "mobile_standard",

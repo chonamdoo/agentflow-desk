@@ -42,6 +42,7 @@ pub struct ProviderLoginSpec {
     pub interaction: ProviderLoginInteraction,
     pub rebind: bool,
     pub allowed_oauth_origins: Vec<(String, String)>,
+    pub allowed_device_verification_origins: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +95,7 @@ pub struct ActiveLoopbackSession {
     pub auth_generation: u64,
     pub assigned_port: u16,
     pub assigned_path: String,
+    pub expected_oauth_state: Option<String>,
 }
 
 pub trait ProviderLoginRunner: Send + Sync {
@@ -265,21 +267,53 @@ pub fn sanitize_response_for_actor_with_device_code(
     allow_mobile_device_code: bool,
 ) -> ProviderLoginSessionResponse {
     let device_code_allowed = actor.starts_with("desktop_owner:")
+        || actor.starts_with("ssh_attach:")
         || (allow_mobile_device_code
             && (actor == "mobile:standard" || actor.starts_with("mobile:standard:")));
-    if !device_code_allowed || resp.interaction != ProviderLoginInteraction::DeviceCode {
+    let awaiting_user = resp.state == ProviderLoginAttemptState::AwaitingUser;
+    if !device_code_allowed
+        || !awaiting_user
+        || resp.interaction != ProviderLoginInteraction::DeviceCode
+    {
         resp.device_user_code = None;
+        resp.device_verification_url = None;
     } else {
         resp.device_user_code = resp
             .device_user_code
             .as_deref()
             .and_then(sanitize_device_user_code);
+        resp.device_verification_url = resp
+            .device_verification_url
+            .as_deref()
+            .and_then(sanitize_device_verification_url);
     }
-    if !device_code_allowed || resp.state != ProviderLoginAttemptState::AwaitingUser {
+    if !device_code_allowed || !awaiting_user {
         resp.authorization_url = None;
     }
     resp.message = resp.message.as_deref().and_then(sanitize_message);
     resp
+}
+
+fn sanitize_device_verification_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !matches!(parsed.port(), None | Some(443))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.host(), Some(url::Host::Domain(_)))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn sanitize_device_user_code(raw: &str) -> Option<String> {
@@ -438,11 +472,8 @@ pub fn is_safe_non_root_callback_path(path: &str) -> bool {
     !path.split('/').any(|seg| seg == "..")
 }
 
-fn is_allowed_oauth_authorize_url(
-    parsed: &url::Url,
-    allowed_oauth_origins: &[(String, String)],
-) -> bool {
-    if allowed_oauth_origins.is_empty() || parsed.scheme() != "https" {
+fn is_allowed_origin_and_prefix(parsed: &url::Url, origins: &[(String, String)]) -> bool {
+    if origins.is_empty() || parsed.scheme() != "https" {
         return false;
     }
     if !matches!(parsed.port(), None | Some(443)) {
@@ -452,7 +483,7 @@ fn is_allowed_oauth_authorize_url(
         return false;
     };
     let path = parsed.path();
-    allowed_oauth_origins.iter().any(|(allowed_host, prefix)| {
+    origins.iter().any(|(allowed_host, prefix)| {
         let norm_prefix = prefix.trim_end_matches('/');
         let path_matches = if norm_prefix.is_empty() {
             false
@@ -464,6 +495,28 @@ fn is_allowed_oauth_authorize_url(
         };
         host.eq_ignore_ascii_case(allowed_host) && path_matches
     })
+}
+
+fn is_allowed_oauth_authorize_url(
+    parsed: &url::Url,
+    allowed_oauth_origins: &[(String, String)],
+) -> bool {
+    is_allowed_origin_and_prefix(parsed, allowed_oauth_origins)
+}
+
+fn is_allowed_device_verification_url(
+    parsed: &url::Url,
+    allowed_device_verification_origins: &[(String, String)],
+) -> bool {
+    if parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
+        is_allowed_origin_and_prefix(parsed, allowed_device_verification_origins)
+    } else {
+        false
+    }
 }
 
 fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
@@ -497,7 +550,35 @@ fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
     Some((port, path.to_owned()))
 }
 
-type OAuthRedirectTarget = (String, u16, String);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OAuthRedirectTarget {
+    authorization_url: String,
+    port: u16,
+    path: String,
+    expected_oauth_state: Option<String>,
+}
+
+const MAX_OAUTH_STATE_LEN: usize = 1024;
+
+fn extract_single_oauth_state(parsed: &url::Url) -> Result<Option<String>, ()> {
+    let mut found: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "state" {
+            if found.is_some() {
+                return Err(());
+            }
+            let val = v.into_owned();
+            if val.is_empty()
+                || val.len() > MAX_OAUTH_STATE_LEN
+                || val.chars().any(|c| c.is_control() || c == '\0')
+            {
+                return Err(());
+            }
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
 
 fn extract_oauth_redirect_from_line(
     cleaned: &str,
@@ -515,16 +596,107 @@ fn extract_oauth_redirect_from_line(
             && parsed.password().is_none()
             && is_allowed_oauth_authorize_url(&parsed, allowed_oauth_origins)
         {
+            let Ok(expected_oauth_state) = extract_single_oauth_state(&parsed) else {
+                continue;
+            };
             for (k, v) in parsed.query_pairs() {
                 if (k == "redirect_uri" || k == "callback_url")
                     && let Some((port, path)) = parse_loopback_listener_parts(&v)
                 {
-                    return Some((candidate.to_owned(), port, path));
+                    return Some(OAuthRedirectTarget {
+                        authorization_url: candidate.to_owned(),
+                        port,
+                        path,
+                        expected_oauth_state,
+                    });
                 }
             }
         }
     }
     None
+}
+
+fn extract_device_verification_url_from_line(
+    cleaned: &str,
+    allowed_oauth_origins: &[(String, String)],
+    allowed_device_verification_origins: &[(String, String)],
+) -> (Option<String>, bool) {
+    if allowed_device_verification_origins.is_empty() {
+        return (None, false);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let mut verified_url = None;
+    let mut bad_url = false;
+    for (idx, _) in lower.match_indices("https://") {
+        let candidate = slice_http_url_candidate(&cleaned[idx..]);
+        if candidate.contains('\\') || candidate.chars().any(|c| c.is_control() || c == '\0') {
+            bad_url = true;
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(candidate) else {
+            bad_url = true;
+            continue;
+        };
+        if parsed.username().is_empty()
+            && parsed.password().is_none()
+            && is_allowed_oauth_authorize_url(&parsed, allowed_oauth_origins)
+        {
+            continue;
+        }
+        if is_allowed_device_verification_url(&parsed, allowed_device_verification_origins) {
+            if verified_url.is_none() {
+                verified_url = Some(candidate.to_owned());
+            }
+        } else {
+            bad_url = true;
+        }
+    }
+    (verified_url, bad_url)
+}
+
+fn is_device_code_prompt_cue(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("http://") || lower.contains("https://") {
+        return false;
+    }
+    if lower.contains("error") || lower.contains("failed") || lower.contains("exit code") {
+        return false;
+    }
+    [
+        "one-time code",
+        "enter this code",
+        "enter code",
+        "verification code",
+        "device code",
+        "user code",
+        "following code",
+        "code below",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+}
+
+fn extract_standalone_device_user_code(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !(7..=16).contains(&trimmed.len()) {
+        return None;
+    }
+    if af_redact::contains_known_plaintext_secret_prefix(trimmed) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    if !parts.iter().all(|seg| {
+        (3..=8).contains(&seg.len())
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    }) {
+        return None;
+    }
+    sanitize_device_user_code(trimmed)
 }
 
 fn has_diagnostic_code_prefix(lower_before: &str) -> bool {
@@ -622,28 +794,50 @@ fn tail_from_char_boundary(text: &str, max_bytes: usize) -> String {
     text[start..].to_owned()
 }
 
+struct ScannedLoginLine {
+    device_code: Option<String>,
+    device_verification_url: Option<String>,
+    oauth_redirect: Option<OAuthRedirectTarget>,
+    untrusted_url_detected: bool,
+}
+
+impl ScannedLoginLine {
+    fn is_interesting(&self) -> bool {
+        self.device_code.is_some()
+            || self.device_verification_url.is_some()
+            || self.oauth_redirect.is_some()
+    }
+}
+
 struct OutputScanState {
     buf: Vec<u8>,
     truncated: bool,
     pending_line: String,
     line_overflowed: bool,
     untrusted_url_detected: bool,
+    standalone_code_lines_remaining: u8,
     allowed_oauth_origins: Vec<(String, String)>,
+    allowed_device_verification_origins: Vec<(String, String)>,
 }
 
 impl OutputScanState {
-    fn new(allowed_oauth_origins: Vec<(String, String)>) -> Self {
+    fn new(
+        allowed_oauth_origins: Vec<(String, String)>,
+        allowed_device_verification_origins: Vec<(String, String)>,
+    ) -> Self {
         Self {
             buf: Vec::new(),
             truncated: false,
             pending_line: String::new(),
             line_overflowed: false,
             untrusted_url_detected: false,
+            standalone_code_lines_remaining: 0,
             allowed_oauth_origins,
+            allowed_device_verification_origins,
         }
     }
 
-    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, Option<OAuthRedirectTarget>, bool) {
+    fn push_bytes(&mut self, chunk: &[u8]) -> ScannedLoginLine {
         if self.buf.len() < PROVIDER_LOGIN_MAX_OUTPUT_BYTES {
             let room = PROVIDER_LOGIN_MAX_OUTPUT_BYTES - self.buf.len();
             let take = chunk.len().min(room);
@@ -656,17 +850,21 @@ impl OutputScanState {
         }
         let text = String::from_utf8_lossy(chunk);
         let mut device_code = None;
+        let mut device_verification_url = None;
         let mut oauth_redirect = None;
         for ch in text.chars() {
             if matches!(ch, '\n' | '\r') {
-                let (code, found_redirect, bad_url) = self.flush_line();
+                let flushed = self.flush_line();
                 if device_code.is_none() {
-                    device_code = code;
+                    device_code = flushed.device_code;
                 }
-                if found_redirect.is_some() {
-                    oauth_redirect = found_redirect;
+                if device_verification_url.is_none() {
+                    device_verification_url = flushed.device_verification_url;
                 }
-                if bad_url {
+                if flushed.oauth_redirect.is_some() {
+                    oauth_redirect = flushed.oauth_redirect;
+                }
+                if flushed.untrusted_url_detected {
                     self.untrusted_url_detected = true;
                 }
             } else {
@@ -682,61 +880,109 @@ impl OutputScanState {
                 }
             }
         }
-        (device_code, oauth_redirect, self.untrusted_url_detected)
+        ScannedLoginLine {
+            device_code,
+            device_verification_url,
+            oauth_redirect,
+            untrusted_url_detected: self.untrusted_url_detected,
+        }
     }
 
-    fn finish(&mut self) -> (Option<String>, Option<OAuthRedirectTarget>, bool, String) {
-        let (code, oauth_redirect, bad_url) = self.flush_line();
-        if bad_url {
+    fn finish(&mut self) -> (ScannedLoginLine, String) {
+        let mut flushed = self.flush_line();
+        if flushed.untrusted_url_detected {
             self.untrusted_url_detected = true;
         }
+        flushed.untrusted_url_detected = self.untrusted_url_detected;
         let captured = String::from_utf8_lossy(&self.buf).into_owned();
-        (code, oauth_redirect, self.untrusted_url_detected, captured)
+        (flushed, captured)
     }
 
-    fn flush_line(&mut self) -> (Option<String>, Option<OAuthRedirectTarget>, bool) {
+    fn flush_line(&mut self) -> ScannedLoginLine {
         let overflowed = std::mem::take(&mut self.line_overflowed);
         if self.pending_line.is_empty() {
-            return (None, None, false);
+            return ScannedLoginLine {
+                device_code: None,
+                device_verification_url: None,
+                oauth_redirect: None,
+                untrusted_url_detected: false,
+            };
         }
         let raw = std::mem::take(&mut self.pending_line);
         let cleaned = strip_ansi_escape_sequences(&raw);
-        let bad_url = detect_untrusted_http_url(&cleaned);
+        let trimmed = cleaned.trim();
+        let bad_http = detect_untrusted_http_url(&cleaned);
+        let (device_verification_url, bad_https) = if bad_http || overflowed {
+            (None, false)
+        } else {
+            extract_device_verification_url_from_line(
+                &cleaned,
+                &self.allowed_oauth_origins,
+                &self.allowed_device_verification_origins,
+            )
+        };
+        let bad_url = bad_http || bad_https;
         let oauth_redirect = if bad_url || overflowed {
             None
         } else {
             extract_oauth_redirect_from_line(&cleaned, &self.allowed_oauth_origins)
         };
-        let code = if bad_url || overflowed {
+        let mut code = if bad_url || overflowed {
             None
         } else {
             extract_device_user_code_from_line(&cleaned)
         };
-        (code, oauth_redirect, bad_url)
+        if !bad_url && !overflowed {
+            if code.is_some() {
+                self.standalone_code_lines_remaining = 0;
+            } else if self.standalone_code_lines_remaining > 0 {
+                if !trimmed.is_empty() {
+                    if let Some(standalone) = extract_standalone_device_user_code(trimmed) {
+                        code = Some(standalone);
+                        self.standalone_code_lines_remaining = 0;
+                    } else if is_device_code_prompt_cue(trimmed) {
+                        self.standalone_code_lines_remaining = 4;
+                    } else {
+                        self.standalone_code_lines_remaining =
+                            self.standalone_code_lines_remaining.saturating_sub(1);
+                    }
+                }
+            } else if is_device_code_prompt_cue(trimmed) {
+                self.standalone_code_lines_remaining = 4;
+            }
+        }
+        ScannedLoginLine {
+            device_code: code,
+            device_verification_url,
+            oauth_redirect,
+            untrusted_url_detected: bad_url,
+        }
     }
 }
 
-fn apply_scanned_login_metadata(
-    rec: &mut AttemptRecord,
-    maybe_code: Option<String>,
-    maybe_redirect: Option<OAuthRedirectTarget>,
-) {
+fn apply_scanned_login_metadata(rec: &mut AttemptRecord, scanned: ScannedLoginLine) {
     if rec.state.is_terminal() || rec.state != ProviderLoginAttemptState::AwaitingUser {
         return;
     }
-    if let Some((auth_url, port, path)) = maybe_redirect {
+    if let Some(target) = scanned.oauth_redirect {
         let can_set_listener = rec.assigned_loopback_port.is_none()
             || rec
                 .assigned_loopback_path
                 .as_deref()
                 .is_none_or(|p| p == "/");
         if can_set_listener {
-            rec.assigned_loopback_port = Some(port);
-            rec.assigned_loopback_path = Some(path);
-            rec.authorization_url = Some(auth_url);
+            rec.assigned_loopback_port = Some(target.port);
+            rec.assigned_loopback_path = Some(target.path);
+            rec.authorization_url = Some(target.authorization_url);
+            rec.expected_oauth_state = target.expected_oauth_state;
         }
     }
-    if let Some(code) = maybe_code
+    if let Some(url) = scanned.device_verification_url
+        && rec.device_verification_url.is_none()
+    {
+        rec.device_verification_url = Some(url);
+    }
+    if let Some(code) = scanned.device_code
         && rec.device_user_code.is_none()
     {
         rec.interaction = ProviderLoginInteraction::DeviceCode;
@@ -750,6 +996,7 @@ fn spawn_bounded_output_reader<R>(
     attempt_id: String,
     untrusted_tx: watch::Sender<bool>,
     allowed_oauth_origins: Vec<(String, String)>,
+    allowed_device_verification_origins: Vec<(String, String)>,
 ) -> tokio::task::JoinHandle<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -758,30 +1005,31 @@ where
 
     tokio::spawn(async move {
         let mut chunk = [0_u8; 2048];
-        let mut scanner = OutputScanState::new(allowed_oauth_origins);
+        let mut scanner =
+            OutputScanState::new(allowed_oauth_origins, allowed_device_verification_origins);
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let (maybe_code, maybe_redirect, bad_url) = scanner.push_bytes(&chunk[..n]);
-                    if bad_url {
+                    let scanned = scanner.push_bytes(&chunk[..n]);
+                    if scanned.untrusted_url_detected {
                         untrusted_tx.send_replace(true);
-                    } else if maybe_code.is_some() || maybe_redirect.is_some() {
+                    } else if scanned.is_interesting() {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
-                            apply_scanned_login_metadata(rec, maybe_code, maybe_redirect);
+                            apply_scanned_login_metadata(rec, scanned);
                         }
                     }
                 }
             }
         }
-        let (maybe_code, maybe_redirect, bad_url, captured) = scanner.finish();
-        if bad_url {
+        let (scanned, captured) = scanner.finish();
+        if scanned.untrusted_url_detected {
             untrusted_tx.send_replace(true);
-        } else if maybe_code.is_some() || maybe_redirect.is_some() {
+        } else if scanned.is_interesting() {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
-                apply_scanned_login_metadata(rec, maybe_code, maybe_redirect);
+                apply_scanned_login_metadata(rec, scanned);
             }
         }
         captured
@@ -881,9 +1129,11 @@ struct AttemptRecord {
     expires_at: String,
     deadline: Instant,
     device_user_code: Option<String>,
+    device_verification_url: Option<String>,
     authorization_url: Option<String>,
     assigned_loopback_port: Option<u16>,
     assigned_loopback_path: Option<String>,
+    expected_oauth_state: Option<String>,
     callback_relay_in_flight: bool,
     callback_relay_completed: bool,
     allow_device_code: bool,
@@ -910,6 +1160,7 @@ impl AttemptRecord {
             request_id: Some(self.request_id.clone()),
             auth_generation: Some(self.auth_generation),
             device_user_code: self.device_user_code.clone(),
+            device_verification_url: self.device_verification_url.clone(),
             authorization_url: self.authorization_url.clone(),
             reason_code: self.reason_code.clone(),
             message: self.message.clone(),
@@ -970,7 +1221,9 @@ impl ManagerInner {
             return None;
         }
         record.device_user_code = None;
+        record.device_verification_url = None;
         record.authorization_url = None;
+        record.expected_oauth_state = None;
         record.reason_code = reason_code;
         record.message = message;
         record.recheck_required = recheck_required;
@@ -1188,6 +1441,7 @@ impl ProviderLoginSessionManager {
             auth_generation: rec.auth_generation,
             assigned_port,
             assigned_path,
+            expected_oauth_state: rec.expected_oauth_state.clone(),
         })
     }
 
@@ -1330,9 +1584,11 @@ impl ProviderLoginSessionManager {
                             expires_at: format_expiry(self.ttl),
                             deadline: now + self.ttl,
                             device_user_code: None,
+                            device_verification_url: None,
                             authorization_url: None,
                             assigned_loopback_port: None,
                             assigned_loopback_path: None,
+                            expected_oauth_state: None,
                             callback_relay_in_flight: false,
                             callback_relay_completed: false,
                             allow_device_code: allow_mobile_device_code,
@@ -1721,6 +1977,7 @@ impl ProviderLoginSessionManager {
 
         let (untrusted_tx, mut untrusted_rx) = watch::channel(false);
         let allowed_origins = ctx.spec.allowed_oauth_origins.clone();
+        let allowed_device_origins = ctx.spec.allowed_device_verification_origins.clone();
         let mut stdout_task = child.as_mut().and_then(|c| c.stdout.take()).map(|out| {
             spawn_bounded_output_reader(
                 out,
@@ -1728,6 +1985,7 @@ impl ProviderLoginSessionManager {
                 attempt_id.clone(),
                 untrusted_tx.clone(),
                 allowed_origins.clone(),
+                allowed_device_origins.clone(),
             )
         });
         let mut stderr_task = child.as_mut().and_then(|c| c.stderr.take()).map(|err| {
@@ -1737,6 +1995,7 @@ impl ProviderLoginSessionManager {
                 attempt_id.clone(),
                 untrusted_tx.clone(),
                 allowed_origins,
+                allowed_device_origins,
             )
         });
         drop(untrusted_tx);
@@ -1776,7 +2035,9 @@ impl ProviderLoginSessionManager {
                         && !rec.state.is_terminal()
                     {
                         rec.device_user_code = None;
+                        rec.device_verification_url = None;
                         rec.authorization_url = None;
+                        rec.expected_oauth_state = None;
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -1811,7 +2072,9 @@ impl ProviderLoginSessionManager {
                         && !rec.state.is_terminal()
                     {
                         rec.device_user_code = None;
+                        rec.device_verification_url = None;
                         rec.authorization_url = None;
+                        rec.expected_oauth_state = None;
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -1910,7 +2173,9 @@ impl ProviderLoginSessionManager {
                         return;
                     }
                     rec.device_user_code = None;
+                    rec.device_verification_url = None;
                     rec.authorization_url = None;
+                    rec.expected_oauth_state = None;
                 }
 
                 let verification_fut: Pin<
@@ -2162,6 +2427,7 @@ mod tests {
                 interaction: ProviderLoginInteraction::HostBrowser,
                 rebind: false,
                 allowed_oauth_origins: Vec::new(),
+                allowed_device_verification_origins: Vec::new(),
             },
         }
     }
@@ -2887,7 +3153,35 @@ mod tests {
             )
             .await
             .expect("ssh start");
-        assert_eq!(ssh.device_user_code, None);
+        assert_eq!(ssh.device_user_code.as_deref(), Some("ABCD-1234"));
+
+        let cross_ssh = mgr
+            .status("acc-d2", &ssh.attempt_id, "ssh_attach:session-2", 1)
+            .await;
+        assert_eq!(cross_ssh, Err(ProviderLoginError::Forbidden));
+
+        let ro_mobile = mgr
+            .status("acc-d2", &ssh.attempt_id, "mobile:readonly:dev-1", 1)
+            .await;
+        assert_eq!(ro_mobile, Err(ProviderLoginError::Forbidden));
+
+        let stripped_ro = sanitize_response_for_actor_with_device_code(
+            ssh.clone(),
+            "mobile:readonly:dev-1",
+            true,
+        );
+        assert_eq!(stripped_ro.device_user_code, None);
+        assert_eq!(stripped_ro.device_verification_url, None);
+        assert_eq!(stripped_ro.authorization_url, None);
+
+        let stripped_mobile_default = sanitize_response_for_actor_with_device_code(
+            ssh.clone(),
+            "mobile:standard:dev-1",
+            false,
+        );
+        assert_eq!(stripped_mobile_default.device_user_code, None);
+        assert_eq!(stripped_mobile_default.device_verification_url, None);
+        assert_eq!(stripped_mobile_default.authorization_url, None);
 
         let _ = mgr
             .cancel("acc-d1", &local.attempt_id, "desktop_owner:local-human", 1)
@@ -2977,92 +3271,115 @@ mod tests {
         ] {
             assert!(!detect_untrusted_http_url(ok), "should allow: {ok}");
         }
-        let mut long_scan = OutputScanState::new(Vec::new());
+        let mut long_scan = OutputScanState::new(Vec::new(), Vec::new());
         let long_payload = format!("{} http://evil.com/login", "a".repeat(1200));
-        let (_, _, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
-        let (_, _, bad_after, _) = long_scan.finish();
-        assert!(bad_during || bad_after, "long line bypass not caught");
+        let scanned_during = long_scan.push_bytes(long_payload.as_bytes());
+        let (scanned_after, _) = long_scan.finish();
+        assert!(
+            scanned_during.untrusted_url_detected || scanned_after.untrusted_url_detected,
+            "long line bypass not caught"
+        );
 
-        let mut split_scan = OutputScanState::new(Vec::new());
+        let mut split_scan = OutputScanState::new(Vec::new(), Vec::new());
         let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
-        let (_, _, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
-        assert!(bad_split, "boundary-spanning untrusted URL not caught");
+        let split_scanned = split_scan.push_bytes(split_payload.as_bytes());
+        assert!(
+            split_scanned.untrusted_url_detected,
+            "boundary-spanning untrusted URL not caught"
+        );
 
         let allowed = vec![("auth.openai.com".to_owned(), "/oauth/authorize".to_owned())];
-        let mut codex_scan = OutputScanState::new(allowed);
-        let (_, bare_redir, bare_bad) =
-            codex_scan.push_bytes(b"Starting local login server on http://localhost:1455\n");
-        assert!(!bare_bad);
+        let mut codex_scan = OutputScanState::new(allowed, Vec::new());
+        let bare = codex_scan.push_bytes(b"Starting local login server on http://localhost:1455\n");
+        assert!(!bare.untrusted_url_detected);
         assert!(
-            bare_redir.is_none(),
+            bare.oauth_redirect.is_none(),
             "bare localhost stdout must not bind callback listener"
         );
-        let (_, spoof_redir, spoof_bad) = codex_scan.push_bytes(
+        let spoof = codex_scan.push_bytes(
             b"https://evil.example/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         );
-        assert!(!spoof_bad);
+        assert!(!spoof.untrusted_url_detected);
         assert!(
-            spoof_redir.is_none(),
+            spoof.oauth_redirect.is_none(),
             "non-allowlisted OAuth origin must be rejected"
         );
-        let (_, trav_redir, trav_bad) = codex_scan.push_bytes(
+        let trav = codex_scan.push_bytes(
             b"https://auth.openai.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2F..%2Fauth%2Fcallback\n",
         );
-        assert!(!trav_bad);
+        assert!(!trav.untrusted_url_detected);
         assert!(
-            trav_redir.is_none(),
+            trav.oauth_redirect.is_none(),
             "traversal redirect_uri must be rejected before normalization"
         );
-        let (_, official_redir, official_bad) = codex_scan.push_bytes(
-            b"https://auth.openai.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        let dup_state = codex_scan.push_bytes(
+            b"https://auth.openai.com/oauth/authorize?client_id=test&state=a&state=b&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         );
-        assert!(!official_bad);
-        let (auth_url, port, path) = official_redir.expect("official redirect_uri captured");
-        assert!(auth_url.starts_with("https://auth.openai.com/oauth/authorize"));
-        assert_eq!(port, 1455);
-        assert_eq!(path, "/auth/callback");
+        assert!(!dup_state.untrusted_url_detected);
+        assert!(
+            dup_state.oauth_redirect.is_none(),
+            "duplicate state parameter must be rejected"
+        );
+        let official = codex_scan.push_bytes(
+            b"https://auth.openai.com/oauth/authorize?client_id=test&state=state-xyz-9&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        );
+        assert!(!official.untrusted_url_detected);
+        let target = official
+            .oauth_redirect
+            .expect("official redirect_uri captured");
+        assert!(
+            target
+                .authorization_url
+                .starts_with("https://auth.openai.com/oauth/authorize")
+        );
+        assert_eq!(target.port, 1455);
+        assert_eq!(target.path, "/auth/callback");
+        assert_eq!(target.expected_oauth_state.as_deref(), Some("state-xyz-9"));
 
-        let (_, bad_port_redir, bad_port_flag) = codex_scan.push_bytes(
+        let bad_port = codex_scan.push_bytes(
             b"https://auth.openai.com:8443/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         );
-        assert!(!bad_port_flag);
+        assert!(!bad_port.untrusted_url_detected);
         assert!(
-            bad_port_redir.is_none(),
+            bad_port.oauth_redirect.is_none(),
             "non-default OAuth port must be rejected"
         );
-        let (_, prefix_bypass_redir, prefix_bypass_flag) = codex_scan.push_bytes(
+        let prefix_bypass = codex_scan.push_bytes(
             b"https://auth.openai.com/oauth/authorize-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         );
-        assert!(!prefix_bypass_flag);
+        assert!(!prefix_bypass.untrusted_url_detected);
         assert!(
-            prefix_bypass_redir.is_none(),
+            prefix_bypass.oauth_redirect.is_none(),
             "prefix-bypass OAuth path must be rejected"
         );
-        let mut multi_origin_scan = OutputScanState::new(vec![
-            ("claude.com".to_owned(), "/cai/oauth/authorize".to_owned()),
-            (
-                "platform.claude.com".to_owned(),
-                "/oauth/authorize".to_owned(),
-            ),
-            ("accounts.google.com".to_owned(), "/o/oauth2/".to_owned()),
-        ]);
+        let mut multi_origin_scan = OutputScanState::new(
+            vec![
+                ("claude.com".to_owned(), "/cai/oauth/authorize".to_owned()),
+                (
+                    "platform.claude.com".to_owned(),
+                    "/oauth/authorize".to_owned(),
+                ),
+                ("accounts.google.com".to_owned(), "/o/oauth2/".to_owned()),
+            ],
+            Vec::new(),
+        );
         for accepted_line in [
             "https://claude.com/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
             "https://platform.claude.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         ] {
-            let (_, redir, bad) = multi_origin_scan.push_bytes(accepted_line.as_bytes());
-            assert!(!bad, "accepted={accepted_line}");
-            assert!(redir.is_some(), "accepted={accepted_line}");
+            let scanned = multi_origin_scan.push_bytes(accepted_line.as_bytes());
+            assert!(!scanned.untrusted_url_detected, "accepted={accepted_line}");
+            assert!(scanned.oauth_redirect.is_some(), "accepted={accepted_line}");
         }
         for rejected_line in [
             "https://claude.com:8443/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
             "https://platform.claude.com/oauth/authorize-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
             "https://accounts.google.com/o/oauth2-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         ] {
-            let (_, redir, bad) = multi_origin_scan.push_bytes(rejected_line.as_bytes());
-            assert!(!bad, "rejected={rejected_line}");
-            assert!(redir.is_none(), "rejected={rejected_line}");
+            let scanned = multi_origin_scan.push_bytes(rejected_line.as_bytes());
+            assert!(!scanned.untrusted_url_detected, "rejected={rejected_line}");
+            assert!(scanned.oauth_redirect.is_none(), "rejected={rejected_line}");
         }
 
         assert_eq!(
@@ -3276,6 +3593,242 @@ mod tests {
                 assert!(!crate::process_group::signal_process(sp, "0"));
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiline_device_code_and_device_verification_url_allowlist() {
+        let mut scanner = OutputScanState::new(
+            vec![("auth.openai.com".to_owned(), "/oauth/authorize".to_owned())],
+            vec![
+                ("auth.openai.com".to_owned(), "/codex/device".to_owned()),
+                ("auth.openai.com".to_owned(), "/device".to_owned()),
+            ],
+        );
+        let scanned = scanner.push_bytes(
+            b"Follow these steps to sign in using device code authorization:\n\n1. Open this link in your browser\n   https://auth.openai.com/codex/device\n\n2. Enter this one-time code (expires in 15 minutes)\n\n   WXYZ-12345\n",
+        );
+        assert!(!scanned.untrusted_url_detected);
+        assert_eq!(
+            scanned.device_verification_url.as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert_eq!(scanned.device_code.as_deref(), Some("WXYZ-12345"));
+
+        for bad in [
+            "Open https://evil.example/codex/device\n",
+            "Open https://user:pass@auth.openai.com/codex/device\n",
+            "Open https://auth.openai.com/codex/device?token=secret\n",
+            "Open https://auth.openai.com/codex/device#frag\n",
+            "Open https://auth.openai.com/codex/device-evil\n",
+        ] {
+            let mut bad_scan = OutputScanState::new(
+                vec![("auth.openai.com".to_owned(), "/oauth/authorize".to_owned())],
+                vec![("auth.openai.com".to_owned(), "/codex/device".to_owned())],
+            );
+            let res = bad_scan.push_bytes(bad.as_bytes());
+            assert!(res.untrusted_url_detected, "expected untrusted for: {bad}");
+            assert!(res.device_verification_url.is_none());
+        }
+
+        assert_eq!(
+            extract_standalone_device_user_code("ABCD-1234"),
+            Some("ABCD-1234".to_owned())
+        );
+        assert_eq!(
+            extract_standalone_device_user_code("ABCD-12345"),
+            Some("ABCD-12345".to_owned())
+        );
+        for non_code in [
+            "not-a-code",
+            "sk-ant-api03-secret",
+            "https://auth.openai.com/device",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "ABC",
+        ] {
+            assert_eq!(extract_standalone_device_user_code(non_code), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_attach_owner_receives_multiline_device_code_and_rejects_untrusted_device_url() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-login-dev-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let ok_script = dir.join("device-ok.sh");
+        std::fs::write(
+            &ok_script,
+            "#!/bin/sh\necho '1. Open this link'\necho '   https://auth.openai.com/codex/device'\necho ''\necho '2. Enter this one-time code'\necho '   QWER-67890'\nsleep 0.3\nexit 0\n",
+        )
+        .expect("write ok");
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mgr = ProviderLoginSessionManager::new(
+            Arc::new(ProcessLoginRunner),
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+            1_000,
+        );
+
+        let mut ctx = make_ctx("acc-ssh-dev", "ssh_attach:s-1", 1, true);
+        ctx.spec.binary_name = ok_script.display().to_string();
+        ctx.spec.login_args.clear();
+        ctx.spec.cwd = dir.clone();
+        ctx.spec.interaction = ProviderLoginInteraction::DeviceCode;
+        ctx.spec.allowed_device_verification_origins =
+            vec![("auth.openai.com".to_owned(), "/codex/device".to_owned())];
+
+        let started = mgr
+            .start(ctx, "req-ssh-dev".to_owned(), None)
+            .await
+            .expect("start");
+        let mut saw_url_and_code = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = mgr
+                .status("acc-ssh-dev", &started.attempt_id, "ssh_attach:s-1", 1)
+                .await
+                .expect("status");
+            if st.device_user_code.as_deref() == Some("QWER-67890")
+                && st.device_verification_url.as_deref()
+                    == Some("https://auth.openai.com/codex/device")
+            {
+                saw_url_and_code = true;
+            }
+            if st.state.is_terminal() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_url_and_code);
+
+        let bad_script = dir.join("device-bad.sh");
+        std::fs::write(
+            &bad_script,
+            "#!/bin/sh\necho 'Open https://evil.example/codex/device'\nsleep 30\n",
+        )
+        .expect("write bad");
+        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let mut bad_ctx = make_ctx("acc-ssh-bad", "ssh_attach:s-1", 1, true);
+        bad_ctx.spec.binary_name = bad_script.display().to_string();
+        bad_ctx.spec.login_args.clear();
+        bad_ctx.spec.cwd = dir.clone();
+        bad_ctx.spec.interaction = ProviderLoginInteraction::DeviceCode;
+        bad_ctx.spec.allowed_device_verification_origins =
+            vec![("auth.openai.com".to_owned(), "/codex/device".to_owned())];
+        let started_bad = mgr
+            .start(bad_ctx, "req-ssh-bad".to_owned(), None)
+            .await
+            .expect("start bad");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let final_bad = loop {
+            let st = mgr
+                .status("acc-ssh-bad", &started_bad.attempt_id, "ssh_attach:s-1", 1)
+                .await
+                .expect("status");
+            if st.state.is_terminal() {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out bad");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_bad.state, ProviderLoginAttemptState::Failed);
+        assert_eq!(
+            final_bad.reason_code.as_deref(),
+            Some("unrecognized_login_output")
+        );
+        assert_eq!(final_bad.device_verification_url, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_attach_callback_relay_binds_owner_and_captures_expected_oauth_state_without_exposing_it()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-login-state-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret_state = "rfc9700-state-secret-42";
+        let script = dir.join("oauth-state.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho 'https://claude.ai/oauth/authorize?client_id=test&state={secret_state}&redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2Fauth%2Fcallback'\nsleep 5\n"
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mgr = ProviderLoginSessionManager::new(
+            Arc::new(ProcessLoginRunner),
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+            1_000,
+        );
+        let mut ctx = make_ctx("acc-ssh-oauth", "ssh_attach:s-owner", 1, true);
+        ctx.spec.binary_name = script.display().to_string();
+        ctx.spec.login_args.clear();
+        ctx.spec.cwd = dir.clone();
+        ctx.spec.allowed_oauth_origins =
+            vec![("claude.ai".to_owned(), "/oauth/authorize".to_owned())];
+
+        let started = mgr
+            .start(ctx, "req-ssh-oauth".to_owned(), None)
+            .await
+            .expect("start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let active = loop {
+            match mgr.begin_loopback_callback_relay(&started.attempt_id, "ssh_attach:s-owner") {
+                Ok(sess) => break sess,
+                Err(ProviderLoginError::Conflict("callback_listener_unavailable")) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for listener");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("unexpected relay begin error: {other:?}"),
+            }
+        };
+        assert_eq!(active.assigned_port, 45678);
+        assert_eq!(active.assigned_path, "/auth/callback");
+        assert_eq!(active.expected_oauth_state.as_deref(), Some(secret_state));
+        mgr.finish_loopback_callback_relay(&started.attempt_id, false);
+
+        assert_eq!(
+            mgr.begin_loopback_callback_relay(&started.attempt_id, "ssh_attach:s-other"),
+            Err(ProviderLoginError::Forbidden)
+        );
+        assert_eq!(
+            mgr.begin_loopback_callback_relay(&started.attempt_id, "mobile:readonly:d-1"),
+            Err(ProviderLoginError::Forbidden)
+        );
+        let st = mgr
+            .status(
+                "acc-ssh-oauth",
+                &started.attempt_id,
+                "ssh_attach:s-owner",
+                1,
+            )
+            .await
+            .expect("status");
+        assert!(st.authorization_url.is_some());
+        let serialized = serde_json::to_string(&st).expect("json");
+        assert!(!serialized.contains("expectedOauthState"));
+        assert!(!serialized.contains("expected_oauth_state"));
+
+        let _ = mgr
+            .cancel(
+                "acc-ssh-oauth",
+                &started.attempt_id,
+                "ssh_attach:s-owner",
+                1,
+            )
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

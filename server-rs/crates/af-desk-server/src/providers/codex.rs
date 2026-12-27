@@ -296,12 +296,26 @@ impl ProviderAdapter for CodexAdapter {
             },
             login_command: "codex login",
             login_args: &["login"],
+            remote_login_args: &["login", "--device-auth"],
+            remote_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::DeviceCode,
+            ),
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             oauth_origins: &[super::OAuthOriginSpec {
                 host: "auth.openai.com",
                 path_prefix: "/oauth/authorize",
             }],
+            device_verification_origins: &[
+                super::OAuthOriginSpec {
+                    host: "auth.openai.com",
+                    path_prefix: "/codex/device",
+                },
+                super::OAuthOriginSpec {
+                    host: "auth.openai.com",
+                    path_prefix: "/device",
+                },
+            ],
             sdk_required: false,
         },
         instructions: InstructionPolicy {

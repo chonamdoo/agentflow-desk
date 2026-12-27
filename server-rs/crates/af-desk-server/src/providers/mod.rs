@@ -1031,9 +1031,12 @@ pub struct SetupSpec {
     pub install: InstallHint,
     pub login_command: &'static str,
     pub login_args: &'static [&'static str],
+    pub remote_login_args: &'static [&'static str],
+    pub remote_login_interaction: Option<af_protocol::provider_login::ProviderLoginInteraction>,
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
     pub oauth_origins: &'static [OAuthOriginSpec],
+    pub device_verification_origins: &'static [OAuthOriginSpec],
     pub sdk_required: bool,
 }
 
@@ -1719,7 +1722,9 @@ const fn declares_one_login_rule(setup: &SetupSpec) -> bool {
             !setup.login_command.is_empty()
         }
         LoginVerification::NotRequired => {
-            setup.login_command.is_empty() && setup.login_args.is_empty()
+            setup.login_command.is_empty()
+                && setup.login_args.is_empty()
+                && setup.remote_login_args.is_empty()
         }
     }
 }
@@ -3635,9 +3640,12 @@ pub(crate) mod tests {
                     },
                     login_command: "next-cli login",
                     login_args: &["login"],
+                    remote_login_args: &[],
+                    remote_login_interaction: None,
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
                     oauth_origins: &[],
+                    device_verification_origins: &[],
                     sdk_required: false,
                 },
                 ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -3709,9 +3717,12 @@ pub(crate) mod tests {
                     },
                     login_command: "next-cli login",
                     login_args: &["login"],
+                    remote_login_args: &[],
+                    remote_login_interaction: None,
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
                     oauth_origins: &[],
+                    device_verification_origins: &[],
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
