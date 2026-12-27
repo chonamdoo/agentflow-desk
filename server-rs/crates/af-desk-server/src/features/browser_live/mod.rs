@@ -1191,36 +1191,19 @@ impl LiveBrowserManager {
 
     pub(crate) async fn close_workbench_session(&self, session_id: &str) -> LiveBrowserResult<()> {
         let slot = self.workbench_slot(session_id).await;
-        let inner = slot.running.lock().await.take();
-        if let Some(inner) = inner {
-            inner.relay_task.abort();
-            inner.cdp.close().await;
-            inner.process.stop().await;
-        }
-        slot.clear_latest_frame().await;
-        let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
-        let _ = slot.broadcast.send(WorkbenchBroadcast::State {
-            open: false,
-            tabs: Vec::new(),
-        });
+        close_workbench_slot(&slot).await;
         Ok(())
     }
 
-    pub(crate) async fn cleanup_workbench_session_if_open(&self, session_id: &str) {
-        let slot = self.workbench_sessions.lock().await.remove(session_id);
+    pub async fn close_workbench_session_if_open(&self, session_id: &str) {
+        let slot = self
+            .workbench_sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned();
         if let Some(slot) = slot {
-            let inner = slot.running.lock().await.take();
-            if let Some(inner) = inner {
-                inner.relay_task.abort();
-                inner.cdp.close().await;
-                inner.process.stop().await;
-            }
-            slot.clear_latest_frame().await;
-            let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
-            let _ = slot.broadcast.send(WorkbenchBroadcast::State {
-                open: false,
-                tabs: Vec::new(),
-            });
+            close_workbench_slot(&slot).await;
         }
     }
 
@@ -1457,6 +1440,21 @@ pub(crate) fn is_safe_browser_id(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn close_workbench_slot(slot: &WorkbenchSessionSlot) {
+    let inner = slot.running.lock().await.take();
+    if let Some(inner) = inner {
+        inner.relay_task.abort();
+        inner.cdp.close().await;
+        inner.process.stop().await;
+    }
+    slot.clear_latest_frame().await;
+    let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
+    let _ = slot.broadcast.send(WorkbenchBroadcast::State {
+        open: false,
+        tabs: Vec::new(),
+    });
 }
 
 fn drain_lagged_cdp(rx: &mut broadcast::Receiver<CdpEvent>) -> bool {

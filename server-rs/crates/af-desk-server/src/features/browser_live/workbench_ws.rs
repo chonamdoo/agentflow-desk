@@ -131,13 +131,20 @@ pub async fn serve_workbench_browser_ws(
     };
     let mut rx = slot.subscribe();
 
-    if open_on_connect
-        && slot.active_cdp().await.is_none()
-        && let Err(err) = manager
-            .open_workbench_session(&viewer.session_id, None)
-            .await
-    {
-        let _ = send_error(ws, err.code, &err.message).await;
+    if open_on_connect && slot.active_cdp().await.is_none() {
+        match session_allows_browser_open(&db, &viewer.session_id, &project_scope).await {
+            Ok(()) => {
+                if let Err(err) = manager
+                    .open_workbench_session(&viewer.session_id, None)
+                    .await
+                {
+                    let _ = send_error(ws, err.code, &err.message).await;
+                }
+            }
+            Err((code, message)) => {
+                let _ = send_error(ws, code, message).await;
+            }
+        }
     }
 
     if send_initial_snapshot(ws, &slot, &mut viewer).await.is_err() {
@@ -157,7 +164,7 @@ pub async fn serve_workbench_browser_ws(
                             }
                             continue;
                         };
-                        if handle_client_message(ws, &manager, &slot, &mut viewer, &msg).await.is_err() {
+                        if handle_client_message(ws, &db, &project_scope, &manager, &slot, &mut viewer, &msg).await.is_err() {
                             break;
                         }
                     }
@@ -318,8 +325,44 @@ async fn send_snapshot(
     Ok(())
 }
 
+async fn session_allows_browser_open(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    project_scope: &crate::approved_recall::RecallProjectScope,
+) -> Result<(), (&'static str, &'static str)> {
+    let sid = session_id.to_owned();
+    let scope = project_scope.clone();
+    let check = run_db(db, move |d| {
+        let session = match d.get_session(&sid) {
+            Ok(session) => session,
+            Err(af_desk_db::DbError::NotFound { .. }) => {
+                return Ok(Err(("session_not_found", "Session not found")));
+            }
+            Err(err) => return Err(err),
+        };
+        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+        if !crate::mobile_project_scope::session_in_scope(d, &aliases, &scope, &sid)? {
+            return Ok(Err(("session_not_found", "Session not found")));
+        }
+        if d.is_session_or_project_archived(&sid)? {
+            if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+                return Ok(Err(("session_archived", "Session is archived")));
+            }
+            return Ok(Err(("project_archived", "Project is archived")));
+        }
+        Ok(Ok(()))
+    })
+    .await;
+    match check {
+        Ok(inner) => inner,
+        Err(_) => Err(("db_unavailable", "Database unavailable")),
+    }
+}
+
 async fn handle_client_message(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    db: &Arc<DeskDb>,
+    project_scope: &crate::approved_recall::RecallProjectScope,
     manager: &LiveBrowserManager,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
@@ -359,6 +402,11 @@ async fn handle_client_message(
             }
         }
         "open" => {
+            if let Err((code, message)) =
+                session_allows_browser_open(db, &viewer.session_id, project_scope).await
+            {
+                return send_error(ws, code, message).await;
+            }
             let url = msg
                 .get("url")
                 .and_then(Value::as_str)

@@ -823,13 +823,6 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
-        if let Some(dir) = &data_dir
-            && let Err(err) = batch3_state
-                .live_surfaces
-                .set_profiles_root(dir.join("live-surface-profiles"))
-        {
-            eprintln!("live surface: failed to initialize profiles root: {err}");
-        }
         let live_surfaces_revoke = Arc::clone(&batch3_state.live_surfaces);
         batch2_state.set_mobile_revoke_hook(Arc::new(move |change| match change {
             crate::batch2_state::MobileSessionChange::Revoked(device_id) => {

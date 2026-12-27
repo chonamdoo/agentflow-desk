@@ -57,6 +57,17 @@ where
         let (started, non_held_by_session) = started;
         for session_id in &started.2 {
             cancel_active_turn(&state.session, session_id);
+            state
+                .live_surfaces
+                .cleanup_session_async(
+                    session_id,
+                    "session_archived",
+                    "Session archived; live surface closed.",
+                )
+                .await;
+            if let Some(browser) = state.live_browser() {
+                browser.close_workbench_session_if_open(session_id).await;
+            }
             if let Some((_, non_held_ids)) = non_held_by_session
                 .iter()
                 .find(|(sid, _)| sid == session_id)

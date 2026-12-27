@@ -88,7 +88,7 @@ pub(super) async fn handle_delete_session(
                 )
                 .await;
             if let Some(browser) = ctx.state.live_browser() {
-                browser.cleanup_workbench_session_if_open(&session_id).await;
+                browser.close_workbench_session_if_open(&session_id).await;
             }
             remove_deleted_session_files(ctx.data_dir, &session_id);
             let mut repo_candidates = Vec::new();

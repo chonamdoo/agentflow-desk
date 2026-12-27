@@ -5302,7 +5302,7 @@ pub async fn handle(
                         )
                         .await;
                     if let Some(browser) = ctx.state.live_browser() {
-                        browser.cleanup_workbench_session_if_open(&sid).await;
+                        browser.close_workbench_session_if_open(&sid).await;
                     }
                     crate::held_queue::remove_queued_turn_wakes(
                         &ctx.state.session,

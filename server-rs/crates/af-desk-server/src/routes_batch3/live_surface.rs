@@ -89,7 +89,8 @@ fn live_surface_error_response(
 
 enum SessionAccess {
     Missing,
-    Archived,
+    SessionArchived,
+    ProjectArchived,
     Allowed,
 }
 
@@ -111,8 +112,11 @@ async fn check_session_accessible(
                 return Ok(SessionAccess::Missing);
             }
         }
-        if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
-            return Ok(SessionAccess::Archived);
+        if db.is_session_or_project_archived(&sid)? {
+            if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+                return Ok(SessionAccess::SessionArchived);
+            }
+            return Ok(SessionAccess::ProjectArchived);
         }
         Ok(SessionAccess::Allowed)
     })
@@ -157,7 +161,11 @@ async fn handle_list(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full
         );
     }
     match check_session_accessible(session_id, ctx).await {
-        Ok(SessionAccess::Allowed | SessionAccess::Archived) => {}
+        Ok(
+            SessionAccess::Allowed
+            | SessionAccess::SessionArchived
+            | SessionAccess::ProjectArchived,
+        ) => {}
         Ok(SessionAccess::Missing) => {
             return session_not_found(session_id, ctx);
         }
@@ -181,13 +189,22 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             "Invalid session identifier",
         );
     }
+    let session_lock = ctx.state.session_lock(session_id);
+    let _session_guard = session_lock.lock().await;
     match check_session_accessible(session_id, ctx).await {
         Ok(SessionAccess::Allowed) => {}
-        Ok(SessionAccess::Archived) => {
+        Ok(SessionAccess::SessionArchived) => {
             return ctx.err(
                 StatusCode::CONFLICT,
                 "session_archived",
                 "Session is archived; live surface cannot be created.",
+            );
+        }
+        Ok(SessionAccess::ProjectArchived) => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "project_archived",
+                "Project is archived; live surface cannot be created.",
             );
         }
         Ok(SessionAccess::Missing) => {
