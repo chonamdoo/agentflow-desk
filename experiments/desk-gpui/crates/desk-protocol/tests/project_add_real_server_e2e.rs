@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    CapabilityId, CapabilityState, CapabilityUnavailableReason, DeskClient, DeskConfig, DeskError,
-    FactoryAutonomyMode, FactoryTuningSettings, PostMergeResult, PostMergeRevertCheck,
-    PostMergeSignalSource, build_factory_autonomy_patch, is_capability_available,
+    AutomationEventFilter, AutomationGuardsConfig, AutomationQuietHours, AutomationTriagePolicy,
+    CapabilityId, CapabilityState, CapabilityUnavailableReason, CreateAutomationRequest,
+    DeskClient, DeskConfig, DeskError, FactoryAutonomyMode, FactoryTuningSettings, PostMergeResult,
+    PostMergeRevertCheck, PostMergeSignalSource, UpdateAutomationRequest,
+    build_factory_autonomy_patch, canonical_automation_event_name, is_capability_available,
     resolve_capability_state,
 };
 use serde_json::{Value, json};
@@ -861,6 +863,185 @@ async fn real_server_enforces_spec_version_conflict_and_persists_dark_factory_sp
         revised_spec.feedback.as_deref(),
         Some("에러 처리를 보완해 주세요")
     );
+}
+
+#[tokio::test]
+async fn real_server_automation_event_triggers_filters_actions_and_guards_round_trip() {
+    let root_guard = temp_dir("auto-2582");
+    let root = &root_guard.0;
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("user-home");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+
+    let filter = AutomationEventFilter {
+        labels: vec!["ci".to_string(), "urgent".to_string()],
+        authors: vec!["alice".to_string()],
+        branches: vec!["main".to_string(), "release".to_string()],
+    };
+    let trigger = filter.apply_to_trigger(&json!({}), "pr.checks_failed");
+    let guards = AutomationGuardsConfig {
+        overlap_policy: "queue".to_string(),
+        max_concurrent: Some(2),
+        max_per_day: Some(5),
+        quiet_hours: Some(AutomationQuietHours {
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            timezone: None,
+        }),
+        catch_up_missed: true,
+    }
+    .apply_to_value(&json!({}), true);
+
+    let created = client
+        .create_automation(&CreateAutomationRequest {
+            name: "PR Checks PM Alert".to_string(),
+            description: Some("Notify PM on CI failure".to_string()),
+            enabled: true,
+            trigger,
+            action: json!({
+                "type": "message_pm",
+                "message": "PR checks failed on {{pr.branch}}"
+            }),
+            target: json!({ "type": "all_projects" }),
+            guards,
+            work_key: None,
+        })
+        .await
+        .expect("create event automation with message_pm and guards");
+
+    let fetched = client
+        .get_automation(&created.id)
+        .await
+        .expect("read back created automation");
+    assert_eq!(fetched.trigger["type"], "event");
+    assert_eq!(fetched.trigger["event"], "pr.checks_failed");
+    let loaded_filter = AutomationEventFilter::from_trigger_value(&fetched.trigger);
+    assert_eq!(loaded_filter, filter);
+    assert_eq!(fetched.action["type"], "message_pm");
+    assert_eq!(
+        fetched.action["message"],
+        "PR checks failed on {{pr.branch}}"
+    );
+    let loaded_guards = AutomationGuardsConfig::from_value(&fetched.guards);
+    assert_eq!(loaded_guards.overlap_policy, "queue");
+    assert_eq!(loaded_guards.max_concurrent, Some(2));
+    assert_eq!(loaded_guards.max_per_day, Some(5));
+    assert!(loaded_guards.catch_up_missed);
+    assert_eq!(
+        loaded_guards
+            .quiet_hours
+            .as_ref()
+            .map(|q| (q.start.as_str(), q.end.as_str())),
+        Some(("22:00", "07:00"))
+    );
+
+    let mut triage_action = json!({
+        "type": "triage",
+        "instructions": "Triage finished session follow-ups"
+    });
+    let triage_policy = AutomationTriagePolicy {
+        comment: false,
+        close_rejected: true,
+        auto_start: true,
+    };
+    triage_policy.apply_to_policy_object(triage_action.as_object_mut().expect("object"));
+    let updated_guards = AutomationGuardsConfig {
+        overlap_policy: "run-anyway".to_string(),
+        max_concurrent: Some(3),
+        max_per_day: None,
+        quiet_hours: None,
+        catch_up_missed: false,
+    }
+    .apply_to_value(&fetched.guards, true);
+
+    let updated = client
+        .update_automation(
+            &created.id,
+            &UpdateAutomationRequest {
+                trigger: Some(json!({ "type": "event", "event": "session.finished" })),
+                action: Some(triage_action),
+                guards: Some(updated_guards),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update automation to session.finished and triage");
+
+    assert_eq!(updated.trigger["event"], "session.finished");
+    assert_eq!(updated.action["type"], "triage");
+    assert_eq!(
+        AutomationTriagePolicy::from_action_value(&updated.action),
+        triage_policy
+    );
+    assert_eq!(updated.guards["overlapPolicy"], "run-anyway");
+    assert_eq!(updated.guards["maxConcurrent"], 3);
+    assert!(updated.guards["maxPerDay"].is_null());
+    assert!(updated.guards["quietHours"].is_null());
+    assert_eq!(updated.guards["catchUpMissed"], false);
+
+    let canonical = client
+        .create_automation(&CreateAutomationRequest {
+            name: "Legacy Event".to_string(),
+            description: None,
+            enabled: false,
+            trigger: json!({
+                "type": "event",
+                "event": "github.issue.opened",
+                "filter": { "labels": ["triage"] }
+            }),
+            action: json!({ "type": "message_pm", "message": "New issue" }),
+            target: json!({ "type": "all_projects" }),
+            guards: json!({}),
+            work_key: None,
+        })
+        .await
+        .expect("create legacy event automation");
+    assert_eq!(
+        canonical.trigger["event"]
+            .as_str()
+            .map(canonical_automation_event_name),
+        Some("issue.opened")
+    );
+    assert_eq!(canonical.trigger["event"], "issue.opened");
+
+    let bad_guard_err = client
+        .update_automation(
+            &created.id,
+            &UpdateAutomationRequest {
+                guards: Some(json!({ "maxConcurrent": 0 })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("maxConcurrent 0 must fail validation");
+    assert!(matches!(
+        bad_guard_err,
+        DeskError::HttpStatus { status: 400, .. }
+    ));
+
+    let bad_quiet_err = client
+        .update_automation(
+            &created.id,
+            &UpdateAutomationRequest {
+                guards: Some(json!({ "quietHours": { "start": "25:00", "end": "07:00" } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("invalid quietHours must fail validation");
+    assert!(matches!(
+        bad_quiet_err,
+        DeskError::HttpStatus { status: 400, .. }
+    ));
+
+    let _ = client.delete_automation(&created.id).await;
+    let _ = client.delete_automation(&canonical.id).await;
 }
 
 #[tokio::test]

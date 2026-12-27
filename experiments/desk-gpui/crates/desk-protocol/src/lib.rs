@@ -134,7 +134,12 @@ pub use approval_outcomes::{
     contains_model_instruction_leakage,
 };
 pub use auth::{DeviceExchangeRequest, DeviceExchangeResponse, SshSessionIssueOutput};
-pub use automations::AutomationItemRecord;
+pub use automations::{
+    AUTOMATION_EVENT_KINDS, AUTOMATION_OVERLAP_POLICIES, AutomationEventFilter,
+    AutomationGuardsConfig, AutomationItemRecord, AutomationQuietHours, AutomationTriagePolicy,
+    DEFAULT_AUTOMATION_EVENT, canonical_automation_event_name, event_filter_fields,
+    format_comma_filter_list, is_valid_hhmm, parse_comma_filter_list,
+};
 pub use bindings::{PtyBinding, PtyBindingStore};
 pub use bot_guard::{
     BotMemoryRecord, BotResponseStreamCleaner, DEFAULT_MAX_PROMPT_GROWTH_CHARS, LeakageFinding,
