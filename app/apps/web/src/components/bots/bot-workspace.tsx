@@ -174,7 +174,7 @@ import {
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
-import { BotDelegateAf } from "./bot-delegate-af";
+import { BotDelegateAf, RoomDelegateAf } from "./bot-delegate-af";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -6137,6 +6137,18 @@ export function BotWorkspace({
                     >
                       {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                     </ToneBadge>
+                  )}
+                  {!viewOnly && activeRoom.memberCount > 0 && (
+                    <RoomDelegateAf
+                      key={`room-delegate-af-${activeRoom.roomId}`}
+                      roomId={activeRoom.roomId}
+                      members={activeRoomMembers}
+                      disabled={
+                        changesLocked ||
+                        bootHold ||
+                        activeRoom.state?.trim().toUpperCase() === "ARCHIVED"
+                      }
+                    />
                   )}
                   {onChangeRoom && !viewOnly && (
                     <RoomSettings

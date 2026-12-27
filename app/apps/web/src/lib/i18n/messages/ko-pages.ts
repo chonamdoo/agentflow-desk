@@ -2614,6 +2614,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.delegate.title": "코드 작업 맡기기",
   "bots.delegate.description":
     "이 봇 이름으로 코드 작업을 시작해요. 완료와 병합은 프로젝트 화면에서 확인해요.",
+  "bots.delegate.roomDescription":
+    "이 그룹에서 고른 봇 이름으로 코드 작업을 시작해요. 완료와 병합은 프로젝트 화면에서 확인해요.",
+  "bots.delegate.roomBot": "담당 봇",
   "bots.delegate.task": "할 일",
   "bots.delegate.project": "프로젝트",
   "bots.delegate.composition": "작업 방식",
@@ -2625,6 +2628,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.delegate.notDelegated": "바로 맡기지 못했어요: {reason}",
   "bots.delegate.approvalRequired":
     "이 봇은 승인 없이 맡길 수 없어요. 프로젝트에서 새 대화를 직접 시작해 주세요.",
+  "bots.delegate.roomTainted":
+    "외부 입력이 감지된 그룹에서는 소유자 확인 없이 맡길 수 없어요. 프로젝트에서 새 대화를 직접 시작해 주세요.",
+  "bots.delegate.roomArchived": "보관된 그룹에서는 코드 작업을 맡길 수 없어요.",
+  "bots.delegate.ownerConfirmationForbidden":
+    "그룹 소유자만 외부 입력이 감지된 그룹의 작업을 맡길 수 있어요.",
   "bots.delegate.failed": "맡기지 못했어요: {reason}",
   "bots.delegate.openProject": "프로젝트 열기",
   "schedules.status.upcoming": "예정",
