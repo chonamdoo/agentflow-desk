@@ -1604,6 +1604,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.gallery.installSafeModeNote":
     "안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 멈춤 상태로 시작합니다.",
   "bots.gallery.packDescriptionLabel": "봇 설명",
+  "bots.gallery.onboarding.title": "추가 후 한 번에 설정",
+  "bots.gallery.onboarding.step1": "1. 안전 모드로 추가 (매번 확인)",
+  "bots.gallery.onboarding.step2": "2. 외부 연결 · 예약 설정",
+  "bots.gallery.onboarding.step3": "3. 바로 대화 시작",
   "bots.workspace.descriptionLabel": "설명",
   "bots.workspace.startersHeading": "시작 프롬프트 (클릭하면 입력창에 채워집니다)",
   "bots.workspace.toBot": "받는 봇: {name}",

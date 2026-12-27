@@ -715,6 +715,24 @@ export function BotCreateModal({
             </div>
           </details>
 
+          <div
+            data-testid="bot-create-next-steps-hint"
+            className="flex flex-col gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-border bg-[var(--card)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)]"
+          >
+            <span className="font-semibold text-fg">만든 뒤 한 곳에서 이어서 설정할 수 있어요</span>
+            <div className="flex flex-wrap items-center gap-[var(--s1_5u)] text-fg3">
+              <span className="rounded-[var(--r-pill)] border border-border px-[var(--s2u)] py-[var(--s0_5u)]">
+                외부 연결 (Telegram · Slack · Gmail · 캘린더)
+              </span>
+              <span className="rounded-[var(--r-pill)] border border-border px-[var(--s2u)] py-[var(--s0_5u)]">
+                예약 · 아침 브리핑
+              </span>
+              <span className="rounded-[var(--r-pill)] border border-border px-[var(--s2u)] py-[var(--s0_5u)]">
+                바로 대화 시작
+              </span>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-line pt-[var(--s3u)]">
             <span className="text-[length:var(--t-2xs)] text-fg3">
               바깥에 남기는 동작마다 물어보는 상태로 만들어져요

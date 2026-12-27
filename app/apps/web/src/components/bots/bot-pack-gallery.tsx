@@ -181,6 +181,16 @@ export function BotPackGallery({
         </p>
       ) : null}
 
+      <div
+        data-testid="bot-pack-onboarding-steps"
+        className="flex flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)] text-fg3"
+      >
+        <span className="font-semibold text-fg">{t("bots.gallery.onboarding.title")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step1")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step2")}</span>
+        <span className="break-keep">{t("bots.gallery.onboarding.step3")}</span>
+      </div>
+
       {packs.length > 0 ? (
         <ul className="flex flex-col divide-y divide-line">
           {packs.map((pack) => {
