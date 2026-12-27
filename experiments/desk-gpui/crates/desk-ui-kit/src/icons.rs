@@ -359,4 +359,54 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn embedded_assets_list_missing_path_and_bot_shape_boundaries() {
+        let assets = DeskAssets;
+        assert_eq!(assets.list("profiles").unwrap().len(), 32);
+        let mut unique = HashSet::new();
+        for i in 0..16 {
+            assert!(!crate::bot_avatars::PRESET_NAMES[i].is_empty());
+            for suffix in ["", "-dark"] {
+                let path = format!("profiles/preset-{i}{suffix}.svg");
+                let svg = assets.load(&path).unwrap().unwrap();
+                assert!(svg.starts_with(b"<svg"));
+                assert!(unique.insert(svg));
+            }
+        }
+
+        let listed = assets.list("icons").expect("list should succeed");
+        assert_eq!(listed.len(), IconName::ALL.len());
+        for icon in IconName::ALL {
+            assert!(listed.iter().any(|item| item.as_ref() == icon.path()));
+        }
+        assert!(
+            assets
+                .load("icons/does-not-exist.svg")
+                .expect("load unknown should succeed")
+                .is_none()
+        );
+
+        assert_eq!(bot_shape_icon(0, 16.0), IconName::BotCharacterSm);
+        assert_eq!(bot_shape_icon(3, 20.0), IconName::BotCharacterSm);
+        assert_eq!(bot_shape_icon(6, 22.0), IconName::BotCharacterSm);
+
+        let large: Vec<IconName> = (0..7).map(|i| bot_shape_icon(i, 32.0)).collect();
+        let unique_shapes: HashSet<IconName> = large.iter().copied().collect();
+        assert_eq!(unique_shapes.len(), 7);
+        assert_eq!(large[0], IconName::BotCharacter);
+        assert_eq!(bot_shape_icon(7, 32.0), IconName::BotCharacter);
+
+        for icon in IconName::BOT_SHAPES
+            .iter()
+            .copied()
+            .chain(std::iter::once(IconName::BotCharacterSm))
+        {
+            let text = std::str::from_utf8(icon.bytes()).expect("utf8 bot svg");
+            assert!(
+                text.contains("fill-rule=\"evenodd\""),
+                "bot icon {icon:?} must knock out eyes with evenodd"
+            );
+        }
+    }
 }

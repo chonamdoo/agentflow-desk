@@ -2885,6 +2885,24 @@ mod tests {
             assert_ne!(state.empty_upcoming_label(), Ready.empty_upcoming_label());
         }
     }
+
+    #[test]
+    fn connection_change_resets_schedule_and_ready_server_reloads_it() {
+        let app: String = include_str!("main.rs").split_whitespace().collect();
+        let (before_ready, from_ready) = app
+            .split_once("BackendMsg::ServerReady{generation:_,")
+            .expect("server ready arm");
+        let (ready_arm, _) = from_ready
+            .split_once("BackendMsg::ServerDiscoveryFailed(err)=>")
+            .expect("server discovery arm");
+        let reset = "self.schedule_pane.update(cx,|pane,cx|pane.reset_connection(cx));";
+        assert!(before_ready.contains(reset));
+        let (_, when_open) = ready_arm
+            .split_once("ifself.center_mode==CenterMode::Schedule{")
+            .expect("schedule reload guard");
+        let reload = "self.schedule_pane.update(cx,|pane,cx|{pane.reload_current_range(cx);});";
+        assert!(when_open.starts_with(reload));
+    }
 }
 
 #[cfg(test)]
