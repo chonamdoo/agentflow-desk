@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach::AfAttachConfig;
+use af_desk_server::mcp_contract::SECRET_REQUEST_TOKEN_ENV_VAR;
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_isolated_server_with_attach_config};
@@ -53,6 +54,7 @@ pub fn has_forbidden_env_prefix(key: &str) -> bool {
 pub fn is_allowed_child_env_key(key: &str) -> bool {
     ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&key)
         || key == SESSION_WORK_ITEMS_TOKEN_ENV_VAR
+        || key == SECRET_REQUEST_TOKEN_ENV_VAR
         || matches!(
             key,
             "PATH"
