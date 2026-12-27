@@ -6,11 +6,13 @@ import {
   matchesLoginAuthGeneration,
   PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS,
   PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS,
+  ProviderLoginCallbackRelayRequest,
   type ProviderLoginSessionResponse,
+  parseSafeLoginExternalUrl,
 } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { AlertCircle } from "lucide-react";
-import { useRef, useState } from "react";
+import { AlertCircle, Check, ChevronRight, Info } from "lucide-react";
+import { type ReactNode, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,8 +23,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useClient } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { Input } from "@/components/ui/input";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { copyText } from "@/lib/clipboard";
+import { type MessageKey, useI18n } from "@/lib/i18n";
+import { platform } from "@/lib/platform";
+import {
+  acceptRemoteLoginTerms,
+  isLoginSessionSupported,
+  needsRemoteLoginTerms,
+} from "@/lib/remote-login";
+import { useSecondClock } from "@/lib/second-clock";
 
 const POLL_INTERVAL_MS = Math.min(
   PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS,
@@ -59,30 +70,195 @@ export type LoginStartOutcome =
   | { readonly kind: "session"; readonly session: ProviderLoginSessionResponse }
   | { readonly kind: "legacy"; readonly command: AccountLoginCommandResponse };
 
+type LoginView =
+  | "blocked"
+  | "stale"
+  | "recheck"
+  | "terms"
+  | "ready"
+  | "starting"
+  | "start_error"
+  | "device_link"
+  | "device_code"
+  | "authorize"
+  | "host_wait"
+  | "command"
+  | "verifying"
+  | "connected"
+  | "unconfirmed"
+  | "failed"
+  | "expired"
+  | "cancelled";
+
+type RelayStatus = "sending" | "sent" | "forwarded" | "invalid" | "failed";
+
+interface AuthorizeStep {
+  readonly key: string;
+  readonly callbackUrl: string;
+  readonly opened: boolean;
+  readonly pasteOpen: boolean;
+  readonly relay: RelayStatus | null;
+}
+
+const EMPTY_AUTHORIZE_STEP = {
+  callbackUrl: "",
+  opened: false,
+  pasteOpen: false,
+  relay: null,
+} as const;
+
+const RELAY_MESSAGES: Record<RelayStatus, MessageKey | null> = {
+  sending: null,
+  sent: "providers.login.relaySent",
+  forwarded: "providers.login.relayForwarded",
+  invalid: "providers.login.relayInvalid",
+  failed: "providers.login.relayFailed",
+};
+
+const RELAY_ALREADY_RECEIVED_CODES: ReadonlySet<string> = new Set([
+  "callback_already_relayed",
+  "callback_relay_in_progress",
+]);
+
+function isLoginAttemptGone(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false;
+  return (
+    error.status === 404 ||
+    error.status === 403 ||
+    (error.status === 409 && error.code === "login_attempt_stale")
+  );
+}
+
+function withSafeLinks(session: ProviderLoginSessionResponse): ProviderLoginSessionResponse {
+  return {
+    ...session,
+    deviceVerificationUrl: parseSafeLoginExternalUrl(session.deviceVerificationUrl),
+    authorizationUrl: parseSafeLoginExternalUrl(session.authorizationUrl),
+  };
+}
+
+function openLoginPage(url: string | undefined) {
+  const safeUrl = parseSafeLoginExternalUrl(url);
+  if (safeUrl) platform.openExternal(safeUrl);
+}
+
+type NoticeTone = "neutral" | "done" | "failed";
+
+function sessionView(session: ProviderLoginSessionResponse, hasCommand: boolean): LoginView {
+  switch (session.state) {
+    case "succeeded":
+      return hasValidLoginVerificationPair(session) ? "connected" : "unconfirmed";
+    case "verifying":
+      return "verifying";
+    case "cancelled":
+      return "cancelled";
+    case "expired":
+      return "expired";
+    case "awaiting_user":
+      if (session.deviceUserCode && session.deviceVerificationUrl) return "device_link";
+      if (session.authorizationUrl) return "authorize";
+      if (session.deviceUserCode) return "device_code";
+      return hasCommand ? "command" : "host_wait";
+    case "failed":
+      return hasCommand ? "command" : "failed";
+    case "starting":
+      return "starting";
+    default:
+      return hasCommand ? "command" : "host_wait";
+  }
+}
+
+function hostWaitMessage(
+  session: ProviderLoginSessionResponse,
+  hostKind: HostDeploymentKind,
+): MessageKey {
+  if (session.interaction === "host_terminal") return "providers.login.awaitingTerminal";
+  if (session.interaction === "copy_command") return "providers.login.awaitingCopy";
+  if (session.interaction === "device_code" || hostKind === "cloud_vm") {
+    return "providers.login.starting";
+  }
+  return "providers.login.awaitingBrowser";
+}
+
+function LoginNotice({
+  tone = "neutral",
+  title,
+  children,
+  ...props
+}: {
+  readonly tone?: NoticeTone;
+  readonly title: string;
+  readonly children?: ReactNode;
+  readonly "data-testid"?: string;
+  readonly "data-state"?: string;
+}) {
+  const Icon = tone === "failed" ? AlertCircle : tone === "done" ? Check : Info;
+  return (
+    <div
+      role={tone === "failed" ? "alert" : "status"}
+      className="flex items-start gap-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s3u)]"
+      {...props}
+    >
+      <Icon
+        className={`mt-0.5 size-4 shrink-0 ${tone === "failed" ? "text-[var(--failed)]" : "text-[var(--fg2)]"}`}
+        aria-hidden="true"
+      />
+      <div className="min-w-0 flex-1 space-y-[var(--s1u)] break-words">
+        <p className="font-medium text-[var(--fg)]">{title}</p>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function RemainingTime({ expiresAt }: { readonly expiresAt: string }) {
+  const { t } = useI18n();
+  const now = useSecondClock(true);
+  const left = Math.floor((Date.parse(expiresAt) - now) / 1000);
+  if (!(left > 0)) return null;
+  const minutes = Math.floor(left / 60);
+  const seconds = left % 60;
+  return (
+    <span data-testid="login-session-remaining" className="block tabular-nums text-[var(--fg3)]">
+      {minutes > 0
+        ? t("providers.login.remaining", { minutes, seconds })
+        : t("providers.login.remainingSeconds", { seconds })}
+    </span>
+  );
+}
+
 export function ProviderLoginDialog({
   accountId,
+  accountLabel,
   expectedAuthGeneration,
   hostKind,
+  loginSessionSupported,
   viewOnly,
   startOutcome = null,
   startPending = false,
   startError = null,
+  recheckFirst = false,
   onStartAttempt,
-  onCancelled,
+  onEnded,
+  onCancelPending,
   onClose,
   onProbe,
   onVerified,
   formatError,
 }: {
   readonly accountId: string | null;
+  readonly accountLabel?: string | null;
   readonly expectedAuthGeneration?: number | null;
   readonly hostKind: HostDeploymentKind;
+  readonly loginSessionSupported?: boolean;
   readonly viewOnly: boolean;
   readonly startOutcome?: LoginStartOutcome | null;
   readonly startPending?: boolean;
   readonly startError?: unknown;
+  readonly recheckFirst?: boolean;
   readonly onStartAttempt?: (accountId: string) => void;
-  readonly onCancelled?: () => void;
+  readonly onEnded?: (session: ProviderLoginSessionResponse) => void;
+  readonly onCancelPending?: () => void;
   readonly onClose: () => void;
   readonly onProbe: (id: string) => void;
   readonly onVerified: () => void;
@@ -96,14 +272,20 @@ export function ProviderLoginDialog({
     readonly overrideSession: ProviderLoginSessionResponse | null;
     readonly confirmedSuccess: ProviderLoginSessionResponse | null;
     readonly extraCopy: AccountLoginCommandResponse | null;
+    readonly goneAttemptId: string | null;
   }>({
     accountId: null,
     pinnedAuthGeneration: null,
     overrideSession: null,
     confirmedSuccess: null,
     extraCopy: null,
+    goneAttemptId: null,
   });
   const notifiedAttemptRef = useRef<string | null>(null);
+  const [authorizeStep, setAuthorizeStep] = useState<AuthorizeStep>({
+    key: "",
+    ...EMPTY_AUTHORIZE_STEP,
+  });
 
   if (instanceState.accountId !== accountId) {
     setInstanceState({
@@ -112,10 +294,12 @@ export function ProviderLoginDialog({
       overrideSession: null,
       confirmedSuccess: null,
       extraCopy: null,
+      goneAttemptId: null,
     });
   }
 
-  const isLocalOwnerView = hostKind !== "cloud_vm" && !viewOnly;
+  const canStartLoginSession =
+    isLoginSessionSupported(loginSessionSupported, hostKind) && !viewOnly;
   const pinnedAuthGeneration =
     instanceState.accountId === accountId
       ? instanceState.pinnedAuthGeneration
@@ -127,6 +311,17 @@ export function ProviderLoginDialog({
   const overrideSession =
     instanceState.accountId === accountId ? instanceState.overrideSession : null;
   const baseSession = confirmedSuccess ?? overrideSession ?? startedSession;
+  const attemptGone =
+    baseSession !== null &&
+    confirmedSuccess === null &&
+    instanceState.accountId === accountId &&
+    instanceState.goneAttemptId === baseSession.attemptId;
+
+  const markGone = (attemptId: string) => {
+    setInstanceState((prev) =>
+      prev.accountId === accountId ? { ...prev, goneAttemptId: attemptId } : prev,
+    );
+  };
 
   const isAuthGenStale = (resp: ProviderLoginSessionResponse | null) =>
     resp !== null &&
@@ -134,11 +329,16 @@ export function ProviderLoginDialog({
     resp.authGeneration !== undefined &&
     !matchesLoginAuthGeneration(resp, pinnedAuthGeneration);
 
+  const notifyEnded = (next: ProviderLoginSessionResponse) => {
+    if (next.state === "cancelled" || next.state === "expired") onEnded?.(next);
+  };
+
   const pollEnabled = Boolean(
     accountId &&
-      isLocalOwnerView &&
+      canStartLoginSession &&
       baseSession &&
       !confirmedSuccess &&
+      !attemptGone &&
       !isAuthGenStale(baseSession) &&
       !isTerminalLoginAttemptState(baseSession.state),
   );
@@ -147,6 +347,7 @@ export function ProviderLoginDialog({
     queryKey: ["provider-login-status", accountId, baseSession?.attemptId],
     enabled: pollEnabled,
     refetchInterval: (query) => {
+      if (isLoginAttemptGone(query.state.error)) return false;
       const latest = query.state.data;
       if (latest && isTerminalLoginAttemptState(latest.state)) return false;
       return POLL_INTERVAL_MS;
@@ -154,10 +355,13 @@ export function ProviderLoginDialog({
     gcTime: 0,
     retry: false,
     queryFn: async () => {
-      const next = await client.providerAccounts.getLoginSessionStatus(
-        accountId ?? "",
-        baseSession?.attemptId ?? "",
-      );
+      const attemptId = baseSession?.attemptId ?? "";
+      const next = await client.providerAccounts
+        .getLoginSessionStatus(accountId ?? "", attemptId)
+        .catch((error: unknown) => {
+          if (isLoginAttemptGone(error)) markGone(attemptId);
+          throw error;
+        });
       if (
         !isAuthGenStale(next) &&
         next.state === "succeeded" &&
@@ -173,33 +377,61 @@ export function ProviderLoginDialog({
           onVerified();
         }
       }
+      if (!isAuthGenStale(next)) notifyEnded(next);
       return next;
     },
   });
 
   const rawSession = confirmedSuccess ?? overrideSession ?? statusQuery.data ?? startedSession;
   const staleDiscarded = confirmedSuccess === null && isAuthGenStale(rawSession);
-  const session = staleDiscarded ? null : rawSession;
+  const session =
+    rawSession === null || staleDiscarded || attemptGone ? null : withSafeLinks(rawSession);
   const cancellableAttempt =
-    rawSession && !isTerminalLoginAttemptState(rawSession.state) ? rawSession : null;
+    rawSession && !attemptGone && !isTerminalLoginAttemptState(rawSession.state)
+      ? rawSession
+      : null;
+  const cancelled =
+    canStartLoginSession &&
+    rawSession?.state === "cancelled" &&
+    (overrideSession !== null || !staleDiscarded);
 
-  const copyCommand =
+  const needsHostCommand =
+    canStartLoginSession &&
+    session?.state === "awaiting_user" &&
+    !session.deviceUserCode &&
+    !session.authorizationUrl &&
+    (session.interaction === "host_terminal" || session.interaction === "copy_command");
+  const requestedCommand =
     (instanceState.accountId === accountId ? instanceState.extraCopy : null) ??
     (startOutcome?.kind === "legacy" ? startOutcome.command : null);
+  const hostCommandQuery = useQuery({
+    queryKey: ["provider-login-command", accountId, session?.attemptId],
+    enabled: needsHostCommand && requestedCommand === null,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 0,
+    retry: false,
+    queryFn: () => client.providerAccounts.loginCommand(accountId ?? ""),
+  });
+  const copyCommand =
+    requestedCommand ?? (needsHostCommand ? (hostCommandQuery.data ?? null) : null);
 
   const cancelMutation = useMutation({
     mutationFn: ({ id, attemptId }: { id: string; attemptId: string }) =>
       client.providerAccounts.cancelLoginSession(id, attemptId),
     onSuccess: (next) => {
-      onCancelled?.();
+      notifyEnded(next);
       setInstanceState((prev) =>
         prev.accountId === accountId && !prev.confirmedSuccess
           ? { ...prev, overrideSession: next }
           : prev,
       );
     },
-    onError: (error) => {
-      toast.error(formatError(error, t("providers.login.failed")));
+    onError: (error, { attemptId }) => {
+      if (isLoginAttemptGone(error)) {
+        markGone(attemptId);
+        return;
+      }
+      toast.error(formatError(error, t("providers.login.cancelFailed")));
     },
   });
 
@@ -215,245 +447,519 @@ export function ProviderLoginDialog({
     },
   });
 
-  const startErrorMessage = startError
-    ? formatError(startError, t("providers.loginGuideFailed"))
-    : null;
-  const pollErrorMessage = statusQuery.isError ? t("providers.login.pollError") : null;
-
-  const formattedCommand = copyCommand ? formatIsolatedLoginCommand(copyCommand) : "";
-  const validSuccess =
-    session !== null && session.state === "succeeded" && hasValidLoginVerificationPair(session);
-  const statusText = (() => {
-    if (!session) return "";
-    if (session.state === "starting") return t("providers.login.starting");
-    if (session.state === "verifying") return t("providers.login.verifying");
-    if (session.state === "succeeded") {
-      return validSuccess ? t("providers.login.succeeded") : t("providers.login.unverifiedOutcome");
-    }
-    if (session.state === "failed") return session.message ?? t("providers.login.failed");
-    if (session.state === "cancelled") return t("providers.login.cancelled");
-    if (session.state === "expired") return t("providers.login.expired");
-    if (session.interaction === "device_code") return t("providers.login.awaitingDevice");
-    if (session.interaction === "host_terminal") return t("providers.login.awaitingTerminal");
-    if (session.interaction === "copy_command") return t("providers.login.awaitingCopy");
-    return t("providers.login.awaitingBrowser");
+  const view: LoginView = (() => {
+    if (!canStartLoginSession) return "blocked";
+    if (cancelled) return "cancelled";
+    if (staleDiscarded || attemptGone) return "stale";
+    if (session) return sessionView(session, copyCommand !== null);
+    if (copyCommand) return "command";
+    if (startPending) return "starting";
+    if (startError) return "start_error";
+    if (recheckFirst) return "recheck";
+    return needsRemoteLoginTerms(hostKind) ? "terms" : "ready";
   })();
 
-  const showDeviceCode =
-    isLocalOwnerView &&
-    session?.interaction === "device_code" &&
-    typeof session.deviceUserCode === "string" &&
-    session.deviceUserCode.length > 0 &&
-    !isTerminalLoginAttemptState(session.state);
+  const authorizeKey = view === "authorize" ? `${accountId}:${session?.attemptId}` : "";
+  if (authorizeStep.key !== authorizeKey) {
+    setAuthorizeStep({ key: authorizeKey, ...EMPTY_AUTHORIZE_STEP });
+  }
+  const { callbackUrl, opened, pasteOpen, relay } =
+    authorizeStep.key === authorizeKey ? authorizeStep : EMPTY_AUTHORIZE_STEP;
+  const updateAuthorizeStep = (patch: Partial<Omit<AuthorizeStep, "key">>) => {
+    setAuthorizeStep((prev) => (prev.key === authorizeKey ? { ...prev, ...patch } : prev));
+  };
 
-  const canStart =
-    isLocalOwnerView && !startPending && !session && !copyCommand && Boolean(onStartAttempt);
+  const formattedCommand = copyCommand ? formatIsolatedLoginCommand(copyCommand) : "";
+  const showPollError =
+    statusQuery.isError && session !== null && !isTerminalLoginAttemptState(session.state);
+
+  const close = () => {
+    updateAuthorizeStep({ callbackUrl: "" });
+    onClose();
+  };
+
+  const start = () => {
+    if (accountId) onStartAttempt?.(accountId);
+  };
+
+  const recheck = () => {
+    if (!accountId) return;
+    const id = accountId;
+    close();
+    onProbe(id);
+  };
+
+  const cancel = () => {
+    updateAuthorizeStep({ callbackUrl: "" });
+    if (accountId && cancellableAttempt) {
+      cancelMutation.mutate({ id: accountId, attemptId: cancellableAttempt.attemptId });
+      return;
+    }
+    if (onCancelPending) onCancelPending();
+    else onClose();
+  };
+
+  const copyDeviceCode = async (code: string, openUrl?: string) => {
+    const copying = copyText(code);
+    openLoginPage(openUrl);
+    if (await copying) toast.success(t("providers.login.codeCopied"));
+    else toast.error(t("providers.login.codeCopyFailed"));
+  };
+
+  const sendCallbackUrl = async (attemptId: string) => {
+    const payload = ProviderLoginCallbackRelayRequest.safeParse({ callbackUrl });
+    if (!payload.success || !("callbackUrl" in payload.data)) {
+      updateAuthorizeStep({ callbackUrl: "", relay: "invalid" });
+      return;
+    }
+    updateAuthorizeStep({ callbackUrl: "", relay: "sending" });
+    try {
+      const result = await client.providerAccounts.relayLoginCallback(attemptId, payload.data);
+      const accepted = result.outcome === "relayed" ? "sent" : "forwarded";
+      updateAuthorizeStep({ relay: result.ok ? accepted : "failed" });
+    } catch (error) {
+      if (isLoginAttemptGone(error)) {
+        markGone(attemptId);
+        return;
+      }
+      const code = error instanceof ApiRequestError ? error.code : "";
+      const rejected = error instanceof ApiRequestError && error.status === 400;
+      updateAuthorizeStep({
+        relay: RELAY_ALREADY_RECEIVED_CODES.has(code) ? "sent" : rejected ? "invalid" : "failed",
+      });
+    }
+  };
+
+  const cancelButton = (
+    <Button
+      key="cancel"
+      type="button"
+      variant="outline"
+      data-testid="login-session-cancel-btn"
+      disabled={cancelMutation.isPending}
+      onClick={cancel}
+    >
+      {t("providers.login.cancel")}
+    </Button>
+  );
+  const closeButton = (
+    <Button key="close" type="button" variant="outline" onClick={close}>
+      {t("providers.login.close")}
+    </Button>
+  );
+  const recheckButton = (primary: boolean) => (
+    <Button
+      key="recheck"
+      type="button"
+      variant={primary ? "default" : "outline"}
+      data-testid="login-session-recheck-btn"
+      onClick={recheck}
+    >
+      {t("providers.login.recheck")}
+    </Button>
+  );
+  const startButton = (label: MessageKey, primary = true) =>
+    onStartAttempt ? (
+      <Button
+        key="start"
+        type="button"
+        variant={primary ? "default" : "outline"}
+        data-testid="login-session-start-btn"
+        onClick={start}
+      >
+        {t(label)}
+      </Button>
+    ) : null;
+  const copyFallbackButton = (primary: boolean) => (
+    <Button
+      key="copy-fallback"
+      type="button"
+      variant={primary ? "default" : "outline"}
+      data-testid="login-session-copy-fallback-btn"
+      disabled={copyFallbackMutation.isPending || hostCommandQuery.isFetching}
+      onClick={() => accountId && copyFallbackMutation.mutate(accountId)}
+    >
+      {t("providers.login.copyFallback")}
+    </Button>
+  );
+  const copyCodeButton = (code: string, primary: boolean) => (
+    <Button
+      key="copy-code"
+      type="button"
+      variant={primary ? "default" : "outline"}
+      data-testid="login-session-copy-code-btn"
+      onClick={() => void copyDeviceCode(code)}
+    >
+      {t("providers.login.copyCode")}
+    </Button>
+  );
+
+  const actions = (() => {
+    const code = session?.deviceUserCode ?? "";
+    switch (view) {
+      case "terms":
+        return [
+          <Button
+            key="terms-cancel"
+            type="button"
+            variant="outline"
+            data-testid="login-terms-cancel-btn"
+            onClick={close}
+          >
+            {t("providers.login.cancel")}
+          </Button>,
+          <Button
+            key="terms-confirm"
+            type="button"
+            data-testid="login-terms-confirm-btn"
+            onClick={() => {
+              acceptRemoteLoginTerms();
+              start();
+            }}
+          >
+            {t("providers.login.termsConfirm")}
+          </Button>,
+        ];
+      case "ready":
+        return [closeButton, startButton("providers.login.start")];
+      case "starting":
+      case "verifying":
+        return [cancelButton];
+      case "start_error":
+        return [closeButton, startButton("providers.login.retry")];
+      case "device_link": {
+        const url = session?.deviceVerificationUrl;
+        return [
+          cancelButton,
+          copyCodeButton(code, false),
+          <Button
+            key="copy-open"
+            type="button"
+            data-testid="login-session-copy-open-btn"
+            onClick={() => void copyDeviceCode(code, url)}
+          >
+            {t("providers.login.copyCodeAndOpen")}
+          </Button>,
+        ];
+      }
+      case "device_code":
+        return [cancelButton, copyCodeButton(code, true)];
+      case "authorize": {
+        const url = session?.authorizationUrl;
+        return [
+          cancelButton,
+          <Button
+            key="open-browser"
+            type="button"
+            variant={pasteOpen ? "outline" : "default"}
+            data-testid="login-session-open-browser-btn"
+            onClick={() => {
+              openLoginPage(url);
+              updateAuthorizeStep({ opened: true, pasteOpen: true });
+            }}
+          >
+            {t(opened ? "providers.login.reopenBrowser" : "providers.login.openBrowser")}
+          </Button>,
+          pasteOpen ? (
+            <Button
+              key="send-url"
+              type="submit"
+              form="login-callback-form"
+              data-testid="login-session-send-url-btn"
+              disabled={relay === "sending" || callbackUrl.trim() === ""}
+            >
+              {t("providers.login.sendUrl")}
+            </Button>
+          ) : null,
+        ];
+      }
+      case "host_wait":
+        return [
+          cancelButton,
+          copyFallbackButton(
+            session !== null && hostWaitMessage(session, hostKind) !== "providers.login.starting",
+          ),
+        ];
+      case "command":
+        return [
+          cancellableAttempt ? cancelButton : closeButton,
+          recheckButton(false),
+          <Button
+            key="copy-command"
+            type="button"
+            onClick={() => {
+              void copyText(formattedCommand).then((copied) => {
+                if (copied) toast.success(t("providers.login.copied"));
+              });
+            }}
+          >
+            {t("providers.login.copyCmd")}
+          </Button>,
+        ];
+      case "recheck":
+      case "unconfirmed":
+        return [closeButton, recheckButton(true)];
+      case "failed":
+        return [closeButton, copyFallbackButton(false), startButton("providers.login.retry")];
+      case "stale":
+        return cancellableAttempt
+          ? [cancelButton, recheckButton(true)]
+          : [closeButton, startButton("providers.login.retry", false), recheckButton(true)];
+      case "expired":
+        return [closeButton, startButton("providers.login.retry")];
+      default:
+        return [closeButton];
+    }
+  })();
+
+  const notice = ((): { readonly tone: NoticeTone; readonly title: string } | null => {
+    if (!session) return null;
+    switch (view) {
+      case "starting":
+        return { tone: "neutral", title: t("providers.login.starting") };
+      case "verifying":
+        return { tone: "neutral", title: t("providers.login.verifying") };
+      case "device_link":
+      case "device_code":
+        return { tone: "neutral", title: t("providers.login.awaitingDevice") };
+      case "authorize":
+        return { tone: "neutral", title: t("providers.login.awaitingAuthorize") };
+      case "connected":
+        return { tone: "done", title: t("providers.login.succeeded") };
+      case "unconfirmed":
+        return { tone: "neutral", title: t("providers.login.unverifiedOutcome") };
+      case "expired":
+        return { tone: "neutral", title: t("providers.login.expired") };
+      case "cancelled":
+      case "stale":
+      case "blocked":
+        return null;
+      default:
+        return session.state === "failed"
+          ? { tone: "failed", title: t("providers.login.failed") }
+          : { tone: "neutral", title: t(hostWaitMessage(session, hostKind)) };
+    }
+  })();
+
+  const relayMessage = relay ? RELAY_MESSAGES[relay] : null;
 
   return (
-    <Dialog open={accountId !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog">
+    <Dialog
+      open={accountId !== null && view !== "cancelled"}
+      onOpenChange={(open) => !open && close()}
+    >
+      <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog" data-view={view}>
         <DialogHeader>
           <DialogTitle>
-            {session ? t("providers.login.title") : t("providers.login.legacyTitle")}
+            {view === "command" ? t("providers.login.legacyTitle") : t("providers.login.title")}
           </DialogTitle>
-          <DialogDescription>
-            {isLocalOwnerView
-              ? t("providers.login.hostDescription")
-              : t("providers.login.hostOnlyNotice")}
+          <DialogDescription className="min-w-0 break-words">
+            {accountLabel || t("providers.login.hostDescription")}
           </DialogDescription>
         </DialogHeader>
 
-        {!isLocalOwnerView ? (
-          <p
-            role="status"
-            data-testid="login-host-only-notice"
-            className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-xs text-[var(--fg2)]"
-          >
-            {t("providers.login.hostOnlyNotice")}
-          </p>
-        ) : (
-          <div className="space-y-[var(--s2_5u)] text-xs">
-            {startPending && (
-              <p role="status" className="text-[var(--fg3)]" data-testid="login-session-loading">
-                {t("providers.login.starting")}
+        <div className="min-w-0 space-y-[var(--s2_5u)] text-xs">
+          {view === "blocked" && (
+            <LoginNotice
+              data-testid="login-host-only-notice"
+              title={t("providers.login.hostOnlyNotice")}
+            />
+          )}
+          {view === "terms" && (
+            <LoginNotice data-testid="login-terms-notice" title={t("providers.login.termsNotice")}>
+              <p className="text-[var(--fg2)]">{t("providers.login.termsOnce")}</p>
+            </LoginNotice>
+          )}
+          {view === "recheck" && (
+            <LoginNotice
+              data-testid="login-session-recheck-notice"
+              title={t("providers.login.recheckTitle")}
+            >
+              <p className="text-[var(--fg2)]">{t("providers.login.recheckNotice")}</p>
+            </LoginNotice>
+          )}
+          {view === "starting" && !session && (
+            <LoginNotice
+              data-testid="login-session-loading"
+              title={t("providers.login.starting")}
+            />
+          )}
+          {view === "stale" && (
+            <LoginNotice
+              data-testid="login-session-stale-notice"
+              title={t(attemptGone ? "providers.login.gone" : "providers.login.staleDiscarded")}
+            />
+          )}
+          {view === "start_error" && (
+            <LoginNotice
+              tone="failed"
+              data-testid="login-session-error"
+              title={t("providers.login.failed")}
+            >
+              <p className="text-[var(--fg2)]">
+                {formatError(startError, t("providers.loginGuideFailed"))}
               </p>
+            </LoginNotice>
+          )}
+          {session && notice && (
+            <LoginNotice
+              tone={notice.tone}
+              title={notice.title}
+              data-testid="login-session-status"
+              data-state={session.state}
+            >
+              {session.state === "failed" && session.message && (
+                <p className="text-[var(--fg2)]">{session.message}</p>
+              )}
+              {session.deduplicated && !isTerminalLoginAttemptState(session.state) && (
+                <p className="text-[var(--fg3)]">{t("providers.login.deduplicated")}</p>
+              )}
+              {view === "expired" && (
+                <p className="text-[var(--fg2)]">{t("providers.login.expiredHelp")}</p>
+              )}
+              {session.state === "failed" && session.reasonCode && (
+                <p className="font-mono text-2xs text-[var(--fg3)]">{session.reasonCode}</p>
+              )}
+            </LoginNotice>
+          )}
+          {session?.deviceUserCode &&
+            (view === "device_link" || view === "device_code" || view === "authorize") && (
+              <div className="space-y-[var(--s1_5u)] text-center">
+                <span className="block text-[var(--fg3)]">
+                  {t("providers.login.deviceCodeLabel")}
+                </span>
+                <code
+                  data-testid="login-session-device-code"
+                  className="block select-all break-all rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s4u)] font-mono text-[length:var(--t-display)] font-semibold tracking-widest text-[var(--fg)]"
+                >
+                  {session.deviceUserCode}
+                </code>
+                <RemainingTime expiresAt={session.expiresAt} />
+                {view === "device_link" && (
+                  <a
+                    data-testid="login-session-device-link"
+                    href={session.deviceVerificationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-block break-all py-[var(--s1u)] text-[var(--fg2)] underline underline-offset-2"
+                  >
+                    {session.deviceVerificationUrl}
+                  </a>
+                )}
+              </div>
             )}
-            {staleDiscarded && (
-              <p
-                role="alert"
-                data-testid="login-session-stale-notice"
-                className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-[var(--fg2)]"
+          {session && view === "authorize" && (
+            <div>
+              <button
+                type="button"
+                data-testid="login-session-paste-toggle"
+                aria-expanded={pasteOpen}
+                aria-controls="login-callback-form"
+                className="flex min-h-[var(--sz-control-sm)] items-center gap-[var(--s1u)] font-medium text-[var(--fg2)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+                onClick={() =>
+                  updateAuthorizeStep({ pasteOpen: !pasteOpen, callbackUrl: "", relay: null })
+                }
               >
-                {t("providers.login.staleDiscarded")}
-              </p>
-            )}
-            {startErrorMessage && (
-              <p
-                role="alert"
-                data-testid="login-session-error"
-                className="flex items-start gap-[var(--s2u)] text-[var(--fg)]"
-              >
-                <AlertCircle
-                  className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
+                <ChevronRight
+                  className={`size-4 shrink-0 ${pasteOpen ? "rotate-90" : ""}`}
                   aria-hidden="true"
                 />
-                <span className="min-w-0 break-words">{startErrorMessage}</span>
-              </p>
-            )}
-            {pollErrorMessage && (
-              <p role="status" data-testid="login-session-poll-error" className="text-[var(--fg2)]">
-                {pollErrorMessage}
-              </p>
-            )}
-            {session && (
-              <div
-                data-testid="login-session-status"
-                data-state={session.state}
-                className="space-y-[var(--s2u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)]"
+                {t("providers.login.pasteLabel")}
+              </button>
+              <form
+                id="login-callback-form"
+                hidden={!pasteOpen}
+                autoComplete="off"
+                className="space-y-[var(--s1_5u)] pt-[var(--s1_5u)]"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (relay !== "sending") void sendCallbackUrl(session.attemptId);
+                }}
               >
-                <p
-                  role="status"
-                  className="flex items-start gap-[var(--s2u)] font-medium text-[var(--fg)]"
-                >
-                  {session.state === "failed" && (
-                    <AlertCircle
-                      className="mt-0.5 size-4 shrink-0 text-[var(--failed)]"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span className="min-w-0 break-words">{statusText}</span>
+                <Input
+                  data-testid="login-session-callback-input"
+                  inputMode="url"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="http://localhost"
+                  aria-label={t("providers.login.pasteField")}
+                  aria-describedby="login-callback-help"
+                  value={callbackUrl}
+                  onChange={(event) =>
+                    updateAuthorizeStep({
+                      callbackUrl: event.target.value,
+                      relay: relay === "sending" ? relay : null,
+                    })
+                  }
+                />
+                <p id="login-callback-help" className="text-[var(--fg3)]">
+                  {t("providers.login.pasteHelp")}
                 </p>
-                {session.deduplicated && (
-                  <p className="text-[var(--fg3)]">{t("providers.login.deduplicated")}</p>
-                )}
-                {session.recheckRequired && (
-                  <p data-testid="login-session-recheck-notice" className="text-[var(--fg2)]">
-                    {t("providers.login.recheckNotice")}
+                {relayMessage && (
+                  <p
+                    role="status"
+                    data-testid="login-session-relay-message"
+                    className="text-[var(--fg2)]"
+                  >
+                    {t(relayMessage)}
                   </p>
                 )}
-                {showDeviceCode && (
-                  <div className="space-y-[var(--s1u)]">
-                    <span className="block text-[var(--fg3)]">
-                      {t("providers.login.deviceCodeLabel")}
-                    </span>
+              </form>
+            </div>
+          )}
+          {showPollError && (
+            <p role="status" data-testid="login-session-poll-error" className="text-[var(--fg2)]">
+              {t("providers.login.pollError")}
+            </p>
+          )}
+          {view === "command" && copyCommand && (
+            <div className="space-y-[var(--s2u)]">
+              <pre
+                data-testid="login-command-text"
+                className="overflow-x-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg)]"
+              >
+                {formattedCommand}
+              </pre>
+              {Object.keys(copyCommand.env).length > 0 && (
+                <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
+                  <span className="text-[var(--fg3)]">{t("providers.login.envVars")}</span>
+                  {Object.entries(copyCommand.env).map(([k, v]) => (
                     <code
-                      data-testid="login-session-device-code"
-                      className="inline-block rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s1u)] font-mono text-sm font-semibold tracking-widest text-[var(--fg)]"
+                      key={k}
+                      className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
                     >
-                      {session.deviceUserCode}
+                      {k}={v}
                     </code>
-                  </div>
-                )}
-                {session.reasonCode && (
-                  <p className="font-mono text-2xs text-[var(--fg3)]">{session.reasonCode}</p>
-                )}
-              </div>
-            )}
-            {copyCommand && (
-              <div className="space-y-[var(--s2u)]">
-                <pre
-                  data-testid="login-command-text"
-                  className="overflow-x-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg)]"
-                >
-                  {formattedCommand}
-                </pre>
-                {Object.keys(copyCommand.env).length > 0 && (
-                  <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-                    <span className="text-[var(--fg3)]">{t("providers.login.envVars")}</span>
-                    {Object.entries(copyCommand.env).map(([k, v]) => (
-                      <code
-                        key={k}
-                        className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
-                      >
-                        {k}={v}
-                      </code>
-                    ))}
-                  </div>
-                )}
-                {copyCommand.envRemove && copyCommand.envRemove.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-                    <span className="text-[var(--fg3)]">{t("providers.login.envRemove")}</span>
-                    {copyCommand.envRemove.map((k) => (
-                      <code
-                        key={k}
-                        className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
-                      >
-                        {k}
-                      </code>
-                    ))}
-                  </div>
-                )}
-                <p className="break-all text-[var(--fg3)]">
-                  {t("providers.login.profileDir", { path: copyCommand.profileDir })}
-                </p>
-              </div>
-            )}
-          </div>
-        )}
+                  ))}
+                </div>
+              )}
+              {copyCommand.envRemove && copyCommand.envRemove.length > 0 && (
+                <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
+                  <span className="text-[var(--fg3)]">{t("providers.login.envRemove")}</span>
+                  {copyCommand.envRemove.map((k) => (
+                    <code
+                      key={k}
+                      className="max-w-full break-all rounded border border-[var(--line)] bg-[var(--s2)] px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-xs text-[var(--fg2)]"
+                    >
+                      {k}
+                    </code>
+                  ))}
+                </div>
+              )}
+              <p className="break-all text-[var(--fg3)]">
+                {t("providers.login.profileDir", { path: copyCommand.profileDir })}
+              </p>
+            </div>
+          )}
+        </div>
 
-        <DialogFooter className="flex-wrap gap-[var(--s2u)]">
-          {canStart && accountId && (
-            <Button
-              type="button"
-              data-testid="login-session-start-btn"
-              onClick={() => onStartAttempt?.(accountId)}
-            >
-              {t("providers.login.start")}
-            </Button>
-          )}
-          {isLocalOwnerView && cancellableAttempt && (
-            <Button
-              type="button"
-              variant="outline"
-              data-testid="login-session-cancel-btn"
-              disabled={cancelMutation.isPending}
-              onClick={() =>
-                accountId &&
-                cancelMutation.mutate({ id: accountId, attemptId: cancellableAttempt.attemptId })
-              }
-            >
-              {t("providers.login.cancel")}
-            </Button>
-          )}
-          {isLocalOwnerView && session && !copyCommand && (
-            <Button
-              type="button"
-              variant="outline"
-              data-testid="login-session-copy-fallback-btn"
-              disabled={copyFallbackMutation.isPending}
-              onClick={() => accountId && copyFallbackMutation.mutate(accountId)}
-            >
-              {t("providers.login.copyFallback")}
-            </Button>
-          )}
-          {isLocalOwnerView && copyCommand && (
-            <Button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(formattedCommand);
-                toast.success(t("providers.login.copied"));
-              }}
-            >
-              {t("providers.login.copyCmd")}
-            </Button>
-          )}
-          {accountId && (
-            <Button
-              type="button"
-              variant="outline"
-              data-testid="login-session-recheck-btn"
-              onClick={() => {
-                const id = accountId;
-                onClose();
-                onProbe(id);
-              }}
-            >
-              {t("providers.login.recheck")}
-            </Button>
-          )}
-          <Button type="button" variant="outline" onClick={onClose}>
-            {t("providers.login.close")}
-          </Button>
+        <DialogFooter
+          data-testid="login-session-actions"
+          className="sm:flex-wrap [&_button]:pointer-coarse:min-h-[var(--sz-control-lg)]"
+        >
+          {actions}
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -7,6 +7,8 @@ import {
   ProviderAccountLogoutResponse,
   ProviderAccountsListResponse,
   ProviderAccountWithStatus,
+  ProviderLoginCallbackRelayRequest,
+  ProviderLoginCallbackRelayResponse,
   ProviderLoginCancelRequest,
   ProviderLoginCopyCommandRequest,
   ProviderLoginSessionResponse,
@@ -85,6 +87,10 @@ export interface ProviderAccountsApi {
   ): Promise<ProviderLoginSessionResponse>;
   getLoginSessionStatus(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
   cancelLoginSession(id: string, attemptId: string): Promise<ProviderLoginSessionResponse>;
+  relayLoginCallback(
+    attemptId: string,
+    payload: { callbackUrl: string },
+  ): Promise<ProviderLoginCallbackRelayResponse>;
   getImpact(id: string): Promise<ProviderAccountImpactResponse>;
   logout(id: string): Promise<ProviderAccountLogoutResponse>;
   getFailoverSettings(): Promise<ProviderFailoverSettingsState>;
@@ -866,6 +872,12 @@ export function createHttpProviderAccountsApi(
         decodeProviderLoginSessionResponse,
       );
     },
+    relayLoginCallback: (attemptId, payload) =>
+      http.post(
+        `/provider-accounts/login-sessions/${enc(attemptId)}/callback`,
+        ProviderLoginCallbackRelayRequest.parse(payload),
+        (v) => ProviderLoginCallbackRelayResponse.parse(unwrapServerEnvelope(v)),
+      ),
     getImpact: (id) =>
       http.get(`/provider-accounts/${enc(id)}/impact`, (v) =>
         ProviderAccountImpactResponse.parse(unwrapServerEnvelope(v)),
@@ -1083,6 +1095,12 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       };
       loginAttemptsById.set(attemptId, cancelled);
       return cancelled;
+    },
+    async relayLoginCallback(attemptId) {
+      if (!loginAttemptsById.has(attemptId)) {
+        throw new Error(`Login attempt ${attemptId} not found`);
+      }
+      return { ok: true, attemptId, outcome: "relayed", forwardedStatus: 200 };
     },
     async getImpact(id) {
       const hit = items.find((entry) => entry.account.id === id);

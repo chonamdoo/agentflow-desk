@@ -18,18 +18,22 @@ import {
   ProviderAccountIsolationStatus,
   type ProviderAccountWithStatus,
   ProviderLoginAttemptState,
+  ProviderLoginCallbackRelayRequest,
   ProviderLoginCommandRequest,
   ProviderLoginCopyCommandResponse,
   ProviderLoginInteraction,
   ProviderLoginSessionResponse,
   ProviderLoginVerificationState,
+  parseSafeLoginExternalUrl,
   type Snapshot,
   supportsProviderConcurrentMultiAccount,
   supportsProviderIndividualLogout,
   supportsProviderMultiAccount,
 } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatProviderAccountMutationError,
   ProviderAccountsSettings,
@@ -39,8 +43,14 @@ import {
   ProviderLoginDialog,
 } from "@/components/settings/provider-login-dialog";
 import { ApiRequestError } from "@/lib/api";
+import { createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { isUnsupportedLoginSessionError } from "@/lib/api/provider-accounts-api";
+import {
+  createHttpProviderAccountsApi,
+  isUnsupportedLoginSessionError,
+} from "@/lib/api/provider-accounts-api";
+import { platform } from "@/lib/platform";
+import { acceptRemoteLoginTerms, needsRemoteLoginTerms } from "@/lib/remote-login";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
@@ -50,9 +60,20 @@ function loadFixture(name: string): Record<string, unknown> {
   return JSON.parse(readFileSync(resolve(FIXTURE_DIR, name), "utf8")) as Record<string, unknown>;
 }
 
+let hostSeq = 0;
+
+beforeEach(() => {
+  hostSeq += 1;
+  useConnectionStore.setState({ hostInstanceId: `host-${hostSeq}` });
+});
+
 afterEach(() => {
   vi.useRealTimers();
-  useConnectionStore.setState({ disconnected: false, viewOnly: false });
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+  Reflect.deleteProperty(navigator, "clipboard");
+  useConnectionStore.setState({ disconnected: false, viewOnly: false, hostInstanceId: null });
 });
 
 describe("D20 S0/W1 shared provider-login v1 fixtures", () => {
@@ -347,6 +368,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
         cancelLoginSession,
       },
     };
+    const firstEnded = vi.fn();
     const firstView = renderWithClient(
       <ProviderLoginDialog
         accountId="acc-1"
@@ -355,6 +377,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
         viewOnly={false}
         startOutcome={{ kind: "session", session: deviceSession }}
         onClose={vi.fn()}
+        onEnded={firstEnded}
         onProbe={vi.fn()}
         onVerified={vi.fn()}
         formatError={(_e, fb) => fb}
@@ -365,7 +388,12 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     expect((await screen.findByTestId("login-session-device-code")).textContent).toBe("ABCD-1234");
     fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
     await waitFor(() => expect(cancelLoginSession).toHaveBeenCalledWith("acc-1", "att-1"));
-    await screen.findByTestId("login-session-recheck-notice");
+    await waitFor(() =>
+      expect(firstEnded).toHaveBeenCalledWith(
+        expect.objectContaining({ state: "cancelled", recheckRequired: true }),
+      ),
+    );
+    expect(screen.queryByTestId("login-command-dialog")).toBeNull();
     firstView.unmount();
 
     const staleCancel = vi.fn(async (id: string, attemptId: string) => ({
@@ -775,6 +803,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
       recheckRequired: true,
     }));
 
+    const probeStale = vi.fn(async () => makeCliAccount("acc-stale-retry", 4));
     const staleView = renderWithClient(
       <ProviderAccountsSettings />,
       {
@@ -790,6 +819,7 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
           ...baseClient.providerAccounts,
           startLoginSession: startStaleThenFresh,
           cancelLoginSession: cancelStale,
+          probe: probeStale,
           getLoginSessionStatus: vi.fn(async (id: string, attemptId: string) => ({
             attemptId,
             accountId: id,
@@ -816,7 +846,14 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
 
     fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
     await waitFor(() => expect(cancelStale).toHaveBeenCalledWith("acc-stale-retry", "att-stale"));
-    fireEvent.click(await screen.findByTestId("login-session-start-btn"));
+    await waitFor(() => expect(screen.queryByTestId("login-command-dialog")).toBeNull());
+    fireEvent.click(screen.getByTestId("provider-account-login-btn-acc-stale-retry"));
+    await screen.findByTestId("login-session-recheck-notice");
+    expect(staleRequestIds).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("login-session-recheck-btn"));
+    await waitFor(() => expect(probeStale).toHaveBeenCalledTimes(1));
+    await act(async () => undefined);
+    fireEvent.click(screen.getByTestId("provider-account-login-btn-acc-stale-retry"));
     await waitFor(() =>
       expect(screen.getByTestId("login-session-device-code").textContent).toBe("FRESH-99"),
     );
@@ -922,5 +959,614 @@ describe("D20 W2 dynamic N-account & official CLI login dialog UI", () => {
     expect(
       isUnsupportedLoginSessionError(new ApiRequestError(501, "not_implemented", "Unsupported")),
     ).toBe(true);
+  });
+});
+
+const REMOTE_TS = "2026-12-28T10:00:00.000Z";
+const DEVICE_URL = "https://login.example.com/device";
+const AUTHORIZE_URL =
+  "https://login.example.com/oauth/authorize?state=s1&redirect_uri=http%3A%2F%2F127.0.0.1%3A5123%2Fcb";
+const CALLBACK_URL = "http://127.0.0.1:5123/cb?code=one-time-secret&state=s1";
+
+function remoteAccount(providerKind: string): ProviderAccountWithStatus {
+  const id = `acc-${providerKind.replaceAll("_", "-")}`;
+  return {
+    account: {
+      id,
+      providerKind,
+      label: "Remote",
+      authGeneration: 1,
+      authMode: "subscription_cli",
+      profileIsolation: "isolated_dir",
+      profileDir: `/profiles/${id}`,
+      vaultSecretRef: null,
+      endpointUrl: null,
+      enabled: true,
+      priority: 0,
+      defaultModel: null,
+      defaultEffort: null,
+      createdAt: REMOTE_TS,
+      updatedAt: REMOTE_TS,
+      archivedAt: null,
+    },
+    status: {
+      accountId: id,
+      authState: "needs_login",
+      verificationState: "needs_login",
+      isolationStatus: "isolated_verified",
+      authGeneration: 1,
+      accountEmail: null,
+      loginExpiresAt: null,
+      quotaSnapshot: {
+        windows: [],
+        worstRemainingPercent: null,
+        status: "unknown",
+        resetsAt: null,
+      },
+      cooldownUntil: null,
+      lastCheckedAt: REMOTE_TS,
+      hostCompatibility: "local_only",
+      errorMessage: null,
+    },
+  };
+}
+
+function remoteSession(
+  id: string,
+  over: Partial<ProviderLoginSessionResponse> = {},
+): ProviderLoginSessionResponse {
+  return {
+    attemptId: "att-remote",
+    accountId: id,
+    state: "awaiting_user",
+    interaction: "host_browser",
+    expiresAt: "2026-12-28T10:05:00Z",
+    verificationState: "needs_login",
+    authGeneration: 1,
+    ...over,
+  };
+}
+
+function remoteClient(
+  providerKind: string,
+  session: Partial<ProviderLoginSessionResponse>,
+  list: { loginSessionSupported?: boolean } = { loginSessionSupported: true },
+) {
+  const base = createMockClient();
+  const calls = {
+    startLoginSession: vi.fn(async (id: string) => remoteSession(id, session)),
+    getLoginSessionStatus: vi.fn(async (id: string) => remoteSession(id, session)),
+    cancelLoginSession: vi.fn(async (id: string) => remoteSession(id, { state: "cancelled" })),
+    relayLoginCallback: vi.fn(async (attemptId: string, _payload: { callbackUrl: string }) => ({
+      ok: true,
+      attemptId,
+      outcome: "relayed" as const,
+      forwardedStatus: 200,
+    })),
+  };
+  const client = {
+    ...base,
+    providerAccounts: {
+      ...base.providerAccounts,
+      ...calls,
+      list: async () => ({
+        accounts: [remoteAccount(providerKind)],
+        hostKind: "cloud_vm" as const,
+        isBOff: false,
+        ...list,
+      }),
+    },
+  };
+  return { client, calls };
+}
+
+function expectButtonBudget() {
+  const buttons = [...screen.getByTestId("login-session-actions").querySelectorAll("button")];
+  expect(buttons.length).toBeGreaterThan(0);
+  expect(buttons.length).toBeLessThanOrEqual(3);
+  expect(buttons.filter((b) => b.dataset.variant === "default").length).toBeLessThanOrEqual(1);
+}
+
+async function openRemoteLogin(providerKind: string) {
+  const id = remoteAccount(providerKind).account.id;
+  fireEvent.click(await screen.findByTestId(`provider-account-login-btn-${id}`));
+}
+
+describe("remote owner login contracts", () => {
+  it("keeps only https login links and drops unsafe ones without failing the session", () => {
+    const parse = (url: string) =>
+      ProviderLoginSessionResponse.parse(remoteSession("a", { authorizationUrl: url }))
+        .authorizationUrl;
+    expect(parse(AUTHORIZE_URL)).toBe(AUTHORIZE_URL);
+    for (const bad of [
+      "http://login.example.com/oauth",
+      "javascript:alert(1)",
+      "https://login.example.com@evil.example/oauth",
+      "https://@login.example.com/oauth",
+      "https:login.example.com@evil.example",
+      "https:/login.example.com/oauth",
+      "https:\\\\login.example.com",
+      "https://login.example.com\\@evil.example",
+      "https:///login.example.com",
+      "https://",
+      "https://login.example.com/a b",
+      "https://login.example.com/a\nb",
+      "\thttps://login.example.com",
+      `https://login.example.com/${"a".repeat(4_096)}`,
+      "not a url",
+    ]) {
+      expect(parse(bad), bad).toBeUndefined();
+      expect(parseSafeLoginExternalUrl(bad), bad).toBeUndefined();
+    }
+    expect(parseSafeLoginExternalUrl(undefined)).toBeUndefined();
+  });
+
+  it("accepts exactly one callback input", () => {
+    const ok = (value: unknown) => ProviderLoginCallbackRelayRequest.safeParse(value).success;
+    expect(ok({ callbackUrl: CALLBACK_URL })).toBe(true);
+    expect(ok({ code: "c", state: "s" })).toBe(true);
+    expect(ok({ query: "code=c" })).toBe(true);
+    for (const bad of [
+      {},
+      { callbackUrl: " " },
+      { state: "s" },
+      { callbackUrl: CALLBACK_URL, code: "c" },
+      { query: "code=c", state: "s" },
+    ]) {
+      expect(ok(bad), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("posts the callback to the encoded attempt path", async () => {
+    const fetchSpy = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ ok: true, attemptId: "a:1", outcome: "relayed", forwardedStatus: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchSpy);
+    const api = createHttpProviderAccountsApi(createFetcher("http://nara.test"));
+    const result = await api.relayLoginCallback("a:1", { callbackUrl: CALLBACK_URL });
+    expect(result.outcome).toBe("relayed");
+    const [url, init] = fetchSpy.mock.calls[0] ?? [];
+    expect(url).toBe("http://nara.test/api/provider-accounts/login-sessions/a%3A1/callback");
+    expect(JSON.parse(String(init?.body))).toEqual({ callbackUrl: CALLBACK_URL });
+  });
+});
+
+describe("remote login terms", () => {
+  it("remembers the terms per host id, and only for this page without one", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    expect(needsRemoteLoginTerms("cloud_vm")).toBe(true);
+    setItem.mockImplementationOnce(() => {
+      throw new Error("storage blocked");
+    });
+    acceptRemoteLoginTerms();
+    expect(needsRemoteLoginTerms("cloud_vm")).toBe(false);
+
+    useConnectionStore.setState({ hostInstanceId: "another-host" });
+    expect(needsRemoteLoginTerms("cloud_vm")).toBe(true);
+    acceptRemoteLoginTerms();
+    expect(Object.keys(window.localStorage)).toEqual(["nara.remote-login-terms.another-host"]);
+
+    useConnectionStore.setState({ hostInstanceId: null });
+    setItem.mockClear();
+    expect(needsRemoteLoginTerms("cloud_vm")).toBe(true);
+    acceptRemoteLoginTerms();
+    expect(needsRemoteLoginTerms("cloud_vm")).toBe(false);
+    expect(setItem).not.toHaveBeenCalled();
+  });
+});
+
+function renderLoginDialog(
+  session: Partial<ProviderLoginSessionResponse>,
+  calls: Partial<ReturnType<typeof remoteClient>["calls"]> = {},
+) {
+  const { client } = remoteClient("fourth_cli", session);
+  const onClose = vi.fn();
+  const view = renderWithClient(
+    <ProviderLoginDialog
+      accountId="acc-fourth-cli"
+      hostKind="cloud_vm"
+      loginSessionSupported
+      viewOnly={false}
+      startOutcome={{ kind: "session", session: remoteSession("acc-fourth-cli", session) }}
+      onStartAttempt={vi.fn()}
+      onClose={onClose}
+      onProbe={vi.fn()}
+      onVerified={vi.fn()}
+      formatError={(_e, fb) => fb}
+    />,
+    { ...client, providerAccounts: { ...client.providerAccounts, ...calls } },
+  );
+  return { view, onClose };
+}
+
+function AttemptSwitcher({
+  attempts,
+}: {
+  readonly attempts: readonly Partial<ProviderLoginSessionResponse>[];
+}) {
+  const [index, setIndex] = useState(0);
+  return (
+    <>
+      <button type="button" data-testid="next-attempt" onClick={() => setIndex(index + 1)} />
+      <ProviderLoginDialog
+        accountId="acc-fourth-cli"
+        hostKind="cloud_vm"
+        loginSessionSupported
+        viewOnly={false}
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-fourth-cli", attempts[index]),
+        }}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />
+    </>
+  );
+}
+
+describe("remote owner login dialog", () => {
+  it.each([
+    [404, "login_attempt_not_found"],
+    [409, "login_attempt_stale"],
+    [403, "forbidden"],
+  ])("stops polling and leaves the attempt when the server answers %s %s", async (status, code) => {
+    const gone = async () => {
+      throw new ApiRequestError(status, code, "gone");
+    };
+    const expectGone = async () => {
+      await screen.findByTestId("login-session-stale-notice");
+      expect(screen.queryByTestId("login-session-poll-error")).toBeNull();
+      expect(screen.queryByTestId("login-session-cancel-btn")).toBeNull();
+      expect(screen.getByTestId("login-session-start-btn")).toBeTruthy();
+      expect(screen.getByTestId("login-session-recheck-btn")).toBeTruthy();
+      expectButtonBudget();
+    };
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const poll = vi.fn(gone);
+    const polled = renderLoginDialog(
+      { deviceUserCode: "QWER-67890" },
+      {
+        getLoginSessionStatus: poll,
+      },
+    );
+    await expectGone();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(poll).toHaveBeenCalledTimes(1);
+    polled.view.unmount();
+    vi.useRealTimers();
+
+    const error = vi.spyOn(toast, "error");
+    renderLoginDialog({ deviceUserCode: "QWER-67890" }, { cancelLoginSession: vi.fn(gone) });
+    fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+    await expectGone();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("tells a forwarded address from an accepted one", async () => {
+    const relay = vi.fn(async (attemptId: string, _payload: { callbackUrl: string }) => ({
+      ok: true,
+      attemptId,
+      outcome: "forwarded" as "forwarded" | "relayed",
+      forwardedStatus: 200,
+    }));
+    renderLoginDialog({ authorizationUrl: AUTHORIZE_URL }, { relayLoginCallback: relay as never });
+    fireEvent.click(screen.getByTestId("login-session-paste-toggle"));
+    const input = screen.getByTestId<HTMLInputElement>("login-session-callback-input");
+    const send = async () => {
+      const count = relay.mock.calls.length;
+      fireEvent.change(input, { target: { value: CALLBACK_URL } });
+      fireEvent.submit(input.closest("form") as HTMLFormElement);
+      expect(input.value).toBe("");
+      await waitFor(() => expect(relay).toHaveBeenCalledTimes(count + 1));
+      return (await screen.findByTestId("login-session-relay-message")).textContent;
+    };
+    const forwarded = await send();
+    relay.mockRejectedValueOnce(new ApiRequestError(409, "callback_already_relayed", "done"));
+    const already = await send();
+    relay.mockImplementationOnce(async (attemptId) => ({
+      ok: true,
+      attemptId,
+      outcome: "relayed",
+      forwardedStatus: 200,
+    }));
+    const relayed = await send();
+    expect(already).toBe(relayed);
+    expect(forwarded).not.toBe(relayed);
+  });
+
+  it("forgets the pasted address when the attempt changes and never opens an unsafe link", () => {
+    const openExternal = vi.spyOn(platform, "openExternal").mockImplementation(() => undefined);
+    const { client } = remoteClient("fourth_cli", { authorizationUrl: AUTHORIZE_URL });
+    renderWithClient(
+      <AttemptSwitcher
+        attempts={[
+          { authorizationUrl: AUTHORIZE_URL },
+          { attemptId: "att-next", authorizationUrl: AUTHORIZE_URL },
+          { attemptId: "att-bad", authorizationUrl: "https:login.example.com@evil.example" },
+        ]}
+      />,
+      client,
+    );
+    fireEvent.click(screen.getByTestId("login-session-open-browser-btn"));
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByTestId("login-session-callback-input"), {
+      target: { value: CALLBACK_URL },
+    });
+    fireEvent.click(screen.getByTestId("next-attempt"));
+    expect(screen.getByTestId<HTMLInputElement>("login-session-callback-input").value).toBe("");
+    expect(screen.getByTestId("login-session-paste-toggle").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    fireEvent.click(screen.getByTestId("next-attempt"));
+    expect(screen.queryByTestId("login-session-open-browser-btn")).toBeNull();
+    expect(openExternal).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the time left only while the code is valid", () => {
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+    for (const [expiresAt, shown] of [
+      [at(252_500), true],
+      [at(-1_000), false],
+      ["not a date", false],
+    ] as const) {
+      const { view } = renderLoginDialog({ deviceUserCode: "QWER-67890", expiresAt });
+      expect(screen.queryByTestId("login-session-remaining") !== null, expiresAt).toBe(shown);
+      view.unmount();
+    }
+  });
+
+  it("opens the command with one main button when the sign-in happens in a terminal", async () => {
+    for (const interaction of ["host_terminal", "copy_command"] as const) {
+      const { view } = renderLoginDialog({ interaction });
+      await screen.findByTestId("login-command-text");
+      const main = screen
+        .getByTestId("login-session-actions")
+        .querySelectorAll('button[data-variant="default"]');
+      expect(main).toHaveLength(1);
+      expectButtonBudget();
+      view.unmount();
+    }
+  });
+
+  it.each(["claude", "codex", "agy", "fourth_cli"])(
+    "asks for the terms once, then shows the device code for %s",
+    async (providerKind) => {
+      const writeText = vi.fn(async () => undefined);
+      vi.stubGlobal("isSecureContext", true);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+      const openExternal = vi.spyOn(platform, "openExternal").mockImplementation(() => undefined);
+      const { client, calls } = remoteClient(providerKind, {
+        interaction: "device_code",
+        deviceUserCode: "QWER-67890",
+        deviceVerificationUrl: DEVICE_URL,
+      });
+      const view = renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+
+      await openRemoteLogin(providerKind);
+      await screen.findByTestId("login-terms-notice");
+      expectButtonBudget();
+      fireEvent.click(screen.getByTestId("login-terms-cancel-btn"));
+      expect(calls.startLoginSession).not.toHaveBeenCalled();
+      expect(window.localStorage.length).toBe(0);
+      await waitFor(() => expect(screen.queryByTestId("login-command-dialog")).toBeNull());
+
+      await openRemoteLogin(providerKind);
+      fireEvent.click(await screen.findByTestId("login-terms-confirm-btn"));
+      expect((await screen.findByTestId("login-session-device-code")).textContent).toBe(
+        "QWER-67890",
+      );
+      expect(calls.startLoginSession).toHaveBeenCalledTimes(1);
+      expectButtonBudget();
+      const link = screen.getByTestId("login-session-device-link");
+      expect(link.getAttribute("href")).toBe(DEVICE_URL);
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      fireEvent.click(screen.getByTestId("login-session-copy-open-btn"));
+      expect(openExternal).toHaveBeenCalledWith(DEVICE_URL);
+      expect(writeText).toHaveBeenCalledWith("QWER-67890");
+      expect(JSON.stringify({ ...window.localStorage })).not.toContain("QWER");
+      view.unmount();
+
+      renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+      await openRemoteLogin(providerKind);
+      await screen.findByTestId("login-session-device-code");
+      expect(screen.queryByTestId("login-terms-notice")).toBeNull();
+    },
+  );
+
+  it.each(["claude", "codex", "agy", "fourth_cli"])(
+    "opens the sign-in page and relays the pasted address once for %s",
+    async (providerKind) => {
+      const openExternal = vi.spyOn(platform, "openExternal").mockImplementation(() => undefined);
+      const { client, calls } = remoteClient(providerKind, { authorizationUrl: AUTHORIZE_URL });
+      let settle: (error: Error) => void = () => undefined;
+      calls.relayLoginCallback.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            settle = reject;
+          }),
+      );
+      renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+      await openRemoteLogin(providerKind);
+      fireEvent.click(await screen.findByTestId("login-terms-confirm-btn"));
+
+      const openButton = await screen.findByTestId("login-session-open-browser-btn");
+      expectButtonBudget();
+      const before = openButton.textContent;
+      const toggle = screen.getByTestId("login-session-paste-toggle");
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByTestId("login-session-send-url-btn")).toBeNull();
+      fireEvent.click(openButton);
+      expect(openExternal).toHaveBeenCalledWith(AUTHORIZE_URL);
+      expect(openButton.textContent).not.toBe(before);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(screen.getByTestId("login-session-send-url-btn").dataset.variant).toBe("default");
+      expectButtonBudget();
+
+      const input = screen.getByTestId<HTMLInputElement>("login-session-callback-input");
+      const form = input.closest("form") as HTMLFormElement;
+      fireEvent.change(input, { target: { value: CALLBACK_URL } });
+      fireEvent.submit(form);
+      expect(input.value).toBe("");
+      expect(calls.relayLoginCallback).toHaveBeenCalledWith("att-remote", {
+        callbackUrl: CALLBACK_URL,
+      });
+      settle(new ApiRequestError(400, "callback_port_mismatch", "mismatch"));
+      await screen.findByTestId("login-session-relay-message");
+      expect(input.value).toBe("");
+
+      fireEvent.change(input, { target: { value: CALLBACK_URL } });
+      fireEvent.submit(form);
+      await waitFor(() => expect(calls.relayLoginCallback).toHaveBeenCalledTimes(2));
+      expect(document.body.innerHTML).not.toContain("one-time-secret");
+      expect(JSON.stringify({ ...window.localStorage })).not.toContain("one-time-secret");
+
+      fireEvent.change(input, { target: { value: CALLBACK_URL } });
+      fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+      expect(input.value).toBe("");
+      await waitFor(() => expect(calls.cancelLoginSession).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it.each([
+    ["viewOnly", true, true],
+    ["unsupported", false, false],
+    ["old server on a cloud host", undefined, false],
+  ])("blocks every login control when %s", async (_name, loginSessionSupported, viewOnly) => {
+    useConnectionStore.setState({ viewOnly });
+    const { client, calls } = remoteClient(
+      "fourth_cli",
+      { authorizationUrl: AUTHORIZE_URL, deviceUserCode: "QWER-67890" },
+      loginSessionSupported === undefined ? {} : { loginSessionSupported },
+    );
+    const settings = renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+    await openRemoteLogin("fourth_cli");
+    await screen.findByTestId("login-host-only-notice");
+    settings.unmount();
+
+    renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-fourth-cli"
+        hostKind="cloud_vm"
+        loginSessionSupported={loginSessionSupported}
+        viewOnly={viewOnly}
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-fourth-cli", {
+            authorizationUrl: AUTHORIZE_URL,
+            deviceUserCode: "QWER-67890",
+          }),
+        }}
+        onStartAttempt={vi.fn()}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />,
+      client,
+    );
+    await screen.findByTestId("login-host-only-notice");
+    const actions = screen.getByTestId("login-session-actions");
+    expect(actions.querySelectorAll("[data-testid]")).toHaveLength(0);
+    expect(screen.queryByTestId("login-session-device-code")).toBeNull();
+    expect(screen.queryByTestId("login-session-callback-input")).toBeNull();
+    for (const call of Object.values(calls)) expect(call).not.toHaveBeenCalled();
+  });
+
+  it("cancels an attempt that starts after the owner cancelled while it was preparing", async () => {
+    const { client, calls } = remoteClient("fourth_cli", {});
+    let started: (session: ProviderLoginSessionResponse) => void = () => undefined;
+    calls.startLoginSession.mockImplementationOnce(
+      () =>
+        new Promise((resolveStart) => {
+          started = resolveStart;
+        }),
+    );
+    renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+    await openRemoteLogin("fourth_cli");
+    fireEvent.click(await screen.findByTestId("login-terms-confirm-btn"));
+    await screen.findByTestId("login-session-loading");
+    fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+    expect(screen.queryByTestId("login-command-dialog")).toBeNull();
+    started(remoteSession("acc-fourth-cli"));
+    await waitFor(() =>
+      expect(calls.cancelLoginSession).toHaveBeenCalledWith("acc-fourth-cli", "att-remote"),
+    );
+  });
+
+  it("keeps the shared attempt when the owner signs in again before the cancelled start lands", async () => {
+    const { client, calls } = remoteClient("fourth_cli", { deviceUserCode: "QWER-67890" });
+    let started: (session: ProviderLoginSessionResponse) => void = () => undefined;
+    calls.startLoginSession.mockImplementationOnce(
+      () =>
+        new Promise((resolveStart) => {
+          started = resolveStart;
+        }),
+    );
+    acceptRemoteLoginTerms();
+    renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+    await openRemoteLogin("fourth_cli");
+    await screen.findByTestId("login-session-loading");
+    fireEvent.click(screen.getByTestId("login-session-cancel-btn"));
+    await openRemoteLogin("fourth_cli");
+    await screen.findByTestId("login-session-device-code");
+    await act(async () => started(remoteSession("acc-fourth-cli")));
+    expect(calls.startLoginSession).toHaveBeenCalledTimes(2);
+    expect(calls.cancelLoginSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("login-session-device-code")).toBeTruthy();
+  });
+
+  it("keeps each result state within three buttons and uses the failure mark only on failure", () => {
+    const states: Array<[Partial<ProviderLoginSessionResponse>, string]> = [
+      [{ state: "starting" }, "starting"],
+      [{ deviceUserCode: "QWER-67890" }, "device_code"],
+      [{}, "host_wait"],
+      [{ state: "verifying" }, "verifying"],
+      [{ state: "succeeded", verificationState: "verified" }, "connected"],
+      [{ state: "succeeded", verificationState: "unverified" }, "unconfirmed"],
+      [{ state: "failed", recheckRequired: true }, "failed"],
+      [{ state: "expired", recheckRequired: true }, "expired"],
+    ];
+    for (const [over, expected] of states) {
+      const { client } = remoteClient("fourth_cli", over);
+      const view = renderWithClient(
+        <ProviderLoginDialog
+          accountId="acc-fourth-cli"
+          hostKind="cloud_vm"
+          loginSessionSupported
+          viewOnly={false}
+          startOutcome={{ kind: "session", session: remoteSession("acc-fourth-cli", over) }}
+          onStartAttempt={vi.fn()}
+          onClose={vi.fn()}
+          onProbe={vi.fn()}
+          onVerified={vi.fn()}
+          formatError={(_e, fb) => fb}
+        />,
+        client,
+      );
+      const dialog = screen.getByTestId("login-command-dialog");
+      expect(dialog.dataset.view).toBe(expected);
+      expectButtonBudget();
+      expect(dialog.innerHTML.includes("--failed"), expected).toBe(expected === "failed");
+      view.unmount();
+    }
+  });
+
+  it("offers subscription sign-in on a cloud host only when the server supports it", async () => {
+    for (const supported of [true, false]) {
+      const { client } = remoteClient("fourth_cli", {}, { loginSessionSupported: supported });
+      const view = renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+      await screen.findByTestId("provider-account-row-acc-fourth-cli");
+      fireEvent.click(screen.getByTestId("add-provider-account-btn"));
+      const select = await screen.findByLabelText<HTMLSelectElement>("인증 방식");
+      expect(select.value).toBe(supported ? "subscription_cli" : "api_key");
+      view.unmount();
+    }
   });
 });

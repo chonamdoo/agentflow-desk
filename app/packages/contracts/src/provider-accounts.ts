@@ -193,6 +193,7 @@ export const ProviderAccountsListResponse = z.object({
   accounts: z.array(ProviderAccountWithStatus),
   hostKind: HostDeploymentKind,
   isBOff: z.boolean(),
+  loginSessionSupported: z.boolean().optional(),
 });
 export type ProviderAccountsListResponse = z.infer<typeof ProviderAccountsListResponse>;
 
