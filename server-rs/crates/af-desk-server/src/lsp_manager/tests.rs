@@ -3798,6 +3798,51 @@ async fn ls3_pending_proposal_no_resurrection_rediscover_and_boot_hold() {
         "continue_without on proposal D must not resurrect earlier proposal C: {after_cont_d}"
     );
 
+    let (st_f, prev_f) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap()),
+    )
+    .await;
+    assert_eq!(st_f, StatusCode::OK, "{prev_f}");
+    let (st_g, prev_g) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap()),
+    )
+    .await;
+    assert_eq!(st_g, StatusCode::OK, "{prev_g}");
+    let surface_id_g = prev_g["proposalCard"]["surfaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_cont_g, cont_g_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/action",
+        LS3_OWNER,
+        Some(json!({
+            "action": "lsp.install.continue_without",
+            "surfaceId": surface_id_g,
+            "language": "rust",
+        })),
+    )
+    .await;
+    assert_eq!(st_cont_g, StatusCode::OK, "{cont_g_body}");
+    let (_, after_cont_g) =
+        ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert!(
+        !ls3_server_entry(&after_cont_g, "rust")
+            .as_object()
+            .unwrap()
+            .contains_key("pendingProposal"),
+        "continue_without without approvalId on proposal G must not resurrect earlier proposal F: {after_cont_g}"
+    );
+
     let (st_e, prev_e) = ls3_route(
         &manager,
         Method::POST,
@@ -3807,10 +3852,22 @@ async fn ls3_pending_proposal_no_resurrection_rediscover_and_boot_hold() {
     )
     .await;
     assert_eq!(st_e, StatusCode::OK, "{prev_e}");
-    let mut stale_binding = owner_binding(&manager);
-    stale_binding.policy_generation = stale_binding.policy_generation.saturating_sub(1);
+    let preview_binding = owner_binding(&manager);
+    let before_bump = manager
+        .status_for_worktree_with_binding(None, Some(&preview_binding))
+        .await;
+    assert!(
+        before_bump
+            .servers
+            .iter()
+            .find(|s| s.language == LspLanguage::Rust)
+            .expect("rust server")
+            .pending_proposal
+            .is_some()
+    );
+    manager.policy_generation.fetch_add(1, Ordering::AcqRel);
     let stale_status = manager
-        .status_for_worktree_with_binding(None, Some(&stale_binding))
+        .status_for_worktree_with_binding(None, Some(&preview_binding))
         .await;
     assert!(
         stale_status

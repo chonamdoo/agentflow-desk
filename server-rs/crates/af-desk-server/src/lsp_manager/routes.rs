@@ -673,9 +673,15 @@ async fn handle_install_action(
             }
         }
         LSP_ACTION_CONTINUE_WITHOUT => {
+            let approval_id = req
+                .approval_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(issued_surface.approval_id.as_str());
             match ctx.manager.installs().continue_without_lsp(
                 &binding,
-                req.approval_id.as_deref(),
+                Some(approval_id),
                 req.language,
             ) {
                 Ok(state) => {
