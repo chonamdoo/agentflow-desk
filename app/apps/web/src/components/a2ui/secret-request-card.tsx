@@ -179,18 +179,18 @@ function SecretForm({
 }) {
   const { t } = useI18n();
   const formId = useId();
-  const [values, setValues] = useState<Readonly<Record<string, string>>>({});
+  const [values, setValues] = useState<ReadonlyMap<string, string>>(new Map());
   const [shown, setShown] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
-  const filled = (name: string) => (values[name] ?? "").trim().length > 0;
+  const filled = (name: string) => (values.get(name) ?? "").trim().length > 0;
   const locked = busy || blockedReason !== null;
   const ready = !locked && fields.every((field) => field.optional || filled(field.name));
 
   const send = async (answer: SecretRequestAnswer) => {
     if (inFlight.current) return;
     inFlight.current = true;
-    setValues({});
+    setValues(new Map());
     setShown(new Set());
     setBusy(true);
     await onAnswer(answer);
@@ -204,7 +204,7 @@ function SecretForm({
       values: Object.fromEntries(
         fields
           .filter((field) => filled(field.name))
-          .map((field) => [field.name, values[field.name] ?? ""]),
+          .map((field) => [field.name, values.get(field.name) ?? ""]),
       ),
     });
   };
@@ -231,7 +231,7 @@ function SecretForm({
                 <input
                   id={id}
                   type={field.secret && !visible ? "password" : "text"}
-                  value={values[field.name] ?? ""}
+                  value={values.get(field.name) ?? ""}
                   placeholder={field.placeholder}
                   autoComplete="off"
                   autoCapitalize="off"
@@ -244,7 +244,7 @@ function SecretForm({
                   disabled={busy}
                   onChange={(event) => {
                     const { value } = event.target;
-                    setValues((prev) => ({ ...prev, [field.name]: value }));
+                    setValues((prev) => new Map(prev).set(field.name, value));
                   }}
                   onKeyDown={saveOnEnter}
                   className={cn(

@@ -23,11 +23,6 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 
 const LIST = "mt-[var(--s3u)] flex min-w-0 flex-col gap-[var(--s3u)]";
 
-function latestTurnId(transcript: TranscriptState | undefined): string | undefined {
-  const root = transcript?.rootThreadId;
-  return root ? transcript.threads[root]?.turnIds.at(-1) : undefined;
-}
-
 function isAskingForSecret(transcript: TranscriptState | undefined): boolean {
   return Object.values(transcript?.items ?? {}).some(
     ({ item }) =>
@@ -52,7 +47,6 @@ export function SessionSecretRequests({
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
   const blockedReason = useWriteBlockedReason();
-  const currentTurn = useTranscriptsStore((s) => latestTurnId(s.byId[sessionId]));
   const query = useQuery({
     queryKey: secretRequestsKey(sessionId),
     queryFn: ({ signal }) => client.secretRequests.list(sessionId, signal),
@@ -67,10 +61,7 @@ export function SessionSecretRequests({
   if (lock) return <LockedRequest sessionId={sessionId} lock={lock} records={records} />;
 
   const failed = listQueryFailed(query);
-  const visible = records.filter(
-    (record) =>
-      record.status === "pending" || currentTurn === undefined || record.turnId === currentTurn,
-  );
+  const visible = archived ? records.filter((record) => record.status === "pending") : records;
   if (visible.length === 0 && !failed) return null;
 
   const answer = async (requestId: string, value: SecretRequestAnswer) => {

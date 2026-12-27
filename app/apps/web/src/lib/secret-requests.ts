@@ -10,8 +10,10 @@ export const allSecretRequestsKey = ["session-secret-requests"] as const;
 export const secretRequestsKey = (sessionId: string) =>
   [...allSecretRequestsKey, sessionId] as const;
 
+const allLiveSecretRequestsKey = ["session-secret-request-live"] as const;
+
 export const liveSecretRequestKey = (sessionId: string) =>
-  ["session-secret-request-live", sessionId] as const;
+  [...allLiveSecretRequestsKey, sessionId] as const;
 
 export async function reloadSecretRequests(
   queryClient: QueryClient,
@@ -52,6 +54,14 @@ export function forgetSecretRequests(queryClient: QueryClient, sessionId: string
 export function secretRequestLockFrom(error: unknown): SecretRequestLock | null {
   if (!(error instanceof ApiRequestError) || error.status !== 403) return null;
   return error.code === "owner_required" ? "owner" : "readonly";
+}
+
+export function resetLockedSecretRequests(queryClient: QueryClient): void {
+  void queryClient.resetQueries({ queryKey: allLiveSecretRequestsKey });
+  void queryClient.resetQueries({
+    queryKey: allSecretRequestsKey,
+    predicate: (query) => secretRequestLockFrom(query.state.error) !== null,
+  });
 }
 
 const ERROR_KEYS: Readonly<Record<string, MessageKey>> = {

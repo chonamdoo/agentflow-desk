@@ -139,6 +139,11 @@ function secretFrames(page: Page) {
   return { frames, raw: () => raw };
 }
 
+async function expectNoPlaintext(page: Page) {
+  const html = await page.content();
+  for (const value of VALUES) expect(html).not.toContain(value);
+}
+
 const saved = (text: string) => ({ type: "save", values: { key: text } });
 
 test("an AI's secret request is answered by the owner, and by a phone only once allowed", async ({
@@ -173,6 +178,7 @@ test("an AI's secret request is answered by the owner, and by a phone only once 
   const response = page.waitForResponse((res) => res.url().endsWith("/answer"));
   await card.getByRole("button", { name: "보안 저장" }).click();
   const answered = await response;
+  await expectNoPlaintext(page);
   expect(answered.status()).toBe(200);
   expect(answered.request().postDataJSON()).toEqual({ answer: saved(VALUES[0]) });
   expect(await answered.json()).toEqual({ status: "saved", answeredAt: expect.any(String) });
@@ -254,7 +260,9 @@ test("an AI's secret request is answered by the owner, and by a phone only once 
   await expect(card).toBeVisible();
   const fromPhone = phone.waitForResponse((res) => res.url().endsWith("/answer"));
   await phoneCard.getByRole("button", { name: "보안 저장" }).click();
-  expect((await fromPhone).status()).toBe(200);
+  const phoneAnswer = await fromPhone;
+  await expectNoPlaintext(phone);
+  expect(phoneAnswer.status()).toBe(200);
   await expect(phone.getByTestId("secret-request-result")).toHaveAttribute("data-status", "saved");
   await expect(result).toHaveAttribute("data-status", "saved");
   expect(await refusals(readonly)).toEqual(Array(2).fill([403, "forbidden"]));

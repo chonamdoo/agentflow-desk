@@ -9,8 +9,10 @@ import { createMockClient } from "@/lib/api/mock";
 import type { SecretRequestsApi } from "@/lib/api/secret-requests-api";
 import { startRealtime } from "@/lib/realtime";
 import { secretRequestsKey } from "@/lib/secret-requests";
+import { emptyTranscript, type TranscriptState } from "@/lib/transcript/reducer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
@@ -159,15 +161,54 @@ it("erases a typed value on decline, session change, archive and unmount", async
   await erased();
 });
 
+it("takes field names that every object already has", async () => {
+  const names = ["constructor", "toString", "__proto__"];
+  const answer = vi.fn(async (..._args: Parameters<SecretRequestsApi["answer"]>) => {
+    throw new ApiRequestError(500, "store_failed", "disk");
+  });
+  const fields = names.map((name) => ({ name, label: name, secret: true, optional: false }));
+  show({ list: async () => [{ ...request, fields }], answer });
+  const inputs = await Promise.all(
+    names.map((name) => screen.findByLabelText(name) as Promise<HTMLInputElement>),
+  );
+  expect(inputs.map((input) => input.value)).toEqual(["", "", ""]);
+  expect(save().disabled).toBe(true);
+  for (const input of inputs) fireEvent.change(input, { target: { value: PLAINTEXT } });
+  fireEvent.click(save());
+  expect(inputs.map((input) => input.value)).toEqual(["", "", ""]);
+  const sent = answer.mock.calls[0]?.[2];
+  expect(sent?.type === "save" && "values" in sent && Object.entries(sent.values)).toEqual(
+    names.map((name) => [name, PLAINTEXT]),
+  );
+  await screen.findByRole("alert");
+});
+
 it.each([
   ["saved", "보안 저장됨 · 원문 비공개"],
   ["declined", "거절됨"],
   ["cancelled", "요청 종료됨"],
   ["timed_out", "시간 초과"],
-] as const)("shows a %s request as one line without an input", async (status, text) => {
-  show({ list: async () => [{ ...request, status }] });
-  expect(await screen.findByText(text)).toBeTruthy();
+] as const)("keeps a %s request as one line after a newer turn", async (status, text) => {
+  const root = { id: "root", turnIds: ["turn-1", "turn-2"] };
+  useTranscriptsStore.setState({
+    byId: {
+      "sess-1": {
+        ...emptyTranscript("sess-1"),
+        rootThreadId: "root",
+        threads: { root },
+      } as unknown as TranscriptState,
+    },
+  });
+  const turnIds = ["turn-1", "mcp-turn-1"];
+  const list = async () =>
+    turnIds.map((turnId) => ({ ...request, requestId: turnId, turnId, status }));
+  const view = renderWithClient(<OpenSession />, clientWith({ list }));
+  expect(await screen.findAllByText(text)).toHaveLength(2);
   expect(document.querySelector("input")).toBeNull();
+  act(() => openSession("sess-1", true));
+  expect(screen.queryByText(text)).toBeNull();
+  view.unmount();
+  useTranscriptsStore.setState({ byId: {} });
 });
 
 it.each([
@@ -229,6 +270,10 @@ it.each([
   expect((await screen.findByTestId("secret-request-locked")).dataset.lock).toBe(lock);
   expect(document.querySelector("input")).toBeNull();
   push("saved", 2);
+  await waitFor(() => expect(screen.queryByTestId("secret-request-locked")).toBeNull());
+  push("pending", 3);
+  await screen.findByTestId("secret-request-locked");
+  act(() => realtime.push({ type: "resync", reason: "gap", seq: realtime.snapshot.seq + 9 }));
   await waitFor(() => expect(screen.queryByTestId("secret-request-locked")).toBeNull());
   stop();
 });

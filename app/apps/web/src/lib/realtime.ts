@@ -69,6 +69,7 @@ import {
   applySecretRequestUpdate,
   forgetSecretRequests,
   reloadSecretRequests,
+  resetLockedSecretRequests,
 } from "./secret-requests";
 import {
   advanceSnapshotEpoch,
@@ -804,6 +805,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const invalidateOtherQueries = () => {
+    resetLockedSecretRequests(queryClient);
     void queryClient.invalidateQueries({
       predicate: (q) => q.queryKey[0] !== "snapshot" && q.queryKey[0] !== "swarm-batches",
     });
