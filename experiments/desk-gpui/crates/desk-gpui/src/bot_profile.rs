@@ -45,7 +45,7 @@ impl BotsPane {
                 .is_some_and(|b| b.bot_id == bot.bot_id && b.avatar_seed == bot.avatar_seed)
     }
 
-    pub(super) fn edit_profile(
+    pub(crate) fn edit_profile(
         &mut self,
         bot: &BotListItemView,
         window: &mut Window,

@@ -3792,6 +3792,7 @@ impl DeskApp {
         let backend_for_export = backend.clone();
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
+        let bot_dictation_owner = dictation_owner.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -4749,6 +4750,7 @@ impl DeskApp {
             pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
                 backend_for_tone_remove.remove_bot_tone_file(bot_id);
             }));
+            pane.dictation_owner = Some(bot_dictation_owner);
             pane
         });
 
@@ -5370,14 +5372,14 @@ impl DeskApp {
             ConnectWizardModal::new(
                 cx,
                 ConnectWizardCallbacks {
-                    on_submit_upsert: Arc::new(move |req| {
-                        backend_wiz_upsert.upsert_and_test_connector(req);
+                    on_submit_upsert: Arc::new(move |request_gen, req| {
+                        backend_wiz_upsert.upsert_and_test_connector(request_gen, req);
                     }),
-                    on_start_oauth: Arc::new(move |id, req| {
-                        backend_wiz_oauth_start.start_connector_oauth(id, req);
+                    on_start_oauth: Arc::new(move |request_gen, id, req| {
+                        backend_wiz_oauth_start.start_connector_oauth(request_gen, id, req);
                     }),
-                    on_complete_oauth: Arc::new(move |id, req| {
-                        backend_wiz_oauth_complete.complete_connector_oauth(id, req);
+                    on_complete_oauth: Arc::new(move |request_gen, id, req| {
+                        backend_wiz_oauth_complete.complete_connector_oauth(request_gen, id, req);
                     }),
                     on_open_url: Arc::new(move |url| {
                         let trimmed = url.trim();
@@ -5942,6 +5944,8 @@ impl DeskApp {
             cx.observe_self(|app, cx| {
                 app.thread_pane
                     .update(cx, |pane, _| pane.sync_dictation_scope(app));
+                app.bots_pane
+                    .update(cx, |pane, _| pane.sync_dictation_place(app));
                 app.settle_thread_draft_owner(None, cx);
             }),
         ];
@@ -9503,8 +9507,16 @@ impl DeskApp {
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
             self.add_account_modal
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
-            self.mcp_install_modal
-                .update(cx, |m, _| m.state.set_registry(Default::default()));
+            self.show_mcp_install_modal = false;
+            self.pending_mcp_install_focus = false;
+            self.mcp_install_modal.update(cx, |m, cx| {
+                m.state.reset();
+                m.state.set_registry(Default::default());
+                cx.notify();
+            });
+            let is_remote = self.connection_mode.is_remote();
+            self.connect_wizard_modal
+                .update(cx, |modal, cx| modal.reset_for_reconnect(is_remote, cx));
             self.sync_swarm_submit_guard();
             cx.notify();
         }
@@ -9563,6 +9575,11 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.connect_wizard_modal
+                    .update(cx, |modal, cx| modal.reset_for_reconnect(is_remote, cx));
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.host_came_back();
                 self.surface_state.on_heartbeat_ok(clock_now());
@@ -9696,6 +9713,12 @@ impl DeskApp {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
                 self.surface_state.on_transport_closed(err);
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.reset_for_reconnect(modal.is_remote, cx);
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9720,6 +9743,12 @@ impl DeskApp {
                 }
                 self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.reset_for_reconnect(modal.is_remote, cx);
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9758,6 +9787,12 @@ impl DeskApp {
             } => {
                 self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.reset_for_reconnect(modal.is_remote, cx);
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -11276,6 +11311,8 @@ impl DeskApp {
             BackendMsg::CloseConnectWizard => {
                 self.show_connect_wizard = false;
                 self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.state.request_gen = modal.state.request_gen.wrapping_add(1);
+                    modal.state.picking_credentials = false;
                     modal.state.clear_secrets();
                     modal.state.busy = false;
                     cx.notify();
@@ -11312,143 +11349,166 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::ConnectorUpserted(res) => match res {
-                Ok(connector) => {
-                    self.show_connect_wizard = false;
-                    self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.clear_secrets();
-                        modal.state.busy = false;
-                        modal.state.error_message = None;
-                        cx.notify();
-                    });
-                    self.connections_pane.update(cx, |pane, cx| {
-                        pane.busy = false;
-                        pane.error_message = None;
-                        pane.status_banner =
-                            Some(format!("{} 연결이 저장되었습니다.", connector.label));
-                        cx.notify();
-                    });
-                }
-                Err(err) => {
-                    self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.busy = false;
-                        modal.state.error_message = Some(err);
-                        cx.notify();
-                    });
-                }
-            },
-            BackendMsg::ConnectorOAuthStarted(res) => match res {
-                Ok(start) => {
-                    let trimmed_url = start.authorize_url.trim().to_string();
-                    if trimmed_url.starts_with("https://")
-                        || crate::backend::is_allowed_local_browser_url(&trimmed_url)
-                    {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let _ = std::process::Command::new("open").arg(&trimmed_url).spawn();
+            BackendMsg::ConnectorUpserted {
+                request_gen,
+                result,
+            } => {
+                let current_gen = self.connect_wizard_modal.read(cx).state.request_gen;
+                match result {
+                    Ok(connector) => {
+                        if request_gen == current_gen {
+                            self.show_connect_wizard = false;
+                            self.connect_wizard_modal.update(cx, |modal, cx| {
+                                modal.state.saved();
+                                cx.notify();
+                            });
                         }
-                        #[cfg(target_os = "linux")]
-                        {
-                            let _ = std::process::Command::new("xdg-open")
-                                .arg(&trimmed_url)
-                                .spawn();
-                        }
-                    }
-                    let is_loopback = start.mode == "loopback";
-                    let expected_state = start.state.clone();
-                    let target_connector_id =
-                        self.connect_wizard_modal.read(cx).state.connector_id();
-                    let prev_updated_at = self
-                        .latest_connectors
-                        .iter()
-                        .find(|c| c.id == target_connector_id)
-                        .map(|c| c.updated_at.clone());
-                    self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.busy = false;
-                        modal.state.error_message = None;
-                        modal.state.pending_oauth_state = Some(start.state);
-                        modal.state.pending_authorize_url = Some(start.authorize_url);
-                        modal.state.verify_message = Some(if is_loopback {
-                            "브라우저에서 로그인을 완료하면 자동으로 연결됩니다.".to_string()
-                        } else {
-                            "브라우저에서 로그인한 뒤 표시된 코드나 주소를 붙여넣어 주세요."
-                                .to_string()
+                        self.connections_pane.update(cx, |pane, cx| {
+                            pane.busy = false;
+                            pane.error_message = None;
+                            pane.status_banner =
+                                Some(format!("{} 연결이 저장되었습니다.", connector.label));
+                            cx.notify();
                         });
-                        cx.notify();
-                    });
-                    if is_loopback {
-                        let backend = self.backend.clone();
-                        cx.spawn(async move |this, cx| {
-                            for _ in 0..60 {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_secs(2))
-                                    .await;
-                                let should_continue = this
-                                    .update(cx, |app, cx| {
-                                        if !app.show_connect_wizard {
-                                            return false;
-                                        }
-                                        let still_waiting = app
-                                            .connect_wizard_modal
-                                            .read(cx)
-                                            .state
-                                            .pending_oauth_state
-                                            .as_deref()
-                                            == Some(expected_state.as_str());
-                                        if !still_waiting {
-                                            return false;
-                                        }
-                                        if let Some(conn) = app
-                                            .latest_connectors
-                                            .iter()
-                                            .find(|c| c.id == target_connector_id)
-                                            && conn.has_credentials
-                                            && matches!(
-                                                conn.state,
-                                                desk_protocol::ExternalConnectorState::Connected
-                                                    | desk_protocol::ExternalConnectorState::Paused
-                                            )
-                                            && prev_updated_at.as_deref()
-                                                != Some(conn.updated_at.as_str())
-                                        {
-                                            let label = conn.label.clone();
-                                            app.show_connect_wizard = false;
-                                            app.connect_wizard_modal.update(cx, |modal, cx| {
-                                                modal.state.clear_secrets();
-                                                modal.state.busy = false;
-                                                modal.state.error_message = None;
-                                                cx.notify();
-                                            });
-                                            app.connections_pane.update(cx, |pane, cx| {
-                                                pane.busy = false;
-                                                pane.error_message = None;
-                                                pane.status_banner =
-                                                    Some(format!("{label} 연결이 완료되었습니다."));
-                                                cx.notify();
-                                            });
-                                            cx.notify();
-                                            return false;
-                                        }
-                                        true
-                                    })
-                                    .unwrap_or(false);
-                                if !should_continue {
-                                    break;
-                                }
-                                backend.refresh_connectors();
-                            }
-                        })
-                        .detach();
+                    }
+                    Err(err) => {
+                        if request_gen == current_gen {
+                            self.connect_wizard_modal.update(cx, |modal, cx| {
+                                modal.state.refused(err);
+                                cx.notify();
+                            });
+                        }
                     }
                 }
-                Err(err) => {
-                    self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.busy = false;
-                        modal.state.error_message = Some(err);
-                        cx.notify();
-                    });
+            }
+            BackendMsg::ConnectorOAuthStarted {
+                request_gen,
+                result,
+            } => {
+                if request_gen != self.connect_wizard_modal.read(cx).state.request_gen {
+                    return;
                 }
-            },
+                match result {
+                    Ok(start) => {
+                        let trimmed_url = start.authorize_url.trim().to_string();
+                        if trimmed_url.starts_with("https://")
+                            || crate::backend::is_allowed_local_browser_url(&trimmed_url)
+                        {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ =
+                                    std::process::Command::new("open").arg(&trimmed_url).spawn();
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                let _ = std::process::Command::new("xdg-open")
+                                    .arg(&trimmed_url)
+                                    .spawn();
+                            }
+                        }
+                        let is_loopback = start.mode == "loopback";
+                        let expected_state = start.state.clone();
+                        let target_connector_id =
+                            self.connect_wizard_modal.read(cx).state.connector_id();
+                        let prev_updated_at = self
+                            .latest_connectors
+                            .iter()
+                            .find(|c| c.id == target_connector_id)
+                            .map(|c| c.updated_at.clone());
+                        self.connect_wizard_modal.update(cx, |modal, cx| {
+                            modal.state.busy = false;
+                            modal.state.error_message = None;
+                            modal.state.pending_oauth_state = Some(start.state);
+                            modal.state.pending_authorize_url = Some(start.authorize_url);
+                            modal.state.verify_message = Some(if is_loopback {
+                                "브라우저에서 로그인을 완료하면 자동으로 연결됩니다.".to_string()
+                            } else {
+                                "브라우저에서 로그인한 뒤 표시된 코드나 주소를 붙여넣어 주세요."
+                                    .to_string()
+                            });
+                            cx.notify();
+                        });
+                        if is_loopback {
+                            let backend = self.backend.clone();
+                            let poll_gen = self.backend.connection_generation();
+                            cx.spawn(async move |this, cx| {
+                                for _ in 0..60 {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_secs(2))
+                                        .await;
+                                    let should_continue = this
+                                        .update(cx, |app, cx| {
+                                            if app.backend.connection_generation() != poll_gen
+                                                || !app.show_connect_wizard
+                                                || app
+                                                    .connect_wizard_modal
+                                                    .read(cx)
+                                                    .state
+                                                    .request_gen
+                                                    != request_gen
+                                            {
+                                                return false;
+                                            }
+                                            let still_waiting = app
+                                                .connect_wizard_modal
+                                                .read(cx)
+                                                .state
+                                                .pending_oauth_state
+                                                .as_deref()
+                                                == Some(expected_state.as_str());
+                                            if !still_waiting {
+                                                return false;
+                                            }
+                                            if let Some(conn) = app
+                                                .latest_connectors
+                                                .iter()
+                                                .find(|c| c.id == target_connector_id)
+                                                && conn.has_credentials
+                                                && matches!(
+                                                    conn.state,
+                                                    desk_protocol::ExternalConnectorState::Connected
+                                                        | desk_protocol::ExternalConnectorState::Paused
+                                                )
+                                                && prev_updated_at.as_deref()
+                                                    != Some(conn.updated_at.as_str())
+                                            {
+                                                let label = conn.label.clone();
+                                                app.show_connect_wizard = false;
+                                                app.connect_wizard_modal.update(cx, |modal, cx| {
+                                                    modal.state.saved();
+                                                    cx.notify();
+                                                });
+                                                app.connections_pane.update(cx, |pane, cx| {
+                                                    pane.busy = false;
+                                                    pane.error_message = None;
+                                                    pane.status_banner = Some(format!(
+                                                        "{label} 연결이 완료되었습니다."
+                                                    ));
+                                                    cx.notify();
+                                                });
+                                                cx.notify();
+                                                return false;
+                                            }
+                                            true
+                                        })
+                                        .unwrap_or(false);
+                                    if !should_continue {
+                                        break;
+                                    }
+                                    backend.refresh_connectors();
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    Err(err) => {
+                        self.connect_wizard_modal.update(cx, |modal, cx| {
+                            modal.state.refused(err);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
             BackendMsg::ConnectorActionDone(res) => {
                 self.connections_pane.update(cx, |pane, cx| {
                     pane.busy = false;

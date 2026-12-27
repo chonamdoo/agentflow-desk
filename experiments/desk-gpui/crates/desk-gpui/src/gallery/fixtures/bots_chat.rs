@@ -24,15 +24,20 @@ const SOURCES: &[&str] = &[
     "room_execution_hold.rs",
     "bot_workflows_view.rs",
     "bot_genui_skills_view.rs",
+    "dictation.rs",
 ];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 
 fn expected_composer_actions() -> Vec<String> {
-    super::sv(&[
+    let mut expected = super::sv(&[
         "svg-button:bots-attach-btn",
         "svg-button:bots-run-submit-btn",
-    ])
+    ]);
+    if cfg!(target_os = "macos") {
+        expected.push("svg-button:voice-start".into());
+    }
+    expected
 }
 
 pub const ENTRIES: &[GalleryEntry] = &[
@@ -71,6 +76,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
             expected.push("!id:bot-pages".into());
             expected
         }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "paused",
+        class: StateClass::Blocked,
+        build: paused,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| super::sv(&["!id:voice-start", "svg-button:bots-attach-btn"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -296,14 +312,33 @@ fn chat_with_pages(
     messages: Vec<BotChatMessageView>,
     pages_enabled: bool,
 ) -> GalleryView {
-    let theme = fx.theme;
-    let pane = fx.app.new(|cx| {
-        let mut pane = BotsPane::new(cx, noop_callbacks());
+    chat_with(fx, messages, demo_bot(), |pane, _| {
         if pages_enabled {
             pane.on_pages = Some(Arc::new(|_, _, _| {}));
         }
+    })
+}
+
+fn paused(fx: &mut FixtureCx) -> GalleryView {
+    let bot = BotListItemView {
+        state: "paused".to_string(),
+        ..demo_bot()
+    };
+    chat_with(fx, Vec::new(), bot, |_, _| {})
+}
+
+fn chat_with(
+    fx: &mut FixtureCx,
+    messages: Vec<BotChatMessageView>,
+    bot: BotListItemView,
+    prepare: impl FnOnce(&mut BotsPane, &mut Context<BotsPane>),
+) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        prepare(&mut pane, cx);
         pane.set_theme(theme, cx);
-        pane.set_bots(vec![demo_bot()], Some(BOT_ID.to_string()), cx);
+        pane.set_bots(vec![bot], Some(BOT_ID.to_string()), cx);
         pane.select_bot_external(BOT_ID.to_string(), cx);
         pane.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         pane.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));

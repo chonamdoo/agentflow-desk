@@ -1,7 +1,7 @@
 #[path = "chat_send.rs"]
 pub mod chat_send;
 #[path = "dictation.rs"]
-mod dictation;
+pub(crate) mod dictation;
 #[path = "login_again.rs"]
 pub(crate) mod login_again;
 #[path = "moved_chat.rs"]
@@ -10299,7 +10299,7 @@ impl Render for ThreadPane {
             )
             .children(tray.filter(|_| self.dictation.is_none()))
             .child(if let Some(session) = &self.dictation {
-                self.dictation_toolbar(session, layout, palette, cx)
+                dictation::toolbar(self, session, layout, palette, cx)
             } else {
                 let extra = (crate::theme::voice_toolbar::CONTROL - layout.button()) / 2.0;
                 let pad = if narrow {
@@ -10445,7 +10445,7 @@ impl Render for ThreadPane {
                                 },
                             )
                             .when(!lookup && self.can_dictate(), |bar| {
-                                bar.child(self.microphone(layout, palette, cx))
+                                bar.child(dictation::microphone(layout, palette, cx))
                             })
                             .child(
                                 if should_render_thread_composer_stop(
