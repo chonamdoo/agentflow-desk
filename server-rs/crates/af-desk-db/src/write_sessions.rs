@@ -1114,7 +1114,7 @@ impl ChatTurnModel {
             let now = now_iso();
             conn.execute("DELETE FROM desk_flags WHERE key = ?1", [agy_identity_key])?;
             conn.execute(
-                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, 'pending', ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![reseed_key, now],
             )?;
@@ -3644,7 +3644,7 @@ impl DeskDb {
                         forget_session_login_on_conn(tx, &sid, &provider)?;
                     }
                     tx.execute(
-                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '1', ?2) \
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, 'pending', ?2) \
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                         params![reseed_key, now],
                     )?;
@@ -6548,11 +6548,133 @@ impl DeskDb {
         let key = format!("session_account_reseed:{session_id}");
         self.with_conn(|conn| {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1 AND value = '1')",
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = ?1 AND value IN ('1', 'pending', 'offered'))",
                 [&key],
                 |row| row.get(0),
             )?;
             Ok(exists)
+        })
+    }
+
+    pub fn session_account_reseed_state(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let key = format!("session_account_reseed:{session_id}");
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT value FROM desk_flags WHERE key = ?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+    }
+
+    pub fn set_session_account_reseed_state(
+        &self,
+        session_id: &str,
+        state: &str,
+    ) -> Result<(), DbError> {
+        let normalized = match state.trim() {
+            "pending" | "1" => "pending",
+            "offered" => "offered",
+            _ => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_reseed_state",
+                    message: format!("Unsupported session reseed state: {state}"),
+                });
+            }
+        };
+        let key = format!("session_account_reseed:{session_id}");
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, normalized, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn mark_session_account_reseed_offered(&self, session_id: &str) -> Result<bool, DbError> {
+        let key = format!("session_account_reseed:{session_id}");
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE desk_flags SET value = 'offered', updated_at = ?2 \
+                     WHERE key = ?1 AND value IN ('1', 'pending')",
+                    params![key, now],
+                )?;
+                Ok(changed > 0)
+            })
+        })
+    }
+
+    pub fn revert_session_account_reseed_to_pending(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        let key = format!("session_account_reseed:{session_id}");
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE desk_flags SET value = 'pending', updated_at = ?2 \
+                     WHERE key = ?1 AND value = 'offered'",
+                    params![key, now],
+                )?;
+                Ok(changed > 0)
+            })
+        })
+    }
+
+    pub fn set_session_account_for_rotation(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        reseed_state: Option<&str>,
+    ) -> Result<SessionRecord, DbError> {
+        let now = now_iso();
+        let reseed_norm = match reseed_state {
+            Some("offered") => Some("offered"),
+            Some("pending" | "1") => Some("pending"),
+            Some(other) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_reseed_state",
+                    message: format!("Unsupported session reseed state: {other}"),
+                });
+            }
+            None => None,
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE sessions SET account_id = ?2, resume_token = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![session_id, account_id, now],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                    params![
+                        format!("session_resume_anchor:{session_id}"),
+                        format!("session_resume_account:{session_id}"),
+                        format!("agy_session_identity:{session_id}"),
+                    ],
+                )?;
+                if let Some(state) = reseed_norm {
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![format!("session_account_reseed:{session_id}"), state, now],
+                    )?;
+                }
+                get_session_on_conn(tx, session_id)
+            })
         })
     }
 

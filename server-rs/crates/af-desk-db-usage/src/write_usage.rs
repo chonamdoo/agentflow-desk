@@ -75,6 +75,7 @@ pub struct SessionUsageAttribution {
 }
 
 struct StoredRateLimitWindow {
+    status: String,
     used_percent: Option<f64>,
     used_percent_at: Option<String>,
     observed_at: String,
@@ -127,17 +128,18 @@ fn load_stored_window(
     window_id: &str,
 ) -> Result<Option<StoredRateLimitWindow>, DbError> {
     conn.query_row(
-        "SELECT used_percent, used_percent_at, observed_at, resets_at
+        "SELECT status, used_percent, used_percent_at, observed_at, resets_at
          FROM rate_limit_windows
          WHERE provider = ?1 AND account_id = ?2 AND auth_generation = ?3 AND window_id = ?4
          LIMIT 1",
         params![provider, account_id, auth_generation, window_id],
         |r| {
             Ok(StoredRateLimitWindow {
-                used_percent: r.get(0)?,
-                used_percent_at: r.get(1)?,
-                observed_at: r.get(2)?,
-                resets_at: r.get(3)?,
+                status: r.get(0)?,
+                used_percent: r.get(1)?,
+                used_percent_at: r.get(2)?,
+                observed_at: r.get(3)?,
+                resets_at: r.get(4)?,
             })
         },
     )
@@ -763,12 +765,29 @@ fn upsert_rate_limit_window_on_conn(
     });
     let (used_percent, used_percent_at) =
         resolve_percent_fields(input.used_percent, same_period, &observed_at);
-    let resets_at = match (
-        prev.as_ref().and_then(|p| p.resets_at.as_deref()),
-        next_resets_at.as_deref(),
-    ) {
-        (Some(stored), Some(next)) if same_reset(stored, next) => Some(stored.to_string()),
-        _ => next_resets_at,
+    let resets_at = if status == "limited"
+        && let Some(old) = prev.as_ref()
+        && old.status.eq_ignore_ascii_case("limited")
+        && let Some(stored) = old.resets_at.as_deref()
+        && let Some(stored_ms) = parse_rfc3339_millis(stored)
+        && stored_ms > obs_ms
+    {
+        match next_resets_at.as_deref() {
+            Some(next) if same_reset(stored, next) => Some(stored.to_string()),
+            Some(next) => match parse_rfc3339_millis(next) {
+                Some(next_ms) if next_ms <= stored_ms => Some(stored.to_string()),
+                _ => next_resets_at,
+            },
+            None => Some(stored.to_string()),
+        }
+    } else {
+        match (
+            prev.as_ref().and_then(|p| p.resets_at.as_deref()),
+            next_resets_at.as_deref(),
+        ) {
+            (Some(stored), Some(next)) if same_reset(stored, next) => Some(stored.to_string()),
+            _ => next_resets_at,
+        }
     };
     conn.execute(
         "INSERT INTO rate_limit_windows (
@@ -1392,4 +1411,229 @@ pub fn record_turn_usage_and_limits_scoped_with_source_on_conn(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_conn() -> Connection {
+        let conn = Connection::open_in_memory().expect("open memory db");
+        conn.execute_batch(
+            "CREATE TABLE rate_limit_windows (
+                account_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                auth_generation INTEGER NOT NULL,
+                window_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                used_percent REAL,
+                used_percent_at TEXT,
+                resets_at TEXT,
+                observed_at TEXT NOT NULL,
+                session_id TEXT,
+                observation_source TEXT NOT NULL,
+                PRIMARY KEY (provider, account_id, auth_generation, window_id)
+            )",
+        )
+        .expect("create schema");
+        conn
+    }
+
+    fn read_window(conn: &Connection, window_id: &str) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT status, resets_at FROM rate_limit_windows
+             WHERE provider = 'claude' AND account_id = 'acc-a' AND auth_generation = 1 AND window_id = ?1",
+            [window_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("read window")
+    }
+
+    #[test]
+    fn upsert_rate_limit_longest_wins_never_shortens_active_block() {
+        let conn = setup_conn();
+        let longer = RecordRateLimitWindowInput {
+            account_id: "acc-a".to_string(),
+            provider: "claude".to_string(),
+            window_id: "account".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some("2026-12-27T18:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:00:00Z".to_string()),
+            session_id: None,
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &longer,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("insert longer");
+
+        let shorter = RecordRateLimitWindowInput {
+            resets_at: Some("2026-12-27T13:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:05:00Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &shorter,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert shorter");
+        assert_eq!(
+            read_window(&conn, "account"),
+            (
+                "limited".to_string(),
+                Some("2026-12-27T18:00:00Z".to_string())
+            )
+        );
+
+        let missing_reset = RecordRateLimitWindowInput {
+            resets_at: None,
+            observed_at: Some("2026-12-27T12:06:00Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &missing_reset,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert missing reset");
+        assert_eq!(
+            read_window(&conn, "account"),
+            (
+                "limited".to_string(),
+                Some("2026-12-27T18:00:00Z".to_string())
+            )
+        );
+
+        let extended = RecordRateLimitWindowInput {
+            resets_at: Some("2026-12-27T20:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:07:00Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &extended,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert extended");
+        assert_eq!(
+            read_window(&conn, "account"),
+            (
+                "limited".to_string(),
+                Some("2026-12-27T20:00:00Z".to_string())
+            )
+        );
+
+        let after_expiry = RecordRateLimitWindowInput {
+            resets_at: Some("2026-12-27T22:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T20:05:00Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &after_expiry,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert after expiry");
+        assert_eq!(
+            read_window(&conn, "account"),
+            (
+                "limited".to_string(),
+                Some("2026-12-27T22:00:00Z".to_string())
+            )
+        );
+
+        let clear = RecordRateLimitWindowInput {
+            status: "ok".to_string(),
+            resets_at: None,
+            observed_at: Some("2026-12-27T20:10:00Z".to_string()),
+            ..longer
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &clear,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("clear window");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rate_limit_windows", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn upsert_rate_limit_longest_wins_for_non_account_window_clears_on_ok() {
+        let conn = setup_conn();
+        let longer = RecordRateLimitWindowInput {
+            account_id: "acc-a".to_string(),
+            provider: "claude".to_string(),
+            window_id: "seven_day".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some("2026-12-28T10:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:00:00Z".to_string()),
+            session_id: None,
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &longer,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("insert longer");
+        let shorter = RecordRateLimitWindowInput {
+            resets_at: Some("2026-12-27T15:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:10:00Z".to_string()),
+            ..longer.clone()
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &shorter,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert shorter");
+        assert_eq!(
+            read_window(&conn, "seven_day"),
+            (
+                "limited".to_string(),
+                Some("2026-12-28T10:00:00Z".to_string())
+            )
+        );
+        let recovered = RecordRateLimitWindowInput {
+            status: "ok".to_string(),
+            used_percent: Some(10.0),
+            resets_at: Some("2026-12-28T12:00:00Z".to_string()),
+            observed_at: Some("2026-12-27T12:20:00Z".to_string()),
+            ..longer
+        };
+        upsert_rate_limit_window_on_conn(
+            &conn,
+            &recovered,
+            1,
+            ObservationSource::OfficialCli,
+            "official_cli",
+        )
+        .expect("upsert recovered");
+        assert_eq!(
+            read_window(&conn, "seven_day"),
+            ("ok".to_string(), Some("2026-12-28T12:00:00Z".to_string()))
+        );
+    }
 }

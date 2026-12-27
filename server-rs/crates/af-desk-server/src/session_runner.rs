@@ -1064,13 +1064,43 @@ fn conversation_message(
     }
 }
 
+fn escape_handoff_slash_commands(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (i, &(byte_idx, ch)) in chars.iter().enumerate() {
+        out.push(ch);
+        if ch != '/' {
+            continue;
+        }
+        let prev_ok = i == 0 || chars[i - 1].1.is_whitespace();
+        if !prev_ok {
+            continue;
+        }
+        let Some(&(next_byte_idx, next_ch)) = chars.get(i + 1) else {
+            continue;
+        };
+        if !next_ch.is_ascii_alphanumeric() {
+            continue;
+        }
+        let rest = &text[next_byte_idx..];
+        let token_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        if !token.contains('/') {
+            let _ = byte_idx;
+            out.push('\u{2060}');
+        }
+    }
+    out
+}
+
 fn handoff_line(speaker: &str, text: &str, remaining: usize) -> Option<String> {
     let label = format!("{speaker}: ");
     let available = remaining.checked_sub(label.len() + 1)?;
     if available < 2 {
         return None;
     }
-    let redacted = redact_sensitive_text_untruncated(&text.replace('\0', ""));
+    let redacted =
+        escape_handoff_slash_commands(&redact_sensitive_text_untruncated(&text.replace('\0', "")));
     let char_count = redacted.chars().count();
     if char_count <= available {
         return Some(format!("{label}{redacted}"));
@@ -10554,13 +10584,179 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
 
-        let (account_env, account_env_remove, mut resolved_account_id, turn_auth_generation) =
+        let start_account_version_arc = run_db(&db, {
+            let sid_v = session.id.clone();
+            move |d| {
+                let ver = d.get_session_account_version(&sid_v).unwrap_or(0);
+                let is_owner = d
+                    .session_usage_attribution(&sid_v)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|attr| attr.initiator_kind == UsageInitiatorKind::Owner);
+                let reseed_pending = d.has_session_account_reseed(&sid_v).unwrap_or(false);
+                Ok((ver, is_owner, reseed_pending))
+            }
+        })
+        .await
+        .unwrap_or((0, false, false));
+        let mut start_account_version = start_account_version_arc.0;
+        let turn_is_owner = start_account_version_arc.1;
+        let reseed_was_pending = start_account_version_arc.2;
+        let owner_auto_rotate_active = crate::account_failover::is_owner_rotation_enabled_for(
+            &data_dir,
+            provider.id(),
+            turn_is_owner,
+        );
+        let mut pre_turn_switched_account: Option<String> = None;
+        if owner_auto_rotate_active {
+            let pre_turn_res = run_db(&db, {
+                let dd = data_dir.clone();
+                let prov = provider.id().to_string();
+                let sid_pre = session.id.clone();
+                let cur_acct = session.account_id.clone();
+                let proj_id = session.project_id.clone();
+                move |d| {
+                    prepare_owner_rotation_at_turn_start(
+                        d,
+                        &dd,
+                        &prov,
+                        &sid_pre,
+                        cur_acct.as_deref(),
+                        proj_id.as_deref(),
+                        reseed_was_pending,
+                        start_account_version,
+                    )
+                }
+            })
+            .await;
+            match pre_turn_res {
+                Ok(PreTurnRotationDecision::Keep) => {}
+                Ok(PreTurnRotationDecision::Switched {
+                    new_account_id,
+                    new_version,
+                    reason,
+                    from_account_id,
+                    from_label,
+                    to_label,
+                }) => {
+                    pre_turn_switched_account = Some(new_account_id.clone());
+                    start_account_version = new_version;
+                    let sid_ev = session.id.clone();
+                    let prov_ev = provider.id().to_string();
+                    let proj_ev = session.project_id.clone();
+                    let _ = run_db(&db, move |d| {
+                        let from_meta = crate::account_failover::FailoverEndpointMeta {
+                            provider: prov_ev.clone(),
+                            account_id: from_account_id,
+                            account_label: from_label,
+                            model: None,
+                        };
+                        let to_meta = crate::account_failover::FailoverEndpointMeta {
+                            provider: prov_ev,
+                            account_id: Some(new_account_id),
+                            account_label: to_label,
+                            model: None,
+                        };
+                        let payload = crate::account_failover::build_failover_event_payload(
+                            &crate::account_failover::FailoverEventInput {
+                                scope: "session",
+                                reason,
+                                from: &from_meta,
+                                to: Some(&to_meta),
+                                resets_at: None,
+                                target_id: &sid_ev,
+                                project_id: proj_ev.as_deref(),
+                            },
+                        );
+                        d.append_event(Some(&sid_ev), "provider.failover", &payload)?;
+                        Ok(())
+                    })
+                    .await;
+                    sync_db_events_and_notify(&db, &realtime).await;
+                }
+                Ok(PreTurnRotationDecision::StopHonest {
+                    code,
+                    message,
+                    earliest_resets_at,
+                    from_account_id,
+                    from_label,
+                }) => {
+                    if code == "usage_limit_reached" {
+                        let sid_ev = session.id.clone();
+                        let prov_ev = provider.id().to_string();
+                        let proj_ev = session.project_id.clone();
+                        let rst_ev = earliest_resets_at.clone();
+                        let _ = run_db(&db, move |d| {
+                            let from_meta = crate::account_failover::FailoverEndpointMeta {
+                                provider: prov_ev,
+                                account_id: from_account_id,
+                                account_label: from_label,
+                                model: None,
+                            };
+                            let payload = crate::account_failover::build_failover_event_payload(
+                                &crate::account_failover::FailoverEventInput {
+                                    scope: "session",
+                                    reason: "all_exhausted",
+                                    from: &from_meta,
+                                    to: None,
+                                    resets_at: rst_ev.as_deref(),
+                                    target_id: &sid_ev,
+                                    project_id: proj_ev.as_deref(),
+                                },
+                            );
+                            d.append_event(Some(&sid_ev), "provider.failover", &payload)?;
+                            Ok(())
+                        })
+                        .await;
+                        sync_db_events_and_notify(&db, &realtime).await;
+                    }
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        code,
+                        &message,
+                        earliest_resets_at.as_deref(),
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+
+        let pre_turn_account_id = pre_turn_switched_account
+            .clone()
+            .or_else(|| session.account_id.clone());
+        drop(turn);
+        if let Some(new_acct) = pre_turn_switched_account {
+            session.account_id = Some(new_acct);
+            session.resume_token = None;
+        }
+        let turn = SessionTurn {
+            session: &session,
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            prompt: &prompt,
+            attachments: &attachments,
+            invocation_id: &trace.invocation_id,
+            emit_native_provider_limit: true,
+        };
+
+        let (account_env, account_env_remove, mut resolved_account_id, mut turn_auth_generation) =
             match resolve_session_account_isolation_for_state_with_generation(
                 &state.env,
                 &db,
                 &data_dir,
                 provider.id(),
-                session.account_id.as_deref(),
+                pre_turn_account_id.as_deref(),
                 Some((&session.id, &turn_id)),
             )
             .await
@@ -10688,6 +10884,15 @@ pub fn spawn_session_turn_with_provenance(
                 use_structured_handoff: true,
             };
             prev_last_context_tokens = None;
+        }
+        let mut reseed_offered_this_turn = false;
+        if resume_decision.reseed_reason == Some(SessionReseedReason::AccountChanged) {
+            let sid_off = session.id.clone();
+            reseed_offered_this_turn = run_db(&db, move |d| {
+                d.mark_session_account_reseed_offered(&sid_off)
+            })
+            .await
+            .unwrap_or(false);
         }
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
@@ -11976,11 +12181,6 @@ pub fn spawn_session_turn_with_provenance(
                 };
             }
         }
-        if let Some(active_mcp) = session_work_items_mcp {
-            active_mcp.close().await;
-        }
-        drop(session_external_mcp);
-        drop(session_lsp_bridge_mcp);
         let mut staged_inline_report = match &maybe_outcome {
             Some(Ok(_)) => session_inline_report_mcp
                 .take()
@@ -12033,6 +12233,13 @@ pub fn spawn_session_turn_with_provenance(
                     last_usage.as_ref(),
                 )
                 .await;
+                if reseed_offered_this_turn {
+                    let sid_rev = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.revert_session_account_reseed_to_pending(&sid_rev)
+                    })
+                    .await;
+                }
                 if let Some(stop_err) = policy_stop_reason {
                     crate::held_queue::interrupt_preserving_held(
                         &db,
@@ -12109,7 +12316,39 @@ pub fn spawn_session_turn_with_provenance(
                 first_zero_side_effects,
                 initial_auth_generation: turn_auth_generation,
             };
-            if selection_pinned {
+            let first_client_blocked =
+                crate::account_auth_runtime::is_client_access_disabled_error(&first_err.message);
+            if first_client_blocked {
+                let first_acct_label = run_db(&db, {
+                    let aid = resolved_account_id.clone();
+                    move |d| {
+                        let accounts = d.list_provider_accounts().unwrap_or_default();
+                        Ok(crate::account_failover::lookup_account_label(
+                            &accounts,
+                            aid.as_deref(),
+                        ))
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+                limit_failover_terminal = Some((
+                    LimitReachedFailoverMeta {
+                        account_id: resolved_account_id.clone(),
+                        account_label: first_acct_label,
+                        attempted_account_ids: vec![
+                            resolved_account_id
+                                .clone()
+                                .unwrap_or_else(|| format!("default:{}", provider.id())),
+                        ],
+                        limit_scope: Some(first_limit_scope.as_telemetry_str().to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                    first_reset.clone(),
+                ));
+                terminal_limit_scope = Some(first_limit_scope.clone());
+            } else if selection_pinned {
                 let (sid, prov, acct, rst, sc) = (
                     session.id.clone(),
                     provider.id().to_string(),
@@ -12130,6 +12369,457 @@ pub fn spawn_session_turn_with_provenance(
                     Ok(())
                 })
                 .await;
+            } else if owner_auto_rotate_active && !first_zero_side_effects {
+                let (sid, prov, acct, rst, sc) = (
+                    session.id.clone(),
+                    provider.id().to_string(),
+                    resolved_account_id.clone(),
+                    first_reset.clone(),
+                    first_limit_scope.clone(),
+                );
+                let dd = data_dir.clone();
+                let attempt_key = acct.clone().unwrap_or_else(|| format!("default:{prov}"));
+                let attempted = vec![attempt_key];
+                let proj_ev = session.project_id.clone();
+                let expected_ver = start_account_version;
+                let plan_res = run_db(&db, move |d| {
+                    let inp = crate::account_failover::SessionFailoverPlanInput {
+                        data_dir: &dd,
+                        provider: &prov,
+                        failed_account_id: acct.as_deref(),
+                        failed_account_auth_generation: turn_auth_generation,
+                        resets_at: rst.as_deref(),
+                        session_id: &sid,
+                        attempted: &attempted,
+                        scope: &sc,
+                    };
+                    let plan =
+                        crate::account_failover::plan_session_failover_on_db_with_scope(d, &inp);
+                    if let crate::account_failover::BackupSelectionOutcome::Selected(ref backup) =
+                        plan.selection
+                        && d.get_session_account_version(&sid).unwrap_or(0) == expected_ver
+                    {
+                        let _ =
+                            d.set_session_account_for_rotation(&sid, &backup.id, Some("pending"));
+                        let _ = d.bump_session_account_version(&sid);
+                        let from_meta = crate::account_failover::FailoverEndpointMeta {
+                            provider: prov.clone(),
+                            account_id: acct.clone(),
+                            account_label: plan.current_label.clone(),
+                            model: None,
+                        };
+                        let to_meta = crate::account_failover::FailoverEndpointMeta {
+                            provider: prov.clone(),
+                            account_id: Some(backup.id.clone()),
+                            account_label: backup.label.clone(),
+                            model: None,
+                        };
+                        let payload = crate::account_failover::build_failover_event_payload(
+                            &crate::account_failover::FailoverEventInput {
+                                scope: "session",
+                                reason: "usage_limit_reached_next_turn_reseed",
+                                from: &from_meta,
+                                to: Some(&to_meta),
+                                resets_at: rst.as_deref(),
+                                target_id: &sid,
+                                project_id: proj_ev.as_deref(),
+                            },
+                        );
+                        let _ = d.append_event(Some(&sid), "provider.failover", &payload);
+                    }
+                    Ok((plan.selection, plan.current_label, attempted))
+                })
+                .await;
+                if let Ok((selection, current_label, attempted_ids)) = plan_res {
+                    let (all_limited, rst_override) = match selection {
+                        crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
+                            earliest_resets_at,
+                            ..
+                        } => (true, earliest_resets_at.or(first_reset.clone())),
+                        _ => (false, first_reset.clone()),
+                    };
+                    sync_db_events_and_notify(&db, &realtime).await;
+                    limit_failover_terminal = Some((
+                        LimitReachedFailoverMeta {
+                            account_id: resolved_account_id.clone(),
+                            account_label: current_label,
+                            all_backups_limited: all_limited,
+                            attempted_account_ids: attempted_ids,
+                            limit_scope: Some(first_limit_scope.as_telemetry_str().to_string()),
+                            ..Default::default()
+                        },
+                        None,
+                        rst_override,
+                    ));
+                    terminal_limit_scope = Some(first_limit_scope.clone());
+                }
+            } else if owner_auto_rotate_active && first_zero_side_effects {
+                let mut attempted: Vec<String> = Vec::new();
+                let mut cur_acct = resolved_account_id
+                    .clone()
+                    .or_else(|| session.account_id.clone());
+                let mut cur_auth_gen = turn_auth_generation;
+                let mut cur_reset = first_reset.clone();
+                let mut cur_scope = first_limit_scope.clone();
+                let mut cur_earliest_reset = first_reset.clone();
+                let mut cur_label: Option<String> = None;
+                let mut all_limited = false;
+                let mut first_from_meta: Option<crate::account_failover::FailoverEndpointMeta> =
+                    None;
+                let mut retry_session_opt: Option<SessionRecord> = None;
+                let mut retry_resolved_id: Option<String> = resolved_account_id.clone();
+                let mut retry_auth_gen: Option<i64> = turn_auth_generation;
+                let max_rotation_attempts = 16usize;
+                for _attempt_idx in 0..max_rotation_attempts {
+                    if !cancel_rx.is_empty() {
+                        break;
+                    }
+                    let attempt_key = cur_acct
+                        .clone()
+                        .unwrap_or_else(|| format!("default:{}", provider.id()));
+                    if !attempted.iter().any(|x| x == &attempt_key) {
+                        attempted.push(attempt_key);
+                    }
+                    let plan_args = (
+                        data_dir.clone(),
+                        provider.id().to_string(),
+                        cur_acct.clone(),
+                        cur_auth_gen,
+                        cur_reset.clone(),
+                        session.id.clone(),
+                        attempted.clone(),
+                        cur_scope.clone(),
+                    );
+                    let Ok(plan) = run_db(&db, move |d| {
+                        let inp = crate::account_failover::SessionFailoverPlanInput {
+                            data_dir: &plan_args.0,
+                            provider: &plan_args.1,
+                            failed_account_id: plan_args.2.as_deref(),
+                            failed_account_auth_generation: plan_args.3,
+                            resets_at: plan_args.4.as_deref(),
+                            session_id: &plan_args.5,
+                            attempted: &plan_args.6,
+                            scope: &plan_args.7,
+                        };
+                        Ok(
+                            crate::account_failover::plan_session_failover_on_db_with_scope(
+                                d, &inp,
+                            ),
+                        )
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    cur_label = plan.current_label.clone();
+                    match plan.selection {
+                        crate::account_failover::BackupSelectionOutcome::Selected(backup) => {
+                            let ver_check = run_db(&db, {
+                                let sid_vc = session.id.clone();
+                                let bid = backup.id.clone();
+                                let has_prior = true;
+                                move |d| {
+                                    let now_ver =
+                                        d.get_session_account_version(&sid_vc).unwrap_or(0);
+                                    if now_ver != start_account_version {
+                                        return Ok(None);
+                                    }
+                                    let has_prior_turns = has_prior
+                                        && d.latest_prior_session_turn_outcome(&sid_vc, "")
+                                            .ok()
+                                            .flatten()
+                                            .is_some();
+                                    let updated_sess = d.set_session_account_for_rotation(
+                                        &sid_vc,
+                                        &bid,
+                                        has_prior_turns.then_some("offered"),
+                                    )?;
+                                    let new_ver = d
+                                        .bump_session_account_version(&sid_vc)
+                                        .unwrap_or(now_ver + 1);
+                                    Ok(Some((updated_sess, new_ver, has_prior_turns)))
+                                }
+                            })
+                            .await;
+                            let Ok(Some((updated_sess, new_ver, has_prior_turns))) = ver_check
+                            else {
+                                break;
+                            };
+                            if first_from_meta.is_none() {
+                                first_from_meta =
+                                    Some(crate::account_failover::FailoverEndpointMeta {
+                                        provider: provider.id().to_string(),
+                                        account_id: cur_acct.clone(),
+                                        account_label: plan.current_label.clone(),
+                                        model: model_executed.clone(),
+                                    });
+                            }
+                            if has_prior_turns {
+                                reseed_offered_this_turn = true;
+                            }
+                            start_account_version = new_ver;
+                            let active_session = retry_session_opt.insert(updated_sess);
+                            let Ok((b_env, b_env_remove, b_resolved_id, b_auth_gen)) =
+                                resolve_session_account_isolation_for_state_with_generation(
+                                    &state.env,
+                                    &db,
+                                    &data_dir,
+                                    provider.id(),
+                                    Some(&backup.id),
+                                    None,
+                                )
+                                .await
+                            else {
+                                if reseed_offered_this_turn {
+                                    let sid_rev = active_session.id.clone();
+                                    let _ = run_db(&db, move |d| {
+                                        d.revert_session_account_reseed_to_pending(&sid_rev)
+                                    })
+                                    .await;
+                                }
+                                break;
+                            };
+                            if handoff_context.is_none() && has_prior_turns {
+                                if let Ok((hc, _, _)) =
+                                    resolve_handoff_context_for_session_with_gen(
+                                        &db,
+                                        &state,
+                                        &data_dir,
+                                        active_session,
+                                        &turn_id,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    handoff_context = hc;
+                                }
+                            }
+                            let b_runtime_env = AccountRuntimeEnv {
+                                env: b_env,
+                                env_remove: b_env_remove,
+                            };
+                            if let Some(active) = session_inline_report_mcp.take() {
+                                active.discard();
+                            }
+                            session_inline_report_mcp = maybe_prepare_inline_report_mcp_for_turn(
+                                &data_dir,
+                                provider,
+                                active_session,
+                                permission,
+                                session_autonomy_input.attended,
+                                auto_turn_end.is_auto_turn(),
+                                inline_reports_capability_enabled,
+                            )
+                            .await;
+                            let Ok(b_base) = provider.try_launch_in(
+                                Some(&data_dir),
+                                &TurnRequest {
+                                    prompt: &effective_prompt,
+                                    resume_token: None,
+                                    model: effective_session_model.as_deref(),
+                                    effort: active_session.effort.as_deref(),
+                                    instructions: &instructions,
+                                    handoff_context: handoff_context.as_deref(),
+                                    permission,
+                                    isolation: IsolationScope::Session,
+                                    account_env: &b_runtime_env,
+                                    routing: None,
+                                    readonly_mcp: session_readonly_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    session_work_items_mcp: session_work_items_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    lsp_bridge_mcp: session_lsp_bridge_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    inline_report_mcp: session_inline_report_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    skill_mcp: session_skill_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    external_mcp: session_external_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    attachments: &attachments,
+                                    extra_readable_dirs: &extra_readable_dirs,
+                                    cwd: Some(cli.cwd.as_path()),
+                                },
+                            ) else {
+                                break;
+                            };
+                            let b_transport = b_base.with_trace(&trace);
+                            let (b_cli, b_tr) = role_extras.exec_target(&cli, &b_transport);
+                            let b_ev_sink = Arc::new(std::sync::Mutex::new(
+                                TurnExecutionEvidence::for_turn(false),
+                            ));
+                            let b_attempt_ctx = GatedSessionAttemptCtx {
+                                requested_account: b_resolved_id.as_deref(),
+                                ..attempt_ctx
+                            };
+                            let b_res = run_gated_session_turn_attempt(
+                                &b_attempt_ctx,
+                                &b_cli,
+                                &b_tr,
+                                &b_ev_sink,
+                                &mut cancel_rx,
+                            )
+                            .await;
+                            retry_resolved_id = b_resolved_id;
+                            retry_auth_gen = b_auth_gen;
+                            cur_acct = retry_resolved_id.clone();
+                            cur_auth_gen = retry_auth_gen;
+                            match b_res {
+                                GatedSessionAttemptOutcome::Finished(boxed_res) => {
+                                    let res = *boxed_res;
+                                    match res {
+                                        Ok(ok_out) => {
+                                            failover_origin = first_from_meta
+                                                .take()
+                                                .map(|m| (m, cur_earliest_reset.clone()));
+                                            staged_inline_report = session_inline_report_mcp
+                                                .take()
+                                                .and_then(crate::inline_report_mcp::ActiveInlineReportMcp::commit);
+                                            outcome = Ok(ok_out);
+                                            break;
+                                        }
+                                        Err(b_err) => {
+                                            if crate::account_auth_runtime::is_client_access_disabled_error(&b_err.message) {
+                                                if reseed_offered_this_turn {
+                                                    let sid_rev = session.id.clone();
+                                                    let _ = run_db(&db, move |d| {
+                                                        d.revert_session_account_reseed_to_pending(
+                                                            &sid_rev,
+                                                        )
+                                                    })
+                                                    .await;
+                                                }
+                                                outcome = Err(b_err);
+                                                break;
+                                            }
+                                            let b_zero_se =
+                                                b_ev_sink.lock().ok().is_some_and(|ev| {
+                                                    ev.tool_use_count == 0
+                                                        && ev.output_text_bytes == 0
+                                                });
+                                            let b_reset =
+                                                crate::account_failover::extract_reset_hint(
+                                                    b_err.resets_at.as_deref(),
+                                                    &b_err.message,
+                                                );
+                                            cur_earliest_reset =
+                                                crate::account_failover::earliest_rfc3339(
+                                                    cur_earliest_reset.as_deref(),
+                                                    b_reset.as_deref(),
+                                                );
+                                            cur_reset = b_reset;
+                                            let b_usage = b_err.usage.as_deref().cloned();
+                                            cur_scope = classify_usage_snapshot_limit_scope(
+                                                provider.id(),
+                                                model_executed.as_deref(),
+                                                b_usage.as_ref(),
+                                            );
+                                            let can_continue =
+                                                b_err.code == "usage_limit_reached" && b_zero_se;
+                                            outcome = Err(b_err);
+                                            if !can_continue {
+                                                if reseed_offered_this_turn {
+                                                    let sid_rev = session.id.clone();
+                                                    let _ = run_db(&db, move |d| {
+                                                        d.revert_session_account_reseed_to_pending(
+                                                            &sid_rev,
+                                                        )
+                                                    })
+                                                    .await;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                GatedSessionAttemptOutcome::Cancelled
+                                | GatedSessionAttemptOutcome::PolicyDenied(_) => {
+                                    if reseed_offered_this_turn {
+                                        let sid_rev = session.id.clone();
+                                        let _ = run_db(&db, move |d| {
+                                            d.revert_session_account_reseed_to_pending(&sid_rev)
+                                        })
+                                        .await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
+                            attempted_account_ids,
+                            earliest_resets_at,
+                        } => {
+                            all_limited = true;
+                            attempted = attempted_account_ids;
+                            cur_earliest_reset = crate::account_failover::earliest_rfc3339(
+                                cur_earliest_reset.as_deref(),
+                                earliest_resets_at.as_deref(),
+                            );
+                            let from_meta = first_from_meta.take().unwrap_or_else(|| {
+                                crate::account_failover::FailoverEndpointMeta {
+                                    provider: provider.id().to_string(),
+                                    account_id: cur_acct.clone(),
+                                    account_label: cur_label.clone(),
+                                    model: model_executed.clone(),
+                                }
+                            });
+                            let sid_ev = session.id.clone();
+                            let proj_ev = session.project_id.clone();
+                            let rst_ev = cur_earliest_reset.clone();
+                            let _ = run_db(&db, move |d| {
+                                let payload = crate::account_failover::build_failover_event_payload(
+                                    &crate::account_failover::FailoverEventInput {
+                                        scope: "session",
+                                        reason: "all_exhausted",
+                                        from: &from_meta,
+                                        to: None,
+                                        resets_at: rst_ev.as_deref(),
+                                        target_id: &sid_ev,
+                                        project_id: proj_ev.as_deref(),
+                                    },
+                                );
+                                d.append_event(Some(&sid_ev), "provider.failover", &payload)?;
+                                Ok(())
+                            })
+                            .await;
+                            sync_db_events_and_notify(&db, &realtime).await;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(updated_sess) = retry_session_opt {
+                    session = updated_sess;
+                }
+                resolved_account_id = retry_resolved_id;
+                turn_auth_generation = retry_auth_gen;
+                if outcome.is_err() {
+                    let msg_override = all_limited.then(|| {
+                        crate::account_failover::format_all_backups_limited_message(
+                            provider.id(),
+                            cur_earliest_reset.as_deref(),
+                        )
+                    });
+                    limit_failover_terminal = Some((
+                        LimitReachedFailoverMeta {
+                            account_id: resolved_account_id.clone(),
+                            account_label: cur_label,
+                            all_backups_limited: all_limited,
+                            attempted_account_ids: attempted,
+                            limit_scope: Some(cur_scope.as_telemetry_str().to_string()),
+                            ..Default::default()
+                        },
+                        msg_override,
+                        cur_earliest_reset,
+                    ));
+                    terminal_limit_scope = Some(cur_scope);
+                }
             } else {
                 let SessionFailoverResult::TerminalLimit {
                     last_err,
@@ -12178,6 +12868,11 @@ pub fn spawn_session_turn_with_provenance(
                 ));
             }
         }
+        if let Some(active_mcp) = session_work_items_mcp {
+            active_mcp.close().await;
+        }
+        drop(session_external_mcp);
+        drop(session_lsp_bridge_mcp);
         stage_timing.mark_execution_finished();
         let turn_latency = stage_timing.snapshot(first_output_recorder.get());
         let turn = SessionTurn {
@@ -12852,6 +13547,13 @@ pub fn spawn_session_turn_with_provenance(
                     turn_wake: turn_wake.clone(),
                     test_delays: resolve_session_auto_retry_delays_override(&state),
                 });
+                if reseed_offered_this_turn {
+                    let sid_rev = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.revert_session_account_reseed_to_pending(&sid_rev)
+                    })
+                    .await;
+                }
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
@@ -13122,6 +13824,237 @@ enum SessionModelDowngradeResult {
         final_scope: crate::account_failover::RateLimitScope,
         last_executed_model: Option<String>,
     },
+}
+
+enum PreTurnRotationDecision {
+    Keep,
+    Switched {
+        new_account_id: String,
+        new_version: i64,
+        reason: &'static str,
+        from_account_id: Option<String>,
+        from_label: Option<String>,
+        to_label: Option<String>,
+    },
+    StopHonest {
+        code: &'static str,
+        message: String,
+        earliest_resets_at: Option<String>,
+        from_account_id: Option<String>,
+        from_label: Option<String>,
+    },
+}
+
+fn prepare_owner_rotation_at_turn_start(
+    d: &DeskDb,
+    data_dir: &Path,
+    provider: &str,
+    session_id: &str,
+    current_account_id: Option<&str>,
+    _project_id: Option<&str>,
+    reseed_was_pending: bool,
+    start_account_version: i64,
+) -> Result<PreTurnRotationDecision, DbError> {
+    let mut accounts = d.list_provider_accounts().unwrap_or_default();
+    let probes = crate::account_selection::read_probes_map(data_dir);
+    crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
+    let windows = d.usage_limits().map(|r| r.windows).unwrap_or_default();
+    let settings = af_desk_db::settings::read_account_failover_settings_from_dir(data_dir);
+    let caps = crate::account_failover::provider_account_capabilities_for(provider);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
+    if class_b_disabled
+        || !crate::account_failover::provider_supports_owner_auto_rotation(caps)
+        || !settings.is_owner_auto_rotate_enabled(provider)
+    {
+        return Ok(PreTurnRotationDecision::Keep);
+    }
+    let current_label =
+        crate::account_failover::lookup_account_label(&accounts, current_account_id);
+    let lookup = crate::account_selection::lookup_requested_account_for_provider(
+        &accounts,
+        provider,
+        current_account_id,
+    );
+    let unavailable = matches!(
+        lookup,
+        crate::account_selection::AccountLookup::RegisteredUnavailable(_)
+    );
+    let current_acc_opt = current_account_id.and_then(|cid| {
+        accounts
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(cid))
+    });
+    let reseed_target_invalid = reseed_was_pending
+        && (unavailable
+            || current_acc_opt.is_some_and(|acc| {
+                let vs_ok = acc
+                    .get("verificationState")
+                    .or_else(|| acc.get("verification_state"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("verified"));
+                let iso_ok = acc
+                    .get("isolationStatus")
+                    .or_else(|| acc.get("isolation_status"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("isolated_verified"));
+                !vs_ok || !iso_ok
+            })
+            || crate::account_failover::is_account_rate_limited(
+                &windows,
+                provider,
+                current_account_id,
+                now_ms,
+            ));
+
+    if unavailable || reseed_target_invalid {
+        let req = crate::account_failover::BackupSelectionRequest {
+            provider,
+            provider_capabilities: caps,
+            settings: &settings,
+            accounts: &accounts,
+            windows: &windows,
+            current_account_id,
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        };
+        match crate::account_failover::select_next_backup_account(&req) {
+            crate::account_failover::BackupSelectionOutcome::Selected(next) => {
+                if d.get_session_account_version(session_id).unwrap_or(0) != start_account_version {
+                    return Ok(PreTurnRotationDecision::Keep);
+                }
+                let has_prior_turns = d
+                    .latest_prior_session_turn_outcome(session_id, "")
+                    .ok()
+                    .flatten()
+                    .is_some();
+                d.set_session_account_for_rotation(
+                    session_id,
+                    &next.id,
+                    (has_prior_turns || reseed_was_pending).then_some("pending"),
+                )?;
+                let new_ver = d
+                    .bump_session_account_version(session_id)
+                    .unwrap_or(start_account_version + 1);
+                return Ok(PreTurnRotationDecision::Switched {
+                    new_account_id: next.id,
+                    new_version: new_ver,
+                    reason: if reseed_was_pending {
+                        "reseed_target_revalidated"
+                    } else {
+                        "account_unavailable_fallback"
+                    },
+                    from_account_id: current_account_id.map(ToString::to_string),
+                    from_label: current_label,
+                    to_label: next.label,
+                });
+            }
+            crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
+                earliest_resets_at,
+                ..
+            } => {
+                return Ok(PreTurnRotationDecision::StopHonest {
+                    code: "usage_limit_reached",
+                    message: crate::account_failover::format_all_backups_limited_message(
+                        provider,
+                        earliest_resets_at.as_deref(),
+                    ),
+                    earliest_resets_at,
+                    from_account_id: current_account_id.map(ToString::to_string),
+                    from_label: current_label,
+                });
+            }
+            _ => {
+                if unavailable || reseed_target_invalid {
+                    let is_limited = crate::account_failover::is_account_rate_limited(
+                        &windows,
+                        provider,
+                        current_account_id,
+                        now_ms,
+                    );
+                    if is_limited && !unavailable {
+                        let rst = crate::account_failover::account_rate_limit_resets_at(
+                            &windows,
+                            provider,
+                            current_account_id,
+                            now_ms,
+                        );
+                        return Ok(PreTurnRotationDecision::StopHonest {
+                            code: "usage_limit_reached",
+                            message: crate::account_failover::format_all_backups_limited_message(
+                                provider,
+                                rst.as_deref(),
+                            ),
+                            earliest_resets_at: rst,
+                            from_account_id: current_account_id.map(ToString::to_string),
+                            from_label: current_label,
+                        });
+                    }
+                    return Ok(PreTurnRotationDecision::StopHonest {
+                        code: "account_unavailable",
+                        message: CHAT_ACCOUNT_UNAVAILABLE.to_string(),
+                        earliest_resets_at: None,
+                        from_account_id: current_account_id.map(ToString::to_string),
+                        from_label: current_label,
+                    });
+                }
+            }
+        }
+    }
+
+    if !reseed_was_pending
+        && settings.proactive_switch_remaining_pct(provider).is_some()
+        && let Some(cur_id) = current_account_id
+    {
+        let remaining_map =
+            crate::account_failover::remaining_pcts_by_account(&windows, provider, now_ms);
+        if let Some(cur_rem) = remaining_map.get(cur_id).copied() {
+            let req = crate::account_failover::ProactiveRotationRequest {
+                provider,
+                provider_capabilities: caps,
+                settings: &settings,
+                accounts: &accounts,
+                windows: &windows,
+                current_account_id: Some(cur_id),
+                current_remaining_pct: Some(cur_rem),
+                account_remaining_pcts: &remaining_map,
+                now_ms,
+                class_b_disabled: false,
+            };
+            if let Some(next) =
+                crate::account_failover::select_proactive_rotation_account_with_hysteresis(
+                    &req, 10.0,
+                )
+            {
+                if d.get_session_account_version(session_id).unwrap_or(0) != start_account_version {
+                    return Ok(PreTurnRotationDecision::Keep);
+                }
+                let has_prior_turns = d
+                    .latest_prior_session_turn_outcome(session_id, "")
+                    .ok()
+                    .flatten()
+                    .is_some();
+                d.set_session_account_for_rotation(
+                    session_id,
+                    &next.id,
+                    has_prior_turns.then_some("pending"),
+                )?;
+                let new_ver = d
+                    .bump_session_account_version(session_id)
+                    .unwrap_or(start_account_version + 1);
+                return Ok(PreTurnRotationDecision::Switched {
+                    new_account_id: next.id,
+                    new_version: new_ver,
+                    reason: "proactive_threshold",
+                    from_account_id: Some(cur_id.to_string()),
+                    from_label: current_label,
+                    to_label: next.label,
+                });
+            }
+        }
+    }
+    Ok(PreTurnRotationDecision::Keep)
 }
 
 async fn run_session_account_failover(
@@ -25548,5 +26481,29 @@ esac\n",
         assert_eq!(fake_power.stats().total_holds_acquired, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_handoff_slash_commands_quotes_commands_and_preserves_paths() {
+        assert_eq!(
+            super::escape_handoff_slash_commands("/compact"),
+            "/\u{2060}compact"
+        );
+        assert_eq!(
+            super::escape_handoff_slash_commands("please run /help now"),
+            "please run /\u{2060}help now"
+        );
+        assert_eq!(
+            super::escape_handoff_slash_commands("path /Users/foo/bar and /usr/bin/env"),
+            "path /Users/foo/bar and /usr/bin/env"
+        );
+        assert_eq!(
+            super::escape_handoff_slash_commands("visit https://example.com/compact"),
+            "visit https://example.com/compact"
+        );
+        assert_eq!(
+            super::escape_handoff_slash_commands("//comment and /reset-context"),
+            "//comment and /\u{2060}reset-context"
+        );
     }
 }
