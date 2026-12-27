@@ -2,12 +2,21 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.SessionCheckpoint
+import com.agentflow.mobile.core.model.SessionDerivedContext
+import com.agentflow.mobile.core.model.SessionPromoteGate
+import com.agentflow.mobile.core.model.SessionPromoteOutcome
+import com.agentflow.mobile.core.model.SessionPromoteRequest
+import com.agentflow.mobile.core.model.SessionRestoreGate
+import com.agentflow.mobile.core.model.SessionRestoreOutcome
+import com.agentflow.mobile.core.model.SessionRestoreRequest
 import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -110,6 +119,75 @@ class WorkspaceRepository @Inject constructor(
             total = messages.size,
             held = messages.count { it.state == "held" },
         )
+    }
+
+    override suspend fun sessionDerivedContext(host: HostProfile): Result<SessionDerivedContext> = request(host) { binding ->
+        SessionDerivedActionMapper.mapContext(api.snapshot(binding).value())
+    }
+
+    override suspend fun sessionCheckpoints(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<List<SessionCheckpoint>> = request(host) { binding ->
+        val id = sessionId.trim()
+        if (id.isEmpty() || id == "." || id == "..") throw Rejected("대화를 다시 선택하세요.")
+        val response = api.checkpoints(binding, id)
+        if (!response.isSuccessful) {
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
+            throw Rejected(SessionRestoreGate.errorMessageKo(detail?.code, detail?.message))
+        }
+        val body = response.body() ?: throw Rejected("체크포인트 목록을 받지 못했습니다.")
+        SessionDerivedActionMapper.mapCheckpoints(id, body.checkpoints)
+    }
+
+    override suspend fun restoreSessionFiles(
+        host: HostProfile,
+        sessionId: String,
+        request: SessionRestoreRequest,
+    ): Result<SessionRestoreOutcome> = request(host, write = true) { binding ->
+        val id = sessionId.trim()
+        if (id.isEmpty() || id == "." || id == "..") throw Rejected("대화를 다시 선택하세요.")
+        if (!request.isValid) throw Rejected("체크포인트 번호 또는 답변 ID 중 하나만 지정해 주세요.")
+        val body = buildJsonObject {
+            request.cleanTurnId?.let { put("turnId", it) }
+            request.cleanIndex?.let { put("index", it) }
+            if (request.cleanPaths.isNotEmpty()) {
+                put("paths", JsonArray(request.cleanPaths.map(::JsonPrimitive)))
+            }
+        }
+        val response = api.restoreSessionFiles(binding, id, body)
+        if (!response.isSuccessful) {
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
+            throw Rejected(SessionRestoreGate.errorMessageKo(detail?.code, detail?.message))
+        }
+        val payload = response.body() ?: throw Rejected("되돌리기 결과를 받지 못했습니다.")
+        SessionDerivedActionMapper.mapRestoreOutcome(payload)
+    }
+
+    override suspend fun promoteSession(
+        host: HostProfile,
+        sessionId: String,
+        request: SessionPromoteRequest,
+    ): Result<SessionPromoteOutcome> = request(host, write = true) { binding ->
+        val id = sessionId.trim()
+        if (id.isEmpty() || id == "." || id == "..") throw Rejected("대화를 다시 선택하세요.")
+        val body = buildJsonObject {
+            put("target", request.target.wire)
+            request.cleanTitle?.let { put("title", it) }
+            request.cleanFilename?.let { put("filename", it) }
+            request.cleanProjectId?.let { put("projectId", it) }
+        }
+        val response = api.promoteSession(binding, id, body)
+        if (!response.isSuccessful) {
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
+            throw Rejected(SessionPromoteGate.errorMessageKo(detail?.code, detail?.message))
+        }
+        val payload = response.body() ?: throw Rejected("저장된 파일 경로를 확인하지 못했어요. 다시 시도해 주세요.")
+        SessionDerivedActionMapper.mapPromoteOutcome(request.target, payload)
+            ?: throw Rejected("저장된 파일 경로를 확인하지 못했어요. 다시 시도해 주세요.")
     }
 
     override suspend fun saveCodingFlow(

@@ -41,6 +41,13 @@ internal class ProjectNoteEditor(
         submit(ProjectQuery.Note(previous.text, previous.original), previous)
     }
 
+    fun delete() {
+        val previous = mutable.value
+        val stored = previous.original ?: return
+        if (previous.busy || previous.failure != null || (stored.isEmpty() && previous.text.isEmpty())) return
+        submit(ProjectQuery.Note("", stored), previous)
+    }
+
     private fun submit(change: ProjectQuery.Note, previous: NoteState) {
         mutable.value = previous.copy(busy = true, failure = null, saved = false)
         pending = scope.launch {

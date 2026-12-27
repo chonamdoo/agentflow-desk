@@ -36,6 +36,7 @@ import com.agentflow.mobile.data.mapper.LiveSurfaceCapabilityMapper
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
 import com.agentflow.mobile.data.mapper.SideChatCapabilityMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
@@ -225,6 +226,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
 
             val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
             val sideChatAvailable = SideChatCapabilityMapper.isAvailable(snapBody.capabilities)
+            val derivedCaps = SessionDerivedActionMapper.mapCapabilities(snapBody.capabilities)
             Result.success(
                 DeskSnapshot(
                     serverVersion = snapBody.serverVersion,
@@ -265,6 +267,9 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
                     liveSurfaceCapabilities = LiveSurfaceCapabilityMapper.map(snapBody.capabilities),
                     providers = mapProviderDirectory(snapBody.providers, snapBody.runner?.providers.orEmpty()),
+                    sessionsCheckpointsAvailable = derivedCaps.supportsCheckpoints,
+                    sessionsPromoteAvailable = derivedCaps.supportsPromote,
+                    everydaySessions = SessionDerivedActionMapper.mapEverydaySessions(snapBody.sessions, snapBody.af),
                 ),
             )
         } catch (ce: CancellationException) {

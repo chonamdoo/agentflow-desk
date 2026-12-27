@@ -587,6 +587,9 @@ data class DeskSnapshot(
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
     val knownSessionIds: Set<String>? = null,
+    val sessionsCheckpointsAvailable: Boolean = false,
+    val sessionsPromoteAvailable: Boolean = false,
+    val everydaySessions: List<ProjectSessionSummary> = emptyList(),
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -894,7 +897,12 @@ data class ProjectSessionSummary(
     val archivedAt: String? = null,
     val autonomy: String? = null,
     val effectiveAutonomy: String? = null,
+    val sessionMode: String? = null,
+    val worktreeRemovedAt: String? = null,
 ) {
+    val isEverydayMode: Boolean
+        get() = sessionMode?.trim()?.lowercase() in EVERYDAY_MODES
+
     val autonomyLineKo: String?
         get() {
             val applied = autonomyLabelKo(effectiveAutonomy ?: autonomy) ?: return null
@@ -913,6 +921,7 @@ data class ProjectSessionSummary(
 
     companion object {
         private val ACTIVE_TURN_STATUSES = setOf("running", "starting", "queued")
+        private val EVERYDAY_MODES = setOf("general", "ideation", "doc")
 
         fun isActiveTurnStatus(raw: String?): Boolean =
             raw?.trim()?.lowercase() in ACTIVE_TURN_STATUSES

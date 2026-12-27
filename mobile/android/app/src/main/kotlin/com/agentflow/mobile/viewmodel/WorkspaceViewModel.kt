@@ -3,6 +3,12 @@ package com.agentflow.mobile.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionCheckpoint
+import com.agentflow.mobile.core.model.SessionDerivedContext
+import com.agentflow.mobile.core.model.SessionPromoteOutcome
+import com.agentflow.mobile.core.model.SessionPromoteRequest
+import com.agentflow.mobile.core.model.SessionRestoreOutcome
+import com.agentflow.mobile.core.model.SessionRestoreRequest
 import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
 import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
 import com.agentflow.mobile.core.model.StarterIssuesListResult
@@ -157,6 +163,24 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun queuedSummary(host: HostProfile, session: String): Result<QueuedSummary> =
         repository.queuedSummary(host, session)
+
+    suspend fun sessionDerivedContext(host: HostProfile): Result<SessionDerivedContext> =
+        repository.sessionDerivedContext(host)
+
+    suspend fun sessionCheckpoints(host: HostProfile, sessionId: String): Result<List<SessionCheckpoint>> =
+        repository.sessionCheckpoints(host, sessionId)
+
+    suspend fun restoreSessionFiles(
+        host: HostProfile,
+        sessionId: String,
+        request: SessionRestoreRequest,
+    ): Result<SessionRestoreOutcome> = repository.restoreSessionFiles(host, sessionId, request)
+
+    suspend fun promoteSession(
+        host: HostProfile,
+        sessionId: String,
+        request: SessionPromoteRequest,
+    ): Result<SessionPromoteOutcome> = repository.promoteSession(host, sessionId, request)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit, onArchived: (SessionArchive) -> Unit = {}): Result<String> {
         if (!mutation.tryLock()) return Result.failure(IllegalStateException("이전 요청을 처리 중입니다."))

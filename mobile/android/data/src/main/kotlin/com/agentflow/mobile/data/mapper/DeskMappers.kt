@@ -1041,6 +1041,8 @@ object DeskMappers {
             archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
             autonomy = dto.autonomy?.takeIf { it.isNotBlank() },
             effectiveAutonomy = dto.effectiveAutonomy?.takeIf { it.isNotBlank() },
+            sessionMode = dto.sessionMode?.trim()?.takeIf { it.isNotEmpty() },
+            worktreeRemovedAt = dto.worktreeRemovedAt?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 

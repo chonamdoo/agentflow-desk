@@ -7,7 +7,9 @@ import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import retrofit2.Response
@@ -114,6 +116,43 @@ data class RefreshModelsResponseDto(
     val status: String = "",
     val error: String? = null,
     val fetchedAt: String? = null,
+)
+
+@Serializable
+data class SessionCheckpointDto(
+    val sessionId: String = "",
+    val index: Int = 0,
+    @SerialName("ref") val ref: String = "",
+    val commit: String = "",
+    val turnId: String? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable
+data class SessionCheckpointsResponseDto(
+    val checkpoints: List<SessionCheckpointDto> = emptyList(),
+)
+
+@Serializable
+data class SessionRestoreResponseDto(
+    val index: Int = 0,
+    val restored: List<String> = emptyList(),
+    val deleted: List<String> = emptyList(),
+    val lessonCaptureFailed: Boolean = false,
+)
+
+@Serializable
+data class SessionPromoteResponseDto(
+    val target: String = "",
+    val fileName: String? = null,
+    val path: String? = null,
+    val markdown: String? = null,
+    val action: String? = null,
+    val projectId: String? = null,
+    val projectPath: String? = null,
+    val title: String? = null,
+    val prdMarkdown: String? = null,
+    val prdPath: String? = null,
 )
 
 interface WorkspaceApi {
@@ -232,6 +271,26 @@ interface WorkspaceApi {
 
     @GET("/api/sessions/{id}/queue")
     suspend fun sessionQueue(@Tag host: HostBinding, @Path("id") id: String): Response<SessionQueueResponseDto>
+
+    @GET("/api/snapshot")
+    suspend fun snapshot(@Tag host: HostBinding): Response<SnapshotResponseDto>
+
+    @GET("/api/sessions/{id}/checkpoints")
+    suspend fun checkpoints(@Tag host: HostBinding, @Path("id") id: String): Response<SessionCheckpointsResponseDto>
+
+    @POST("/api/sessions/{id}/restore")
+    suspend fun restoreSessionFiles(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body body: JsonObject,
+    ): Response<SessionRestoreResponseDto>
+
+    @POST("/api/sessions/{id}/promote")
+    suspend fun promoteSession(
+        @Tag host: HostBinding,
+        @Path("id") id: String,
+        @Body body: JsonObject,
+    ): Response<SessionPromoteResponseDto>
 
     @POST("/api/providers/{providerId}/refresh-models")
     suspend fun refreshProviderModels(
