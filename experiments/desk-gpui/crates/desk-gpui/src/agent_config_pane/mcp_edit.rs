@@ -271,26 +271,60 @@ async fn save_edit(
     let McpEditing { project, item } = editing;
     let project = project.as_deref();
     let shown = McpForm::of(&item);
-    let current = listed(&client, project, &item.provider, &item.scope, &form.name).await?;
-    let latest = match (form.name == item.name, current) {
-        (true, Some(current)) => {
-            let labels = form.changed_elsewhere(&shown, &McpForm::of(&current));
-            if !labels.is_empty() {
-                return Ok(McpEditOutcome::Clash {
-                    current: Box::new(current),
-                    labels,
-                });
+    let servers = client
+        .get_agent_config_mcp(project)
+        .await
+        .map_err(|err| reason(&err, &item.provider))?
+        .normalized_servers();
+    let find = |name: &str| {
+        servers
+            .iter()
+            .find(|entry| {
+                entry.provider == item.provider && entry.scope == item.scope && entry.name == name
+            })
+            .cloned()
+    };
+    let latest = if form.name == item.name {
+        match find(&item.name) {
+            Some(current) => {
+                let labels = form.changed_elsewhere(&shown, &McpForm::of(&current));
+                if !labels.is_empty() {
+                    return Ok(McpEditOutcome::Clash {
+                        current: Box::new(current),
+                        labels,
+                    });
+                }
+                current.raw
             }
-            current.raw
+            None => {
+                return Err(format!(
+                    "{} 서버가 다른 곳에서 삭제되어 저장하지 않았습니다.",
+                    item.name
+                ));
+            }
         }
-        (true, None) => {
-            return Err(format!(
-                "{} 서버가 다른 곳에서 삭제되어 저장하지 않았습니다.",
-                item.name
-            ));
+    } else {
+        if find(&form.name).is_some() {
+            return Err(already_there(&form.name));
         }
-        (false, Some(_)) => return Err(already_there(&form.name)),
-        (false, None) => item.raw,
+        match find(&item.name) {
+            Some(orig) => {
+                let labels = form.changed_elsewhere(&shown, &McpForm::of(&orig));
+                if !labels.is_empty() {
+                    return Ok(McpEditOutcome::Clash {
+                        current: Box::new(orig),
+                        labels,
+                    });
+                }
+                orig.raw
+            }
+            None => {
+                return Err(format!(
+                    "{} 서버가 다른 곳에서 삭제되어 이름을 바꿀 수 없습니다.",
+                    item.name
+                ));
+            }
+        }
     };
     let spec = form.spec(&shown, &latest);
     put(
@@ -328,7 +362,17 @@ impl AgentConfigPane {
         self.mcp_enabled = form.enabled;
     }
 
+    pub(super) fn can_mutate_mcp_servers(&self) -> bool {
+        !self.busy
+            && !self.loading
+            && self.mcp_servers_loaded
+            && self.mcp_servers_project_id == self.selected_project_id
+    }
+
     pub(crate) fn edit_mcp_server(&mut self, item: &AgentMcpServerItem, cx: &mut Context<Self>) {
+        if !self.can_mutate_mcp_servers() {
+            return;
+        }
         self.mcp_form_open = true;
         self.show_mcp_form(&McpForm::of(item));
         self.mcp_editing = Some(McpEditing {
@@ -446,11 +490,22 @@ impl AgentConfigPane {
     }
 
     pub(crate) fn save_mcp_server(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.loading {
             return;
         }
         let form = self.typed_mcp_form();
         let editing = self.mcp_editing.clone();
+        if let Some(editing) = &editing
+            && editing.project != self.selected_project_id
+        {
+            self.error_message = Some(
+                "프로젝트가 바뀌어 이전 MCP 편집 내용을 저장할 수 없습니다. 다시 열어 주세요."
+                    .to_string(),
+            );
+            self.close_mcp_form();
+            cx.notify();
+            return;
+        }
         let place = if editing.is_none() {
             self.new_mcp_place()
         } else {
@@ -539,13 +594,15 @@ impl AgentConfigPane {
     ) {
         if project == self.selected_project_id {
             self.mcp_servers = saved.normalized_servers();
+            self.mcp_servers_project_id = project;
+            self.mcp_servers_loaded = true;
         } else {
             self.reload_all(cx);
         }
     }
 
     pub(crate) fn delete_mcp_server(&mut self, item: AgentMcpServerItem, cx: &mut Context<Self>) {
-        if self.busy {
+        if !self.can_mutate_mcp_servers() {
             return;
         }
         let client = match self.current_client() {
@@ -718,5 +775,23 @@ mod tests {
         let next = form.on_top_of(&shown, &current);
         assert_eq!((next.target.as_str(), next.args.as_str()), ("mine", "b"));
         assert!(next.changed_elsewhere(&current, &current).is_empty());
+    }
+
+    #[test]
+    fn renaming_an_mcp_server_preserves_original_raw_fields() {
+        let orig_raw = json!({
+            "type": "http",
+            "url": "https://secret.example",
+            "headers": {"Authorization": "Bearer super-secret"},
+            "env": {"API_KEY": "do-not-leak"},
+            "futureField": 7
+        });
+        let shown = McpForm::of(&item(orig_raw.clone()));
+        let renamed = McpForm {
+            name: "files-renamed".to_string(),
+            ..shown.clone()
+        };
+        let spec = renamed.spec(&shown, &orig_raw);
+        assert_eq!(spec, orig_raw);
     }
 }

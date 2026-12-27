@@ -9245,6 +9245,8 @@ impl DeskApp {
                 pane.reset_for_connection(shared_in_flight.clone());
                 cx.notify();
             });
+            self.agent_config_pane
+                .update(cx, |pane, cx| pane.reset_connection(cx));
             self.thread_pending_questions.clear();
             self.thread_transcript_user_questions.clear();
             self.thread_question_drafts =

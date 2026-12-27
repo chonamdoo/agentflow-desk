@@ -170,7 +170,7 @@ fn start_server(root: &Path, token: &str) -> (String, Arc<Server>) {
         .env("XDG_DATA_HOME", root.join(".local/share"))
         .env("XDG_STATE_HOME", root.join(".local/state"))
         .env("XDG_CACHE_HOME", root.join(".cache"))
-        .env("CODEDEN_HOME", root.join(".codeden"))
+        .env("AF_DESK_TEST_HOME", root.join(".af-desk-test"))
         .env(
             "AFDESK_TAILSCALE_BIN",
             "/nonexistent/af-privacy-guard-tailscale",
@@ -941,7 +941,7 @@ pub fn run() {
         .env("HOME", &root)
         .env("AFDESK_HOME", &root)
         .env("AF_DESK_HOME", &root)
-        .env("CODEDEN_HOME", root.join(".codeden"))
+        .env("AF_DESK_TEST_HOME", root.join(".af-desk-test"))
         .env("XDG_CONFIG_HOME", root.join(".config"))
         .env("XDG_DATA_HOME", root.join(".local/share"))
         .env("XDG_STATE_HOME", root.join(".local/state"))

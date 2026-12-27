@@ -1,4 +1,7 @@
-use crate::bots::{BotPatchRequest, BotSubagentConfig, BotSubagentSpec, BotSummary};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::bots::{BotSubagentConfig, BotSubagentSpec, BotSummary};
 use crate::client::DeskClient;
 use crate::error::DeskError;
 
@@ -86,38 +89,58 @@ impl BotSubagentEdit {
         })
     }
 
-    fn changed_elsewhere(&self, latest: &BotSubagentConfig) -> Option<&'static str> {
-        fn clash<T: PartialEq>(next: &Option<T>, seen: &T, latest: &T) -> bool {
-            latest != seen && next.as_ref().is_some_and(|next| next != latest)
+    fn apply_to_raw(&self, raw: &Value) -> Result<Value, &'static str> {
+        let mut obj = raw.as_object().cloned().unwrap_or_default();
+        if let Some(mode) = &self.mode {
+            let latest_mode = obj
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or(self.seen.mode.as_str());
+            if latest_mode != self.seen.mode && latest_mode != mode {
+                return Err("서브 에이전트 방식");
+            }
+            obj.insert("mode".to_string(), json!(mode));
         }
-        [
-            (
-                clash(&self.mode, &self.seen.mode, &latest.mode),
-                "서브 에이전트 방식",
-            ),
-            (
-                clash(
-                    &self.max_concurrency,
-                    &self.seen.max_concurrency,
-                    &latest.max_concurrency,
-                ),
-                "동시 실행",
-            ),
-            (
-                clash(
-                    &self.failover_on_limit,
-                    &self.seen.failover_on_limit,
-                    &latest.failover_on_limit,
-                ),
-                "한도 자동 전환",
-            ),
-            (
-                clash(&self.sub_agents, &self.seen.sub_agents, &latest.sub_agents),
-                "서브 에이전트 슬롯",
-            ),
-        ]
-        .into_iter()
-        .find_map(|(clashes, what)| clashes.then_some(what))
+        if let Some(max_concurrency) = self.max_concurrency {
+            let latest_max = obj
+                .get("maxConcurrency")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(self.seen.max_concurrency));
+            if latest_max != u64::from(self.seen.max_concurrency)
+                && latest_max != u64::from(max_concurrency)
+            {
+                return Err("동시 실행");
+            }
+            obj.insert("maxConcurrency".to_string(), json!(max_concurrency));
+        }
+        if let Some(failover_on_limit) = self.failover_on_limit {
+            let latest_failover = obj
+                .get("failoverOnLimit")
+                .and_then(Value::as_bool)
+                .unwrap_or(self.seen.failover_on_limit);
+            if latest_failover != self.seen.failover_on_limit
+                && latest_failover != failover_on_limit
+            {
+                return Err("한도 자동 전환");
+            }
+            obj.insert("failoverOnLimit".to_string(), json!(failover_on_limit));
+        }
+        if let Some(sub_agents) = &self.sub_agents {
+            let latest_slots: Option<Vec<BotSubagentSpec>> = obj
+                .get("subAgents")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            if let Some(latest_slots) = latest_slots
+                && latest_slots != self.seen.sub_agents
+                && latest_slots != *sub_agents
+            {
+                return Err("서브 에이전트 슬롯");
+            }
+            obj.insert(
+                "subAgents".to_string(),
+                serde_json::to_value(sub_agents).unwrap_or_else(|_| json!([])),
+            );
+        }
+        Ok(Value::Object(obj))
     }
 
     pub fn applied_to(&self, latest: &BotSubagentConfig) -> BotSubagentConfig {
@@ -139,20 +162,35 @@ impl DeskClient {
         bot_id: &str,
         edit: &BotSubagentEdit,
     ) -> Result<BotSubagentSave, DeskError> {
-        let detail = self.get_bot_detail(bot_id).await?;
-        let latest = detail
-            .subagent_config
-            .or(detail.bot.subagent_config)
-            .unwrap_or_default()
-            .normalized();
-        if let Some(what) = edit.changed_elsewhere(&latest) {
-            return Ok(BotSubagentSave::ChangedElsewhere { what, latest });
-        }
-        let patch = BotPatchRequest {
-            subagent_config: Some(edit.applied_to(&latest)),
-            ..Default::default()
+        let url = self.bot_scoped_url(bot_id, None)?;
+        let detail: Value = self
+            .bots_send_json(Method::GET, url.clone(), Option::<&()>::None)
+            .await?;
+        let raw = detail
+            .get("subagentConfig")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                detail
+                    .get("bot")
+                    .and_then(|bot| bot.get("subagentConfig"))
+                    .filter(|v| !v.is_null())
+            })
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let patched = match edit.apply_to_raw(&raw) {
+            Ok(patched) => patched,
+            Err(what) => {
+                let latest: BotSubagentConfig = serde_json::from_value(raw).unwrap_or_default();
+                return Ok(BotSubagentSave::ChangedElsewhere { what, latest });
+            }
         };
-        let saved = self.patch_bot(bot_id, &patch).await?;
+        let body = json!({ "subagentConfig": patched });
+        let env: Value = self.bots_send_json(Method::PATCH, url, Some(&body)).await?;
+        let bot_val = env
+            .get("bot")
+            .cloned()
+            .ok_or_else(|| DeskError::Protocol("bot record missing from response".to_string()))?;
+        let saved: BotSummary = serde_json::from_value(bot_val)?;
         Ok(BotSubagentSave::Saved(Box::new(saved)))
     }
 }
@@ -189,9 +227,10 @@ mod tests {
             failover_on_limit: false,
             ..seen
         };
-        assert_eq!(edit.changed_elsewhere(&latest), None);
+        let latest_raw = serde_json::to_value(&latest).unwrap();
+        let applied = edit.apply_to_raw(&latest_raw).expect("no conflict");
         assert_eq!(
-            edit.applied_to(&latest),
+            serde_json::from_value::<BotSubagentConfig>(applied).unwrap(),
             BotSubagentConfig {
                 max_concurrency: 3,
                 ..latest
@@ -249,11 +288,48 @@ mod tests {
             ..seen.clone()
         };
         let edit = BotSubagentEdit::new(None, &seen, edited).expect("room for the slots");
-        let off = BotSubagentConfig {
-            mode: "off".to_string(),
+        let off = serde_json::json!({ "mode": "off" });
+        assert_eq!(edit.apply_to_raw(&off), Err("서브 에이전트 방식"));
+        let applied = serde_json::to_value(edit.applied_to(&seen)).unwrap();
+        assert!(edit.apply_to_raw(&applied).is_ok());
+    }
+
+    #[test]
+    fn raw_patch_preserves_unsupported_mode_extra_slots_and_custom_effort() {
+        let raw = serde_json::json!({
+            "mode": "experimental_mode",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "futureField": 42,
+            "subAgents": [
+                { "harness": "codex", "effort": "ultra" },
+                { "harness": "claude" },
+                { "harness": "agy" },
+                { "harness": "future-1", "effort": "max" },
+                { "harness": "future-2" }
+            ]
+        });
+        let seen = config(vec![
+            slot("codex", Some("ultra")),
+            slot("claude", None),
+            slot("agy", None),
+        ]);
+        let seen = BotSubagentConfig {
+            mode: "auto".to_string(),
+            max_concurrency: 2,
+            failover_on_limit: true,
+            sub_agents: seen.sub_agents,
+        };
+        let edited = BotSubagentConfig {
+            max_concurrency: 3,
             ..seen.clone()
         };
-        assert_eq!(edit.changed_elsewhere(&off), Some("서브 에이전트 방식"));
-        assert_eq!(edit.changed_elsewhere(&edit.applied_to(&seen)), None);
+        let edit = BotSubagentEdit::new(Some(&seen), &seen, edited).expect("room for slots");
+        let patched = edit.apply_to_raw(&raw).expect("no conflict");
+        assert_eq!(patched["mode"], "experimental_mode");
+        assert_eq!(patched["maxConcurrency"], 3);
+        assert_eq!(patched["failoverOnLimit"], true);
+        assert_eq!(patched["futureField"], 42);
+        assert_eq!(patched["subAgents"], raw["subAgents"]);
     }
 }

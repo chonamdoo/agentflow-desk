@@ -812,6 +812,7 @@ pub struct AgentConfigPane {
     auto_memory_dir: Option<String>,
     pub(crate) selected_file: Option<(String, String)>,
     pub(crate) loaded_file: Option<AgentConfigFileContent>,
+    loaded_file_server: Option<String>,
     pub(crate) file_draft: ComposerBuffer,
     unsaved_files: unsaved_files::UnsavedFiles,
     file_diff: Option<AgentConfigDiffResponse>,
@@ -820,6 +821,8 @@ pub struct AgentConfigPane {
     new_file_path: ComposerBuffer,
     confirm_delete_file: bool,
     pub(crate) mcp_servers: Vec<AgentMcpServerItem>,
+    mcp_servers_project_id: Option<String>,
+    mcp_servers_loaded: bool,
     pub(crate) mcp_form_open: bool,
     mcp_editing: Option<mcp_edit::McpEditing>,
     mcp_place: Option<mcp_edit::McpPlace>,
@@ -852,6 +855,7 @@ pub struct AgentConfigPane {
     editor_lines_text: String,
     pub(crate) layout_probe: Option<AgentConfigLayoutProbe>,
     request_generation: u64,
+    connection_generation: u64,
 }
 
 impl Focusable for AgentConfigPane {
@@ -886,6 +890,7 @@ impl AgentConfigPane {
             auto_memory_dir: None,
             selected_file: None,
             loaded_file: None,
+            loaded_file_server: None,
             file_draft: ComposerBuffer::new(),
             unsaved_files: Default::default(),
             file_diff: None,
@@ -894,6 +899,8 @@ impl AgentConfigPane {
             new_file_path: seeded_buf("rules/coding.md"),
             confirm_delete_file: false,
             mcp_servers: Vec::new(),
+            mcp_servers_project_id: None,
+            mcp_servers_loaded: false,
             mcp_form_open: false,
             mcp_editing: None,
             mcp_place: None,
@@ -926,7 +933,42 @@ impl AgentConfigPane {
             editor_lines_text: String::new(),
             layout_probe: None,
             request_generation: 0,
+            connection_generation: 0,
         }
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.request_generation = self.request_generation.wrapping_add(1);
+        self.loading = false;
+        self.busy = false;
+        self.projects.clear();
+        self.sessions.clear();
+        self.selected_project_id = None;
+        self.files.clear();
+        self.auto_memory_dir = None;
+        self.selected_file = None;
+        self.loaded_file = None;
+        self.loaded_file_server = None;
+        self.file_draft.clear();
+        self.unsaved_files = Default::default();
+        self.file_diff = None;
+        self.new_file_open = false;
+        self.confirm_delete_file = false;
+        self.close_mcp_form();
+        self.mcp_servers.clear();
+        self.mcp_servers_project_id = None;
+        self.mcp_servers_loaded = false;
+        self.hooks.clear();
+        self.skills.clear();
+        self.loaded_session_id.clear();
+        self.loaded_session_config = None;
+        self.pending_cli_sync_confirm = false;
+        self.error_message = None;
+        self.status_banner = None;
+        self.active_field = None;
+        self.reset_editor_scroll();
+        cx.notify();
     }
 
     fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
@@ -976,8 +1018,11 @@ impl AgentConfigPane {
             self.selected_file = Some(next);
             self.file_draft = seeded_buf(&content.content);
             self.loaded_file = Some(content);
+            self.loaded_file_server = self.current_server_url();
         }
         self.mcp_servers = data.mcp_servers;
+        self.mcp_servers_project_id = self.selected_project_id.clone();
+        self.mcp_servers_loaded = true;
         self.hooks = data.hooks;
         self.skills = data.skills;
         self.loaded_session_config = data.loaded_session;
@@ -1063,6 +1108,7 @@ impl AgentConfigPane {
             cx.notify();
             return;
         };
+        let conn_gen = self.connection_generation;
         let (tx, rx) = async_channel::bounded::<Result<T, String>>(1);
         runtime.spawn(async move {
             let outcome = work.await;
@@ -1071,6 +1117,9 @@ impl AgentConfigPane {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
+                    if view.connection_generation != conn_gen {
+                        return;
+                    }
                     apply(view, result, cx);
                 });
             }
@@ -1088,6 +1137,7 @@ impl AgentConfigPane {
             }
         };
         let project_id = self.selected_project_id.clone();
+        let loaded_pid = project_id.clone();
         let session_id = self.loaded_session_id.text().trim().to_string();
         self.loading = true;
         self.error_message = None;
@@ -1138,6 +1188,8 @@ impl AgentConfigPane {
                             },
                             cx,
                         );
+                        view.mcp_servers_project_id = loaded_pid;
+                        view.mcp_servers_loaded = true;
                         view.auto_memory_dir = files_resp.auto_memory_dir;
                         if view.selected_file.is_none()
                             && let Some(first) = preferred_default_file(&view.files)
@@ -1199,6 +1251,7 @@ impl AgentConfigPane {
         let req_project = project_id.clone();
         let req_root = root.clone();
         let req_path = path.clone();
+        let req_server = Some(client.config().base_url().to_string());
 
         self.spawn_backend_task(
             cx,
@@ -1213,7 +1266,7 @@ impl AgentConfigPane {
                     return;
                 }
                 match result {
-                    Ok(content) => view.file_was_read(content),
+                    Ok(content) => view.file_was_read(content, req_server),
                     Err(err) => {
                         view.error_message = Some(err);
                     }
@@ -1255,6 +1308,7 @@ impl AgentConfigPane {
             expected_sha256: Some(expected_sha256),
         };
         let sent = req.clone();
+        let req_server = Some(client.config().base_url().to_string());
         self.busy = true;
         self.error_message = None;
         self.status_banner = None;
@@ -1272,7 +1326,7 @@ impl AgentConfigPane {
                 view.busy = false;
                 match result {
                     Ok(resp) => {
-                        view.file_was_saved(&sent, &resp.sha256);
+                        view.file_was_saved(&sent, &resp.sha256, req_server);
                         view.status_banner = Some(format!(
                             "{path} 저장 완료 (sha256: {})",
                             &resp.sha256.chars().take(8).collect::<String>()
@@ -1446,6 +1500,7 @@ impl AgentConfigPane {
         let project_id = self.selected_project_id.clone();
         let deleted = (project_id.clone(), root.clone());
         let path_req = path.clone();
+        let req_server = Some(client.config().base_url().to_string());
         self.busy = true;
         self.error_message = None;
         cx.notify();
@@ -1464,7 +1519,7 @@ impl AgentConfigPane {
                 match result {
                     Ok(_) => {
                         view.status_banner = Some(format!("{path} 파일을 삭제했습니다."));
-                        view.file_was_deleted(deleted.0.as_deref(), &deleted.1, &path);
+                        view.file_was_deleted(deleted.0.as_deref(), &deleted.1, &path, req_server);
                         view.reload_all(cx);
                     }
                     Err(err) => {
@@ -3425,7 +3480,7 @@ impl AgentConfigPane {
                                                 .child(render_action_chip(
                                                     ("mcp-edit", ix),
                                                     "수정",
-                                                    !self.busy,
+                                                    self.can_mutate_mcp_servers(),
                                                     palette,
                                                     cx.listener(move |this, _, _, cx| {
                                                         this.edit_mcp_server(&srv_edit, cx);
@@ -3444,7 +3499,7 @@ impl AgentConfigPane {
                                                         .text_color(danger_fg)
                                                         .whitespace_nowrap()
                                                         .flex_shrink_0()
-                                                        .when(!self.busy, |d| {
+                                                        .when(self.can_mutate_mcp_servers(), |d| {
                                                             d.cursor_pointer().on_click(
                                                                 cx.listener(
                                                                     move |this, _, _, cx| {
@@ -4184,6 +4239,7 @@ impl AgentConfigPane {
                             palette,
                             cx.listener(|this, _, _, cx| {
                                 this.close_file();
+                                this.close_mcp_form();
                                 if this.projects.is_empty() {
                                     this.selected_project_id = None;
                                 } else {

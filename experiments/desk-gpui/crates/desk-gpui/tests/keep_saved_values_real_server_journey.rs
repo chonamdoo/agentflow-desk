@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use desk_protocol::{
-    AppliedEvent, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
-    ConnectionState, DeskClient, DeskConfig, DeskState, HostMode, ProviderRegistry,
-    RawEventEnvelope, Snapshot, WorkflowDefinitionRecord, WorkflowStepKind, apply_domain_event,
+    AgentConfigMcpResponse, AppliedEvent, CAPABILITIES_SCHEMA, Capabilities, CapabilityId,
+    CapabilityState, ConnectionState, DeskClient, DeskConfig, DeskState, HostMode,
+    ProviderRegistry, RawEventEnvelope, Snapshot, WorkflowDefinitionRecord, WorkflowStepKind,
+    apply_domain_event,
 };
 use gpui::{App, AppContext, Application, AsyncApp, Entity, WindowOptions};
 use serde_json::{Value, json};
@@ -1408,6 +1409,51 @@ async fn showing_the_rest_beside_unknown_inbox_values(cx: &mut AsyncApp, desk: &
         .expect("read the app");
 }
 
+async fn switching_server_clears_mcp_secrets_and_blocks_stale_save(
+    cx: &mut AsyncApp,
+    desk: &mut Desk,
+    pane: &Entity<AgentConfigPane>,
+) {
+    let secret_item = AgentConfigMcpResponse {
+        servers: json!([{
+            "provider": "claude",
+            "scope": "user",
+            "name": "secret-server",
+            "spec": {
+                "type": "http",
+                "url": "https://secret.example",
+                "headers": {"Authorization": "Bearer super-secret"},
+                "env": {"API_KEY": "do-not-leak"}
+            }
+        }]),
+    }
+    .normalized_servers()
+    .remove(0);
+    pane.update(cx, |view, cx| {
+        view.mcp_servers = vec![secret_item.clone()];
+        view.reload_all(cx);
+    })
+    .expect("reload before editing secret mcp");
+    idle_config(cx, pane).await;
+    pane.update(cx, |view, cx| {
+        view.edit_mcp_server(&secret_item, cx);
+        assert!(view.mcp_form_open);
+        assert_eq!(view.mcp_target.text(), "https://secret.example");
+
+        view.reset_connection(cx);
+        assert!(!view.mcp_form_open);
+        assert!(view.mcp_servers.is_empty());
+        assert!(view.mcp_target.text().is_empty());
+        assert!(!view.busy);
+        assert!(!view.loading);
+
+        view.save_mcp_server(cx);
+        assert!(!view.busy);
+    })
+    .expect("verify reset_connection clears mcp secrets and blocks stale save");
+    desk.expect("mcp secrets cleared on server switch", true);
+}
+
 pub fn run() {
     let server = RealServer::start();
     let folder = server.folder("project");
@@ -1490,6 +1536,7 @@ pub fn run() {
             changing_other_mcp_servers(cx, &mut desk, &config).await;
             keeping_shared_mcp_servers(cx, &mut desk, &config).await;
             leaving_an_unsaved_file(cx, &mut desk, &config).await;
+            switching_server_clears_mcp_secrets_and_blocks_stale_save(cx, &mut desk, &config).await;
             showing_the_rest_beside_unknown_inbox_values(cx, &desk).await;
             assert!(desk.lost.is_empty(), "values were lost: {:#?}", desk.lost);
             println!("keep_saved_values_real_server_journey: PASSED");

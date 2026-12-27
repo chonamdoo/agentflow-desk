@@ -1403,6 +1403,7 @@ impl BackendMsg {
                 | Self::BotCreated(_)
                 | Self::BotImportApprovalCreated { .. }
                 | Self::BotImportCommitted(_)
+                | Self::BotSettingsPatched { .. }
                 | Self::BotGenUiTriangulated { .. }
                 | Self::RoomCardTriangulated { .. }
                 | Self::RoutineSaved(_)
@@ -1723,6 +1724,7 @@ type QaScope = (Option<String>, Option<String>);
 
 #[derive(Default)]
 struct BotPatchQueueEntry {
+    connection: u64,
     latest_issued_gen: u64,
     latest_handled_gen: u64,
     last_completed_gen: u64,
@@ -3076,6 +3078,7 @@ impl BackendController {
                 .lock()
                 .expect("connection mode slot") = None;
         }
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
@@ -7435,13 +7438,43 @@ impl BackendController {
             .remove(bot_id);
     }
 
+    fn clear_all_bot_patch_state(&self) {
+        self.bot_patch_queues
+            .lock()
+            .expect("bot patch queues")
+            .clear();
+        self.active_bot_patches
+            .lock()
+            .expect("bot metadata patches")
+            .clear();
+        self.active_bot_model_patches
+            .lock()
+            .expect("bot model patches")
+            .clear();
+        self.last_bot_patch_completed_at
+            .lock()
+            .expect("bot patch completed at")
+            .clear();
+        self.last_bot_model_patch_completed_at
+            .lock()
+            .expect("bot model patch completed at")
+            .clear();
+    }
+
     pub fn patch_bot_settings(&self, bot_id: String, patch: impl Into<BotPatch>) -> u64 {
         let patch = patch.into();
         let seen_subagents = patch.seen_subagents();
-        let client_opt = self.client_slot.lock().expect("client").clone();
+        let (client_opt, tx) = self.scoped_client();
+        let connection = tx.connection();
         let (patch_gen, tx_to_send) = {
             let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
             let entry = queues.entry(bot_id.clone()).or_default();
+            if entry.connection != connection {
+                *entry = BotPatchQueueEntry {
+                    connection,
+                    ..Default::default()
+                };
+            }
             entry.latest_issued_gen = entry.latest_issued_gen.wrapping_add(1).max(1);
             let patch_gen = entry.latest_issued_gen;
             let sender = if client_opt.is_some() {
@@ -7450,7 +7483,7 @@ impl BackendController {
                     let (q_tx, mut q_rx) =
                         tokio::sync::mpsc::unbounded_channel::<(u64, DeskClient, BotPatch)>();
                     let bot_id_worker = bot_id.clone();
-                    let ui_tx = self.ui_tx.clone();
+                    let worker_tx = tx.clone();
                     let queues_ref = self.bot_patch_queues.clone();
                     let completed_ref = self.last_bot_patch_completed_at.clone();
                     self.runtime.spawn(async move {
@@ -7460,13 +7493,14 @@ impl BackendController {
                             let completed_at = Instant::now();
                             if let Ok(mut queues) = queues_ref.lock()
                                 && let Some(entry) = queues.get_mut(&bot_id_worker)
+                                && entry.connection == connection
                             {
                                 entry.last_completed_gen = entry.last_completed_gen.max(queued_gen);
                             }
                             if let Ok(mut completed) = completed_ref.lock() {
                                 completed.insert(bot_id_worker.clone(), completed_at);
                             }
-                            let _ = ui_tx
+                            let _ = worker_tx
                                 .send(BackendMsg::BotSettingsPatched {
                                     bot_id: bot_id_worker.clone(),
                                     patch_gen: queued_gen,
@@ -7488,7 +7522,7 @@ impl BackendController {
         };
 
         let Some(client) = client_opt else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
@@ -7500,7 +7534,7 @@ impl BackendController {
         if let Some(q_tx) = tx_to_send
             && let Err(err) = q_tx.send((patch_gen, client, patch))
         {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err(err.to_string()),
@@ -11697,6 +11731,7 @@ impl BackendController {
                 prev.clear_ws_connection_id();
             }
         }
+        self.clear_all_bot_patch_state();
         if let Some((_, _, handle)) = self
             .computer_stream_slot
             .lock()
@@ -18354,11 +18389,12 @@ Idle: 2
         backend.clear_bot_patch_state("bot-2");
         assert!(!backend.has_in_flight_bot_patch("bot-2"));
 
+        let connection = backend.connection_generation();
         let mut received_gens = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let BackendMsg::BotSettingsPatched {
+            if let Some(BackendMsg::BotSettingsPatched {
                 bot_id, patch_gen, ..
-            } = msg
+            }) = msg.for_connection(connection)
             {
                 received_gens.push((bot_id, patch_gen));
             }

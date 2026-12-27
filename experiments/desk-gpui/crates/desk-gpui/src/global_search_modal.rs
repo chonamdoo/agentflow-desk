@@ -4,7 +4,7 @@ use crate::theme::{component_size, dim};
 use crate::ui_components::{render_fill_row, render_wrap_row_tight_clamped};
 pub(crate) use restore::archived_entry;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -623,6 +623,7 @@ pub struct GlobalSearchModal {
     gen_state: SearchGenState,
     debounce_task: Option<Task<()>>,
     directory: Option<Directory>,
+    restoring_sessions: HashSet<String>,
     callbacks: GlobalSearchCallbacks,
     pub click_probe: Option<GlobalSearchClickProbe>,
 }
@@ -658,6 +659,7 @@ impl GlobalSearchModal {
             gen_state: SearchGenState::new(),
             debounce_task: None,
             directory: None,
+            restoring_sessions: HashSet::new(),
             callbacks,
             recall: Default::default(),
             memory_change_pending: false,
@@ -914,6 +916,7 @@ impl GlobalSearchModal {
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
         self.recall = Default::default();
         self.leave_directory();
+        self.restoring_sessions.clear();
         self.gen_state.reset_connection();
         self.clear_search_state();
         self.query_buffer.clear();

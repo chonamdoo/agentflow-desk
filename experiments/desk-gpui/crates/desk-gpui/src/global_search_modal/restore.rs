@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -21,7 +21,6 @@ pub(crate) type RestoreRequest = Rc<dyn Fn(&str, &mut App)>;
 
 pub(super) struct DirectoryRestore {
     request: RestoreRequest,
-    busy: HashSet<String>,
     refused: HashMap<String, &'static str>,
     restored: Option<String>,
 }
@@ -41,7 +40,6 @@ impl GlobalSearchModal {
         if let Some(directory) = &mut self.directory {
             directory.restore = Some(DirectoryRestore {
                 request,
-                busy: HashSet::new(),
                 refused: HashMap::new(),
                 restored: None,
             });
@@ -53,7 +51,7 @@ impl GlobalSearchModal {
         let Some(restore) = self.directory.as_mut().and_then(|d| d.restore.as_mut()) else {
             return;
         };
-        if !restore.busy.insert(id.to_string()) {
+        if !self.restoring_sessions.insert(id.to_string()) {
             return;
         }
         restore.refused.remove(id);
@@ -69,6 +67,7 @@ impl GlobalSearchModal {
         result: Result<bool, &'static str>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.restoring_sessions.remove(id);
         let query = self.query_buffer.text().to_string();
         let Some(directory) = &mut self.directory else {
             return false;
@@ -76,7 +75,6 @@ impl GlobalSearchModal {
         let Some(restore) = &mut directory.restore else {
             return false;
         };
-        restore.busy.remove(id);
         let Some(at) = directory.entries.iter().position(|entry| entry.id == id) else {
             return false;
         };
@@ -136,11 +134,11 @@ impl GlobalSearchModal {
         &self,
         ix: usize,
         id: &str,
-        restore: &DirectoryRestore,
+        _restore: &DirectoryRestore,
         palette: &'static ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        let label = if restore.busy.contains(id) {
+        let label = if self.restoring_sessions.contains(id) {
             "되돌리는 중…"
         } else {
             "보관 해제"

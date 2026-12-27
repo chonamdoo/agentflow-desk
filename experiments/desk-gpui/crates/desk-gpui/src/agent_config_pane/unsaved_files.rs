@@ -29,12 +29,21 @@ fn too_long(file: &AgentConfigFileContent) -> bool {
 }
 
 impl AgentConfigPane {
-    fn unsaved_key(&self, project: Option<&str>, root: &str, path: &str) -> FileKey {
+    pub(super) fn current_server_url(&self) -> Option<String> {
+        self.current_client()
+            .ok()
+            .map(|client| client.config().base_url().to_string())
+    }
+
+    fn unsaved_key(
+        &self,
+        server: Option<String>,
+        project: Option<&str>,
+        root: &str,
+        path: &str,
+    ) -> FileKey {
         FileKey {
-            server: self
-                .current_client()
-                .ok()
-                .map(|client| client.config().base_url().to_string()),
+            server,
             project: project.filter(|_| per_project(root)).map(str::to_string),
             root: root.to_string(),
             path: path.to_string(),
@@ -64,9 +73,11 @@ impl AgentConfigPane {
         let unsaved = self.has_unsaved_text();
         let draft = std::mem::replace(&mut self.file_draft, ComposerBuffer::new());
         let selected = self.selected_file.take();
+        let server = self.loaded_file_server.take();
         if let (true, Some(file), Some((root, path))) = (unsaved, self.loaded_file.take(), selected)
+            && server.is_some()
         {
-            let key = self.unsaved_key(self.selected_project_id.as_deref(), &root, &path);
+            let key = self.unsaved_key(server, self.selected_project_id.as_deref(), &root, &path);
             self.unsaved_files.0.insert(key, (file, draft));
         }
         self.loaded_file = None;
@@ -74,11 +85,18 @@ impl AgentConfigPane {
     }
 
     pub(super) fn bring_back_unsaved_text(&mut self, root: &str, path: &str) -> bool {
-        let key = self.unsaved_key(self.selected_project_id.as_deref(), root, path);
+        let server = self.current_server_url();
+        let key = self.unsaved_key(
+            server.clone(),
+            self.selected_project_id.as_deref(),
+            root,
+            path,
+        );
         let Some((file, draft)) = self.unsaved_files.0.remove(&key) else {
             return false;
         };
         self.loaded_file = Some(file);
+        self.loaded_file_server = server;
         self.file_draft = draft;
         true
     }
@@ -86,6 +104,7 @@ impl AgentConfigPane {
     pub(super) fn has_kept_text(&self, root: &str, path: &str) -> bool {
         !self.unsaved_files.0.is_empty()
             && self.unsaved_files.0.contains_key(&self.unsaved_key(
+                self.current_server_url(),
                 self.selected_project_id.as_deref(),
                 root,
                 path,
@@ -106,15 +125,21 @@ impl AgentConfigPane {
                 .is_some_and(|(open_root, open_path)| open_root == root && open_path == path)
     }
 
-    pub(super) fn file_was_read(&mut self, file: AgentConfigFileContent) {
+    pub(super) fn file_was_read(&mut self, file: AgentConfigFileContent, server: Option<String>) {
         if !self.has_unsaved_text() {
             self.file_draft = seeded_buf(&file.content);
             self.loaded_file = Some(file);
+            self.loaded_file_server = server;
             self.file_fits();
         }
     }
 
-    pub(super) fn file_was_saved(&mut self, saved: &WriteAgentConfigFileRequest, sha256: &str) {
+    pub(super) fn file_was_saved(
+        &mut self,
+        saved: &WriteAgentConfigFileRequest,
+        sha256: &str,
+        server: Option<String>,
+    ) {
         let project = saved.project_id.as_deref();
         let file = AgentConfigFileContent {
             root: saved.root.clone(),
@@ -126,9 +151,10 @@ impl AgentConfigPane {
         };
         if self.is_open(project, &saved.root, &saved.path) {
             self.loaded_file = Some(file);
+            self.loaded_file_server = server;
             return;
         }
-        let key = self.unsaved_key(project, &saved.root, &saved.path);
+        let key = self.unsaved_key(server, project, &saved.root, &saved.path);
         if let Some((_, draft)) = self.unsaved_files.0.remove(&key)
             && draft.text() != saved.content
         {
@@ -136,15 +162,22 @@ impl AgentConfigPane {
         }
     }
 
-    pub(super) fn file_was_deleted(&mut self, project: Option<&str>, root: &str, path: &str) {
+    pub(super) fn file_was_deleted(
+        &mut self,
+        project: Option<&str>,
+        root: &str,
+        path: &str,
+        server: Option<String>,
+    ) {
         if self.is_open(project, root, path) {
             self.selected_file = None;
             self.loaded_file = None;
+            self.loaded_file_server = None;
             self.file_diff = None;
             self.file_draft.clear();
             self.reset_editor_scroll();
         }
-        let key = self.unsaved_key(project, root, path);
+        let key = self.unsaved_key(server, project, root, path);
         self.unsaved_files.0.remove(&key);
     }
 }

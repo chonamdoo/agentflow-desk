@@ -504,7 +504,10 @@ pub struct ReportsPane {
     budgets_error: Option<String>,
     budgets_gen: u64,
     pub(crate) settings_resp: Option<UsageSettingsResponse>,
-    settings_gen: u64,
+    settings_seq: u64,
+    settings_load_gen: u64,
+    settings_save_gen: u64,
+    rate_warn_dirty: bool,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
@@ -572,7 +575,10 @@ impl ReportsPane {
             budgets_error: None,
             budgets_gen: 0,
             settings_resp: None,
-            settings_gen: 0,
+            settings_seq: 0,
+            settings_load_gen: 0,
+            settings_save_gen: 0,
+            rate_warn_dirty: false,
             selected_session_id: None,
             session_gen: 0,
             session_usage: None,
@@ -681,8 +687,9 @@ impl ReportsPane {
     }
 
     pub(crate) fn request_settings(&mut self) {
-        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
-        (self.callbacks.on_load_settings)(self.settings_gen);
+        self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
+        self.settings_load_gen = self.settings_seq;
+        (self.callbacks.on_load_settings)(self.settings_load_gen);
     }
 
     fn request_project(&mut self, pid: String) {
@@ -928,7 +935,9 @@ impl ReportsPane {
         self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
         self.session_gen = self.session_gen.wrapping_add(1);
         self.budgets_gen = self.budgets_gen.wrapping_add(1);
-        self.settings_gen = self.settings_gen.wrapping_add(1);
+        self.settings_seq = self.settings_seq.wrapping_add(1);
+        self.settings_load_gen = 0;
+        self.settings_save_gen = 0;
         self.project_gen = self.project_gen.wrapping_add(1);
         self.loaded_scope = None;
         self.last_loaded_at = None;
@@ -942,6 +951,8 @@ impl ReportsPane {
         self.budgets = None;
         self.budgets_error = None;
         self.settings_resp = None;
+        self.rate_warn_input.clear();
+        self.rate_warn_dirty = false;
         self.saving_settings = false;
         self.selected_session_id = None;
         self.session_usage = None;
@@ -1025,10 +1036,14 @@ impl ReportsPane {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
-        if !should_apply_report_response(self.settings_gen, request_gen) {
+        let is_save = should_apply_report_response(self.settings_save_gen, request_gen);
+        let is_load = !saved && should_apply_report_response(self.settings_load_gen, request_gen);
+        if !is_save && !is_load {
             return;
         }
-        let was_saving = std::mem::take(&mut self.saving_settings);
+        if is_save && saved {
+            self.saving_settings = false;
+        }
         match result {
             Ok(mut resp) => {
                 if resp.bundled_prices.is_empty()
@@ -1044,14 +1059,15 @@ impl ReportsPane {
                     self.rate_warn_input.clear();
                     self.rate_warn_input
                         .replace_text_in_range(None, &rate_warn.to_string());
+                    self.rate_warn_dirty = false;
                 }
                 self.settings_resp = Some(resp);
                 if saved {
                     self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
-                }
-                if saved || was_saving {
+                    self.request_budgets();
+                } else if is_save {
                     self.request_budgets();
                 } else {
                     self.mark_loaded_if_ready();
@@ -1167,6 +1183,9 @@ impl ReportsPane {
     }
 
     pub(crate) fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+        if self.saving_settings {
+            return;
+        }
         let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
         if !limit.is_finite() || limit <= 0.0 {
             self.notice = Some((
@@ -1252,9 +1271,10 @@ impl ReportsPane {
         if self.saving_settings {
             return;
         }
-        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
+        self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
+        self.settings_save_gen = self.settings_seq;
         self.saving_settings = true;
-        (self.callbacks.on_save_settings)(self.settings_gen, edits);
+        (self.callbacks.on_save_settings)(self.settings_save_gen, edits);
         cx.notify();
     }
 
@@ -1270,6 +1290,12 @@ impl ReportsPane {
     }
 
     fn unsaved_rate_warn(&self) -> Option<i64> {
+        if self.settings_resp.is_none()
+            && !self.rate_warn_dirty
+            && self.rate_warn_input.text().trim().is_empty()
+        {
+            return None;
+        }
         let shown = self.shown_rate_warn().unwrap_or(DEFAULT_RATE_WARN);
         self.typed_rate_warn().filter(|typed| *typed != shown)
     }
@@ -1301,6 +1327,9 @@ impl ReportsPane {
                 .filter(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             self.active_buffer_mut().replace_text_in_range(None, &clean);
+            if self.active_input == BudgetInputField::RateLimitWarnPercent {
+                self.rate_warn_dirty = true;
+            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -1430,6 +1459,9 @@ impl EntityInputHandler for ReportsPane {
             .collect();
         self.active_buffer_mut()
             .replace_text_in_range(range_utf16, &clean);
+        if self.active_input == BudgetInputField::RateLimitWarnPercent {
+            self.rate_warn_dirty = true;
+        }
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
