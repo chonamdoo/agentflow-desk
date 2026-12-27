@@ -10,6 +10,7 @@ final class AccountManagementModel {
     private(set) var isStarting = false
     private(set) var isSending = false
     private(set) var isWorking = false
+    private(set) var isAccessRevoked = false
     private(set) var loginError: String?
     private(set) var pollError: String?
     private(set) var didSendCallback = false
@@ -40,7 +41,7 @@ final class AccountManagementModel {
     var canRelayCallback: Bool { repository.canRelayCallback }
 
     func addAccountAndLogIn(provider: ProviderId, alias: String) async {
-        guard !isStarting else { return }
+        guard !isStarting, !isAccessRevoked else { return }
         let current = beginFlow()
         do {
             let accountId: String
@@ -61,7 +62,7 @@ final class AccountManagementModel {
     }
 
     func logIn(accountId: String) async {
-        guard !isStarting else { return }
+        guard !isStarting, !isAccessRevoked else { return }
         let current = beginFlow()
         await Task { await start(accountId: accountId, generation: current) }.value
     }
@@ -95,6 +96,7 @@ final class AccountManagementModel {
     @discardableResult
     private func dropIfAccessLost(_ error: Error) -> Bool {
         guard Self.isAccessLost(error) else { return false }
+        isAccessRevoked = true
         reset()
         createdAccountId = nil
         impact = nil
@@ -211,6 +213,7 @@ final class AccountManagementModel {
     }
 
     func loadImpact(accountId: String) async {
+        guard !isAccessRevoked else { return }
         impact = nil
         actionError = nil
         let current = generation
@@ -233,9 +236,17 @@ final class AccountManagementModel {
         await perform { try await self.repository.deleteAccount(accountId: accountId) }
     }
 
+    func confirm(_ removal: AccountRemoval, accountId: String) async -> Bool {
+        let requestedFrom = generation
+        let isDone = removal == .logOut
+            ? await logOut(accountId: accountId)
+            : await delete(accountId: accountId)
+        return isDone && requestedFrom == generation
+    }
+
     @discardableResult
     private func perform(_ operation: () async throws -> Void) async -> Bool {
-        guard !isWorking else { return false }
+        guard !isWorking, !isAccessRevoked else { return false }
         isWorking = true
         defer { isWorking = false }
         actionError = nil

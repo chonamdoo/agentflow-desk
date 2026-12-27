@@ -305,10 +305,7 @@ struct AccountRemovalSheet: View {
             isFooterDisabled: AccountRemoval.isConfirmDisabled(impact: model.impact, isWorking: model.isWorking),
             onFooterAction: {
                 Task {
-                    let done = removal == .logOut
-                        ? await model.logOut(accountId: accountId)
-                        : await model.delete(accountId: accountId)
-                    if done { onClose() }
+                    if await model.confirm(removal, accountId: accountId) { onClose() }
                 }
             }
         ) {

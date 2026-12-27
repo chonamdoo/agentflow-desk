@@ -1,6 +1,7 @@
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
+import Factory
 import Foundation
 import XCTest
 
@@ -12,11 +13,21 @@ private actor LoginRepositoryDouble: AccountManagementRepository {
     private(set) var cancelled: [String] = []
     private let failures: [LoginStep: DomainError]
     private let holdsStart: Bool
+    private let holdsLogOut: Bool
     private var startGate: CheckedContinuation<Void, Never>?
+    private var logOutGate: CheckedContinuation<Void, Never>?
 
-    init(failures: [LoginStep: DomainError] = [:], holdsStart: Bool = false) {
+    init(failures: [LoginStep: DomainError] = [:], holdsStart: Bool = false, holdsLogOut: Bool = false) {
         self.failures = failures
         self.holdsStart = holdsStart
+        self.holdsLogOut = holdsLogOut
+    }
+
+    var isLogOutWaiting: Bool { logOutGate != nil }
+
+    func releaseLogOut() {
+        logOutGate?.resume()
+        logOutGate = nil
     }
 
     nonisolated var canRelayCallback: Bool { true }
@@ -65,7 +76,9 @@ private actor LoginRepositoryDouble: AccountManagementRepository {
         try fail(.impact)
         return AccountRemovalImpact()
     }
-    func logOut(accountId: String) async throws {}
+    func logOut(accountId: String) async throws {
+        if holdsLogOut { await withCheckedContinuation { logOutGate = $0 } }
+    }
     func deleteAccount(accountId: String) async throws {}
 }
 
@@ -217,6 +230,7 @@ final class AccountManagementTests: XCTestCase {
                 }
                 try await waitUntil { model.attempt == nil && changes >= 1 }
                 XCTAssertNil(model.attempt, "\(step) \(loss)")
+                XCTAssertTrue(model.isAccessRevoked, "\(step) \(loss)")
                 XCTAssertEqual(changes, 1, "\(step) \(loss)")
                 XCTAssertEqual(model.pasted, "")
                 model.close()
@@ -224,6 +238,70 @@ final class AccountManagementTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testALateLogOutAnswerDoesNotCloseTheSheetOpenedAfterIt() async throws {
+        let repository = LoginRepositoryDouble(holdsLogOut: true)
+        let model = AccountManagementModel(repository: repository, pollInterval: .seconds(60), onChanged: {})
+        let first = Task { await model.confirm(.logOut, accountId: "acc-a") }
+        try await waitUntil { await repository.isLogOutWaiting }
+        model.close()
+        await model.logIn(accountId: "acc-b")
+        await repository.releaseLogOut()
+        let closesSheet = await first.value
+        XCTAssertFalse(closesSheet)
+        XCTAssertEqual(model.attempt?.accountId, "acc-b")
+        XCTAssertEqual(model.attempt?.state, .awaitingUser)
+        let cancelled = await repository.cancelled
+        XCTAssertEqual(cancelled, [])
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testARefusalClosesTheSheetEvenWhenTheAccountListCannotBeReadAgain() async throws {
+        let desk = try await ScreenActionDesk()
+        desk.server.reply(
+            "GET /api/snapshot",
+            """
+            {"settings":{"mobile":{}},"providers":[{"id":"claude","displayName":"Claude","loginCommand":"claude","capabilities":{"officialLogin":true,"identityVerification":true,"isolatedMultiProfile":true}}]}
+            """
+        )
+        desk.server.reply("GET /api/provider-accounts", #"{"accounts":[],"mobileAllowAccountManagement":true}"#)
+        desk.server.reply(
+            "POST /api/provider-accounts", status: 403,
+            #"{"error":{"code":"forbidden","message":"Mobile provider account management is not enabled."}}"#
+        )
+        Container.shared.manager.reset()
+        Scope.singleton.reset()
+        defer {
+            Container.shared.manager.reset()
+            Scope.singleton.reset()
+        }
+        Container.shared.apiClient.register { desk.api }
+        Container.shared.remoteProfileStore.register { desk.profiles }
+        Container.shared.biometricSigner.register { ScreenActionSigner() }
+        let stores = AppStores(receivesSystemNotifications: false)
+        let store = stores.accountFailover
+        let screen = HostedScreen(
+            AccountFailoverSettingsContainer(store: store, canEditWorkspace: true, managementHost: desk.profile)
+        )
+        defer { screen.close() }
+        screen.show()
+        await waitForScreen("계정 추가 버튼") { screen.settle(); return screen.isEnabled("connected-account-add-claude") }
+        XCTAssertTrue(screen.press("connected-account-add-claude"))
+        await waitForScreen("계정 추가 시트") { screen.settle(); return screen.element("account-add-sheet") != nil }
+        desk.server.reply("GET /api/snapshot", status: 500, #"{"error":{"code":"internal","message":"down"}}"#)
+        XCTAssertTrue(screen.press(label: "추가하고 로그인"))
+        await waitForScreen("갱신 실패") { screen.settle(); return store.state.settingsSlice.errorMessage != nil }
+        await waitForScreen("시트 닫힘") {
+            screen.settle()
+            return screen.element("account-add-sheet") == nil && screen.element("account-login-sheet") == nil
+        }
+        XCTAssertTrue(store.state.settingsSlice.allowAccountManagement)
+        XCTAssertNil(screen.element("connected-account-add-claude"))
+        XCTAssertEqual(desk.server.requests("POST /api/provider-accounts").count, 1)
+    }
+    #endif
 
     private func account(_ id: String, authMode: String) -> ProviderAccountItem {
         ProviderAccountItem(id: id, provider: .claude, label: id, authMode: authMode, enabled: true, priority: 0)

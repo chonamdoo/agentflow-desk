@@ -39,7 +39,7 @@ struct AccountFailoverSettingsContainer: View {
             onRetryLoad: { store.send(.load) },
             management: management,
             canManageAccounts: canEditWorkspace
-                && management != nil
+                && management?.isAccessRevoked == false
                 && store.state.settingsSlice.allowAccountManagement
         )
         .task { store.send(.load) }
