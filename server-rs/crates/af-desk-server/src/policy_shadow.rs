@@ -1488,6 +1488,20 @@ fn evaluate_session_autonomy_with(
     effective_autonomy(&input)
 }
 
+pub struct PolicySessionEventEnricher;
+
+impl crate::event_hub::SessionEventEnricher for PolicySessionEventEnricher {
+    fn enrich_session_events(
+        &self,
+        db: &DeskDb,
+        data_dir: &Path,
+        events: &mut [af_desk_db::models::EventRecord],
+        is_replay: bool,
+    ) {
+        enrich_session_events_effective_autonomy(db, data_dir, events, is_replay);
+    }
+}
+
 fn load_settings_for_effective_autonomy(data_dir: &Path) -> Option<Value> {
     af_desk_db::settings::try_read_settings_json(data_dir).ok()
 }
@@ -1572,6 +1586,120 @@ pub fn populate_sessions_effective_autonomy_on_db(
         return;
     };
     populate_sessions_effective_autonomy_with_settings(db, &settings, sessions);
+}
+
+pub fn enrich_session_events_effective_autonomy(
+    db: &DeskDb,
+    data_dir: &Path,
+    events: &mut [af_desk_db::models::EventRecord],
+    is_replay: bool,
+) {
+    if is_replay {
+        return;
+    }
+    let mut targets: Vec<(usize, Option<String>, Option<SessionRecord>)> = Vec::new();
+    let mut unique_ids: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(
+            ev.event_type.as_str(),
+            "session.created" | "session.updated" | "session.archived"
+        ) && let Some(session_val) = ev.payload.get("session").filter(|v| v.is_object())
+        {
+            let sid = session_val
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(ToString::to_string);
+            let parsed = if let Some(expected_sid) = sid.as_deref() {
+                serde_json::from_value::<SessionRecord>(session_val.clone())
+                    .ok()
+                    .filter(|snap| snap.id.trim() == expected_sid)
+            } else {
+                None
+            };
+            if let Some(sid_ref) = sid.as_deref()
+                && seen.insert(sid_ref.to_string())
+            {
+                unique_ids.push(sid_ref.to_string());
+            }
+            targets.push((idx, sid, parsed));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let Some(settings) = load_settings_for_effective_autonomy(data_dir) else {
+        for (idx, _, _) in targets {
+            if let Some(obj) = events[idx]
+                .payload
+                .get_mut("session")
+                .and_then(Value::as_object_mut)
+            {
+                obj.insert(
+                    "effectiveAutonomy".to_string(),
+                    Value::String(AutonomyLevel::ReadOnly.as_str().to_string()),
+                );
+            }
+        }
+        return;
+    };
+    let db_by_id: std::collections::HashMap<String, SessionRecord> = if unique_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        db.list_sessions_for_permission_cap(&unique_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect()
+    };
+    let mut eval_sessions: Vec<SessionRecord> = Vec::with_capacity(targets.len());
+    let mut resolved_idx: Vec<(usize, bool)> = Vec::with_capacity(targets.len());
+    for (ev_idx, sid, parsed) in targets {
+        match (sid.as_deref(), parsed) {
+            (Some(sid_str), Some(mut snap)) => {
+                if let Some(db_row) = db_by_id.get(sid_str) {
+                    snap.start_meta = db_row.start_meta.clone();
+                    resolved_idx.push((ev_idx, true));
+                    eval_sessions.push(snap);
+                } else {
+                    resolved_idx.push((ev_idx, false));
+                }
+            }
+            _ => {
+                resolved_idx.push((ev_idx, false));
+            }
+        }
+    }
+    let cache = SessionAutonomyCache::load(db, &eval_sessions);
+    let lookup = AutonomyLookup::Cache(&cache);
+    let mut eval_cursor = 0usize;
+    for (ev_idx, has_session) in resolved_idx {
+        let eff = if has_session {
+            let sess = &eval_sessions[eval_cursor];
+            eval_cursor += 1;
+            let turn_prov = resolve_running_turn_provenance_with(lookup, &sess.id);
+            let (autonomy, _) =
+                evaluate_session_autonomy_with(lookup, &settings, sess, None, turn_prov);
+            autonomy.as_str().to_string()
+        } else {
+            AutonomyLevel::ReadOnly.as_str().to_string()
+        };
+        if let Some(obj) = events[ev_idx]
+            .payload
+            .get_mut("session")
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("effectiveAutonomy".to_string(), Value::String(eff));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4888,6 +5016,192 @@ mod tests {
             db_err_batch[0].effective_autonomy.as_deref(),
             Some("read_only")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrich_session_events_preserves_event_snapshot_and_fails_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-ev-snap-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess_plan = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "cwd": "/tmp"
+            }),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET plan_mode = 0 WHERE id = ?1",
+                af_desk_db::rusqlite::params![sess_plan.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sess_now = db.get_session(&sess_plan.id).unwrap();
+        assert!(!sess_now.plan_mode);
+
+        let mut events = vec![
+            af_desk_db::models::EventRecord {
+                seq: 1,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.created".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_plan).unwrap() }),
+                ts: "2026-12-25T00:00:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 2,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+                ts: "2026-12-25T00:01:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 3,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.archived".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+                ts: "2026-12-25T00:02:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 4,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "id": sess_plan.id, "autonomy": "full" } }),
+                ts: "2026-12-25T00:03:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 5,
+                session_id: None,
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "effectiveAutonomy": "full" } }),
+                ts: "2026-12-25T00:04:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 6,
+                session_id: Some("missing-session".to_string()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "id": "missing-session", "effectiveAutonomy": "full" } }),
+                ts: "2026-12-25T00:05:00Z".to_string(),
+            },
+        ];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut events, false);
+        assert_eq!(
+            events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(events[1].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(events[2].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(
+            events[3].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[4].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[5].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+
+        let mut replay_events = vec![
+            af_desk_db::models::EventRecord {
+                seq: 10,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.created".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_plan).unwrap() }),
+                ts: "2026-12-25T00:00:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 11,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": {
+                        "id": sess_plan.id,
+                        "effectiveAutonomy": "supervised"
+                    }
+                }),
+                ts: "2026-12-25T00:01:00Z".to_string(),
+            },
+        ];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut replay_events, true);
+        assert!(
+            replay_events[0].payload["session"]
+                .get("effectiveAutonomy")
+                .is_none()
+        );
+        assert_eq!(
+            replay_events[1].payload["session"]["effectiveAutonomy"],
+            "supervised"
+        );
+
+        std::fs::write(dir.join("settings.json"), "{invalid").unwrap();
+        let mut corrupt_events = vec![af_desk_db::models::EventRecord {
+            seq: 12,
+            session_id: Some(sess_plan.id.clone()),
+            event_type: "session.updated".to_string(),
+            payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+            ts: "2026-12-25T00:06:00Z".to_string(),
+        }];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut corrupt_events, false);
+        assert_eq!(
+            corrupt_events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_db_events_enriches_live_session_events_via_wired_enricher() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-ev-hub-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "supervised" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let db = std::sync::Arc::new(db);
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        realtime.set_data_dir(Some(dir.clone()));
+        realtime.set_session_event_enricher(Some(std::sync::Arc::new(PolicySessionEventEnricher)));
+        let mut rx = realtime.subscribe();
+
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        crate::event_hub::sync_db_events_and_notify(&db, &realtime).await;
+
+        let mut saw_created = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.event_type == "session.created" && ev.session_id.as_deref() == Some(&sess.id) {
+                assert_eq!(ev.payload["session"]["autonomy"], "full");
+                assert_eq!(ev.payload["session"]["effectiveAutonomy"], "supervised");
+                saw_created = true;
+            }
+        }
+        assert!(saw_created);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

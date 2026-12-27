@@ -299,6 +299,14 @@ async fn drain_ws_events_to_head(
                 drain_subagent_control.as_deref(),
                 is_replay,
             );
+            if let Some(dir) = drain_data_dir.as_deref() {
+                crate::policy_shadow::enrich_session_events_effective_autonomy(
+                    d,
+                    dir,
+                    &mut events,
+                    is_replay,
+                );
+            }
             crate::features::read_api::registry::Registry::events(d, &mut events)?;
             Ok((events, last_raw_seq, page_len))
         })

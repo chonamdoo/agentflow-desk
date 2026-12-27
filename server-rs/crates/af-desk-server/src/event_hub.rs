@@ -46,10 +46,22 @@ pub struct Batch4State {
     delegation_poll_interval: std::sync::Mutex<Option<Duration>>,
     host_mode: std::sync::Mutex<Option<crate::routes_wave0::HostModeHandle>>,
     setup_status_cache: std::sync::Mutex<Option<Arc<dyn ProviderLoginStatusCache>>>,
+    session_event_enricher: std::sync::Mutex<Option<Arc<dyn SessionEventEnricher>>>,
+    data_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 pub trait ProviderLoginStatusCache: Send + Sync {
     fn invalidate_provider(&self, provider_id: &str);
+}
+
+pub trait SessionEventEnricher: Send + Sync {
+    fn enrich_session_events(
+        &self,
+        db: &DeskDb,
+        data_dir: &std::path::Path,
+        events: &mut [af_desk_db::models::EventRecord],
+        is_replay: bool,
+    );
 }
 
 impl Default for Batch4State {
@@ -74,6 +86,8 @@ impl Default for Batch4State {
             delegation_poll_interval: std::sync::Mutex::new(None),
             host_mode: std::sync::Mutex::new(None),
             setup_status_cache: std::sync::Mutex::new(None),
+            session_event_enricher: std::sync::Mutex::new(None),
+            data_dir: std::sync::Mutex::new(None),
         }
     }
 }
@@ -129,6 +143,29 @@ impl Batch4State {
         if let Ok(mut guard) = self.host_mode.lock() {
             *guard = handle;
         }
+    }
+
+    pub fn set_data_dir(&self, data_dir: Option<std::path::PathBuf>) {
+        if let Ok(mut guard) = self.data_dir.lock() {
+            *guard = data_dir;
+        }
+    }
+
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.data_dir.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn set_session_event_enricher(&self, enricher: Option<Arc<dyn SessionEventEnricher>>) {
+        if let Ok(mut guard) = self.session_event_enricher.lock() {
+            *guard = enricher;
+        }
+    }
+
+    pub fn session_event_enricher(&self) -> Option<Arc<dyn SessionEventEnricher>> {
+        self.session_event_enricher
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub fn current_host_mode(&self) -> af_protocol::host_mode::HostMode {
@@ -222,8 +259,14 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
     let mut scan = realtime.last_broadcast_seq.load(Ordering::Acquire);
     while scan < target {
         let page_from = scan;
+        let data_dir = realtime.data_dir();
+        let enricher = realtime.session_event_enricher();
         let Ok(events) = run_db(db, move |d| {
-            d.list_events_in_range(page_from, target, EVENT_DRAIN_PAGE_SIZE)
+            let mut events = d.list_events_in_range(page_from, target, EVENT_DRAIN_PAGE_SIZE)?;
+            if let (Some(dir), Some(enricher)) = (data_dir.as_deref(), enricher.as_deref()) {
+                enricher.enrich_session_events(d, dir, &mut events, false);
+            }
+            Ok(events)
         })
         .await
         else {
