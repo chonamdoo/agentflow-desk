@@ -309,6 +309,12 @@ systemctl enable afdesk-boot-guard.service >/dev/null
 exec 9>&-
 systemctl start afdesk-boot-guard.service
 
+BOOT_MODE=$(cat /run/afdesk/mode 2>/dev/null || echo unknown)
+if [ "$BOOT_MODE" = "quarantine" ]; then
+  echo "provision.sh: host is in quarantine; skipping af scope init and server start (adopt the data disk before resuming)"
+  exit 0
+fi
+
 systemctl start "user@${AFDESK_UID}.service"
 if [ -x /usr/local/bin/af ]; then
   sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \

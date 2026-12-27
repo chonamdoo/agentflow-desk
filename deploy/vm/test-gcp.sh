@@ -637,7 +637,7 @@ cat > "$MOCK_BIN_DEPLOY/gcloud" <<EOF
 set -euo pipefail
 printf '%s\n' "\$*" >> "$MOCK_LOG"
 case "\$*" in
-  *"compute firewall-rules list "*) [ "\${FAKE_FIREWALL:-}" != audit ] || exit 9; cat "$TMP_DIR/fw-good-v6.json" ;;
+  *"compute firewall-rules list "*) [ "\${FAKE_FIREWALL:-}" != audit ] || exit 9; cat "\${FAKE_FW_JSON:-$TMP_DIR/fw-good-v6.json}" ;;
   *"compute firewall-rules delete "*) [ "\${FAKE_FIREWALL:-}" != delete ] || exit 9 ;;
   *"compute scp "*) tar -tzf "\$3" > "$TMP_DIR/deploy-files.txt" ;;
   *"compute ssh "*"sudo -n true"*) ;;
@@ -692,30 +692,68 @@ else
   fail "mocked gcloud: cloud-host.sh deploy builds the main commit and hands the bundle to hostctl"
 fi
 
+sed 's/"afdesk-vm"/"staging-vm"/g' "$TMP_DIR/fw-good-v6.json" > "$TMP_DIR/fw-staging-v6.json"
 : > "$MOCK_LOG"
-if env PATH="$MOCK_BIN_DEPLOY:$PATH" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
+if env PATH="$MOCK_BIN_DEPLOY:$PATH" FAKE_FW_JSON="$TMP_DIR/fw-staging-v6.json" bash "$DEPLOY_REPO/deploy/vm/gcp/cloud-host.sh" \
     deploy --init-layout --instance staging-vm --project test-proj --desk-home "$TMP_DIR/desk-home-deploy" >/dev/null 2>&1 && \
-   grep -q 'firewall-rules create afdesk-bootstrap-iap-ssh-staging-vm ' "$MOCK_LOG" && \
-   grep -q 'firewall-rules delete afdesk-bootstrap-iap-ssh-staging-vm ' "$MOCK_LOG" && \
+   grep -Eq 'firewall-rules create afdesk-iap-staging-vm-[0-9a-f]{8} .*--target-tags=staging-vm' "$MOCK_LOG" && \
+   grep -Eq 'firewall-rules delete afdesk-iap-staging-vm-[0-9a-f]{8} ' "$MOCK_LOG" && \
+   grep -Eq 'firewall-rules list --project=test-proj' "$MOCK_LOG" && \
    grep -Fq 'bash "$WORK/vm/provision.sh" --gcp-iap-ssh' "$TMP_DIR/deploy-remote.sh"; then
-  pass "cloud-host.sh deploy --init-layout --instance uses per-instance IAP rule and --gcp-iap-ssh"
+  pass "cloud-host.sh deploy --init-layout --instance uses hashed IAP rule, instance tag, and --gcp-iap-ssh"
 else
-  fail "cloud-host.sh deploy --init-layout --instance uses per-instance IAP rule and --gcp-iap-ssh"
+  fail "cloud-host.sh deploy --init-layout --instance uses hashed IAP rule, instance tag, and --gcp-iap-ssh"
+fi
+
+LONG_INSTANCE="my-very-long-instance-name-with-many-characters-0123456789abcde"
+DRY_CLOUD_LONG=$(bash "$GCP_DIR/cloud-host.sh" up --project test-proj --instance "$LONG_INSTANCE" --dry-run)
+LONG_RULE=$(printf '%s\n' "$DRY_CLOUD_LONG" | sed -nE 's/.*\((afdesk-iap-[a-z0-9-]+-[0-9a-f]{8}),.*/\1/p' | head -n 1)
+if [ -n "$LONG_RULE" ] && [ "${#LONG_RULE}" -le 63 ] && \
+   grep -q -- "--tag ${LONG_INSTANCE}" <<< "$DRY_CLOUD_LONG"; then
+  pass "cloud-host.sh caps custom IAP_RULE_NAME within 63 chars and isolates --tag"
+else
+  fail "cloud-host.sh caps custom IAP_RULE_NAME within 63 chars and isolates --tag (rule='$LONG_RULE')"
+fi
+
+DRY_FW_CUSTOM=$(env -u GCP_PROJECT PATH=/usr/bin:/bin bash "$GCP_DIR/firewall-zero-ingress.sh" --dry-run --include-ipv6 --tag "$LONG_INSTANCE")
+if printf '%s\n' "$DRY_FW_CUSTOM" | grep -Eq 'firewall-rules create afdesk-deny-[a-z0-9-]+-[0-9a-f]{8} ' && \
+   printf '%s\n' "$DRY_FW_CUSTOM" | grep -Eq 'firewall-rules create afdesk-deny-[a-z0-9-]+-[0-9a-f]{8}-v6 ' && \
+   ! printf '%s\n' "$DRY_FW_CUSTOM" | grep -q 'afdesk-deny-all-ingress'; then
+  pass "firewall-zero-ingress.sh isolates deny rule names for custom --tag"
+else
+  fail "firewall-zero-ingress.sh isolates deny rule names for custom --tag"
 fi
 
 if ! grep -Eq -- '--data-disk-size|--boot-disk-size' <<< "$DRY_CLOUD_UP" && \
    DRY_CLOUD_SIZED=$(bash "$GCP_DIR/cloud-host.sh" up --project test-proj --instance staging-vm --data-disk-size 200GB --boot-disk-size 50GB --dry-run) && \
    grep -q -- '--data-disk-size 200GB' <<< "$DRY_CLOUD_SIZED" && \
    grep -q -- '--boot-disk-size 50GB' <<< "$DRY_CLOUD_SIZED" && \
-   grep -q 'afdesk-bootstrap-iap-ssh-staging-vm' <<< "$DRY_CLOUD_SIZED"; then
-  pass "cloud-host.sh up --dry-run forwards optional disk sizes and per-instance IAP rule"
+   grep -Eq 'afdesk-iap-staging-vm-[0-9a-f]{8}' <<< "$DRY_CLOUD_SIZED"; then
+  pass "cloud-host.sh up --dry-run forwards optional disk sizes and hashed IAP rule"
 else
-  fail "cloud-host.sh up --dry-run forwards optional disk sizes and per-instance IAP rule"
+  fail "cloud-host.sh up --dry-run forwards optional disk sizes and hashed IAP rule"
+fi
+
+DISK_SIZE_VALID=1
+for bad_size_args in \
+  "--data-disk-size --dry-run" \
+  "--data-disk-size 0GB" \
+  "--boot-disk-size 50GiB" \
+  "--data-disk-size 100MB"; do
+  rc=0
+  bash "$GCP_DIR/cloud-host.sh" up --project test-proj $bad_size_args >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ]; then
+    DISK_SIZE_VALID=0
+  fi
+done
+if [ "$DISK_SIZE_VALID" -eq 1 ]; then
+  pass "cloud-host.sh rejects invalid disk size values with exit 2"
+else
+  fail "cloud-host.sh rejects invalid disk size values with exit 2"
 fi
 
 assert_grep "afdesk-server.service sets AF_BIN=/usr/local/bin/af" '^Environment=AF_BIN=/usr/local/bin/af$' "$SCRIPT_DIR/systemd/user/afdesk-server.service"
 assert_not_grep "nftables-afdesk.conf remains vendor-neutral without GCP IAP CIDR" '35\.235\.240\.0/20' "$SCRIPT_DIR/firewall/nftables-afdesk.conf"
-assert_grep "cloud-host.sh falls back to sibling ../agentFlow checkout" '\.\./agentFlow/\.git' "$GCP_DIR/cloud-host.sh"
 
 RENDER_FN="$TMP_DIR/render-nft.sh"
 sed -n '/^render_nftables_rules() {$/,/^}$/p' "$SCRIPT_DIR/provision.sh" > "$RENDER_FN"
@@ -728,21 +766,30 @@ else
   fail "provision.sh --gcp-iap-ssh conditionally appends GCP IAP SSH nftables rule"
 fi
 
+QUAR_SNIPPET="$TMP_DIR/quar-snippet.sh"
+sed -n '/^BOOT_MODE=/,/^systemctl start "user@/p' "$SCRIPT_DIR/provision.sh" > "$QUAR_SNIPPET"
+QUAR_OUT=$(bash -c "set -euo pipefail; cat() { printf 'quarantine\n'; }; . '$QUAR_SNIPPET'")
+if grep -q 'quarantine' <<< "$QUAR_OUT" && ! grep -q 'user@' <<< "$QUAR_OUT"; then
+  pass "provision.sh skips af scope init and user start in quarantine"
+else
+  fail "provision.sh skips af scope init and user start in quarantine"
+fi
+
 DISK_SNIPPET="$TMP_DIR/disk-snippet.sh"
-sed -n '/^FORMATTED_DATA_DISK=0$/,/^bash "\$WORK\/vm\/provision.sh" "\${PROVISION_ARGS\[@\]}"$/p' "$GCP_DIR/cloud-host.sh" > "$DISK_SNIPPET"
+sed -n '/^INIT_BINDING_PENDING=/,/^if \[ "\$HOST_MODE" = "boot-hold" \]; then$/p' "$GCP_DIR/cloud-host.sh" |
+  sed -e 's|/var/lib/afdesk/init-binding-pending|'"$TMP_DIR"'/var-lib/init-binding-pending|g' \
+      -e 's|/var/lib/afdesk/binding\.json|'"$TMP_DIR"'/var-lib/binding.json|g' \
+      -e 's|/var/lib/afdesk|'"$TMP_DIR"'/var-lib|g' \
+      -e 's|/usr/local/sbin/afdesk-hostctl|'"$TMP_DIR"'/disk-stub/afdesk-hostctl|g' \
+      -e '$d' > "$DISK_SNIPPET"
 DISK_STUB="$TMP_DIR/disk-stub"
-mkdir -p "$DISK_STUB" "$TMP_DIR/work/vm"
+mkdir -p "$DISK_STUB" "$TMP_DIR/work/vm" "$TMP_DIR/var-lib"
 cat > "$DISK_STUB/blkid" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *"-s TYPE"*)
     [ -n "${FAKE_BLKID_TYPE_RC:-}" ] && [ "$FAKE_BLKID_TYPE_RC" -ne 0 ] && exit "$FAKE_BLKID_TYPE_RC"
     [ -n "${FAKE_BLKID_TYPE:-}" ] && printf '%s\n' "$FAKE_BLKID_TYPE"
-    exit 0
-    ;;
-  *"-s PTTYPE"*)
-    [ -n "${FAKE_BLKID_PTTYPE_RC:-}" ] && [ "$FAKE_BLKID_PTTYPE_RC" -ne 0 ] && exit "$FAKE_BLKID_PTTYPE_RC"
-    [ -n "${FAKE_BLKID_PTTYPE:-}" ] && printf '%s\n' "$FAKE_BLKID_PTTYPE"
     exit 0
     ;;
 esac
@@ -756,68 +803,78 @@ cat > "$DISK_STUB/install" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
+cat > "$DISK_STUB/afdesk-hostctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'mode=%s\n' "${FAKE_HOST_MODE:-boot-hold}"
+EOF
 cat > "$TMP_DIR/work/vm/provision.sh" <<'EOF'
 #!/usr/bin/env bash
 printf 'PROV %s\n' "$*" >> "$DISK_LOG"
+if [ "${FAKE_PROV_FAIL:-0}" -eq 1 ]; then
+  exit 1
+fi
+if [ "${FAKE_WRITE_BINDING:-1}" -eq 1 ]; then
+  printf '{}\n' > "$BINDING_DST"
+fi
 EOF
-chmod +x "$DISK_STUB/blkid" "$DISK_STUB/mkfs.ext4" "$DISK_STUB/install" "$TMP_DIR/work/vm/provision.sh"
+chmod +x "$DISK_STUB/blkid" "$DISK_STUB/mkfs.ext4" "$DISK_STUB/install" "$DISK_STUB/afdesk-hostctl" "$TMP_DIR/work/vm/provision.sh"
 BLANK_DEV="$TMP_DIR/blank.img"
-NONZERO_DEV="$TMP_DIR/nonzero.img"
-dd if=/dev/zero of="$BLANK_DEV" bs=1048576 count=1 status=none
-dd if=/dev/zero of="$NONZERO_DEV" bs=1048576 count=1 status=none
-printf 'X' | dd of="$NONZERO_DEV" bs=1 seek=524288 count=1 conv=notrunc status=none
+dd if=/dev/zero of="$BLANK_DEV" bs=1024 count=4 status=none
 
 run_disk_case() {
   : > "$TMP_DIR/disk.log"
   env PATH="$DISK_STUB:$PATH" DISK_LOG="$TMP_DIR/disk.log" WORK="$TMP_DIR/work" \
+    BINDING_DST="$TMP_DIR/var-lib/binding.json" \
     NEW_DATA_DISK="$1" DATA_DEV="$2" \
     FAKE_BLKID_TYPE="${3:-}" FAKE_BLKID_TYPE_RC="${4:-2}" \
-    FAKE_BLKID_PTTYPE="${5:-}" FAKE_BLKID_PTTYPE_RC="${6:-2}" \
+    FAKE_PROV_FAIL="${5:-0}" FAKE_WRITE_BINDING="${6:-1}" \
+    FAKE_HOST_MODE="${7:-boot-hold}" \
     bash -c "set -euo pipefail; . '$DISK_SNIPPET'"
 }
 
-if run_disk_case 1 "$BLANK_DEV" "" 2 "" 2 && \
+rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
+if ! run_disk_case 1 "$BLANK_DEV" "" 2 1 0 boot-hold >/dev/null 2>&1 && \
+   [ -f "$TMP_DIR/var-lib/init-binding-pending" ] && \
    grep -q '^MKFS -L afdesk-data ' "$TMP_DIR/disk.log" && \
-   grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
-   grep -q -- '--init-binding' "$TMP_DIR/disk.log"; then
-  pass "cloud-host.sh formats NEW_DATA_DISK=1 and passes --gcp-iap-ssh --init-binding"
-else
-  fail "cloud-host.sh formats NEW_DATA_DISK=1 and passes --gcp-iap-ssh --init-binding"
-fi
-
-if run_disk_case 0 "$BLANK_DEV" "" 2 "" 2 && \
-   grep -q '^MKFS -L afdesk-data ' "$TMP_DIR/disk.log" && \
-   grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
-   grep -q -- '--init-binding' "$TMP_DIR/disk.log"; then
-  pass "cloud-host.sh safely formats blank retry disk and passes --init-binding"
-else
-  fail "cloud-host.sh safely formats blank retry disk and passes --init-binding"
-fi
-
-if run_disk_case 0 "$NONZERO_DEV" "ext4" 0 "" 2 && \
+   run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold >/dev/null 2>&1 && \
    ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
    grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
-   ! grep -q -- '--init-binding' "$TMP_DIR/disk.log"; then
-  pass "cloud-host.sh keeps existing ext4 disk without formatting or --init-binding"
+   grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
+   [ -f "$TMP_DIR/var-lib/binding.json" ] && \
+   [ ! -e "$TMP_DIR/var-lib/init-binding-pending" ]; then
+  pass "cloud-host.sh recovers interrupted first bootstrap via init-binding-pending without reformatting"
 else
-  fail "cloud-host.sh keeps existing ext4 disk without formatting or --init-binding"
+  fail "cloud-host.sh recovers interrupted first bootstrap via init-binding-pending without reformatting"
+fi
+
+rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
+QUAR_UP_ERR="$TMP_DIR/quar-up.err"
+if ! run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 0 quarantine >/dev/null 2>"$QUAR_UP_ERR" && \
+   ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
+   grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
+   ! grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
+   grep -q 'quarantine' "$QUAR_UP_ERR" && \
+   grep -q 'adopt' "$QUAR_UP_ERR" && \
+   ! grep -q 'check journalctl' "$QUAR_UP_ERR"; then
+  pass "cloud-host.sh skips --init-binding on existing ext4 and prints adopt guidance on quarantine"
+else
+  fail "cloud-host.sh skips --init-binding on existing ext4 and prints adopt guidance on quarantine"
 fi
 
 DISK_REFUSE_OK=1
 for bad_case in \
-  "$NONZERO_DEV::2::2" \
-  "$BLANK_DEV::2:gpt:0" \
-  "$BLANK_DEV:xfs:0::2" \
-  "$BLANK_DEV::1::2"; do
-  IFS=: read -r dev ftype frc ptype prc <<< "$bad_case"
-  if run_disk_case 0 "$dev" "$ftype" "$frc" "$ptype" "$prc" >/dev/null 2>&1 || grep -q '^MKFS ' "$TMP_DIR/disk.log"; then
+  ":2" \
+  "xfs:0" \
+  ":1"; do
+  IFS=: read -r ftype frc <<< "$bad_case"
+  if run_disk_case 0 "$BLANK_DEV" "$ftype" "$frc" 0 0 boot-hold >/dev/null 2>&1 || grep -q '^MKFS ' "$TMP_DIR/disk.log"; then
     DISK_REFUSE_OK=0
   fi
 done
 if [ "$DISK_REFUSE_OK" -eq 1 ]; then
-  pass "cloud-host.sh refuses non-zero, partitioned, non-ext4, and blkid-error disks"
+  pass "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks"
 else
-  fail "cloud-host.sh refuses non-zero, partitioned, non-ext4, and blkid-error disks"
+  fail "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks"
 fi
 
 BASH32_BIN="$TMP_DIR/bin-bash32"
@@ -844,6 +901,17 @@ if ! grep -q 'unbound variable' "$BASH32_ERR" && \
   pass "cloud-host.sh up handles empty CREATE_EXTRA under /bin/bash 3.2"
 else
   fail "cloud-host.sh up handles empty CREATE_EXTRA under /bin/bash 3.2"
+fi
+
+: > "$MOCK_LOG"
+env PATH="$BASH32_BIN:$PATH" bash "$GCP_DIR/cloud-host.sh" up \
+  --project test-proj --data-disk-size 200GB --boot-disk-size 50GB \
+  --desk-home "$TMP_DIR/desk-home-sized" >/dev/null 2>&1 || true
+if grep -q 'compute disks create afdesk-vm-data .*--size=200GB' "$MOCK_LOG" && \
+   grep -q 'compute instances create afdesk-vm .*--boot-disk-size=50GB' "$MOCK_LOG"; then
+  pass "mocked gcloud: cloud-host.sh up passes --data-disk-size and --boot-disk-size to create-vm.sh"
+else
+  fail "mocked gcloud: cloud-host.sh up passes --data-disk-size and --boot-disk-size to create-vm.sh"
 fi
 
 deploy_git commit -q --allow-empty -m not-main

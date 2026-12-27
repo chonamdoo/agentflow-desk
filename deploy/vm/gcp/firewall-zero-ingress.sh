@@ -6,6 +6,7 @@ PROJECT="${GCP_PROJECT:-}"
 NETWORK="default"
 NETWORK_TAG="afdesk-vm"
 RULE_NAME="afdesk-deny-all-ingress"
+RULE_NAME_EXPLICIT=0
 PRIORITY="100"
 INCLUDE_IPV6=0
 CHECK_ONLY=0
@@ -30,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     --project)       shift; PROJECT="${1:-}"; [ -n "$PROJECT" ] || usage ;;
     --network)       shift; NETWORK="${1:-}"; [ -n "$NETWORK" ] || usage ;;
     --tag)           shift; NETWORK_TAG="${1:-}"; [ -n "$NETWORK_TAG" ] || usage ;;
-    --rule-name)     shift; RULE_NAME="${1:-}"; [ -n "$RULE_NAME" ] || usage ;;
+    --rule-name)     shift; RULE_NAME="${1:-}"; RULE_NAME_EXPLICIT=1; [ -n "$RULE_NAME" ] || usage ;;
     --priority)      shift; PRIORITY="${1:-}"; [ -n "$PRIORITY" ] || usage ;;
     --include-ipv6)  INCLUDE_IPV6=1 ;;
     --check)         CHECK_ONLY=1 ;;
@@ -59,6 +60,15 @@ validate_gcp_name() {
 
 validate_gcp_name "network" "$NETWORK"
 validate_gcp_name "tag" "$NETWORK_TAG"
+if [ "$NETWORK_TAG" != "afdesk-vm" ] && [ "$RULE_NAME_EXPLICIT" -eq 0 ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    RULE_HASH=$(printf '%s' "$NETWORK_TAG" | sha256sum | cut -c1-8)
+  else
+    RULE_HASH=$(printf '%s' "$NETWORK_TAG" | shasum -a 256 | cut -c1-8)
+  fi
+  RULE_SHORT=$(printf '%s' "$NETWORK_TAG" | cut -c1-35 | sed -E 's/-+$//')
+  RULE_NAME="afdesk-deny-${RULE_SHORT}-${RULE_HASH}"
+fi
 validate_gcp_name "rule-name" "$RULE_NAME"
 
 if ! printf '%s' "$PRIORITY" | grep -Eq '^[0-9]+$' || [ "$PRIORITY" -gt 65535 ]; then

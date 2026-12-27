@@ -22,6 +22,7 @@ INSTANCE_NAME="afdesk-vm"
 MACHINE_TYPE="e2-standard-4"
 NETWORK="default"
 NETWORK_TAG="afdesk-vm"
+TAG_EXPLICIT=0
 DEVICE_NAME="afdesk-data"
 DATA_DISK_NAME=""
 DATA_DISK_SIZE=""
@@ -105,6 +106,15 @@ case "$SUBCMD" in
     ;;
 esac
 
+validate_disk_size() {
+  local flag="$1"
+  local value="$2"
+  if ! printf '%s' "$value" | grep -Eq '^[1-9][0-9]*(GB|TB)$'; then
+    echo "FAIL: invalid ${flag} '${value}' (expected positive integer followed by GB or TB)" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --id) shift; PROFILE_ID="${1:-}" ;;
@@ -116,15 +126,15 @@ while [ "$#" -gt 0 ]; do
     --data-disk-size)
       shift
       DATA_DISK_SIZE="${1:-}"
-      [ -n "$DATA_DISK_SIZE" ] || { echo "FAIL: --data-disk-size requires a value" >&2; exit 2; }
+      validate_disk_size "--data-disk-size" "$DATA_DISK_SIZE"
       ;;
     --boot-disk-size)
       shift
       BOOT_DISK_SIZE="${1:-}"
-      [ -n "$BOOT_DISK_SIZE" ] || { echo "FAIL: --boot-disk-size requires a value" >&2; exit 2; }
+      validate_disk_size "--boot-disk-size" "$BOOT_DISK_SIZE"
       ;;
     --network) shift; NETWORK="${1:-}" ;;
-    --tag) shift; NETWORK_TAG="${1:-}" ;;
+    --tag) shift; NETWORK_TAG="${1:-}"; TAG_EXPLICIT=1 ;;
     --desk-home) shift; DESK_HOME="${1:-}" ;;
     --destination) shift; DESTINATION="${1:-}" ;;
     --ssh-key) shift; SSH_KEY_OVERRIDE="${1:-}" ;;
@@ -163,10 +173,22 @@ REGION="${ZONE%-*}"
 if [ -z "$DATA_DISK_NAME" ]; then
   DATA_DISK_NAME="${INSTANCE_NAME}-data"
 fi
+if [ "$INSTANCE_NAME" != "afdesk-vm" ] && [ "$TAG_EXPLICIT" -eq 0 ]; then
+  NETWORK_TAG="$INSTANCE_NAME"
+fi
 if [ "$INSTANCE_NAME" = "afdesk-vm" ]; then
   IAP_RULE_NAME="afdesk-bootstrap-iap-ssh"
 else
-  IAP_RULE_NAME="afdesk-bootstrap-iap-ssh-${INSTANCE_NAME}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    IAP_HASH=$(printf '%s' "$INSTANCE_NAME" | sha256sum | cut -c1-8)
+  else
+    IAP_HASH=$(printf '%s' "$INSTANCE_NAME" | shasum -a 256 | cut -c1-8)
+  fi
+  IAP_SHORT=$(printf '%s' "$INSTANCE_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//' | cut -c1-42 | sed -E 's/-+$//')
+  if [ -z "$IAP_SHORT" ]; then
+    IAP_SHORT="vm"
+  fi
+  IAP_RULE_NAME="afdesk-iap-${IAP_SHORT}-${IAP_HASH}"
 fi
 
 REGISTRY_FILE="${DESK_HOME}/cloud-hosts.json"
@@ -523,7 +545,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
      bash ${SCRIPT_DIR}/snapshot-schedule.sh --project ${PROJECT} --region ${REGION} --zone ${ZONE} --disk ${DATA_DISK_NAME}
   4. Apply temporary IAP-only TCP:22 rule (${IAP_RULE_NAME}, source=${IAP_SOURCE_CIDR}, priority=${IAP_PRIORITY}) without public SSH
   5. Package local server-rs + deploy/vm + migrations + pinned agentflow-core (${AF_CORE_SHA}) without credentials and upload via --tunnel-through-iap
-  6. Build af and the first Desk release (/opt/afdesk/releases, selected by /opt/afdesk/current), format /dev/disk/by-id/google-${DEVICE_NAME} only when newly created or blank, install /etc/ssh/authorized_keys.d/afdesk, run provision.sh --gcp-iap-ssh (with --init-binding only when formatted), resume host, and join Tailscale
+  6. Build af and the first Desk release (/opt/afdesk/releases, selected by /opt/afdesk/current), format /dev/disk/by-id/google-${DEVICE_NAME} only when newly created, install /etc/ssh/authorized_keys.d/afdesk, run provision.sh --gcp-iap-ssh (with --init-binding only when newly formatted or pending), resume host, and join Tailscale
   7. Delete ${IAP_RULE_NAME} and enforce permanent zero-ingress VPC firewall:
      bash ${SCRIPT_DIR}/firewall-zero-ingress.sh --project ${PROJECT} --network ${NETWORK} --tag ${NETWORK_TAG} --include-ipv6
   8. Register cloud host profile '${PROFILE_ID}' in ${REGISTRY_FILE} (activate=${ACTIVATE})
@@ -692,10 +714,13 @@ if [ ! -b "$DATA_DEV" ]; then
   echo "FAIL: data disk $DATA_DEV not attached" >&2
   exit 1
 fi
-FORMATTED_DATA_DISK=0
+INIT_BINDING_PENDING="/var/lib/afdesk/init-binding-pending"
+BINDING_FILE="/var/lib/afdesk/binding.json"
 if [ "$NEW_DATA_DISK" = 1 ]; then
+  install -d -m 0755 -o root -g root /var/lib/afdesk
+  touch "$INIT_BINDING_PENDING"
+  chmod 0644 "$INIT_BINDING_PENDING"
   mkfs.ext4 -L afdesk-data "$DATA_DEV" </dev/null
-  FORMATTED_DATA_DISK=1
 else
   BLKID_RC=0
   FS_TYPE=$(blkid -p -s TYPE -o value "$DATA_DEV" 2>/dev/null) || BLKID_RC=$?
@@ -703,19 +728,8 @@ else
     echo "FAIL: blkid failed on $DATA_DEV (rc=$BLKID_RC); refusing to format" >&2
     exit 1
   fi
-  BLKID_RC=0
-  FS_PTTYPE=$(blkid -p -s PTTYPE -o value "$DATA_DEV" 2>/dev/null) || BLKID_RC=$?
-  if [ "$BLKID_RC" -ne 0 ] && [ "$BLKID_RC" -ne 2 ]; then
-    echo "FAIL: blkid failed on $DATA_DEV (rc=$BLKID_RC); refusing to format" >&2
-    exit 1
-  fi
-  if [ "$FS_TYPE" = ext4 ]; then
-    :
-  elif [ -z "$FS_TYPE" ] && [ -z "$FS_PTTYPE" ] && cmp -s -n 1048576 /dev/zero "$DATA_DEV"; then
-    mkfs.ext4 -L afdesk-data "$DATA_DEV" </dev/null
-    FORMATTED_DATA_DISK=1
-  else
-    echo "FAIL: expected an ext4 filesystem or blank disk on $DATA_DEV; refusing to format" >&2
+  if [ "$FS_TYPE" != ext4 ]; then
+    echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format. Inspect it and format manually with 'sudo mkfs.ext4 -L afdesk-data $DATA_DEV' only if it is intentionally blank." >&2
     exit 1
   fi
 fi
@@ -730,11 +744,19 @@ UnsetEnvironment=CODEDEN_GIT_CREDENTIAL_FILE
 UNIT
 fi
 PROVISION_ARGS=(--gcp-iap-ssh --data-device "$DATA_DEV" --first-release "$WORK/release")
-if [ "$FORMATTED_DATA_DISK" = 1 ]; then
+if [ "$NEW_DATA_DISK" = 1 ] || [ -f "$INIT_BINDING_PENDING" ]; then
   PROVISION_ARGS+=(--init-binding)
 fi
 bash "$WORK/vm/provision.sh" "${PROVISION_ARGS[@]}"
-if [ "$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')" = "boot-hold" ]; then
+if [ -f "$BINDING_FILE" ]; then
+  rm -f "$INIT_BINDING_PENDING"
+fi
+HOST_MODE=$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')
+if [ "$HOST_MODE" = "quarantine" ]; then
+  echo "FAIL: host entered quarantine mode (existing or restored data disk requires manual adoption); run 'sudo /usr/local/sbin/afdesk-hostctl adopt-begin --original-retired <old-instance>' and 'af-desk-host host adopt --original-retired <old-instance>' before retrying" >&2
+  exit 1
+fi
+if [ "$HOST_MODE" = "boot-hold" ]; then
   /usr/local/sbin/afdesk-hostctl resume
 fi
 

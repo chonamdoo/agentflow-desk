@@ -21,7 +21,7 @@ No `AGENT_FLOW_STATE_ROOT` or `XDG_STATE_HOME` environment variables are set any
 
 ```bash
 # First-time provisioning (creates user, linger, umask 0022, units, firewall, sshd, initial binding.json):
-sudo /opt/afdesk/provision.sh --init-binding
+sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding
 
 # Idempotent re-run (preserves existing authorized_keys, git-credential, binding.json):
 sudo /opt/afdesk/provision.sh
@@ -102,7 +102,7 @@ sudo afdesk-hostctl status --json
 
 - `/etc/ssh/sshd_config.d/99-afdesk.conf` enforces `AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u` for `afdesk` (ignoring `/home/afdesk/.ssh/authorized_keys`), disables password/keyboard-interactive/root auth, and disables `AcceptEnv`.
 - Populate `/etc/ssh/authorized_keys.d/afdesk` (`root:root 0644`) from `ssh/authorized_keys.template` with separate desktop-attach (`restrict,port-forwarding,permitopen="127.0.0.1:4327",command="/usr/local/bin/af-desk-host session issue --scope desktop:attach --json"`) and operator CLI keys.
-- `firewall/nftables-afdesk.conf` drops all inbound traffic except `lo`, `established,related`, `tailscale0` TCP 22/443, and WireGuard UDP 41641. EC2 Security Group must have **0 inbound rules**.
+- `firewall/nftables-afdesk.conf` drops all inbound traffic except `lo`, `established,related`, `tailscale0` TCP 22/443, and WireGuard UDP 41641. EC2 Security Group must have **0 inbound rules**. For GCP VMs, `provision.sh --gcp-iap-ssh` adds guest rule `ip saddr 35.235.240.0/20 tcp dport 22 accept`, which stays blocked by the VPC priority-`100` `DENY` except during the temporary priority-`90` rule opened by `cloud-host.sh up`/`deploy`. Existing GCP VMs can migrate once over Tailscale SSH with `sudo /opt/afdesk/provision.sh --gcp-iap-ssh`.
 - Apply `tailnet-acl.hujson` in Tailscale Admin Console: owner -> `tag:afdesk-vm:22,443`, `tag:qa-node` -> `tag:afdesk-vm:443` only, `tag:afdesk-vm` -> none.
 
 ## PF-0 Operational Findings
