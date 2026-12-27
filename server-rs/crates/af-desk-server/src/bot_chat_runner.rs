@@ -7066,6 +7066,9 @@ async fn run_direct_api_turn(
                     .get("reasonCode")
                     .and_then(Value::as_str)
                     .unwrap_or("tool_action_denied");
+                if matches!(reason, "bot_paused" | "scope_paused" | "estop_active") {
+                    check_bot_active(runtime, turn).await?;
+                }
                 return Err(CliTurnError::new(
                     "tool_action_denied",
                     format!("Direct API tool call denied: {reason}"),
