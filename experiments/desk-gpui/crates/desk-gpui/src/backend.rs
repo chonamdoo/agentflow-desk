@@ -1174,11 +1174,23 @@ pub enum BackendMsg {
     },
     McpMarketplaceInstalled {
         request_id: Option<u64>,
-        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+        result: Result<
+            (
+                Box<McpMarketplaceInstallView>,
+                Vec<desk_protocol::McpVaultWarning>,
+            ),
+            String,
+        >,
     },
     McpOAuthTokenSaved {
         request_id: u64,
-        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+        result: Result<
+            (
+                Box<McpMarketplaceInstallView>,
+                Vec<desk_protocol::McpVaultWarning>,
+            ),
+            String,
+        >,
     },
     McpMarketplaceActionResult {
         message: Option<String>,
@@ -1313,6 +1325,9 @@ pub enum BackendMsg {
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
     OpenAddAccountModal(u64),
+    OpenAccountLogin(u64, String),
+    OpenComposerLogin,
+    OpenComposerHostPicker,
     OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
@@ -1728,6 +1743,7 @@ impl BackendMsg {
                 ..
             }
             | Self::OpenAddAccountModal(generation)
+            | Self::OpenAccountLogin(generation, _)
             | Self::OpenRenameAliasModal(generation, _)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
@@ -14240,11 +14256,15 @@ fn connector_error_code_ko(code: &str) -> Option<&'static str> {
         "invalid_arg" => Some("실행 인자에 허용되지 않은 문자가 포함되어 있습니다."),
         "invalid_url" => Some("서버 URL이 안전 검사를 통과하지 못했습니다."),
         "invalid_transport" => Some("지원하지 않는 MCP 전송 방식입니다."),
-        "mcp_oauth_reauth_required" => Some("OAuth 재인증이 필요합니다. 토큰을 다시 등록해 주세요."),
+        "mcp_oauth_reauth_required" => {
+            Some("OAuth 재인증이 필요합니다. 토큰을 다시 등록해 주세요.")
+        }
         "mcp_oauth_key_changed" => {
             Some("갱신 중 OAuth 자격 증명이 변경되었습니다. 최신 상태로 다시 시도해 주세요.")
         }
-        "mcp_oauth_invalid_token_endpoint" => Some("유효하지 않은 OAuth 토큰 엔드포인트 주소입니다."),
+        "mcp_oauth_invalid_token_endpoint" => {
+            Some("유효하지 않은 OAuth 토큰 엔드포인트 주소입니다.")
+        }
         "mcp_oauth_invalid_payload" => Some("OAuth 토큰 입력 형식을 확인해 주세요."),
         "mcp_oauth_transport_mismatch" => {
             Some("OAuth는 원격 HTTP/SSE MCP 서버에서만 사용할 수 있습니다.")

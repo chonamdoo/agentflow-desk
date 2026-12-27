@@ -43,6 +43,7 @@ mod gallery;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;
+pub mod host_onboarding_modal;
 pub mod host_pool;
 pub(crate) mod icons;
 #[allow(dead_code)]
@@ -77,7 +78,9 @@ pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
 #[cfg(test)]
 mod realtime_sync_regressions;
+mod remote_access;
 pub mod remote_attach;
+pub mod remote_login_modal;
 pub(crate) mod reports_pane;
 mod review_outcomes;
 pub(crate) mod room_name_edit;
@@ -2924,6 +2927,7 @@ pub struct DeskApp {
     cloud_hosts_load_error: Option<String>,
     pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
+    pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
     remote_attach_revision_guard: MonotonicRevisionGuard,
@@ -3377,6 +3381,7 @@ impl DeskApp {
 
     pub fn switch_to_local_target(&mut self, cx: &mut Context<Self>) {
         self.show_target_switcher_menu = false;
+        self.stop_remote_login(cx);
         let mut candidate_args = self.args.clone();
         candidate_args.remote_ssh = None;
         candidate_args.remote_ssh_key = None;
@@ -3425,6 +3430,7 @@ impl DeskApp {
 
     pub fn switch_to_cloud_profile(&mut self, profile: CloudHostProfile, cx: &mut Context<Self>) {
         self.show_target_switcher_menu = false;
+        self.stop_remote_login(cx);
         let dest = profile.destination.trim().to_string();
         if dest.is_empty() {
             self.action_notice =
@@ -3510,7 +3516,7 @@ impl DeskApp {
                 .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.text_tertiary))
-                .child("실행 환경 선택"),
+                .child("어디서 실행할까요?"),
         );
 
         let local_selected = !is_cloud;
@@ -3526,7 +3532,6 @@ impl DeskApp {
                 } else {
                     transparent()
                 })
-                .hover(|s| s.bg(rgb(palette.surface_elevated)))
                 .border_1()
                 .border_color(if local_selected {
                     palette.active_border()
@@ -3537,15 +3542,14 @@ impl DeskApp {
                 .items_center()
                 .justify_between()
                 .gap(px(space::S2U))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.is_cloud_target_selected() {
-                        this.show_target_switcher_menu = false;
-                        cx.notify();
-                    } else {
-                        this.switch_to_local_target(cx);
-                    }
-                }))
+                .when(!local_selected, |row| {
+                    row.cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.leave_host_from_composer(cx);
+                            this.switch_to_local_target(cx);
+                        }))
+                })
                 .child(
                     render_fill_row()
                         .child(icon_svg(
@@ -3575,11 +3579,7 @@ impl DeskApp {
                         ),
                 )
                 .when(local_selected, |row| {
-                    row.child(icon_svg(
-                        IconName::Check,
-                        target_switcher::CHECK_ICON_PX,
-                        Hsla::from(rgb(palette.done)),
-                    ))
+                    row.child(remote_access::in_use_label(palette))
                 }),
         );
 
@@ -3604,11 +3604,10 @@ impl DeskApp {
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(if selected {
-                        palette.tint_bg(palette.running)
+                        rgb(palette.surface_elevated)
                     } else {
                         transparent()
                     })
-                    .hover(|s| s.bg(rgb(palette.surface_elevated)))
                     .border_1()
                     .border_color(if selected {
                         palette.active_border()
@@ -3619,17 +3618,21 @@ impl DeskApp {
                     .items_center()
                     .justify_between()
                     .gap(px(space::S2U))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_to_cloud_profile(profile_for_click.clone(), cx);
-                    }))
+                    .when(!selected, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.surface_elevated)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.leave_host_from_composer(cx);
+                                this.switch_to_cloud_profile(profile_for_click.clone(), cx);
+                            }))
+                    })
                     .child(
                         render_fill_row()
                             .child(icon_svg(
                                 IconName::BotCloud,
                                 target_switcher::HEADER_ICON_PX,
                                 Hsla::from(rgb(if selected {
-                                    palette.running
+                                    palette.text_primary
                                 } else {
                                     palette.text_secondary
                                 })),
@@ -3655,17 +3658,14 @@ impl DeskApp {
                             ),
                     )
                     .when(selected, |row| {
-                        row.child(icon_svg(
-                            IconName::Check,
-                            target_switcher::CHECK_ICON_PX,
-                            Hsla::from(rgb(palette.running)),
-                        ))
+                        row.child(remote_access::in_use_label(palette))
                     }),
             );
         }
 
         if let Some(unreg_dest) = unregistered_active_dest.map(str::to_string) {
             let key_clone = self.args.remote_ssh_key.clone();
+            let ssh_port = self.args.ssh_port.filter(|&p| p > 0);
             let port_val = if self.args.remote_attach_port == 0 {
                 DEFAULT_REMOTE_ATTACH_PORT
             } else {
@@ -3693,7 +3693,7 @@ impl DeskApp {
                             label: "클라우드 호스트".to_string(),
                             destination: unreg_dest.clone(),
                             ssh_key: key_clone.clone(),
-                            ssh_port: None,
+                            ssh_port,
                             attach_port: port_val,
                             provider: None,
                             region: None,
@@ -3767,6 +3767,7 @@ impl DeskApp {
                                     CLOUD_PROVISION_COMMAND_HINT.to_string(),
                                 ));
                                 this.show_target_switcher_menu = false;
+                                this.remote_access.picking_from_composer = false;
                                 this.action_notice = Some((
                                     "원격 호스트 연결 명령을 클립보드에 복사했습니다.".to_string(),
                                     false,
@@ -3777,6 +3778,8 @@ impl DeskApp {
                     ),
             );
         }
+
+        menu = menu.child(self.render_add_host_rows(palette, cx));
 
         menu = menu.child(
             div()
@@ -3826,6 +3829,7 @@ impl DeskApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_target_switcher_menu = false;
+                            this.remote_access.picking_from_composer = false;
                             cx.notify();
                         }))
                         .child("닫기"),
@@ -3840,6 +3844,7 @@ impl DeskApp {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.show_target_switcher_menu = false;
+                    this.remote_access.picking_from_composer = false;
                     cx.notify();
                 }),
             )
@@ -4332,6 +4337,7 @@ impl DeskApp {
         let thread_new_task_project_slot = pending_new_task_project_slot.clone();
         let thread_active_project_for_new_task = thread_active_project_slot.clone();
         let thread_diff_tx = backend.ui_tx.clone();
+        let start_tx = backend.ui_tx.clone();
         let backend_for_recovery = backend.clone();
         let backend_for_side_chat = backend.clone();
         let backend_for_compact = backend.clone();
@@ -4779,6 +4785,7 @@ impl DeskApp {
                 }),
             );
             pane.dictation_owner = Some(dictation_owner);
+            pane.start_tx = Some(start_tx);
             pane
         });
         cx.subscribe(
@@ -6399,6 +6406,7 @@ impl DeskApp {
             cloud_hosts_load_error: cloud_hosts_load_error.clone(),
             pending_startup_target_resolution,
             show_target_switcher_menu: false,
+            remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
             remote_attach_revision_guard: MonotonicRevisionGuard::new(),
@@ -9295,6 +9303,9 @@ impl DeskApp {
         self.hide_new_session_modal(cx);
         let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider_id);
         if needs_login && let Some(acct_id) = reauth_account_id {
+            if self.connection_mode.is_remote() && self.open_account_login(&acct_id, cx) {
+                return None;
+            }
             self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
             let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
             self.backend
@@ -10080,6 +10091,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.show_global_search_modal
+            || self.remote_access.is_modal_open()
             || self.show_mobile_pairing_modal
             || self.show_connect_wizard
             || self.show_new_session_modal
@@ -11109,6 +11121,7 @@ impl DeskApp {
                     return;
                 }
                 self.previous_problems.reset_connection();
+                self.stop_remote_login(cx);
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
@@ -11165,6 +11178,7 @@ impl DeskApp {
                         .disconnect_pool_host(&host_id, Some(reason.clone()));
                 }
                 self.previous_problems.reset_connection();
+                self.stop_remote_login(cx);
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
@@ -13028,6 +13042,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ConnectionGenerationChanged => {
+                self.stop_remote_login(cx);
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
@@ -17265,6 +17280,7 @@ impl DeskApp {
                         .lock()
                         .expect("provider_accounts") = list.accounts.clone();
                     self.provider_accounts_state.host_kind = list.host_kind;
+                    self.remote_access.login_session_supported = list.login_session_supported;
                     self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.previous_problems.set_off(list.is_b_off);
@@ -17872,10 +17888,19 @@ impl DeskApp {
                 {
                     self.open_provider_connect(provider, generation, cx)
                 } else {
-                    self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
                     let command_account =
                         account.filter(|id| self.account_supports_direct_login(id));
-                    if let Some(account_id) = command_account {
+                    let opened_here = self.connection_mode.is_remote()
+                        && command_account
+                            .as_deref()
+                            .is_some_and(|id| self.open_account_login(id, cx));
+                    if !opened_here {
+                        self.navigate_to_settings(
+                            Some(crate::settings_pane::SettingsTab::Models),
+                            cx,
+                        );
+                    }
+                    if let Some(account_id) = command_account.filter(|_| !opened_here) {
                         let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
                         self.backend
                             .fetch_account_login_command(view_gen, account_id)
@@ -18081,6 +18106,14 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::OpenAccountLogin(connection, account_id) => {
+                if !self.open_account_login(&account_id, cx) {
+                    self.backend
+                        .fetch_account_login_command(connection, account_id);
+                }
+            }
+            BackendMsg::OpenComposerLogin => self.open_composer_login(cx),
+            BackendMsg::OpenComposerHostPicker => self.open_composer_host_picker(cx),
             BackendMsg::OpenAddAccountModal(connection) => {
                 self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
@@ -20963,6 +20996,7 @@ impl DeskApp {
             || self.pending_starter_prompt.is_some()
             || self.remote_attach_progress.is_some()
             || self.limit_switch_modal.is_open()
+            || self.remote_access.is_modal_open()
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -21156,6 +21190,7 @@ impl DeskApp {
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_mode = self.theme_mode.toggle();
         let mode = self.theme_mode;
+        self.sync_remote_access_theme(cx);
         self.task_pane.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
@@ -21569,7 +21604,7 @@ impl DeskApp {
             IconName::Home
         };
         let target_fg = if is_cloud_target {
-            rgb(palette.running)
+            rgb(palette.text_primary)
         } else {
             rgb(palette.text_secondary)
         };
@@ -21629,16 +21664,14 @@ impl DeskApp {
                     .pr(px(space::S3U))
                     .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::SM))
-                    .bg(if is_cloud_target {
-                        palette.tint_bg(palette.running)
-                    } else if switcher_open {
+                    .bg(if switcher_open {
                         rgb(palette.surface_popover)
                     } else {
                         rgb(palette.surface_elevated)
                     })
                     .hover(|s| s.bg(rgb(palette.surface_popover)))
                     .border_1()
-                    .border_color(if switcher_open || is_cloud_target {
+                    .border_color(if switcher_open {
                         palette.active_border()
                     } else {
                         rgba(palette.border_subtle)
@@ -21653,6 +21686,7 @@ impl DeskApp {
                             this.reload_cloud_hosts_registry();
                         }
                         this.show_target_switcher_menu = next_open;
+                        this.remote_access.picking_from_composer = false;
                         cx.notify();
                     }))
                     .child(icon_svg(
@@ -22263,6 +22297,7 @@ impl DeskApp {
         confirm: bool,
         cx: &mut Context<Self>,
     ) {
+        self.keep_carried_draft_current(cx);
         if let Some(scope_id) = self.backend.draft_connection_scope(connection) {
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
@@ -25659,7 +25694,8 @@ impl DeskApp {
                             backend.probe_provider_account(view_generation, id);
                         }
                         ProviderSettingsAction::ShowLoginCommand(id) => {
-                            backend.fetch_account_login_command(view_generation, id);
+                            let _ =
+                                ui_tx.try_send(BackendMsg::OpenAccountLogin(view_generation, id));
                         }
                         ProviderSettingsAction::CopyLoginCommand(command) => {
                             let _ = ui_tx.try_send(BackendMsg::CopyProviderLoginCommand(command));
@@ -28037,6 +28073,7 @@ impl Render for DeskApp {
             self.pending_add_account_focus = false;
             self.add_account_modal.read(cx).focus_handle.focus(window);
         }
+        self.sync_remote_access(window, cx);
         if self.pending_account_search_focus {
             self.pending_account_search_focus = false;
             self.provider_account_search_input
@@ -28612,6 +28649,7 @@ impl Render for DeskApp {
                 }
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
                     this.show_target_switcher_menu = false;
+                    this.remote_access.picking_from_composer = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -28839,6 +28877,7 @@ impl Render for DeskApp {
         if self.show_add_account_modal {
             root = root.child(render_modal_scrim(palette, self.add_account_modal.clone()));
         }
+        root = root.children(self.render_remote_access_modals(palette, cx));
         if self.show_global_search_modal {
             root = root.child(render_modal_scrim(
                 palette,

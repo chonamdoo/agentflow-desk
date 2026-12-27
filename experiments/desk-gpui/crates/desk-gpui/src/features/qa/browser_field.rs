@@ -62,6 +62,10 @@ impl BrowserField {
         cx.notify();
     }
 
+    pub fn focus(&self, window: &mut Window) {
+        self.focus.focus(window);
+    }
+
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }

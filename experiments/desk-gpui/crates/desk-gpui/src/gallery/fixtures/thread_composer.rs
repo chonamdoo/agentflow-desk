@@ -5,6 +5,8 @@ use gpui::{AppContext, Context, IntoElement};
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
+use crate::remote_access::ComposerStart;
+use crate::remote_login_modal::{LoginHost, StartReadiness};
 use crate::theme::ThemeMode;
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::chat_send::{SendFailure, SendIntent};
@@ -14,6 +16,7 @@ const SOURCES: &[&str] = &[
     "send_recovery.rs",
     "moved_chat.rs",
     "slash_commands.rs",
+    "remote_access.rs",
 ];
 pub(super) const SESSION_ID: &str = "session-demo";
 
@@ -25,6 +28,15 @@ fn expected_moved_chat() -> Vec<String> {
     super::sv(&[
         "id:thread-moved-chat-open",
         "svg-button:thread-attach-btn",
+        "svg-button:thread-send-btn",
+    ])
+}
+
+fn expected_no_account() -> Vec<String> {
+    super::sv(&[
+        "id:composer-host-chip",
+        "이 컴퓨터에 로그인된 AI 계정이 없어요",
+        "지금 로그인",
         "svg-button:thread-send-btn",
     ])
 }
@@ -94,6 +106,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_followup_suggestion),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::ThreadComposer,
+        state: "no-account",
+        class: StateClass::Blocked,
+        build: no_account,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_no_account),
+        min_nodes: None,
+    },
 ];
 
 type Sent = Arc<Mutex<Option<Arc<SendIntent>>>>;
@@ -151,6 +174,27 @@ fn earlier_draft(fx: &mut FixtureCx) -> GalleryView {
         pane.composer.replace_text_in_range(None, "이전 초안 내용");
         pane.begin_new_task_draft(Some("proj-demo".into()));
         pane.new_task_project_name = Some("데모 프로젝트".into());
+        pane
+    });
+    Box::new(move || pane.clone().into_any_element())
+}
+
+fn no_account(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = new_pane(cx, theme, Arc::new(Mutex::new(None)));
+        pane.begin_new_task_draft(Some("proj-demo".into()));
+        pane.new_task_project_name = Some("데모 프로젝트".into());
+        pane.composer
+            .replace_text_in_range(None, "로그인하기 전에 쓰던 글");
+        pane.start = Some(ComposerStart::new(
+            LoginHost {
+                label: "내 클라우드".into(),
+                terms_id: Some("host-demo".into()),
+            },
+            StartReadiness::Missing,
+        ));
+        pane.start_tx = Some(async_channel::unbounded().0);
         pane
     });
     Box::new(move || pane.clone().into_any_element())

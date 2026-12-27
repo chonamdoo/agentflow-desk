@@ -2612,6 +2612,24 @@ pub fn run() {
     let config = DeskConfig::new(base_url.clone(), token.clone()).expect("desk config");
     let client = DeskClient::new(config).expect("desk client");
     seed_completed_onboarding(&runtime, &client);
+    let key_account = runtime
+        .block_on(
+            client.create_provider_account(&desk_protocol::CreateProviderAccountRequest {
+                provider_kind: "claude".into(),
+                label: Some("API 키".into()),
+                display_alias: None,
+                auth_mode: desk_protocol::ProviderAccountAuthMode::ApiKey,
+                profile_isolation: None,
+                api_key: Some("sk-ant-isolated-journey".into()),
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            }),
+        )
+        .expect("register isolated api key");
+    assert!(
+        crate::provider_accounts_view::ProviderAccountsViewState::is_account_usable(&key_account)
+    );
     let local_project_dir = root.join("GPUI 초안 경계 프로젝트");
     std::fs::create_dir_all(&local_project_dir).expect("create local project dir");
     let bare_git_repo = create_bare_git_repo(&root, "cloned-project");

@@ -2755,6 +2755,8 @@ pub struct ThreadPane {
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
     suppress_empty_placeholder: bool,
     pub(crate) send_held_by_modal: bool,
+    pub(crate) start: Option<crate::remote_access::ComposerStart>,
+    pub(crate) start_tx: Option<async_channel::Sender<crate::backend::BackendMsg>>,
 }
 
 impl ThreadPane {
@@ -3039,6 +3041,8 @@ impl ThreadPane {
             work_items_layout_probe: None,
             suppress_empty_placeholder: false,
             send_held_by_modal: false,
+            start: None,
+            start_tx: None,
         }
     }
 
@@ -5946,6 +5950,17 @@ impl ThreadPane {
         }
     }
 
+    pub(crate) fn chosen_provider_id(&self) -> Option<String> {
+        use crate::model_picker::ModelSelectionSource as Source;
+        let resolved = self.model_picker.resolved_model.as_ref()?;
+        matches!(
+            resolved.provider_source,
+            Some(Source::Session | Source::SavedDraft | Source::RunManualOverride)
+        )
+        .then(|| resolved.selection.as_ref().map(|sel| sel.provider.clone()))
+        .flatten()
+    }
+
     pub fn selected_provider_id(&self) -> Option<String> {
         self.model_picker
             .model_selection
@@ -7027,6 +7042,7 @@ impl ThreadPane {
 
     pub fn can_send(&self) -> bool {
         !self.is_compact_pending()
+            && !self.start.as_ref().is_some_and(|start| start.locks_send())
             && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
             && self.model_picker.selection_available()
@@ -11656,6 +11672,12 @@ impl Render for ThreadPane {
                                     }
                                 })
                             })
+                            .children(
+                                self.start
+                                    .as_ref()
+                                    .zip(self.start_tx.clone())
+                                    .map(|(start, tx)| start.chip(palette, tx)),
+                            )
                             .when(
                                 !self.model_picker.picker_providers.is_empty()
                                     || self.model_picker.model_selection.is_some(),
@@ -12406,6 +12428,22 @@ impl Render for ThreadPane {
                     .child(centered_reading_row(render_limit_resume_banner(
                         &banner, palette,
                     ))),
+            );
+        }
+
+        if let Some(banner) = self
+            .start
+            .as_ref()
+            .zip(self.start_tx.clone())
+            .and_then(|(start, tx)| start.banner(palette, tx))
+        {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt(px(space::S2U))
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(banner)),
             );
         }
 
