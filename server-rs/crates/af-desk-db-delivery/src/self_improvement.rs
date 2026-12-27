@@ -176,13 +176,28 @@ pub(crate) fn truncate_preserving_redacted_markers(text: &str, max_chars: usize)
     if prefix.len() == text.len() {
         return prefix;
     }
-    let marker = "[REDACTED]";
     let cut = prefix.len();
-    let lookback = cut.saturating_sub(marker.len() - 1);
+    const STATIC_MARKER: &str = "[REDACTED]";
+    const SHA_MARKER_PREFIX: &str = "[REDACTED sha256:";
+    let lookback = cut.saturating_sub(SHA_MARKER_PREFIX.len() + 64);
     for pos in lookback..cut {
-        if text.is_char_boundary(pos) && text[pos..].starts_with(marker) && pos + marker.len() > cut
-        {
+        if !text.is_char_boundary(pos) {
+            continue;
+        }
+        let tail = &text[pos..];
+        if tail.starts_with(STATIC_MARKER) && pos + STATIC_MARKER.len() > cut {
             return &text[..pos];
+        }
+        if tail.starts_with(SHA_MARKER_PREFIX)
+            && let Some(rel_end) = tail[SHA_MARKER_PREFIX.len()..].find(']')
+        {
+            let hex = &tail[SHA_MARKER_PREFIX.len()..SHA_MARKER_PREFIX.len() + rel_end];
+            if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let marker_end = pos + SHA_MARKER_PREFIX.len() + rel_end + 1;
+                if marker_end > cut {
+                    return &text[..pos];
+                }
+            }
         }
     }
     prefix

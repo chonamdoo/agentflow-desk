@@ -356,7 +356,6 @@ struct PassWorkCtx<'a> {
     entry: &'a ProjectWorkerHandle,
     worker: &'a FactoryWorkerStatus,
     limits: &'a FactoryLimits,
-    learn_from_reviews: bool,
     now: Timestamp,
     now_rfc3339: &'a str,
     gh_repo: GhRepoState<'a>,
@@ -1225,9 +1224,6 @@ impl FactorySupervisor {
             .and_then(|r| r.loop_data.as_object())
             .cloned()
             .unwrap_or_default();
-        let learn_from_reviews = af_desk_db::factory::factory_learn_from_reviews_enabled(
-            loop_row.as_ref().map(|r| &r.loop_data),
-        );
         let mut resume = ResumeCursor {
             epoch: resume_epoch,
             seq: existing_loop_obj
@@ -1287,7 +1283,6 @@ impl FactorySupervisor {
                     entry: &entry,
                     worker: &worker,
                     limits: &limits,
-                    learn_from_reviews: false,
                     now,
                     now_rfc3339: &now_rfc3339,
                     gh_repo: GhRepoState::Unconfigured,
@@ -1381,7 +1376,6 @@ impl FactorySupervisor {
                 entry: &entry,
                 worker: &worker,
                 limits: &limits,
-                learn_from_reviews,
                 now,
                 now_rfc3339: &now_rfc3339,
                 gh_repo: repo
@@ -2178,7 +2172,6 @@ impl FactorySupervisor {
                 entry: &entry,
                 worker: &worker,
                 limits: &limits,
-                learn_from_reviews,
                 now,
                 now_rfc3339: &now_rfc3339,
                 gh_repo,
@@ -2310,7 +2303,6 @@ impl FactorySupervisor {
                 entry: &entry,
                 worker: &worker,
                 limits: &limits,
-                learn_from_reviews,
                 now,
                 now_rfc3339: &now_rfc3339,
                 gh_repo,
@@ -3211,6 +3203,51 @@ impl FactorySupervisor {
             .map_err(|_| "readiness_worker_error")?
     }
 
+    async fn record_review_lessons_once(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &FactoryItemStateRow,
+        pr_number: u64,
+        summary: Option<&super::signed_readiness::ReviewRejectionSummary>,
+    ) {
+        if row.state.trust != Some(af_factory_core::TrustKind::Trusted) {
+            return;
+        }
+        let Some(s) = summary else {
+            return;
+        };
+        if s.lesson_findings.is_empty() {
+            return;
+        }
+        let pid = ctx.project_id.to_string();
+        let item_id = row.id.clone();
+        let verdict_key = format!("v:{}:{}:{}:{}", row.id, pr_number, s.head_sha, s.round);
+        let inputs: Vec<af_desk_db::factory::FactoryLessonInput> = s
+            .lesson_findings
+            .iter()
+            .map(|f| af_desk_db::factory::FactoryLessonInput {
+                severity: f.severity.clone(),
+                message: f.message.clone(),
+            })
+            .collect();
+        if let Err(err) = run_db(&self.db, move |db| {
+            db.record_factory_review_lessons_for_verdict(
+                &pid,
+                &item_id,
+                Some(pr_number),
+                Some(&verdict_key),
+                &inputs,
+            )
+        })
+        .await
+        {
+            record_error(
+                ctx.last_error,
+                format!("factory_lessons: PR {pr_number} {err}"),
+            );
+        }
+    }
+
     async fn handle_readiness_review_rejection(
         &self,
         ctx: &mut PassWorkCtx<'_>,
@@ -3219,25 +3256,6 @@ impl FactorySupervisor {
         pr_number: u64,
         summary: Option<&super::signed_readiness::ReviewRejectionSummary>,
     ) -> Result<(bool, Option<PassReport>), String> {
-        if ctx.learn_from_reviews
-            && row.state.trust == Some(af_factory_core::TrustKind::Trusted)
-            && let Some(s) = summary
-            && !s.findings.is_empty()
-        {
-            let pid = ctx.project_id.to_string();
-            let item_id = row.id.clone();
-            let findings = s.findings.clone();
-            if let Err(err) = run_db(&self.db, move |db| {
-                db.record_factory_review_lessons(&pid, &item_id, Some(pr_number), &findings)
-            })
-            .await
-            {
-                record_error(
-                    ctx.last_error,
-                    format!("factory_lessons: PR {pr_number} {err}"),
-                );
-            }
-        }
         match reason {
             "human_review_required" => {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
@@ -3247,7 +3265,7 @@ impl FactorySupervisor {
                     ctx.last_error,
                     format!("factory_readiness: PR {pr_number} {reason}"),
                 );
-                let _ = self
+                if self
                     .apply_row_event(
                         ctx,
                         row,
@@ -3255,7 +3273,11 @@ impl FactorySupervisor {
                             reason: HeldReason::NeedsHuman,
                         },
                     )
-                    .await?;
+                    .await?
+                {
+                    self.record_review_lessons_once(ctx, row, pr_number, summary)
+                        .await;
+                }
                 Ok((true, None))
             }
             "changes_requested" => {
@@ -3268,7 +3290,7 @@ impl FactorySupervisor {
                         ctx.last_error,
                         format!("factory_readiness: PR {pr_number} {reason}"),
                     );
-                    let _ = self
+                    if self
                         .apply_row_event(
                             ctx,
                             row,
@@ -3276,7 +3298,11 @@ impl FactorySupervisor {
                                 reason: HeldReason::NeedsHuman,
                             },
                         )
-                        .await?;
+                        .await?
+                    {
+                        self.record_review_lessons_once(ctx, row, pr_number, summary)
+                            .await;
+                    }
                     return Ok((true, None));
                 }
                 if ctx.loop_state.effective_pause_reason(ctx.limits).is_some() {
@@ -3295,6 +3321,8 @@ impl FactorySupervisor {
                             )
                             .await?;
                     }
+                    self.record_review_lessons_once(ctx, row, pr_number, summary)
+                        .await;
                     return Ok((true, None));
                 }
                 let (budget_hit, stop_report) = self.check_cumulative_item_budget(ctx, row).await?;
@@ -3317,7 +3345,10 @@ impl FactorySupervisor {
                     ctx.last_error,
                     format!("factory_readiness: PR {pr_number} {reason}"),
                 );
-                let _ = self.apply_row_event(ctx, row, event).await?;
+                if self.apply_row_event(ctx, row, event).await? {
+                    self.record_review_lessons_once(ctx, row, pr_number, summary)
+                        .await;
+                }
                 Ok((true, None))
             }
             _ => Ok((false, None)),
@@ -4393,10 +4424,10 @@ impl FactorySupervisor {
         {
             return Ok(StartCallResult::Continued);
         }
-        let lessons = if ctx.learn_from_reviews {
+        let lessons = {
             let pid = ctx.project_id.to_string();
             match run_db(&self.db, move |db| {
-                db.list_factory_lessons_for_brief(
+                db.list_factory_lessons_for_brief_if_enabled(
                     &pid,
                     af_desk_db::factory::DEFAULT_FACTORY_LESSONS_IN_BRIEF,
                 )
@@ -4409,8 +4440,6 @@ impl FactorySupervisor {
                     Vec::new()
                 }
             }
-        } else {
-            Vec::new()
         };
         let req = StartRequest {
             request_id: planned_req_id,
@@ -4750,7 +4779,6 @@ impl FactorySupervisor {
                             entry: args.entry,
                             worker: args.worker,
                             limits: &limits,
-                            learn_from_reviews: false,
                             now,
                             now_rfc3339: args.now_rfc3339,
                             gh_repo: GhRepoState::Unconfigured,
@@ -13448,5 +13476,254 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&h_on.root);
         let _ = fs::remove_dir_all(&h_untrusted.root);
+    }
+
+    #[tokio::test]
+    async fn learn_from_reviews_paused_passes_record_once_and_forget_ignores_line_change() {
+        use super::super::signed_readiness::test_support::{
+            TestSigner, make_private_dir, make_v2_round, ok_attempt,
+            write_v2_history_and_checkpoint,
+        };
+        use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
+
+        let coding_providers: Vec<_> = SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().capabilities.af_coding_delegation)
+            .collect();
+        let provider_id = coding_providers[0].id();
+        let base_ts: Timestamp = 1_765_000_000;
+
+        let h = setup_harness(
+            "learn-paused-and-forget-line",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        fs::write(
+            PathBuf::from(h.db.get_project(&h.project_id).unwrap().path).join("VISION.md"),
+            "# Vision\n\nReliable lesson dedup.\n",
+        )
+        .unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let mut sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            rx,
+        );
+        let history_root = h.root.join("history-root");
+        make_private_dir(&history_root);
+        let project_hash = af_review_gate::sha256_hex(h.project_id.as_bytes());
+        let signed_dir = h.data_dir.join("verified-projects").join(&project_hash);
+        let history_dir = history_root.join(&project_hash);
+        make_private_dir(&signed_dir);
+        make_private_dir(&history_dir);
+        Arc::get_mut(&mut sup).unwrap().history_root = Some(history_root);
+        let signer = TestSigner::generate();
+        let policy = json!({
+            "repo": format!("{}/{}", h.repo_ref.owner, h.repo_ref.name),
+            "branch": "main",
+            "key": signer.public_key_b64,
+        });
+        fs::write(signed_dir.join("policy.json"), policy.to_string()).unwrap();
+        h.db.set_project_factory_mode_with_tuning_at(
+            &h.project_id,
+            "software_factory",
+            Some(&json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2,
+                "maxConcurrentBuilds": 4,
+                "maxOpenPrs": 4
+            })),
+            af_desk_db::factory::FactoryTuningPatch {
+                spot_check_percent: None,
+                learn_from_reviews: Some(Some(true)),
+            },
+            base_ts,
+            af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+        )
+        .unwrap();
+        h.db.update_project(&h.project_id, &json!({ "defaultProvider": provider_id }))
+            .unwrap();
+        let seed_rejection = |item_id: &str, pr_number: u64, line: u64, message: &str| {
+            let repo_slug = format!("{}/{}", h.repo_ref.owner, h.repo_ref.name);
+            let repo_path = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
+            let (base0, base_tip, head1, _, _) = init_revise_git_repo(&repo_path);
+            let manifest_sha = "b".repeat(64);
+            let issue_snap = sample_issue(pr_number, "maintainer", "Check paused", base_ts);
+            let run0 = format!("run-{pr_number}-0");
+            let req0 = format!("req-{pr_number}-0");
+            let item = ItemState {
+                id: item_id.to_string(),
+                issue: issue_snap.to_issue_ref(&h.repo_ref),
+                work_type: Some(WorkType::Bug),
+                trust: Some(TrustKind::Trusted),
+                last_request_id: Some(req0.clone()),
+                protected_touched: false,
+                retry_count: 0,
+                fix_attempts: 0,
+                revise_feedback: None,
+                previous_prs: Vec::new(),
+                previous_runs: Vec::new(),
+                spec_approval: None,
+                provider: Some(provider_id.to_string()),
+                post_merge: None,
+                data: StageData::Verifying {
+                    substage: VerifySubstage::Ci,
+                    run: run0,
+                    done_sha: head1.clone(),
+                    pr: Some(PrRef {
+                        number: pr_number,
+                        url: format!("https://github.com/acme/demo/pull/{pr_number}"),
+                        head_sha: head1.clone(),
+                    }),
+                    gates: None,
+                    ci_wait_since: Some(base_ts),
+                },
+            };
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some(req0),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+            h.gh.upsert_pr(
+                &h.repo_ref,
+                PrSnapshot {
+                    base: Some(("main".to_string(), base_tip)),
+                    number: pr_number,
+                    url: format!("https://github.com/acme/demo/pull/{pr_number}"),
+                    state: PrState::Open,
+                    head_sha: head1.clone(),
+                    merge_sha: None,
+                    mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                    checks: CiSnapshot {
+                        checks: vec![CiCheckRun {
+                            name: "local-verify".into(),
+                            conclusion: CiCheckConclusion::Failure,
+                        }],
+                    },
+                },
+            );
+            h.af.set_board(
+                &h.project_id,
+                Ok(BoardSnapshot {
+                    runs: vec![],
+                    requests: vec![],
+                    prs: vec![],
+                    on_hold: false,
+                    capacity: None,
+                }),
+            );
+            let mut att0 = ok_attempt(1, "s1", &head1, &base0, &manifest_sha, "request_changes");
+            att0["findings"] = json!([{
+                "severity": "blocking",
+                "path": "src/lib.rs",
+                "line": line,
+                "message": message
+            }]);
+            let r1 = make_v2_round(
+                1,
+                &head1,
+                &base0,
+                &manifest_sha,
+                "changes_requested",
+                (None, None),
+                [
+                    vec![att0],
+                    vec![ok_attempt(
+                        1,
+                        "s2",
+                        &head1,
+                        &base0,
+                        &manifest_sha,
+                        "approve",
+                    )],
+                ],
+            );
+            write_v2_history_and_checkpoint(
+                &signer,
+                (&signed_dir, &history_dir),
+                &h.project_id,
+                &repo_slug,
+                pr_number,
+                1,
+                vec![r1],
+            );
+        };
+        let count_lesson_events = || -> i64 {
+            h.db.with_conn(|conn| {
+                let n = conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'factory.lesson.updated'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(n)
+            })
+            .unwrap()
+        };
+
+        h.db.merge_factory_loop_state(
+            &h.project_id,
+            "paused",
+            &json!({ "pausedReason": "failures", "consecutiveFailures": 9 }),
+        )
+        .unwrap();
+        seed_rejection("paused-item-1", 921, 7, "Validate path boundaries");
+        let _ = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let events_after_first = count_lesson_events();
+        assert_eq!(events_after_first, 1);
+        let _ = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(count_lesson_events(), events_after_first);
+        let state = h.db.get_factory_project_state(&h.project_id).unwrap();
+        assert!(state["loop"]["loop"].get("lessonVerdictKeys").is_none());
+        let lessons = state["lessons"].as_array().unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0]["lesson"]["text"], "Validate path boundaries");
+        assert_eq!(lessons[0]["lesson"]["times"], 1);
+        let lesson_id = lessons[0]["id"].as_str().unwrap().to_string();
+
+        assert!(
+            h.db.remove_factory_lesson(&h.project_id, &lesson_id)
+                .unwrap()
+        );
+        let events_after_forget = count_lesson_events();
+        seed_rejection("paused-item-2", 922, 8, "Validate path boundaries");
+        let _ = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(count_lesson_events(), events_after_forget);
+        assert!(
+            h.db.list_factory_lessons_for_brief(&h.project_id, 20)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = fs::remove_dir_all(&h.root);
     }
 }

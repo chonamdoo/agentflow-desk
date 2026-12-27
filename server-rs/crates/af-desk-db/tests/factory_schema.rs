@@ -472,4 +472,134 @@ fn factory_review_lessons_roundtrip_dedup_redact_cap_and_respect_forget() {
             .iter()
             .all(|l| !l.contains("Third distinct rule"))
     );
+
+    let ranked = db
+        .record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-ranked",
+            Some(45),
+            Some("v:item-ranked:45:aaa:1"),
+            &[
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "minor".to_string(),
+                    message: "Minor skipped because cap fills first".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "blocking".to_string(),
+                    message: "THIRD DISTINCT RULE!".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "blocking".to_string(),
+                    message: "Blocking rule A".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "major".to_string(),
+                    message: "Major rule B".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "major".to_string(),
+                    message: "Major rule C".to_string(),
+                },
+            ],
+        )
+        .expect("ranked record");
+    assert_eq!(ranked, 3);
+    let brief_ranked = db
+        .list_factory_lessons_for_brief_if_enabled(&pid, 20)
+        .expect("ranked brief");
+    assert!(brief_ranked.iter().any(|l| l == "Blocking rule A"));
+    assert!(brief_ranked.iter().any(|l| l == "Major rule B"));
+    assert!(brief_ranked.iter().any(|l| l == "Major rule C"));
+    assert!(
+        brief_ranked
+            .iter()
+            .all(|l| !l.contains("Minor skipped because cap fills first"))
+    );
+
+    let replay = db
+        .record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-ranked",
+            Some(45),
+            Some("v:item-ranked:45:aaa:1"),
+            &[af_desk_db::factory::FactoryLessonInput {
+                severity: "blocking".to_string(),
+                message: "Blocking rule A".to_string(),
+            }],
+        )
+        .expect("replay same verdict");
+    assert_eq!(replay, 0);
+    let state_after = db.get_factory_project_state(&pid).expect("state");
+    assert!(
+        state_after["loop"]["loop"]
+            .get("lessonVerdictKeys")
+            .is_none()
+    );
+    let rule_a = state_after["lessons"]
+        .as_array()
+        .expect("lessons")
+        .iter()
+        .find(|row| row["lesson"]["text"] == "Blocking rule A")
+        .expect("rule A");
+    assert_eq!(rule_a["lesson"]["times"], 1);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO factory_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+             VALUES ('legacy-1', ?1, 'keep legacy note', '\"Keep legacy note\"', '2026-12-01T00:00:00Z', NULL)",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy string lesson");
+    let bumped_legacy = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-leg",
+            Some(46),
+            &["keep legacy note!".to_string()],
+        )
+        .expect("bump legacy");
+    assert_eq!(bumped_legacy, 1);
+    let state_legacy = db.get_factory_project_state(&pid).expect("state legacy");
+    let legacy_row = state_legacy["lessons"]
+        .as_array()
+        .expect("lessons")
+        .iter()
+        .find(|row| row["id"] == "legacy-1")
+        .expect("legacy row");
+    assert_eq!(legacy_row["lesson"]["text"], "Keep legacy note");
+    assert_eq!(legacy_row["lesson"]["times"], 2);
+
+    db.set_project_factory_mode_with_tuning_at(
+        &pid,
+        "software_factory",
+        None,
+        af_desk_db::factory::FactoryTuningPatch {
+            spot_check_percent: None,
+            learn_from_reviews: Some(Some(false)),
+        },
+        100,
+        af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+    )
+    .expect("disable learnFromReviews");
+    assert_eq!(
+        db.record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-off",
+            Some(47),
+            Some("v:item-off:47:bbb:1"),
+            &[af_desk_db::factory::FactoryLessonInput {
+                severity: "blocking".to_string(),
+                message: "Must not save while disabled".to_string(),
+            }],
+        )
+        .expect("record while off"),
+        0
+    );
+    assert!(
+        db.list_factory_lessons_for_brief_if_enabled(&pid, 20)
+            .expect("brief while off")
+            .is_empty()
+    );
 }

@@ -460,6 +460,7 @@ fn prepare_item_for_api_with_meta(item: &mut Value, stage: &str, max_fix_attempt
 fn filter_loop_limits_for_response(loop_obj: &Value) -> Value {
     let mut filtered = loop_obj.clone();
     if let Some(map) = filtered.as_object_mut() {
+        map.remove("lessonVerdictKeys");
         if let Some(limits) = map.get_mut("limits") {
             *limits = filter_known_factory_limit_keys(limits);
         }
@@ -473,11 +474,64 @@ fn filter_loop_limits_for_response(loop_obj: &Value) -> Value {
 pub const MAX_FACTORY_LESSON_CHARS: usize = 300;
 pub const MAX_FACTORY_LESSONS_PER_VERDICT: usize = 3;
 pub const DEFAULT_FACTORY_LESSONS_IN_BRIEF: usize = 20;
+const MAX_RECORDED_LESSON_VERDICT_KEYS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryLessonInput {
+    pub severity: String,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactoryTuningPatch {
     pub spot_check_percent: Option<Option<u8>>,
     pub learn_from_reviews: Option<Option<bool>>,
+}
+
+fn factory_lesson_severity_rank(severity: &str) -> u8 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "blocking" => 0,
+        "major" => 1,
+        "minor" => 2,
+        _ => 3,
+    }
+}
+
+fn existing_lesson_payload(
+    raw_existing: &str,
+    fallback_text: &str,
+    now: &str,
+) -> serde_json::Map<String, Value> {
+    match serde_json::from_str::<Value>(raw_existing) {
+        Ok(Value::Object(mut map)) => {
+            let preserved = map
+                .get("text")
+                .or_else(|| map.get("lesson"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| fallback_text.to_string());
+            map.entry("text".to_string())
+                .or_insert_with(|| json!(preserved));
+            map
+        }
+        Ok(Value::String(text)) => {
+            let mut map = serde_json::Map::new();
+            map.insert("text".to_string(), json!(text));
+            map.insert("createdAt".to_string(), json!(now));
+            map
+        }
+        _ => {
+            let text = if raw_existing.trim().is_empty() {
+                fallback_text
+            } else {
+                raw_existing
+            };
+            let mut map = serde_json::Map::new();
+            map.insert("text".to_string(), json!(text));
+            map.insert("createdAt".to_string(), json!(now));
+            map
+        }
+    }
 }
 
 pub fn factory_learn_from_reviews_enabled(loop_obj: Option<&Value>) -> bool {
@@ -2403,31 +2457,83 @@ impl crate::DeliveryDb<'_> {
         pr_number: Option<u64>,
         raw_lessons: &[String],
     ) -> Result<usize, DbError> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut cleaned = Vec::new();
-        for raw in raw_lessons {
-            if cleaned.len() >= MAX_FACTORY_LESSONS_PER_VERDICT {
-                break;
-            }
-            let Some(text) = sanitize_factory_lesson_text(raw) else {
+        let inputs: Vec<FactoryLessonInput> = raw_lessons
+            .iter()
+            .map(|msg| FactoryLessonInput {
+                severity: String::new(),
+                message: msg.clone(),
+            })
+            .collect();
+        self.record_factory_review_lessons_for_verdict(
+            project_id, item_id, pr_number, None, &inputs,
+        )
+    }
+
+    pub fn record_factory_review_lessons_for_verdict(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        pr_number: Option<u64>,
+        verdict_key: Option<&str>,
+        inputs: &[FactoryLessonInput],
+    ) -> Result<usize, DbError> {
+        let mut ranked: Vec<(u8, usize, String, String)> = Vec::new();
+        for (idx, input) in inputs.iter().enumerate() {
+            let Some(text) = sanitize_factory_lesson_text(&input.message) else {
                 continue;
             };
             let key = normalize_factory_lesson_key(&text);
-            if key.is_empty() || !seen.insert(key.clone()) {
+            if key.is_empty() {
                 continue;
             }
-            cleaned.push((key, text));
+            ranked.push((
+                factory_lesson_severity_rank(&input.severity),
+                idx,
+                key,
+                text,
+            ));
+        }
+        ranked.sort_by_key(|(rank, idx, _, _)| (*rank, *idx));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cleaned = Vec::new();
+        for (_, _, key, text) in ranked {
+            if seen.insert(key.clone()) {
+                cleaned.push((key, text));
+            }
         }
         if cleaned.is_empty() {
             return Ok(0);
         }
         let pid = project_id.to_string();
         let item = item_id.to_string();
+        let vkey = verdict_key.map(ToString::to_string);
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing_loop: Option<String> = tx
+                    .query_row(
+                        "SELECT loop FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+                        [&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let mut loop_obj = parse_existing_loop_object(existing_loop.clone());
+                if !factory_learn_from_reviews_enabled(Some(&loop_obj)) {
+                    return Ok(0);
+                }
+                if let Some(ref vk) = vkey
+                    && loop_obj
+                        .get("lessonVerdictKeys")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(vk.as_str())))
+                {
+                    return Ok(0);
+                }
                 let mut recorded = 0usize;
                 for (key, text) in &cleaned {
+                    if recorded >= MAX_FACTORY_LESSONS_PER_VERDICT {
+                        break;
+                    }
                     let existing: Option<(String, String, Option<String>)> = tx
                         .query_row(
                             "SELECT id, lesson, removed_at FROM factory_lessons \
@@ -2439,23 +2545,13 @@ impl crate::DeliveryDb<'_> {
                     match existing {
                         Some((_, _, Some(_))) => {}
                         Some((id, raw_existing, None)) => {
-                            let mut payload = serde_json::from_str::<Value>(&raw_existing)
-                                .ok()
-                                .and_then(|v| v.as_object().cloned())
-                                .unwrap_or_else(|| {
-                                    let mut map = serde_json::Map::new();
-                                    map.insert("createdAt".to_string(), json!(now));
-                                    map
-                                });
+                            let mut payload = existing_lesson_payload(&raw_existing, text, &now);
                             let times = payload
                                 .get("times")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(1)
                                 .saturating_add(1);
                             payload.insert("times".to_string(), json!(times));
-                            payload
-                                .entry("text".to_string())
-                                .or_insert_with(|| json!(text));
                             payload
                                 .entry("itemId".to_string())
                                 .or_insert_with(|| json!(item));
@@ -2504,8 +2600,67 @@ impl crate::DeliveryDb<'_> {
                         }
                     }
                 }
+                if let Some(vk) = vkey
+                    && let Some(map) = loop_obj.as_object_mut()
+                {
+                    let mut keys: Vec<Value> = map
+                        .get("lessonVerdictKeys")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    keys.push(Value::String(vk));
+                    if keys.len() > MAX_RECORDED_LESSON_VERDICT_KEYS {
+                        let drop_count = keys.len() - MAX_RECORDED_LESSON_VERDICT_KEYS;
+                        keys.drain(0..drop_count);
+                    }
+                    map.insert("lessonVerdictKeys".to_string(), Value::Array(keys));
+                    let loop_json = serde_json::to_string(&loop_obj)?;
+                    tx.execute(
+                        "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                         VALUES (?1, 'idle', ?2, ?3) \
+                         ON CONFLICT(project_id) DO UPDATE SET loop = excluded.loop, updated_at = excluded.updated_at",
+                        params![pid, loop_json, now],
+                    )?;
+                }
                 Ok(recorded)
             })
+        })
+    }
+
+    pub fn list_factory_lessons_for_brief_if_enabled(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pid = project_id.to_string();
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let existing_loop: Option<String> = conn
+                .query_row(
+                    "SELECT loop FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+                    [&pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let loop_obj = parse_existing_loop_object(existing_loop);
+            if !factory_learn_from_reviews_enabled(Some(&loop_obj)) {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT lesson FROM factory_lessons \
+                 WHERE project_id = ?1 AND removed_at IS NULL \
+                 ORDER BY last_seen_at DESC, id DESC LIMIT ?2",
+            )?;
+            let raws = stmt
+                .query_map(params![pid, cap], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(raws
+                .into_iter()
+                .filter_map(|raw| extract_factory_lesson_text(&raw))
+                .collect())
         })
     }
 
@@ -4188,7 +4343,8 @@ mod tests {
                 "spotCheckPercent": 15,
                 "learnFromReviews": false,
                 "watchTimeoutMin": 45
-            }
+            },
+            "lessonVerdictKeys": ["v:item-1:10:abc:1"]
         });
         assert_eq!(
             filter_loop_limits_for_response(&raw),
@@ -4236,5 +4392,20 @@ mod tests {
                 .count(),
             MAX_FACTORY_LESSON_CHARS
         );
+        let sha_marker = "[REDACTED sha256:0123456789ab]";
+        let prefix = "a".repeat(MAX_FACTORY_LESSON_CHARS - 6);
+        let with_sha = format!("{prefix}{sha_marker} tail");
+        let cut = crate::self_improvement::truncate_preserving_redacted_markers(
+            &with_sha,
+            MAX_FACTORY_LESSON_CHARS,
+        );
+        assert_eq!(cut, prefix);
+        assert!(!cut.contains("[REDACTED sha256:"));
+        let legacy_str = existing_lesson_payload("\"Legacy string lesson\"", "fallback", "t");
+        assert_eq!(legacy_str.get("text"), Some(&json!("Legacy string lesson")));
+        let legacy_obj = existing_lesson_payload(r#"{"lesson":"Legacy object lesson"}"#, "fb", "t");
+        assert_eq!(legacy_obj.get("text"), Some(&json!("Legacy object lesson")));
+        let legacy_raw = existing_lesson_payload("Raw non-json lesson", "fallback", "t");
+        assert_eq!(legacy_raw.get("text"), Some(&json!("Raw non-json lesson")));
     }
 }

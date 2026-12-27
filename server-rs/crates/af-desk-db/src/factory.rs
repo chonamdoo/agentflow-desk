@@ -3,7 +3,7 @@ use crate::post_merge_watch::LimitsWriter;
 pub(crate) use af_desk_db_delivery::factory::ensure_factory_spot_check_schema;
 pub use af_desk_db_delivery::factory::{
     DEFAULT_FACTORY_LESSONS_IN_BRIEF, FACTORY_AUTONOMY_MODES, FactoryInboxNoticeInput,
-    FactoryItemStateRow, FactoryLoopRow, FactoryPassOutcome, FactoryRevertScan,
+    FactoryItemStateRow, FactoryLessonInput, FactoryLoopRow, FactoryPassOutcome, FactoryRevertScan,
     FactoryReviewGateReportInput, FactoryTuningPatch, MAX_FACTORY_LESSON_CHARS,
     MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
     factory_learn_from_reviews_enabled, is_factory_autonomy_mode,
@@ -351,12 +351,37 @@ impl DeskDb {
         )
     }
 
+    pub fn record_factory_review_lessons_for_verdict(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        pr_number: Option<u64>,
+        verdict_key: Option<&str>,
+        inputs: &[FactoryLessonInput],
+    ) -> Result<usize, crate::DbError> {
+        DeliveryDb(&self.handle).record_factory_review_lessons_for_verdict(
+            project_id,
+            item_id,
+            pr_number,
+            verdict_key,
+            inputs,
+        )
+    }
+
     pub fn list_factory_lessons_for_brief(
         &self,
         project_id: &str,
         limit: usize,
     ) -> Result<Vec<String>, crate::DbError> {
         DeliveryDb(&self.handle).list_factory_lessons_for_brief(project_id, limit)
+    }
+
+    pub fn list_factory_lessons_for_brief_if_enabled(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, crate::DbError> {
+        DeliveryDb(&self.handle).list_factory_lessons_for_brief_if_enabled(project_id, limit)
     }
 
     pub fn remove_factory_lesson(
