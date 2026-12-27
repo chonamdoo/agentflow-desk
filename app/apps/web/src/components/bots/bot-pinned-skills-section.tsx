@@ -2,8 +2,11 @@ import { useCallback, useRef, useState } from "react";
 import {
   type BotPinnedSkillsState,
   importBotSkillZip,
+  installBotSkillRelease,
   unpinBotSkill,
 } from "@/components/agents/skill-sync-api";
+import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 import {
@@ -63,8 +66,13 @@ export function BotPinnedSkillsSection({
   readonly onRefreshSkills: (targetBotId: string) => Promise<void> | void;
   readonly onMutationCompleted?: (targetBotId: string) => void;
 }) {
+  const { t } = useI18n();
+  const disconnected = useClientDisconnected();
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [skillIdInput, setSkillIdInput] = useState("");
+  const [releaseIdInput, setReleaseIdInput] = useState("");
+  const [releaseVersionInput, setReleaseVersionInput] = useState("");
+  const [releaseShaInput, setReleaseShaInput] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     readonly tone: "ok" | "error";
@@ -86,7 +94,8 @@ export function BotPinnedSkillsSection({
   const stateForBot: BotPinnedSkillsState =
     skillsState.botId === botId ? skillsState : { kind: "loading", botId };
 
-  const disabled = estopActive || viewOnly || Boolean(bootHold) || busyAction !== null;
+  const disabled =
+    estopActive || viewOnly || Boolean(bootHold) || disconnected || busyAction !== null;
   const countBadge =
     stateForBot.kind === "ready"
       ? String(stateForBot.skills.length)
@@ -189,6 +198,61 @@ export function BotPinnedSkillsSection({
       setFeedback({
         tone: "error",
         text: err instanceof Error ? err.message : "스킬 고정 해제 중 오류가 발생했습니다.",
+      });
+    } finally {
+      if (mountedRef.current && opGenRef.current === gen) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleInstallRelease = async () => {
+    const id = releaseIdInput.trim();
+    const version = releaseVersionInput.trim();
+    const expectedTreeSha256 = releaseShaInput.trim().toLowerCase();
+    if (!id || !version || !/^[0-9a-f]{64}$/.test(expectedTreeSha256)) {
+      setFeedback({
+        tone: "error",
+        text: t("bots.skills.release.invalidInput"),
+      });
+      return;
+    }
+    const targetBotId = botId;
+    const gen = ++opGenRef.current;
+    setBusyAction("install-release");
+    setFeedback(null);
+    try {
+      const result = await installBotSkillRelease(targetBotId, {
+        id,
+        version,
+        expectedTreeSha256,
+      });
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      if (!result.ok) {
+        setFeedback({
+          tone: "error",
+          text: `${result.message} (${result.status > 0 ? `HTTP ${result.status} · ` : ""}${result.code})`,
+        });
+        return;
+      }
+      setReleaseIdInput("");
+      setReleaseVersionInput("");
+      setReleaseShaInput("");
+      setFeedback({
+        tone: "ok",
+        text: t("bots.skills.release.installed", {
+          id: result.installed.skillId ?? id,
+          version: result.installed.version ?? version,
+        }),
+      });
+      await onRefreshSkills(targetBotId);
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      onMutationCompleted?.(targetBotId);
+    } catch (err) {
+      if (!mountedRef.current || opGenRef.current !== gen) return;
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : t("bots.skills.release.installError"),
       });
     } finally {
       if (mountedRef.current && opGenRef.current === gen) {
@@ -346,6 +410,69 @@ export function BotPinnedSkillsSection({
               {busyAction === "import" ? "등록 중..." : "등록 · 고정"}
             </button>
           </div>
+        </div>
+
+        <div
+          data-testid="bot-skill-release-form"
+          className="flex flex-col gap-(--s2u) rounded-md border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-(--s3u)"
+        >
+          <span className="font-semibold text-foreground">{t("bots.skills.release.title")}</span>
+          <p className="text-3xs text-muted-foreground">{t("bots.skills.release.desc")}</p>
+          <div className="grid gap-(--s2u) sm:grid-cols-2">
+            <input
+              type="text"
+              value={releaseIdInput}
+              onChange={(event) => setReleaseIdInput(event.currentTarget.value)}
+              placeholder={t("bots.skills.release.idPlaceholder")}
+              aria-label={t("bots.skills.release.idLabel")}
+              data-testid="bot-skill-release-id-input"
+              disabled={disabled}
+              className={`${AF_INPUT_CLASS} min-w-0 font-mono`}
+            />
+            <input
+              type="text"
+              value={releaseVersionInput}
+              onChange={(event) => setReleaseVersionInput(event.currentTarget.value)}
+              placeholder={t("bots.skills.release.versionPlaceholder")}
+              aria-label={t("bots.skills.release.versionLabel")}
+              data-testid="bot-skill-release-version-input"
+              disabled={disabled}
+              className={`${AF_INPUT_CLASS} min-w-0 font-mono`}
+            />
+          </div>
+          <div className="flex items-center gap-(--s2u)">
+            <input
+              type="text"
+              value={releaseShaInput}
+              onChange={(event) => setReleaseShaInput(event.currentTarget.value)}
+              placeholder={t("bots.skills.release.shaPlaceholder")}
+              aria-label={t("bots.skills.release.shaLabel")}
+              data-testid="bot-skill-release-sha-input"
+              disabled={disabled}
+              className={`${AF_INPUT_CLASS} min-w-0 flex-1 font-mono`}
+            />
+            <button
+              type="button"
+              data-testid="bot-skill-release-install-btn"
+              disabled={
+                disabled ||
+                !releaseIdInput.trim() ||
+                !releaseVersionInput.trim() ||
+                !releaseShaInput.trim()
+              }
+              onClick={() => void handleInstallRelease()}
+              className={AF_BTN_SECONDARY}
+            >
+              {busyAction === "install-release"
+                ? t("bots.skills.release.installing")
+                : t("bots.skills.release.installBtn")}
+            </button>
+          </div>
+          {disconnected ? (
+            <p role="status" className="text-3xs text-muted-foreground">
+              {t("bots.skills.release.disconnected")}
+            </p>
+          ) : null}
         </div>
 
         {feedback ? (

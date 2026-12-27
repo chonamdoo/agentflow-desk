@@ -7,6 +7,7 @@ import { useClient } from "@/lib/api";
 import { applyLevels, type LevelOutcome } from "@/lib/apply-level";
 import { useCapNote } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import {
   type LevelChange,
   planLevelChanges,
@@ -15,14 +16,19 @@ import {
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
 const SHOWN = 2;
 const CARD_GRID = "grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2";
 
 export function AutonomySettings() {
-  const { settings, update } = useSettings();
+  const { settings, update, isPending } = useSettings();
   const { t } = useI18n();
+  const access = useOwnerSettingsAccess();
+  const disconnected = useClientDisconnected();
   const cap = settings.autonomy.ownerCap;
+  const unattendedCap = settings.autonomy.unattendedCap;
+  const unattendedLocked = access !== "owner" || disconnected || isPending;
   return (
     <>
       <SettingsSection
@@ -56,6 +62,45 @@ export function AutonomySettings() {
       </SettingsSection>
       <OpenSessions key={cap} cap={cap} />
       <SettingsSection
+        testId="settings-unattended-cap"
+        title={t("settings.cap.unattendedTitle")}
+        description={t("settings.cap.unattendedDesc")}
+      >
+        <fieldset
+          aria-label={t("settings.cap.unattendedTitle")}
+          className={CARD_GRID}
+          data-testid="unattended-cap-cards"
+          disabled={unattendedLocked}
+        >
+          <LevelCards
+            cap={cap}
+            value={unattendedCap}
+            disabled={unattendedLocked}
+            onPick={(level) => update({ autonomy: { unattendedCap: level } })}
+          />
+        </fieldset>
+        <div className="t-2xs ink3 space-y-[var(--s1u)] px-[var(--s4u)] py-[var(--s3u)]">
+          <p>{t("settings.cap.unattendedLowerHint")}</p>
+          {access !== "owner" && access !== "checking" && (
+            <p role="status" data-testid="unattended-cap-lock-notice">
+              {t("settings.cap.ownerOnly")}
+            </p>
+          )}
+          {disconnected && (
+            <p role="status" data-testid="unattended-cap-offline-notice">
+              {t("settings.cap.disconnected")}
+            </p>
+          )}
+          {unattendedCap === "full" && (
+            <p className="text-status-waiting" data-testid="unattended-cap-warning">
+              {t("settings.cap.unattendedWarning")}
+            </p>
+          )}
+          {unattendedCap === "supervised" && <p>{t("settings.cap.noAsk")}</p>}
+          {unattendedCap === "read_only" && <p>{t("settings.cap.noReadOnly")}</p>}
+        </div>
+      </SettingsSection>
+      <SettingsSection
         title={t("settings.cap.defaultTitle")}
         description={t("settings.cap.defaultDesc")}
       >
@@ -84,11 +129,13 @@ function LevelCards({
   value,
   onPick,
   recommended,
+  disabled = false,
 }: {
   cap: AutonomyLevel;
   value: AutonomyLevel;
   onPick: (level: AutonomyLevel) => void;
   recommended?: AutonomyLevel;
+  disabled?: boolean;
 }) {
   const { t } = useI18n();
   const capNote = useCapNote(cap);
@@ -105,11 +152,12 @@ function LevelCards({
             variant="unstyled"
             size="unstyled"
             aria-pressed={active}
+            disabled={disabled}
             data-autonomy-level={level}
             onClick={() => {
-              if (!active) onPick(level);
+              if (!active && !disabled) onPick(level);
             }}
-            className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)]"
+            className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span className="flex w-full items-center gap-[var(--s2_5u)]">
               <Icon

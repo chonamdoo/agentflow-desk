@@ -24,6 +24,15 @@ export const enSettings = {
   "settings.cap.lowerOnly":
     "You can still pick a higher level. It is lowered to this limit when it runs.",
   "settings.cap.fullWarning": "It can also delete things or do hard-to-undo work without asking.",
+  "settings.cap.unattendedTitle": "Limit for unattended runs",
+  "settings.cap.unattendedDesc":
+    "Scheduled routines, background loops, and unattended automations cannot go above this limit.",
+  "settings.cap.unattendedLowerHint":
+    "Unattended runs use the lower of this limit and your overall limit above.",
+  "settings.cap.unattendedWarning":
+    "Unattended runs may make destructive or hard-to-undo changes without asking.",
+  "settings.cap.ownerOnly": "Only the owner on this computer can change this limit.",
+  "settings.cap.disconnected": "Reconnect to the server before changing this limit.",
   "settings.cap.noAsk": "A provider that cannot ask does not edit files instead.",
   "settings.cap.noReadOnly": "A provider that cannot enforce read-only does not start an answer.",
   "settings.cap.defaultTitle": "Default permissions for new sessions",
@@ -808,6 +817,22 @@ export const enSettings = {
   "settings.httpHosts.duplicateError": "Host {host} is already in the allowlist.",
   "settings.httpHosts.invalidError":
     "Enter a strict lowercase public hostname (e.g. api.venice.ai) with no scheme, port, path, wildcards, or LAN suffix.",
+  "settings.mcpHosts.title": "MCP remote registry allowed hosts",
+  "settings.mcpHosts.desc":
+    "Exact lowercase public HTTPS hostnames allowed when refreshing remote MCP catalogs. Leave empty to block all remote registry fetches.",
+  "settings.mcpHosts.rowLabel": "Allowed registry hostnames",
+  "settings.mcpHosts.rowCount": "{count} allowed",
+  "settings.mcpHosts.empty": "No remote registry hosts allowed yet.",
+  "settings.mcpHosts.placeholder": "registry.example.com",
+  "settings.mcpHosts.inputAria": "MCP remote registry allowed hostname",
+  "settings.mcpHosts.add": "Add",
+  "settings.mcpHosts.removeAria": "Remove {host}",
+  "settings.mcpHosts.duplicateError": "Host {host} is already in the allowlist.",
+  "settings.mcpHosts.invalidError":
+    "Enter a strict lowercase public hostname (e.g. registry.example.com) with no scheme, port, path, wildcards, or LAN suffix.",
+  "settings.mcpHosts.ownerOnly": "Only the owner can change MCP remote registry hosts.",
+  "settings.mcpHosts.disconnected": "Reconnect to the server before changing allowed hosts.",
+  "settings.mcpHosts.saveError": "Could not update allowed registry hosts.",
   "settings.providerKeys.title": "Provider API keys",
   "settings.providerKeys.desc":
     "Per-provider API keys under provider.<slug>.apiKey. Values are write-only and never displayed.",

@@ -193,3 +193,39 @@ describe("changing every open session", () => {
     expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.sessions).toEqual([newer]);
   });
 });
+
+describe("the unattended permission limit", () => {
+  it("saves unattendedCap and reflects ownerCap lowering", async () => {
+    const client = await setup("supervised", [], "full");
+    renderWithClient(<AutonomySettings />, client);
+    const cards = await screen.findByTestId("unattended-cap-cards");
+    await waitFor(() => expect(cards.hasAttribute("disabled")).toBe(false));
+    expect(screen.getByTestId("unattended-cap-warning")).toBeTruthy();
+    expect(within(cards).getAllByText("Lowered to Supervised when it runs.")).toHaveLength(2);
+    fireEvent.click(within(cards).getByRole("button", { name: /^Auto/ }));
+    await waitFor(() =>
+      expect(client.updateSettings).toHaveBeenCalledWith({
+        autonomy: { unattendedCap: "auto" },
+      }),
+    );
+  });
+
+  it("locks unattendedCap for non-owner remote contexts", async () => {
+    const client = await setup("auto", [], "auto");
+    const remoteClient = {
+      ...client,
+      diagnostics: {
+        ...client.diagnostics,
+        getRealtimeAuthContext: vi.fn(async () => ({
+          authenticated: true,
+          signedIn: true,
+          remote: true,
+          mode: "lan-token" as const,
+        })),
+      },
+    };
+    renderWithClient(<AutonomySettings />, remoteClient);
+    await screen.findByTestId("unattended-cap-lock-notice");
+    expect(screen.getByTestId("unattended-cap-cards").hasAttribute("disabled")).toBe(true);
+  });
+});

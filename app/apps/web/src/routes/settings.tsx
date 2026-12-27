@@ -39,6 +39,7 @@ import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
+import { McpRemoteRegistryHostsSettings } from "@/components/settings/mcp-remote-registry-hosts-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
@@ -362,6 +363,7 @@ const SECTIONS: SettingsSectionDef[] = [
         <WebUpdateSection />
         <ServerDeploymentSection />
         <NetworkSettings />
+        <McpRemoteRegistryHostsSettings />
         <RunnerDiagnosticsSection />
         <RealtimeDiagnosticsSection />
       </>

@@ -24,6 +24,14 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "지금 상한은 {level}이에요. 프로젝트 권한이 더 높아도 코딩 작업과 대화는 상한을 넘겨 시작하지 않아요.",
   "settings.cap.lowerOnly": "더 높은 권한을 골라도 실행할 때 이 상한으로 낮춰요.",
   "settings.cap.fullWarning": "지우거나 되돌리기 어려운 일도 묻지 않고 실행할 수 있어요.",
+  "settings.cap.unattendedTitle": "무인 실행 권한 상한",
+  "settings.cap.unattendedDesc": "예약 작업, 백그라운드 반복, 무인 자동화는 이 상한을 넘지 못해요.",
+  "settings.cap.unattendedLowerHint":
+    "무인 실행에는 이 상한과 위의 전체 상한 중 더 낮은 값이 적용돼요.",
+  "settings.cap.unattendedWarning":
+    "무인 실행이 지우거나 되돌리기 어려운 변경을 묻지 않고 할 수 있어요.",
+  "settings.cap.ownerOnly": "이 컴퓨터의 소유자만 이 상한을 바꿀 수 있어요.",
+  "settings.cap.disconnected": "서버와 다시 연결된 뒤에 이 상한을 바꿀 수 있어요.",
   "settings.cap.noAsk": "묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요.",
   "settings.cap.noReadOnly": "읽기 전용을 지키지 못하는 프로바이더는 답변을 시작하지 않아요.",
   "settings.cap.defaultTitle": "새 대화의 기본 권한",
@@ -795,6 +803,22 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.httpHosts.duplicateError": "{host} 호스트는 이미 허용 목록에 있습니다.",
   "settings.httpHosts.invalidError":
     "스킴, 포트, 경로, 와일드카드, LAN 접미사 없이 정확한 소문자 공개 호스트명(예: api.venice.ai)을 입력하세요.",
+  "settings.mcpHosts.title": "MCP 원격 레지스트리 허용 호스트",
+  "settings.mcpHosts.desc":
+    "원격 MCP 카탈로그를 새로고침할 때 허용할 소문자 공개 HTTPS 호스트명 목록입니다. 비워 두면 원격 레지스트리 조회가 모두 차단됩니다.",
+  "settings.mcpHosts.rowLabel": "허용된 레지스트리 호스트명",
+  "settings.mcpHosts.rowCount": "{count}개 허용됨",
+  "settings.mcpHosts.empty": "아직 허용된 원격 레지스트리 호스트가 없습니다.",
+  "settings.mcpHosts.placeholder": "registry.example.com",
+  "settings.mcpHosts.inputAria": "MCP 원격 레지스트리 허용 호스트명",
+  "settings.mcpHosts.add": "추가",
+  "settings.mcpHosts.removeAria": "{host} 제거",
+  "settings.mcpHosts.duplicateError": "{host} 호스트는 이미 허용 목록에 있습니다.",
+  "settings.mcpHosts.invalidError":
+    "스킴, 포트, 경로, 와일드카드, LAN 접미사 없이 정확한 소문자 공개 호스트명(예: registry.example.com)을 입력하세요.",
+  "settings.mcpHosts.ownerOnly": "소유자만 MCP 원격 레지스트리 허용 호스트를 바꿀 수 있어요.",
+  "settings.mcpHosts.disconnected": "서버와 다시 연결된 뒤에 허용 호스트를 바꿀 수 있어요.",
+  "settings.mcpHosts.saveError": "허용된 레지스트리 호스트를 저장하지 못했습니다.",
   "settings.providerKeys.title": "프로바이더 API 키",
   "settings.providerKeys.desc":
     "provider.<slug>.apiKey 형식의 프로바이더별 API 시크릿 키입니다. 값은 쓰기 전용이며 화면에 표시되지 않습니다.",

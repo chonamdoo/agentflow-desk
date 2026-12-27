@@ -326,3 +326,26 @@ export const SkillScriptDetailsSchema = z.object({
 });
 
 export type SkillScriptDetails = z.infer<typeof SkillScriptDetailsSchema>;
+
+export const InstallBotSkillReleasePayloadSchema = z.object({
+  id: nonEmptyTrimmedString,
+  version: nonEmptyTrimmedString,
+  expectedTreeSha256: z
+    .string()
+    .trim()
+    .regex(/^[0-9a-f]{64}$/i, "expectedTreeSha256 must be a 64-character hex SHA-256 digest"),
+});
+
+export type InstallBotSkillReleasePayload = z.infer<typeof InstallBotSkillReleasePayloadSchema>;
+
+export const InstallBotSkillReleaseResponseSchema = z.object({
+  ok: z.boolean().optional(),
+  botId: optionalTrimmedString,
+  skillId: optionalTrimmedString,
+  version: optionalTrimmedString,
+  treeSha256: optionalTrimmedString,
+  toolPolicy: z.unknown().optional(),
+  installedAt: z.union([z.number(), z.string()]).optional(),
+});
+
+export type InstallBotSkillReleaseResponse = z.infer<typeof InstallBotSkillReleaseResponseSchema>;
