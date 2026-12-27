@@ -1081,6 +1081,10 @@ pub enum BackendMsg {
     },
     OpenSetupView,
     OpenProviderConnect(String),
+    OpenSessionLogin {
+        connection: u64,
+        session_id: String,
+    },
     SetupUiAction(crate::setup_view::SetupAction),
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
@@ -1487,6 +1491,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SwarmDecisionAnswered {
+                connection: generation,
+                ..
+            }
+            | Self::OpenSessionLogin {
                 connection: generation,
                 ..
             }
@@ -5407,11 +5415,13 @@ impl BackendController {
         true
     }
 
-    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) {
-        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.login)
-        else {
-            return;
-        };
+    #[cfg(feature = "test-support")]
+    pub fn login_command_request_count(&self) -> u64 {
+        self.quota_requests.login.load(Ordering::Acquire)
+    }
+
+    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) -> Option<u64> {
+        let (request, client) = self.quota_request(generation, &self.quota_requests.login)?;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -5424,6 +5434,7 @@ impl BackendController {
                 ))
                 .await;
         });
+        Some(request)
     }
 
     pub fn dismiss_account_login_command(&self, generation: u64) {
@@ -5435,10 +5446,12 @@ impl BackendController {
     }
 
     pub fn fetch_setup_status(&self, generation: u64, refresh: bool) -> bool {
-        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.setup)
-        else {
-            return false;
-        };
+        self.fetch_setup_status_request(generation, refresh)
+            .is_some()
+    }
+
+    pub fn fetch_setup_status_request(&self, generation: u64, refresh: bool) -> Option<u64> {
+        let (request, client) = self.quota_request(generation, &self.quota_requests.setup)?;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -5449,7 +5462,7 @@ impl BackendController {
                 .send(BackendMsg::SetupStatusLoaded(generation, request, res))
                 .await;
         });
-        true
+        Some(request)
     }
 
     pub fn complete_setup(
