@@ -4092,12 +4092,20 @@ impl DeskDb {
                         let iss_map: HashMap<i64, Value> =
                             list_github_issues_on_conn(tx, project_id)?
                                 .into_iter()
-                                .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                                .filter_map(|v| {
+                                    v["number"]
+                                        .as_i64()
+                                        .map(|n| (n, build_issue_baseline_entry(&v)))
+                                })
                                 .collect();
                         let pr_map: HashMap<i64, Value> =
                             list_github_prs_on_conn(tx, project_id)?
                                 .into_iter()
-                                .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                                .filter_map(|v| {
+                                    v["number"]
+                                        .as_i64()
+                                        .map(|n| (n, build_pr_baseline_entry(&v, None)))
+                                })
                                 .collect();
                         (iss_map, pr_map)
                     }
@@ -4128,8 +4136,26 @@ impl DeskDb {
                     next_baseline_issues.insert(num.to_string(), v.clone());
                 }
                 for (&num, issue) in &incoming_issues {
-                    next_baseline_issues
-                        .insert(num.to_string(), build_issue_baseline_entry(issue));
+                    let mut entry = build_issue_baseline_entry(issue);
+                    let unverified = issue
+                        .get("commentsUnverified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let cap_exceeded = issue
+                        .get("commentsCapExceeded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if unverified
+                        && !cap_exceeded
+                        && let Some(prev_cnt) = prev_issues
+                            .get(&num)
+                            .and_then(|p| p.get("comments"))
+                            .and_then(Value::as_i64)
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("comments".to_string(), json!(prev_cnt));
+                    }
+                    next_baseline_issues.insert(num.to_string(), entry);
                 }
                 let mut next_baseline_prs = serde_json::Map::new();
                 for (num, v) in &prev_prs {

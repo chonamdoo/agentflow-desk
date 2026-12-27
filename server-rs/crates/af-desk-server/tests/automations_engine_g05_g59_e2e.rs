@@ -3033,7 +3033,7 @@ if [ "$1" = "api" ]; then
       exit 0
       ;;
     repos/acme/demo/issues*)
-      printf '[{"number":1,"author_association":"OWNER"},{"number":99,"author_association":"NONE","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/99"}}]\n'
+      printf '[{"number":1,"author_association":"MEMBER"},{"number":1,"author_association":"NONE","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/1"}}]\n'
       exit 0
       ;;
     repos/acme/demo/pulls*)
@@ -3694,7 +3694,7 @@ fi
 if [ "$1" = "api" ]; then
   case "$2" in
     repos/acme/demo/issues*)
-      printf '[{"number":1,"author_association":"MEMBER","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/1"}},{"number":1,"author_association":"OWNER"}]\n'
+      printf '[{"number":1,"author_association":"OWNER"},{"number":1,"author_association":"MEMBER","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/1"}}]\n'
       exit 0
       ;;
   esac
@@ -3712,6 +3712,40 @@ exit 2
     let issues = gh.sync_project_issues(&repo).await.expect("fallback sync");
     assert_eq!(issues[0]["authorAssociation"], "owner");
     let _ = fs::remove_dir_all(&root);
+
+    let mut race_issue = json!({ "number": 1, "comments": 3 });
+    let race_detail = json!({ "number": 1, "comments": 4 });
+    let race_comments: Vec<Value> = (1..=4)
+        .map(|id| json!({ "id": id, "fromSelf": false, "body": format!("r{id}") }))
+        .collect();
+    af_desk_server::routes_batch2::automations_github_qa::apply_issue_detail_comments(
+        &mut race_issue,
+        2,
+        &race_detail,
+        &race_comments,
+    );
+    assert_eq!(race_issue["comments"], 4);
+    let race_ids: Vec<i64> = race_issue["newComments"]
+        .as_array()
+        .expect("race newComments")
+        .iter()
+        .filter_map(|c| c["id"].as_i64())
+        .collect();
+    assert_eq!(race_ids, vec![3, 4]);
+
+    let mut cap_issue = json!({ "number": 2, "comments": 50 });
+    let cap_detail = json!({ "number": 2, "comments": 50 });
+    let cap_comments: Vec<Value> = (31..=50)
+        .map(|id| json!({ "id": id, "fromSelf": false, "body": format!("k{id}") }))
+        .collect();
+    af_desk_server::routes_batch2::automations_github_qa::apply_issue_detail_comments(
+        &mut cap_issue,
+        10,
+        &cap_detail,
+        &cap_comments,
+    );
+    assert_eq!(cap_issue["commentsUnverified"], true);
+    assert_eq!(cap_issue["commentsCapExceeded"], true);
 
     let all_comments: Vec<Value> = (3..=22)
         .map(|id| json!({ "id": id, "fromSelf": false, "body": format!("c{id}") }))
@@ -3773,6 +3807,65 @@ exit 2
     assert!(
         evs.iter().all(|e| e.event_type != "issue.commented"),
         "commentsUnverified must fail closed: {evs:?}"
+    );
+    assert_eq!(
+        db.github_synced_issue_comment_counts(&pid)
+            .expect("counts after unverified")
+            .get(&7)
+            .copied(),
+        Some(1),
+        "retryable commentsUnverified must preserve prev_count"
+    );
+
+    let recovery_cursor = db.head_seq().expect("recovery cursor");
+    let mut recovered = base_issue.clone();
+    recovered["labels"] = json!(long_labels);
+    recovered["comments"] = json!(2);
+    recovered["newComments"] = json!([{
+        "id": 77,
+        "author": "owner",
+        "authorAssociation": "owner",
+        "body": "recovered",
+        "fromSelf": false,
+        "createdAt": "2026-12-27T01:00:00Z",
+        "url": "https://github.com/acme/demo/issues/7#issuecomment-77"
+    }]);
+    db.sync_github_cache(&pid, &[recovered], &[])
+        .expect("recovery sync");
+    let recovery_evs = db
+        .list_events_in_range(recovery_cursor, db.head_seq().expect("head"), 50)
+        .expect("recovery evs");
+    assert_eq!(
+        recovery_evs
+            .iter()
+            .filter(|e| e.event_type == "issue.commented")
+            .count(),
+        1,
+        "next normal sync after retryable unverified must emit issue.commented once: {recovery_evs:?}"
+    );
+
+    let cap_cursor = db.head_seq().expect("cap cursor");
+    let mut cap_sync = base_issue.clone();
+    cap_sync["labels"] = json!(long_labels);
+    cap_sync["comments"] = json!(50);
+    cap_sync["commentsUnverified"] = json!(true);
+    cap_sync["commentsCapExceeded"] = json!(true);
+    db.sync_github_cache(&pid, &[cap_sync], &[])
+        .expect("cap sync");
+    let cap_evs = db
+        .list_events_in_range(cap_cursor, db.head_seq().expect("head"), 50)
+        .expect("cap evs");
+    assert!(
+        cap_evs.iter().all(|e| e.event_type != "issue.commented"),
+        "cap exceeded must fail closed: {cap_evs:?}"
+    );
+    assert_eq!(
+        db.github_synced_issue_comment_counts(&pid)
+            .expect("counts after cap")
+            .get(&7)
+            .copied(),
+        Some(50),
+        "cap exceeded must advance baseline to avoid infinite refetch"
     );
     let labeled = evs
         .iter()
@@ -3885,4 +3978,127 @@ exit 2
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&srv_root);
+}
+
+#[tokio::test]
+async fn issue_2582_r4_watch_missing_dir_and_upgrade_baseline_compaction() {
+    let (root, _port, state, srv_task, pid) = start_test_server("2582-r4-dir-upgrade").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+
+    let watch_root = root.join("watch-dir-repo");
+    let nested_dir = watch_root.join("sub");
+    fs::create_dir_all(watch_root.join(".git")).expect("git dir");
+    fs::create_dir_all(&nested_dir).expect("nested dir");
+    let nested_file = nested_dir.join("target.txt");
+    fs::write(&nested_file, "initial\n").expect("write initial");
+    let (watch_proj, _) = db
+        .create_project(
+            &json!({ "name": "MissingDirProj", "path": watch_root.display().to_string() }),
+        )
+        .expect("watch proj");
+    let bot = db
+        .create_bot(&json!({ "name": "MissingDirBot", "role": "monitor" }))
+        .expect("bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+    db.upsert_bot_watch_cursor(&json!({
+        "botId": bot_id,
+        "watchId": "w-missing-dir",
+        "watchTarget": { "kind": "file", "projectId": watch_proj.id, "path": "sub/target.txt" }
+    }))
+    .expect("watch cursor");
+
+    let changed_base = af_desk_server::workflow_runtime::poll_bot_watch_targets(
+        &db,
+        &state.batch4_state,
+        af_desk_db::write::now_millis(),
+    )
+    .await
+    .expect("baseline poll");
+    assert_eq!(changed_base, 0);
+
+    fs::remove_dir_all(&nested_dir).expect("remove dir");
+    let changed_del = af_desk_server::workflow_runtime::poll_bot_watch_targets(
+        &db,
+        &state.batch4_state,
+        af_desk_db::write::now_millis() + 10,
+    )
+    .await
+    .expect("delete dir poll");
+    assert_eq!(
+        changed_del, 1,
+        "deleting intermediate dir must emit Missing change"
+    );
+    let after_del = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("list after del")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-missing-dir")
+        .expect("cursor after del");
+    assert_eq!(after_del["consecutiveErrors"].as_i64(), Some(0));
+
+    fs::create_dir_all(&nested_dir).expect("recreate dir");
+    fs::write(&nested_file, "recreated\n").expect("write recreated");
+    let changed_recreate = af_desk_server::workflow_runtime::poll_bot_watch_targets(
+        &db,
+        &state.batch4_state,
+        af_desk_db::write::now_millis() + 20,
+    )
+    .await
+    .expect("recreate dir poll");
+    assert_eq!(
+        changed_recreate, 1,
+        "recreating intermediate dir + file must trigger change"
+    );
+
+    let old_issue = json!({
+        "number": 50,
+        "title": "LEGACY_FULL_TITLE",
+        "state": "open",
+        "url": "https://github.com/acme/demo/issues/50",
+        "labels": ["legacy"],
+        "author": "owner",
+        "body": "LEGACY_FULL_BODY",
+        "comments": 3
+    });
+    let old_pr = json!({
+        "number": 60,
+        "title": "LEGACY_PR_TITLE",
+        "state": "open",
+        "url": "https://github.com/acme/demo/pull/60",
+        "headBranch": "legacy-head",
+        "baseBranch": "main",
+        "headSha": "deadbeef",
+        "checks": { "state": "success", "total": 1, "passed": 1, "failed": 0, "pending": 0 },
+        "requestedReviewers": ["alice"]
+    });
+    db.sync_github_cache(&pid, &[old_issue], &[old_pr])
+        .expect("initial sync");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE github_sync_state SET etags = '{}' WHERE project_id = ?1",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .expect("strip _automationBaseline to simulate upgrade");
+    db.sync_github_cache(&pid, &[], &[])
+        .expect("upgrade first sync");
+    let etags_raw: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT etags FROM github_sync_state WHERE project_id = ?1",
+                [&pid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read etags");
+    assert!(!etags_raw.contains("LEGACY_FULL_TITLE"), "{etags_raw}");
+    assert!(!etags_raw.contains("LEGACY_FULL_BODY"), "{etags_raw}");
+    assert!(!etags_raw.contains("LEGACY_PR_TITLE"), "{etags_raw}");
+    assert!(!etags_raw.contains("legacy-head"), "{etags_raw}");
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
 }

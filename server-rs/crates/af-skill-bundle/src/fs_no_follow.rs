@@ -846,7 +846,15 @@ pub fn inspect_contained_target_no_follow(
         })?;
         let is_last = idx + 1 == segments.len();
         if !is_last {
-            cur_fd = open_child_at_no_follow(&cur_fd, &c_name, true, rel_path)?;
+            match open_child_at_no_follow(&cur_fd, &c_name, true, rel_path) {
+                Ok(fd) => cur_fd = fd,
+                Err(SkillBundleError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(NoFollowTarget::Missing);
+                }
+                Err(err) => return Err(err),
+            }
             continue;
         }
         let st = match statat(&cur_fd, &c_name, AtFlags::SYMLINK_NOFOLLOW) {

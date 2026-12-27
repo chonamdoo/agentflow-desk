@@ -3152,21 +3152,13 @@ async fn handle_github(
                         }
                         fetched += 1;
                         match gh.view_issue_details(&repo, num as u64).await {
-                            Ok((_detail, all_comments)) => {
-                                let Some((non_self, all_self)) =
-                                    slice_new_issue_comments(new_count, prev_count, &all_comments)
-                                else {
-                                    if let Some(obj) = issue.as_object_mut() {
-                                        obj.insert("commentsUnverified".into(), json!(true));
-                                    }
-                                    continue;
-                                };
-                                if let Some(obj) = issue.as_object_mut() {
-                                    obj.insert("newComments".into(), Value::Array(non_self));
-                                    if all_self {
-                                        obj.insert("allCommentsSelf".into(), json!(true));
-                                    }
-                                }
+                            Ok((detail, all_comments)) => {
+                                apply_issue_detail_comments(
+                                    issue,
+                                    prev_count,
+                                    &detail,
+                                    &all_comments,
+                                );
                             }
                             Err(_) => {
                                 if let Some(obj) = issue.as_object_mut() {
@@ -4789,6 +4781,40 @@ fn read_remote_image(
         return Err(RemoteImageFailure::too_large());
     }
     Ok((content_type, response.body))
+}
+
+pub fn apply_issue_detail_comments(
+    issue: &mut Value,
+    prev_count: i64,
+    detail: &Value,
+    all_comments: &[Value],
+) {
+    let detail_count = detail
+        .get("comments")
+        .and_then(Value::as_i64)
+        .unwrap_or(all_comments.len() as i64)
+        .max(0);
+    if let Some(obj) = issue.as_object_mut() {
+        obj.insert("comments".into(), json!(detail_count));
+    }
+    if detail_count <= prev_count {
+        return;
+    }
+    let Some((non_self, all_self)) =
+        slice_new_issue_comments(detail_count, prev_count, all_comments)
+    else {
+        if let Some(obj) = issue.as_object_mut() {
+            obj.insert("commentsUnverified".into(), json!(true));
+            obj.insert("commentsCapExceeded".into(), json!(true));
+        }
+        return;
+    };
+    if let Some(obj) = issue.as_object_mut() {
+        obj.insert("newComments".into(), Value::Array(non_self));
+        if all_self {
+            obj.insert("allCommentsSelf".into(), json!(true));
+        }
+    }
 }
 
 pub fn slice_new_issue_comments(
