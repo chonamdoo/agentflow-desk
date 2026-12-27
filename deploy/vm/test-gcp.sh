@@ -806,6 +806,18 @@ cat > "$DISK_STUB/lsblk" <<'EOF'
 [ -n "${FAKE_SERIAL:-}" ] && printf '%s\n' "$FAKE_SERIAL"
 exit 0
 EOF
+cat > "$DISK_STUB/mkfs.ext4" <<'EOF'
+#!/usr/bin/env bash
+printf 'MKFS %s\n' "$*" >> "$DISK_LOG"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-U" ]; then
+    printf '%s' "$arg" > "$MKFS_UUID_FILE"
+    break
+  fi
+  prev="$arg"
+done
+EOF
 cat > "$DISK_STUB/blkid" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -815,15 +827,15 @@ case "$*" in
     exit 0
     ;;
   *"-s UUID"*)
-    [ -n "${FAKE_UUID:-}" ] && printf '%s\n' "$FAKE_UUID"
+    if [ -n "${FAKE_UUID:-}" ]; then
+      printf '%s\n' "$FAKE_UUID"
+    elif [ -f "${MKFS_UUID_FILE:-}" ]; then
+      printf '%s\n' "$(cat "$MKFS_UUID_FILE")"
+    fi
     exit 0
     ;;
 esac
 exit 1
-EOF
-cat > "$DISK_STUB/mkfs.ext4" <<'EOF'
-#!/usr/bin/env bash
-printf 'MKFS %s\n' "$*" >> "$DISK_LOG"
 EOF
 cat > "$DISK_STUB/install" <<'EOF'
 #!/usr/bin/env bash
@@ -850,31 +862,35 @@ dd if=/dev/zero of="$BLANK_DEV" bs=1024 count=4 status=none
 run_disk_case() {
   : > "$TMP_DIR/disk.log"
   env PATH="$DISK_STUB:$PATH" DISK_LOG="$TMP_DIR/disk.log" WORK="$TMP_DIR/work" \
+    MKFS_UUID_FILE="$TMP_DIR/mkfs.uuid" \
     BINDING_DST="$TMP_DIR/var-lib/binding.json" \
     NEW_DATA_DISK="$1" DATA_DEV="$2" \
     FAKE_BLKID_TYPE="${3:-}" FAKE_BLKID_TYPE_RC="${4:-2}" \
     FAKE_PROV_FAIL="${5:-0}" FAKE_WRITE_BINDING="${6:-1}" \
     FAKE_HOST_MODE="${7:-boot-hold}" \
-    FAKE_SERIAL="${8:-serial-a}" FAKE_UUID="${9:-uuid-1}" \
+    FAKE_SERIAL="${8:-serial-a}" FAKE_UUID="${9:-}" \
     bash -c "set -euo pipefail; . '$DISK_SNIPPET'"
 }
 
-rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
-if ! run_disk_case 1 "$BLANK_DEV" "" 2 1 0 boot-hold serial-a uuid-1 >/dev/null 2>&1 && \
+rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json" "$TMP_DIR/mkfs.uuid"
+if ! run_disk_case 1 "$BLANK_DEV" "" 2 1 0 boot-hold serial-a "" >/dev/null 2>&1 && \
    [ -f "$TMP_DIR/var-lib/init-binding-pending" ] && \
+   [ -f "$TMP_DIR/mkfs.uuid" ] && \
+   PENDING_SAVED_UUID=$(cat "$TMP_DIR/mkfs.uuid") && \
+   [ -n "$PENDING_SAVED_UUID" ] && \
    [ "$(stat -f '%Lp' "$TMP_DIR/var-lib/init-binding-pending" 2>/dev/null || stat -c '%a' "$TMP_DIR/var-lib/init-binding-pending")" = "600" ] && \
    grep -qx 'serial=serial-a' "$TMP_DIR/var-lib/init-binding-pending" && \
-   grep -qx 'uuid=uuid-1' "$TMP_DIR/var-lib/init-binding-pending" && \
-   grep -q '^MKFS -L afdesk-data ' "$TMP_DIR/disk.log" && \
-   run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold serial-a uuid-1 >/dev/null 2>&1 && \
+   grep -qx "uuid=${PENDING_SAVED_UUID}" "$TMP_DIR/var-lib/init-binding-pending" && \
+   grep -q "^MKFS -L afdesk-data -U ${PENDING_SAVED_UUID} " "$TMP_DIR/disk.log" && \
+   run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold serial-a "$PENDING_SAVED_UUID" >/dev/null 2>&1 && \
    ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
    grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
    grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
    [ -f "$TMP_DIR/var-lib/binding.json" ] && \
    [ ! -e "$TMP_DIR/var-lib/init-binding-pending" ]; then
-  pass "cloud-host.sh recovers interrupted first bootstrap via serial+uuid pending marker (0600)"
+  pass "cloud-host.sh pre-generates UUID, formats with mkfs.ext4 -U, and recovers strictly matching retries"
 else
-  fail "cloud-host.sh recovers interrupted first bootstrap via serial+uuid pending marker (0600)"
+  fail "cloud-host.sh pre-generates UUID, formats with mkfs.ext4 -U, and recovers strictly matching retries"
 fi
 
 MISMATCH_OK=1
@@ -898,13 +914,13 @@ fi
 rm -f "$TMP_DIR/var-lib/binding.json"
 printf 'serial=serial-a\n' > "$TMP_DIR/var-lib/init-binding-pending"
 chmod 0600 "$TMP_DIR/var-lib/init-binding-pending"
-if run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold serial-a uuid-9 >/dev/null 2>&1 && \
+if run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 0 boot-hold serial-a uuid-9 >/dev/null 2>&1 && \
    ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
-   grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
-   [ ! -e "$TMP_DIR/var-lib/init-binding-pending" ]; then
-  pass "cloud-host.sh recovers pre-mkfs pending marker with matching serial only"
+   ! grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
+   [ -f "$TMP_DIR/var-lib/init-binding-pending" ]; then
+  pass "cloud-host.sh refuses --init-binding when pending marker lacks uuid"
 else
-  fail "cloud-host.sh recovers pre-mkfs pending marker with matching serial only"
+  fail "cloud-host.sh refuses --init-binding when pending marker lacks uuid"
 fi
 
 QUAR_MODES_OK=1
@@ -921,14 +937,15 @@ for hmode in quarantine adopting; do
      ! grep -q 'af status --all --board' "$QUAR_UP_ERR" || \
      ! grep -q 'af-desk-host host adopt --commit' "$QUAR_UP_ERR" || \
      ! grep -q 'af-desk-host host resume' "$QUAR_UP_ERR" || \
+     ! grep -q 'cloud-host.sh up' "$QUAR_UP_ERR" || \
      grep -q 'check journalctl' "$QUAR_UP_ERR"; then
     QUAR_MODES_OK=0
   fi
 done
 if [ "$QUAR_MODES_OK" -eq 1 ]; then
-  pass "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt steps for quarantine/adopting"
+  pass "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt+rerun steps for quarantine/adopting"
 else
-  fail "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt steps for quarantine/adopting"
+  fail "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt+rerun steps for quarantine/adopting"
 fi
 
 DISK_REFUSE_OK=1
@@ -940,14 +957,14 @@ for bad_case in \
   REFUSE_ERR="$TMP_DIR/refuse.err"
   if run_disk_case 0 "$BLANK_DEV" "$ftype" "$frc" 0 0 boot-hold serial-a uuid-1 >/dev/null 2>"$REFUSE_ERR" || \
      grep -q '^MKFS ' "$TMP_DIR/disk.log" || \
-     { [ "$frc" -ne 1 ] && ! grep -q 'init-binding-pending' "$REFUSE_ERR"; }; then
+     { [ "$frc" -ne 1 ] && { ! grep -q 'init-binding-pending' "$REFUSE_ERR" || ! grep -q -- '-U <UUID>' "$REFUSE_ERR"; }; }; then
     DISK_REFUSE_OK=0
   fi
 done
 if [ "$DISK_REFUSE_OK" -eq 1 ]; then
-  pass "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with manual recovery hint"
+  pass "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with -U recovery hint"
 else
-  fail "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with manual recovery hint"
+  fail "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with -U recovery hint"
 fi
 
 BASH32_BIN="$TMP_DIR/bin-bash32"

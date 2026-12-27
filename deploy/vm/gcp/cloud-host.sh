@@ -689,9 +689,20 @@ if [ "$NEW_DATA_DISK" = 1 ]; then
     echo "FAIL: empty lsblk SERIAL for $DATA_DEV; refusing to record init-binding-pending" >&2
     exit 1
   fi
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    EXPECTED_UUID=$(tr -d ' \t\r\n' < /proc/sys/kernel/random/uuid)
+  elif command -v uuidgen >/dev/null 2>&1; then
+    EXPECTED_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+  else
+    EXPECTED_UUID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  fi
+  if [ -z "$EXPECTED_UUID" ]; then
+    echo "FAIL: cannot generate filesystem UUID for $DATA_DEV" >&2
+    exit 1
+  fi
   install -d -m 0755 -o root -g root /var/lib/afdesk
   umask 0077
-  printf 'serial=%s\n' "$DISK_SERIAL" > "$INIT_BINDING_PENDING"
+  printf 'serial=%s\nuuid=%s\n' "$DISK_SERIAL" "$EXPECTED_UUID" > "$INIT_BINDING_PENDING"
   chmod 0600 "$INIT_BINDING_PENDING"
   umask 0022
 fi
@@ -734,16 +745,12 @@ if [ ! -b "$DATA_DEV" ]; then
   exit 1
 fi
 if [ "$NEW_DATA_DISK" = 1 ]; then
-  mkfs.ext4 -L afdesk-data "$DATA_DEV" </dev/null
+  mkfs.ext4 -L afdesk-data -U "$EXPECTED_UUID" "$DATA_DEV" </dev/null
   DISK_UUID=$(blkid -p -s UUID -o value "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
-  if [ -z "$DISK_UUID" ]; then
-    echo "FAIL: empty filesystem UUID for $DATA_DEV after mkfs.ext4" >&2
+  if [ "$DISK_UUID" != "$EXPECTED_UUID" ]; then
+    echo "FAIL: formatted UUID ($DISK_UUID) does not match expected UUID ($EXPECTED_UUID) on $DATA_DEV" >&2
     exit 1
   fi
-  umask 0077
-  printf 'serial=%s\nuuid=%s\n' "$DISK_SERIAL" "$DISK_UUID" > "$INIT_BINDING_PENDING"
-  chmod 0600 "$INIT_BINDING_PENDING"
-  umask 0022
 else
   BLKID_RC=0
   FS_TYPE=$(blkid -p -s TYPE -o value "$DATA_DEV" 2>/dev/null) || BLKID_RC=$?
@@ -752,7 +759,7 @@ else
     exit 1
   fi
   if [ "$FS_TYPE" != ext4 ]; then
-    echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format. If you confirm this disk is from an interrupted first setup, run 'sudo mkfs.ext4 -L afdesk-data $DATA_DEV' and write serial=<SERIAL> and uuid=<UUID> to /var/lib/afdesk/init-binding-pending (chmod 0600) before retrying." >&2
+    echo "FAIL: expected an ext4 filesystem on existing disk $DATA_DEV; refusing to format. If you confirm this disk is from an interrupted first setup, run 'sudo mkfs.ext4 -L afdesk-data -U <UUID> $DATA_DEV' (using the uuid in /var/lib/afdesk/init-binding-pending, or a new UUID recorded together with serial=<SERIAL> and uuid=<UUID> in /var/lib/afdesk/init-binding-pending with chmod 0600) before retrying." >&2
     exit 1
   fi
 fi
@@ -772,14 +779,11 @@ if [ -f "$INIT_BINDING_PENDING" ]; then
   PENDING_UUID=$(awk -F= '/^uuid=/{print substr($0,6); exit}' "$INIT_BINDING_PENDING" | tr -d ' \t\r\n')
   CUR_SERIAL=$(lsblk -ndo SERIAL "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
   CUR_UUID=$(blkid -p -s UUID -o value "$DATA_DEV" 2>/dev/null | head -n 1 | tr -d ' \t\r\n' || true)
-  if [ -n "$PENDING_SERIAL" ] && [ -n "$CUR_SERIAL" ] && [ "$PENDING_SERIAL" = "$CUR_SERIAL" ]; then
-    if [ -z "$PENDING_UUID" ] || { [ -n "$CUR_UUID" ] && [ "$PENDING_UUID" = "$CUR_UUID" ]; }; then
-      ALLOW_INIT_BINDING=1
-    else
-      echo "WARN: $INIT_BINDING_PENDING uuid ($PENDING_UUID) does not match $DATA_DEV ($CUR_UUID); skipping --init-binding" >&2
-    fi
+  if [ -n "$PENDING_SERIAL" ] && [ -n "$PENDING_UUID" ] && [ -n "$CUR_SERIAL" ] && [ -n "$CUR_UUID" ] && \
+     [ "$PENDING_SERIAL" = "$CUR_SERIAL" ] && [ "$PENDING_UUID" = "$CUR_UUID" ]; then
+    ALLOW_INIT_BINDING=1
   else
-    echo "WARN: $INIT_BINDING_PENDING serial ($PENDING_SERIAL) does not match $DATA_DEV ($CUR_SERIAL); skipping --init-binding" >&2
+    echo "WARN: $INIT_BINDING_PENDING (serial=$PENDING_SERIAL, uuid=$PENDING_UUID) does not strictly match $DATA_DEV (serial=$CUR_SERIAL, uuid=$CUR_UUID); skipping --init-binding" >&2
   fi
 fi
 PROVISION_ARGS=(--gcp-iap-ssh --data-device "$DATA_DEV" --first-release "$WORK/release")
@@ -792,7 +796,7 @@ if [ -f "$BINDING_FILE" ]; then
 fi
 HOST_MODE=$(/usr/local/sbin/afdesk-hostctl status | awk -F= '/^mode=/{print $2}')
 if [ "$HOST_MODE" = "quarantine" ] || [ "$HOST_MODE" = "adopting" ]; then
-  echo "FAIL: host is in $HOST_MODE mode (existing or restored data disk requires manual adoption). Complete: af-desk-host host adopt --original-retired <old-instance>, af hold --global --pause, af status --all --board, af-desk-host host adopt --commit, af-desk-host host resume" >&2
+  echo "FAIL: host is in $HOST_MODE mode (existing or restored data disk requires manual adoption). Complete: af-desk-host host adopt --original-retired <old-instance>, af hold --global --pause, af status --all --board, af-desk-host host adopt --commit, af-desk-host host resume, then rerun deploy/vm/gcp/cloud-host.sh up to finish af scope init and unit enablement" >&2
   exit 1
 fi
 if [ "$HOST_MODE" = "boot-hold" ]; then

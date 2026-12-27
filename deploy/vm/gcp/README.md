@@ -69,9 +69,8 @@ deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --region asia-northea
 sudo mkfs.ext4 -L afdesk-data /dev/disk/by-id/google-afdesk-data
 lsblk -ndo SERIAL /dev/disk/by-id/google-afdesk-data
 sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding --data-device /dev/disk/by-id/google-afdesk-data
-# Existing GCP VM one-time migration (copy latest provision.sh over Tailscale first):
-scp -o IdentitiesOnly=yes deploy/vm/provision.sh <user>@<tailscale-ip>:/tmp/provision.sh
-ssh <user>@<tailscale-ip> 'sudo install -m 0755 -o root -g root /tmp/provision.sh /opt/afdesk/provision.sh && sudo /opt/afdesk/provision.sh --gcp-iap-ssh'
+# Existing GCP VM one-time migration (copy full deploy/vm directory over Tailscale first):
+tar -C deploy/vm -cf - . | ssh <user>@<tailscale-ip> 'rm -rf /tmp/afdesk-vm && mkdir -p /tmp/afdesk-vm && tar -C /tmp/afdesk-vm -xf - && sudo cp -a /tmp/afdesk-vm/. /opt/afdesk/ && sudo chown -R root:root /opt/afdesk && sudo chmod 0755 /opt/afdesk/provision.sh && sudo /opt/afdesk/provision.sh --gcp-iap-ssh && rm -rf /tmp/afdesk-vm'
 sudo /opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata
 sudo /opt/afdesk/provision.sh --check
 sudo /opt/afdesk/check-scope.sh
