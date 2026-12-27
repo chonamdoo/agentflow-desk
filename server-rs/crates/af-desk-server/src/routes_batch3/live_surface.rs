@@ -1,6 +1,7 @@
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::live_surface::{
     CreateLiveSurfaceRequest, LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_INVALID_INPUT,
+    LiveSurfaceKind,
 };
 use bytes::Bytes;
 use http::header::ORIGIN;
@@ -10,12 +11,18 @@ use serde_json::json;
 
 use crate::auth::IngressMode;
 use crate::batch1_context::db_error_response;
+use crate::capability::{
+    Capability, ProbeCtx, State as CapState, capability_state, unavailable_response,
+};
+use crate::features::browser_live::LiveBrowserManager;
+use crate::features::live_surface_bridges::{ios, validate};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::live_surface_sessions::{
     LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceError, TicketBinding,
 };
 use crate::mobile_project_scope::session_in_scope;
+use crate::qa_tooling;
 use std::sync::Arc;
 
 use crate::routes_batch3::{Batch3Context, Batch3State, request_read_scope};
@@ -286,7 +293,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         }
         Err(resp) => return *resp,
     }
-    let req: CreateLiveSurfaceRequest = match serde_json::from_slice(ctx.body) {
+    let mut req: CreateLiveSurfaceRequest = match serde_json::from_slice(ctx.body) {
         Ok(parsed) => parsed,
         Err(err) => {
             return ctx.err(
@@ -296,12 +303,142 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             );
         }
     };
+    if let Err(msg) = req.validate() {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            LIVE_SURFACE_ERROR_INVALID_INPUT,
+            &msg,
+        );
+    }
+    let live_browser = ctx.state.live_browser();
+    let chrome_available = live_browser
+        .as_deref()
+        .is_some_and(LiveBrowserManager::has_browser_binary);
+    #[cfg(any(test, feature = "test-support"))]
+    let android_available = ctx.state.live_surface_bridges.has_test_tool_override("adb")
+        || qa_tooling::android_adb_tooling_present();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let android_available = qa_tooling::android_adb_tooling_present();
+    #[cfg(any(test, feature = "test-support"))]
+    let ios_available = ctx
+        .state
+        .live_surface_bridges
+        .has_test_tool_override("xcrun")
+        || qa_tooling::ios_simctl_tooling_present_cached();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let ios_available = qa_tooling::ios_simctl_tooling_present_cached();
+    #[cfg(any(test, feature = "test-support"))]
+    let idb_available = ctx.state.live_surface_bridges.has_test_tool_override("idb")
+        || qa_tooling::idb_companion_present();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let idb_available = qa_tooling::idb_companion_present();
+    let probe = ProbeCtx::default()
+        .with_live_browser_available(chrome_available)
+        .with_live_android_available(android_available)
+        .with_live_ios_available(ios_available)
+        .with_live_idb_available(idb_available);
+    let kind_cap = match req.kind {
+        LiveSurfaceKind::Chrome => Capability::LiveChrome,
+        LiveSurfaceKind::Ios => Capability::LiveIos,
+        LiveSurfaceKind::Android => Capability::LiveAndroid,
+        LiveSurfaceKind::Unknown => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                LIVE_SURFACE_ERROR_INVALID_INPUT,
+                "kind must be android, ios, or chrome",
+            );
+        }
+    };
+    if let CapState::Unavailable(reason) = capability_state(Capability::LiveSurface, &probe) {
+        return unavailable_response(Capability::LiveSurface, reason, ctx.csp_host, ctx.skip_csp);
+    }
+    if let CapState::Unavailable(reason) = capability_state(kind_cap, &probe) {
+        return unavailable_response(kind_cap, reason, ctx.csp_host, ctx.skip_csp);
+    }
+    match req.kind {
+        LiveSurfaceKind::Chrome => {
+            if let Some(raw_url) = req.url.take() {
+                let Some(browser) = live_browser.as_deref() else {
+                    return ctx.err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "browser_unavailable",
+                        "Live browser manager unavailable",
+                    );
+                };
+                match browser.validate_workbench_url(&raw_url) {
+                    Ok(normalized) => req.url = Some(normalized),
+                    Err(err) => {
+                        return ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            LIVE_SURFACE_ERROR_INVALID_INPUT,
+                            &err.message,
+                        );
+                    }
+                }
+            }
+        }
+        LiveSurfaceKind::Android => {
+            let Some(serial) = req.target_id.as_deref() else {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    "Android targetId is required.",
+                );
+            };
+            if let Err(msg) = validate::validate_android_serial(serial) {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    msg,
+                );
+            }
+        }
+        LiveSurfaceKind::Ios => {
+            let raw_target = req.target_id.as_deref().unwrap_or("booted");
+            if let Err(msg) = validate::validate_ios_udid(raw_target) {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    msg,
+                );
+            }
+            if req.target_id.is_none() || raw_target.eq_ignore_ascii_case("booted") {
+                #[cfg(any(test, feature = "test-support"))]
+                let resolved = ios::resolve_booted_ios_udid(
+                    &ctx.state.live_surface_bridges.test_tool_overrides(),
+                )
+                .await;
+                #[cfg(not(any(test, feature = "test-support")))]
+                let resolved = ios::resolve_booted_ios_udid().await;
+                match resolved {
+                    Ok(udid) => req.target_id = Some(udid),
+                    Err(msg) => {
+                        return ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            LIVE_SURFACE_ERROR_INVALID_INPUT,
+                            &msg,
+                        );
+                    }
+                }
+            }
+        }
+        LiveSurfaceKind::Unknown => {}
+    }
+    let target_id = req.target_id.clone();
+    let initial_url = req.url.clone();
     match ctx
         .state
         .live_surfaces
-        .create_surface(session_id, req, true)
+        .create_surface_starting(session_id, req, true)
     {
         Ok(summary) => {
+            ctx.state.live_surface_bridges.attach_surface(
+                &ctx.state.live_surfaces,
+                &summary.surface_id,
+                live_browser,
+                target_id,
+                initial_url,
+            );
             json_response_opts(StatusCode::CREATED, &summary, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => live_surface_error_response(err, ctx),

@@ -100,6 +100,7 @@ pub use af_desk_sessions::proxy;
 pub use af_desk_sessions::pty_registry;
 pub use af_desk_sessions::publish_credential;
 pub use af_desk_sessions::qa_mcp;
+pub use af_desk_sessions::qa_tooling;
 pub use af_desk_sessions::quota_summary;
 pub use af_desk_sessions::readonly_brief_mcp;
 pub use af_desk_sessions::recall_scope;

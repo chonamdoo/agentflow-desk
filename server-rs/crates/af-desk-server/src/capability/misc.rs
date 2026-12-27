@@ -2,8 +2,9 @@ use crate::agy_sandbox_support::{AgyPmSandboxSupport, AgyPmSandboxUnsupportedRea
 
 use super::{
     Capability, ProbeCtx, Reason, Row, State, Verb, automations_power_gate, available, disabled,
-    host_managed_coding_worker, host_mobile_qa, oncall_repro, qa_headless_browser,
-    qa_ios_simulator_input, qa_mobile_tooling, route,
+    host_managed_coding_worker, host_mobile_qa, live_android_state, live_chrome_state,
+    live_ios_state, live_remote_control_state, live_surface_state, oncall_repro,
+    qa_headless_browser, qa_ios_simulator_input, qa_mobile_tooling, route,
 };
 
 pub fn agy_pm_sandbox_capability_state_for(support: AgyPmSandboxSupport) -> State {
@@ -528,6 +529,31 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::HostMobileQa,
         routes: &[],
         state: host_mobile_qa,
+    },
+    Row {
+        capability: Capability::LiveSurface,
+        routes: &[],
+        state: live_surface_state,
+    },
+    Row {
+        capability: Capability::LiveAndroid,
+        routes: &[],
+        state: live_android_state,
+    },
+    Row {
+        capability: Capability::LiveIos,
+        routes: &[],
+        state: live_ios_state,
+    },
+    Row {
+        capability: Capability::LiveChrome,
+        routes: &[],
+        state: live_chrome_state,
+    },
+    Row {
+        capability: Capability::LiveRemoteControl,
+        routes: &[],
+        state: live_remote_control_state,
     },
 ];
 
