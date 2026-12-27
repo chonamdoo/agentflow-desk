@@ -325,7 +325,8 @@ impl ProjectSnapshotFetcher for AfBoardFetcher {
 #[derive(Default)]
 struct FleetDbSyncState {
     last_db_token: Option<(u64, i64)>,
-    saw_cancel_hold: bool,
+    last_hold_mode: Option<HoldMode>,
+    last_projects: BTreeSet<String>,
 }
 
 async fn sync_fleet_db_if_changed(
@@ -333,29 +334,49 @@ async fn sync_fleet_db_if_changed(
     fleet: &SharedFleetProjector,
     state: &mut FleetDbSyncState,
 ) -> bool {
-    let cur_mode = fleet.with_projector(|p| p.hold_gate().mode());
-    if state.saw_cancel_hold && !matches!(cur_mode, Some(HoldMode::Cancel)) {
+    let (cur_mode, projects_match) = fleet.with_projector(|p| {
+        let mode = p.hold_gate().mode();
+        let matches = state.last_projects.len() == p.projects().len()
+            && p.projects().keys().all(|k| state.last_projects.contains(k));
+        (mode, matches)
+    });
+    if cur_mode != state.last_hold_mode || !projects_match {
         state.last_db_token = None;
     }
-    let pre_token = match try_read_db_change_token(db) {
-        Ok(Some(cur)) if state.last_db_token == Some(cur) => return false,
-        Ok(Some(cur)) => Some(cur),
-        Ok(None) => {
-            state.last_db_token = None;
-            return false;
+    let pre_token = if let Some(prev) = state.last_db_token {
+        match run_db(db, try_read_db_change_token).await {
+            Ok(Some(cur)) if cur == prev => {
+                state.last_hold_mode = cur_mode;
+                return false;
+            }
+            Ok(Some(cur)) => Some(cur),
+            Ok(None) | Err(_) => None,
         }
-        Err(_) => None,
+    } else {
+        None
     };
-    let Ok((estop_res, projects_res, post_token)) = run_db(db, |d| {
+    let use_inner_pre_token = state.last_db_token.is_none();
+    let Ok((inner_pre, estop_res, projects_res, post_token)) = run_db(db, move |d| {
+        let inner_pre = if use_inner_pre_token {
+            try_read_db_change_token(d).ok().flatten()
+        } else {
+            None
+        };
         let estop = d.get_estop_state();
         let projects = d.list_projects(false);
         let post_token = try_read_db_change_token(d).ok().flatten();
-        Ok((estop, projects, post_token))
+        Ok((inner_pre, estop, projects, post_token))
     })
     .await
     else {
         state.last_db_token = None;
+        state.last_hold_mode = fleet.with_projector(|p| p.hold_gate().mode());
         return false;
+    };
+    let pre_token = if use_inner_pre_token {
+        inner_pre
+    } else {
+        pre_token
     };
     let estop_ok = match estop_res {
         Ok((active, _, epoch)) => {
@@ -393,8 +414,14 @@ async fn sync_fleet_db_if_changed(
             false
         }
     };
-    state.saw_cancel_hold =
-        fleet.with_projector(|p| matches!(p.hold_gate().mode(), Some(HoldMode::Cancel)));
+    let (post_mode, post_projects) = fleet.with_projector(|p| {
+        (
+            p.hold_gate().mode(),
+            p.projects().keys().cloned().collect::<BTreeSet<String>>(),
+        )
+    });
+    state.last_hold_mode = post_mode;
+    state.last_projects = post_projects;
     state.last_db_token = if estop_ok && projects_ok {
         pre_token.filter(|pre| post_token == Some(*pre))
     } else {
@@ -2275,8 +2302,9 @@ mod tests {
         assert!(after_initial > 0, "initial sync must query DB");
         assert!(state.last_db_token.is_some());
 
-        std::thread::sleep(Duration::from_millis(30));
+        tokio::time::sleep(Duration::from_millis(30)).await;
         let idle_before = db.idle_millis();
+        assert!(idle_before >= 20, "idle_before={idle_before}");
         for _ in 0..5 {
             assert!(!sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
         }
@@ -2287,9 +2315,6 @@ mod tests {
         assert!(
             idle_after >= idle_before,
             "idle_before={idle_before} idle_after={idle_after}"
-        );
-        eprintln!(
-            "fleet_db_sync_idle_measure: initial_selects={after_initial} after_5_idle_selects={after_idle} idle_before_ms={idle_before} idle_after_ms={idle_after}"
         );
 
         db.handle().set_select_counter(None).expect("clear counter");
@@ -2333,7 +2358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fleet_db_sync_recovers_after_writer_holds_db_lock() {
+    async fn fleet_db_sync_waits_for_writer_lock_and_applies_estop() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
@@ -2343,18 +2368,91 @@ mod tests {
         assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
         assert!(state.last_db_token.is_some());
 
-        {
-            let _guard = db.handle().lock_raw().expect("lock raw");
-            assert!(!sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
-            assert!(state.last_db_token.is_none());
-        }
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db_writer = Arc::clone(&db);
+        let writer = std::thread::spawn(move || {
+            let guard = db_writer.handle().lock_raw().expect("lock raw");
+            locked_tx.send(()).expect("signal locked");
+            release_rx.recv().expect("wait release");
+            guard
+                .execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', 'true', 1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    [],
+                )
+                .expect("write estop");
+            guard
+                .execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '1', 1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    [],
+                )
+                .expect("write estop_epoch");
+        });
 
-        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
-        assert!(state.last_db_token.is_some());
+        locked_rx.recv().expect("writer holds lock");
+        let db_sync = Arc::clone(&db);
+        let fleet_sync = rt.fleet.clone();
+        let sync_task = tokio::spawn(async move {
+            let synced = sync_fleet_db_if_changed(&db_sync, &fleet_sync, &mut state).await;
+            (synced, state.last_db_token)
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !sync_task.is_finished(),
+            "sync must wait instead of skipping on WouldBlock"
+        );
+        release_tx.send(()).expect("release lock");
+        writer.join().expect("writer thread");
+
+        let (synced, next_token) = sync_task.await.expect("sync task");
+        assert!(synced);
+        assert!(next_token.is_none());
+        assert!(rt.fleet.with_projector(|p| p.hold_gate().is_active()));
     }
 
     #[tokio::test]
-    async fn fleet_db_sync_reapplies_live_estop_after_in_memory_cancel_hold_clear() {
+    async fn fleet_db_sync_detects_external_connection_data_version_change() {
+        let dir = std::env::temp_dir().join(format!("af-fleet-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db_path = dir.join("agentflow.db");
+        let db = Arc::new(
+            DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(!rt.fleet.with_projector(|p| p.hold_gate().is_active()));
+        let token_before = state.last_db_token.expect("token before");
+
+        let ext = af_desk_db::rusqlite::Connection::open(&db_path).expect("ext conn");
+        ext.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', 'true', 1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [],
+        )
+        .expect("ext estop");
+        ext.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_epoch', '1', 1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [],
+        )
+        .expect("ext epoch");
+        drop(ext);
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(rt.fleet.with_projector(|p| p.hold_gate().is_active()));
+        assert_ne!(state.last_db_token, Some(token_before));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_reapplies_pause_after_pause_cancel_clear_without_db_write() {
         let dir = std::env::temp_dir().join(format!("af-fleet-cancel-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let db = Arc::new(
@@ -2368,30 +2466,60 @@ mod tests {
             .expect("create project");
         let rt = runtime(false);
         let mut state = FleetDbSyncState::default();
-        rt.fleet.with_projector(|p| {
-            p.activate_global_hold(1, HoldMode::Cancel)
-                .expect("cancel hold");
-        });
         db.set_estop(true).expect("engage estop");
 
         assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
-        assert!(state.saw_cancel_hold);
+        let pause_mode = rt.fleet.with_projector(|p| p.hold_gate().mode());
+        assert!(matches!(pause_mode, Some(HoldMode::Pause { .. })));
+        assert_eq!(state.last_hold_mode, pause_mode);
+        let token = state.last_db_token.expect("token");
+
+        let next_gen = rt
+            .fleet
+            .with_projector(|p| p.hold_gate().last_generation())
+            .saturating_add(1);
+        rt.fleet.with_projector(|p| {
+            p.activate_global_hold(next_gen, HoldMode::Cancel)
+                .expect("cancel hold");
+        });
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
         assert_eq!(
             rt.fleet.with_projector(|p| p.hold_gate().mode()),
             Some(HoldMode::Cancel)
         );
+        assert_eq!(state.last_hold_mode, Some(HoldMode::Cancel));
+        assert_eq!(state.last_db_token, Some(token));
 
         rt.fleet.with_projector(|p| {
-            p.mark_project_drained(1, &project.id).expect("drain");
-            p.clear_global_hold(1).expect("clear cancel hold");
+            p.mark_project_drained(next_gen, &project.id)
+                .expect("drain");
+            p.clear_global_hold(next_gen).expect("clear cancel hold");
         });
         assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
-        assert!(!state.saw_cancel_hold);
-        assert!(matches!(
+        assert_eq!(
             rt.fleet.with_projector(|p| p.hold_gate().mode()),
-            Some(HoldMode::Pause { .. })
-        ));
+            pause_mode
+        );
+        assert_eq!(state.last_hold_mode, pause_mode);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fleet_db_sync_detects_out_of_band_project_registration_drift() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = runtime(false);
+        let mut state = FleetDbSyncState::default();
+
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(rt.fleet.with_projector(|p| p.projects().is_empty()));
+        assert!(state.last_db_token.is_some());
+
+        rt.fleet
+            .with_projector(|p| p.register_project("ghost", Instant::now()));
+        assert!(sync_fleet_db_if_changed(&db, &rt.fleet, &mut state).await);
+        assert!(rt.fleet.with_projector(|p| p.projects().is_empty()));
     }
 }
