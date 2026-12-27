@@ -98,6 +98,18 @@ impl InboxConnection {
         self.tools_unread = false;
     }
 
+    fn accept_recheck_tools(
+        &mut self,
+        tools: Option<Vec<SessionToolApprovalRecord>>,
+        apply_tools: bool,
+    ) -> Option<Vec<SessionToolApprovalRecord>> {
+        if !apply_tools {
+            return None;
+        }
+        self.tools_unread = tools.is_none();
+        tools
+    }
+
     pub fn see_server(&mut self, server: Option<Arc<str>>) {
         let Some(server) = server else {
             return;
@@ -203,11 +215,8 @@ impl InboxPane {
             }
             return first;
         };
-        if apply_tools {
-            self.connection.tools_unread = tools.is_none();
-            if let Some(tools) = tools {
-                self.set_tool_approvals(tools);
-            }
+        if let Some(tools) = self.connection.accept_recheck_tools(tools, apply_tools) {
+            self.set_tool_approvals(tools);
         }
         let settled = |id: &str| {
             records

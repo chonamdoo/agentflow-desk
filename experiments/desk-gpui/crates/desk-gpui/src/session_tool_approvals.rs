@@ -546,8 +546,8 @@ pub(crate) fn mask_tool_input_value(value: &Value) -> Value {
             let mut masked = Vec::with_capacity(items.len());
             for item in items {
                 if hide_next {
+                    hide_next = item.as_str().is_some_and(is_secret_flag);
                     masked.push(Value::String(SECRET_MASK.to_string()));
-                    hide_next = false;
                 } else if let Value::String(text) = item {
                     if is_secret_flag(text) {
                         masked.push(Value::String(text.clone()));

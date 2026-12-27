@@ -182,41 +182,46 @@ fn a_long_list_of_ended_requests_is_cut_short() {
     );
 }
 
+fn tool_approval(id: &str) -> SessionToolApprovalRecord {
+    serde_json::from_value(json!({
+        "approvalId": id,
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "provider": "never-seen-local",
+        "requestId": format!("req-{id}"),
+        "toolName": "local_tool",
+        "toolInput": {},
+        "riskLevel": "medium",
+        "mobileApprovable": true,
+        "actionHash": "a".repeat(64),
+        "status": "pending",
+        "createdAt": "2026-12-23T10:00:00+00:00",
+        "expiresAt": "2026-12-23T10:02:00+00:00"
+    }))
+    .expect("tool approval record")
+}
+
 #[test]
 fn stale_recheck_does_not_overwrite_newer_tool_approvals() {
-    let mut tools_unread = false;
-    let mut pending = vec!["fresh-id".to_string()];
-    let apply_recheck_tools = |apply_tools: bool,
-                               incoming: Option<Vec<String>>,
-                               unread: &mut bool,
-                               current: &mut Vec<String>| {
-        if apply_tools {
-            *unread = incoming.is_none();
-            if let Some(items) = incoming {
-                *current = items;
-            }
-        }
-    };
+    let mut connection = InboxConnection::default();
+    assert!(!connection.tools_need_check());
 
-    apply_recheck_tools(false, None, &mut tools_unread, &mut pending);
-    assert!(!tools_unread);
-    assert_eq!(pending, vec!["fresh-id"]);
+    assert!(connection.accept_recheck_tools(None, false).is_none());
+    assert!(!connection.tools_need_check());
 
-    apply_recheck_tools(
-        false,
-        Some(vec!["stale-id".to_string()]),
-        &mut tools_unread,
-        &mut pending,
+    assert!(
+        connection
+            .accept_recheck_tools(Some(vec![tool_approval("stale-id")]), false)
+            .is_none()
     );
-    assert!(!tools_unread);
-    assert_eq!(pending, vec!["fresh-id"]);
+    assert!(!connection.tools_need_check());
 
-    apply_recheck_tools(
-        true,
-        Some(vec!["latest-id".to_string()]),
-        &mut tools_unread,
-        &mut pending,
-    );
-    assert!(!tools_unread);
-    assert_eq!(pending, vec!["latest-id"]);
+    assert!(connection.accept_recheck_tools(None, true).is_none());
+    assert!(connection.tools_need_check());
+
+    let accepted = connection
+        .accept_recheck_tools(Some(vec![tool_approval("latest-id")]), true)
+        .expect("latest tools accepted");
+    assert!(!connection.tools_need_check());
+    assert_eq!(accepted[0].approval_id, "latest-id");
 }

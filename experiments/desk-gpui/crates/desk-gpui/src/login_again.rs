@@ -31,10 +31,10 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
 
 pub(crate) fn is_secret_flag(token: &str) -> bool {
     let trimmed = token.trim();
-    if matches!(trimmed, "-p" | "-t" | "-k") {
-        return true;
-    }
-    if !trimmed.starts_with('-') || trimmed.contains('=') {
+    if trimmed.chars().any(char::is_whitespace)
+        || !trimmed.starts_with('-')
+        || trimmed.contains('=')
+    {
         return false;
     }
     let name = trimmed.trim_start_matches('-');

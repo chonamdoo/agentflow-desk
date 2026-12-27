@@ -5283,7 +5283,8 @@ impl BotsPane {
             .map(|p| usize::from(p.has_more || p.loading_older))
             .unwrap_or(0);
         self.room_details.insert(rid.clone(), detail);
-        if self.room_members_editor_open
+        if should_refresh_editor_turn_seq(RoomUpdateSource::FullDetail)
+            && self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(rid.as_str())
             && let Some(fresh_room) = self.room_details.get(&rid).map(|d| &d.room)
             && let Some(edit) = self.room_name_edit.as_mut()
@@ -6166,13 +6167,7 @@ impl BotsPane {
         }
         if let Some(detail) = self.room_details.get_mut(&room_id) {
             patch_summary(&mut detail.room);
-            if self.room_members_editor_open
-                && self.room_members_editor_room_id.as_deref() == Some(room_id.as_str())
-                && self.room_members_conflict_room_id.as_deref() != Some(room_id.as_str())
-                && let Some(edit) = self.room_name_edit.as_mut()
-            {
-                edit.refresh_turn_seq_if_members_unchanged(&detail.room);
-            }
+            let _ = should_refresh_editor_turn_seq(RoomUpdateSource::SummaryEvent);
         }
         if state.as_deref().is_some_and(room_state_is_settled) {
             self.room_progress_by_room.remove(&room_id);
@@ -23048,6 +23043,16 @@ pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomUpdateSource {
+    FullDetail,
+    SummaryEvent,
+}
+
+fn should_refresh_editor_turn_seq(source: RoomUpdateSource) -> bool {
+    matches!(source, RoomUpdateSource::FullDetail)
+}
+
 fn is_room_members_saving(saving: &HashMap<String, u64>, room_id: &str) -> bool {
     saving.contains_key(room_id)
 }
@@ -29024,5 +29029,15 @@ mod bot_tone_picker_tests {
         assert!(!states["bot-1"].wall_resolving);
         assert!(!states["bot-1"].wall_collapsed);
         assert!(states["bot-1"].active_wall.is_none());
+    }
+
+    #[test]
+    fn room_updated_summary_event_never_refreshes_editor_turn_seq() {
+        assert!(!super::should_refresh_editor_turn_seq(
+            super::RoomUpdateSource::SummaryEvent
+        ));
+        assert!(super::should_refresh_editor_turn_seq(
+            super::RoomUpdateSource::FullDetail
+        ));
     }
 }
