@@ -165,16 +165,27 @@ async function openLiveSurfaceWs(url: string) {
         reject(closedError);
         return;
       }
+      const cleanup = () => {
+        clearTimeout(timer);
+        const fIdx = binaryWaiters.indexOf(onFrame);
+        if (fIdx >= 0) binaryWaiters.splice(fIdx, 1);
+        const cIdx = closeWaiters.indexOf(onClose);
+        if (cIdx >= 0) closeWaiters.splice(cIdx, 1);
+      };
       const timer = setTimeout(() => {
-        const idx = binaryWaiters.indexOf(onFrame);
-        if (idx >= 0) binaryWaiters.splice(idx, 1);
+        cleanup();
         reject(new Error("Timed out waiting for live-surface binary frame"));
       }, timeoutMs);
+      const onClose = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
       const onFrame = () => {
-        clearTimeout(timer);
+        cleanup();
         resolve();
       };
       binaryWaiters.push(onFrame);
+      closeWaiters.push(onClose);
     });
 
   return {
@@ -189,7 +200,7 @@ async function openLiveSurfaceWs(url: string) {
   };
 }
 
-test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:readonly 403 enforcement against real server", async ({
+test("live-surface REST, WS binary frame and control/input roundtrip, and mobile:readonly 403 enforcement against real server", async ({
   page,
 }) => {
   const server = await startE2eServer({
@@ -235,42 +246,12 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
     const liveSurfaceOpen =
       snapshotJson.capabilities?.schema === 1 &&
       snapshotJson.capabilities?.items?.["live.surface"]?.state === "available";
-
-    const liveSurfaceRequests: string[] = [];
-    const pageErrors: string[] = [];
-    const unexpectedResponses: string[] = [];
-    const consoleErrors: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.includes("/live-surface")) {
-        liveSurfaceRequests.push(`${req.method()} ${pathname}`);
-      }
-    });
-    page.on("response", (res) => {
-      const pathname = new URL(res.url()).pathname;
-      if (res.status() >= 400 && !(res.status() === 409 && pathname.endsWith("/diff"))) {
-        unexpectedResponses.push(`${res.status()} ${pathname}`);
-      }
-    });
-    page.on("console", (msg) => {
-      if (msg.type() === "error" && !msg.text().includes("409 (Conflict)")) {
-        consoleErrors.push(msg.text());
-      }
-    });
-    page.on("pageerror", (err) => pageErrors.push(err.message));
+    expect(liveSurfaceOpen).toBe(true);
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/sessions/${sessionId}`);
     await expect(page.getByText("Describe the task.")).toBeVisible();
     await page.waitForTimeout(400);
-
-    if (!liveSurfaceOpen) {
-      await expect(page.getByTestId("live-surface-chip")).toHaveCount(0);
-      expect(liveSurfaceRequests).toEqual([]);
-      expect(unexpectedResponses).toEqual([]);
-      expect(pageErrors).toEqual([]);
-      expect(consoleErrors).toEqual([]);
-    }
 
     const captureDir = process.env.AF_CAPTURE_LIVE_SURFACE_DIR?.trim();
     if (captureDir) {
