@@ -14,9 +14,10 @@ use desk_protocol::ops_studios::{
     SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note,
 };
 use desk_protocol::{
-    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
-    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryWorkerStatus,
-    IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    Capabilities, CapabilityId, DeskClient, FactoryAdmitRequest, FactoryAutonomyMode,
+    FactoryItemRecord, FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState,
+    FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
+    ProjectVisionResponse, is_capability_available,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -34,9 +35,9 @@ use crate::composer::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
-    factory_incidents_layout, panel_border, primary_action_style, radius, space, status_pill,
-    type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, component_size,
+    danger_pill_colors, factory_incidents_layout, panel_border, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::nara::{NaraFlowStep, PartState, nara_flow};
@@ -1451,6 +1452,37 @@ pub fn factory_control_success_ko(action: &str, response: &FactoryLoopRecord) ->
     }
 }
 
+pub(crate) const INCIDENT_PUBLISH_UNSUPPORTED_NOTICE: &str =
+    "외부 발행을 지원하지 않는 서버입니다. 로컬 초안은 계속 관리할 수 있습니다.";
+
+fn is_incident_publish_action(action: &str) -> bool {
+    matches!(action.trim(), "approve" | "publish")
+}
+
+pub(crate) fn is_incident_publish_supported(
+    caps: Option<&Capabilities>,
+    store: Option<&IncidentsStoreResponse>,
+) -> bool {
+    is_capability_available(caps, CapabilityId::AfIncidentPublish)
+        && store.is_some_and(|s| s.publish_supported)
+}
+
+fn apply_incident_connection_reset(
+    incidents_store: &mut Option<IncidentsStoreResponse>,
+    selected_incident_id: &mut Option<String>,
+    busy: &mut bool,
+    incident_action_gen: &mut u64,
+) {
+    *incidents_store = None;
+    *selected_incident_id = None;
+    *busy = false;
+    *incident_action_gen = incident_action_gen.wrapping_add(1);
+}
+
+fn should_apply_incident_action_response(current_gen: u64, asked_gen: u64) -> bool {
+    current_gen == asked_gen
+}
+
 const INCIDENT_TRIAGE_ACTIONS: [(&str, &str); 9] = [
     ("forward-diagnostic", "진단 전달"),
     ("reassign", "담당자 변경"),
@@ -1713,6 +1745,7 @@ pub struct FactoryIncidentsPane {
     theme_mode: ThemeMode,
     runtime: Arc<Runtime>,
     client: Option<DeskClient>,
+    capabilities: Option<Capabilities>,
     active_project_id: Option<String>,
     active_project_name: Option<String>,
     active_tab: FactoryIncidentsTab,
@@ -1727,6 +1760,8 @@ pub struct FactoryIncidentsPane {
     draft_detail_error: Option<String>,
     draft_detail_gen: u64,
     incident_action_gen: u64,
+    #[cfg(feature = "test-support")]
+    stale_incident_responses_dropped: usize,
     confirm_delete_lesson_id: Option<String>,
     lesson_deleting: bool,
     lesson_delete_gen: u64,
@@ -1805,6 +1840,7 @@ impl FactoryIncidentsPane {
             theme_mode: ThemeMode::Dark,
             runtime,
             client: None,
+            capabilities: None,
             active_project_id: None,
             active_project_name: None,
             active_tab: FactoryIncidentsTab::Factory,
@@ -1819,6 +1855,8 @@ impl FactoryIncidentsPane {
             draft_detail_error: None,
             draft_detail_gen: 0,
             incident_action_gen: 0,
+            #[cfg(feature = "test-support")]
+            stale_incident_responses_dropped: 0,
             confirm_delete_lesson_id: None,
             lesson_deleting: false,
             lesson_delete_gen: 0,
@@ -1862,6 +1900,49 @@ impl FactoryIncidentsPane {
 
     fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
         probe_div_children(self.layout_probe.as_ref(), tag, el)
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.capabilities != capabilities {
+            self.capabilities = capabilities;
+            cx.notify();
+        }
+    }
+
+    pub fn incident_publish_supported(&self) -> bool {
+        is_incident_publish_supported(self.capabilities.as_ref(), self.incidents_store.as_ref())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn stale_incident_responses_dropped(&self) -> usize {
+        self.stale_incident_responses_dropped
+    }
+
+    fn clear_incident_connection_state(&mut self) {
+        apply_incident_connection_reset(
+            &mut self.incidents_store,
+            &mut self.selected_incident_id,
+            &mut self.busy,
+            &mut self.incident_action_gen,
+        );
+        self.clear_draft_detail();
+    }
+
+    pub fn reset_for_connection_change(&mut self, cx: &mut Context<Self>) {
+        self.capabilities = None;
+        self.client = None;
+        self.clear_incident_connection_state();
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.loading = false;
+        cx.notify();
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1989,6 +2070,11 @@ impl FactoryIncidentsPane {
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
+        }
+        let server_changed = self.client.as_ref().map(|c| c.config().base_url())
+            != client.as_ref().map(|c| c.config().base_url());
+        if self.client.is_some() && server_changed {
+            self.clear_incident_connection_state();
         }
         self.factory_state = None;
         self.scorecard = None;
@@ -3296,6 +3382,10 @@ impl FactoryIncidentsPane {
             self.record_error("Nara 서버에 연결되지 않았습니다.", cx);
             return;
         };
+        if is_incident_publish_action(action) && !self.incident_publish_supported() {
+            self.record_error(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE, cx);
+            return;
+        }
         let summary = self.incident_summary.text().trim().to_string();
         if action == "report" && summary.is_empty() {
             self.record_error("장애 증상이나 재현 방법을 먼저 입력해 주세요.", cx);
@@ -3333,7 +3423,11 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.incident_action_gen != asked {
+                    if !should_apply_incident_action_response(pane.incident_action_gen, asked) {
+                        #[cfg(feature = "test-support")]
+                        {
+                            pane.stale_incident_responses_dropped += 1;
+                        }
                         return;
                     }
                     pane.busy = false;
@@ -5596,6 +5690,8 @@ impl FactoryIncidentsPane {
 
         if let Some(sel) = selected {
             let sel_id = sel.id.clone();
+            let publish_supported = self.incident_publish_supported();
+            let (needs_fg, needs_bg, needs_border) = palette.badge_colors(StatusTone::Needs);
             let mut action_row = div()
                 .flex()
                 .flex_wrap()
@@ -5603,14 +5699,38 @@ impl FactoryIncidentsPane {
                 .gap(px(space::S1_5U));
             for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
                 let target_id = sel_id.clone();
-                action_row = action_row.child(
+                let blocked = is_incident_publish_action(act) && !publish_supported;
+                let button = if blocked {
+                    div()
+                        .id(("fi-inc-act", ix))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .min_h(px(component_size::CONTROL_SM))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .border(px(border::HAIRLINE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::S1U))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(rgb(palette.s2))
+                        .border_color(rgba(palette.line))
+                        .text_color(rgb(palette.text_disabled))
+                        .cursor_default()
+                        .child(label)
+                } else {
                     render_secondary_button(("fi-inc-act", ix), label, palette)
                         .rounded(px(radius::SM))
                         .text_color(rgb(palette.fg))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.submit_incident_action(act, Some(target_id.clone()), cx);
-                        })),
-                );
+                        }))
+                };
+                action_row = action_row.child(button);
             }
 
             col = col.child(
@@ -5724,6 +5844,32 @@ impl FactoryIncidentsPane {
                         palette,
                         cx,
                     ))
+                    .when(!publish_supported, |d| {
+                        d.child(
+                            div()
+                                .id("fi-inc-publish-unsupported")
+                                .w_full()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::SM))
+                                .bg(needs_bg)
+                                .border_1()
+                                .border_color(needs_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(icon_svg(IconName::Alert, component_size::ICON_SM, needs_fg))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(needs_fg)
+                                        .child(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE),
+                                ),
+                        )
+                    })
                     .child(action_row),
             );
         }
@@ -7995,5 +8141,143 @@ mod tests {
             super::validate_spot_check_problem_note("\u{FEFF} retry fails \u{FEFF}").unwrap(),
             "retry fails"
         );
+    }
+
+    #[test]
+    fn incident_publish_requires_both_capability_and_store_flag() {
+        use std::collections::BTreeMap;
+
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            CapabilityUnavailableReason, IncidentsStoreResponse,
+        };
+
+        let caps_with = |schema: u32, state: CapabilityState| Capabilities {
+            schema,
+            items: BTreeMap::from([(CapabilityId::AfIncidentPublish.id().to_string(), state)]),
+        };
+        let store_with = |publish_supported: bool| IncidentsStoreResponse {
+            publish_supported,
+            ..IncidentsStoreResponse::default()
+        };
+        let available = caps_with(CAPABILITIES_SCHEMA, CapabilityState::Available);
+        let disabled = caps_with(
+            CAPABILITIES_SCHEMA,
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        let missing = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::new(),
+        };
+        let unknown_schema = caps_with(CAPABILITIES_SCHEMA + 1, CapabilityState::Available);
+        let supported_store = store_with(true);
+        let unsupported_store = store_with(false);
+
+        assert!(super::is_incident_publish_supported(
+            Some(&available),
+            Some(&supported_store)
+        ));
+        assert!(!super::is_incident_publish_supported(
+            None,
+            Some(&supported_store)
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&disabled),
+            Some(&supported_store)
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&missing),
+            Some(&supported_store)
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&unknown_schema),
+            Some(&supported_store)
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&available),
+            None
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&available),
+            Some(&unsupported_store)
+        ));
+    }
+
+    #[test]
+    fn incident_publish_action_gate_only_blocks_approve_and_publish() {
+        for action in ["approve", " publish ", "publish"] {
+            assert!(super::is_incident_publish_action(action), "{action}");
+        }
+        for action in [
+            "report",
+            "forward-diagnostic",
+            "reassign",
+            "merge",
+            "split",
+            "link",
+            "tracking",
+            "evaluate-reopen",
+        ] {
+            assert!(!super::is_incident_publish_action(action), "{action}");
+        }
+        let banner = super::format_factory_error(super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
+        assert_eq!(banner.message, super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
+    }
+
+    #[test]
+    fn incident_connection_reset_clears_publish_store_and_releases_busy_guard() {
+        use std::collections::BTreeMap;
+
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            IncidentsStoreResponse,
+        };
+
+        let available = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfIncidentPublish.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        let mut store = Some(IncidentsStoreResponse {
+            publish_supported: true,
+            ..IncidentsStoreResponse::default()
+        });
+        let mut selected_incident_id = Some("inc-old".to_string());
+        let mut busy = true;
+        let mut action_gen = 7u64;
+        let asked_before_reset = action_gen;
+
+        assert!(super::is_incident_publish_supported(
+            Some(&available),
+            store.as_ref()
+        ));
+
+        super::apply_incident_connection_reset(
+            &mut store,
+            &mut selected_incident_id,
+            &mut busy,
+            &mut action_gen,
+        );
+
+        assert!(store.is_none());
+        assert!(selected_incident_id.is_none());
+        assert!(!busy);
+        assert_eq!(action_gen, asked_before_reset + 1);
+        assert!(!super::should_apply_incident_action_response(
+            action_gen,
+            asked_before_reset
+        ));
+        assert!(super::should_apply_incident_action_response(
+            action_gen, action_gen
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&available),
+            store.as_ref()
+        ));
+        assert!(!super::is_incident_publish_supported(None, store.as_ref()));
     }
 }

@@ -48,6 +48,9 @@ pub mod genui_thread_g57_real_server;
 #[path = "../global_search_real_server_journey.rs"]
 pub mod global_search_real_server_journey;
 #[cfg(unix)]
+#[path = "../incident_publish_capability_real_server_journey.rs"]
+pub mod incident_publish_capability_real_server_journey;
+#[cfg(unix)]
 #[path = "../inline_report_real_server_journey.rs"]
 pub mod inline_report_real_server_journey;
 #[cfg(unix)]
