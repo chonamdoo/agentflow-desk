@@ -237,8 +237,16 @@ fn python3_path() -> &'static str {
         let out = Command::new("python3")
             .args(["-c", "import sys; print(sys.executable)"])
             .output()
-            .expect("python3");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+            .expect("spawn python3");
+        assert!(
+            out.status.success(),
+            "python3 executable lookup failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!path.is_empty(), "python3 returned empty executable path");
+        path
     })
     .as_str()
 }

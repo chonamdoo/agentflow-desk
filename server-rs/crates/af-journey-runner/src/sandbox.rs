@@ -622,12 +622,12 @@ fn write_cached_wrapper(path: &Path, body: &str) -> Result<(), String> {
 fn sandbox_wrapper_script(runner_bin: &Path, subcommand: &str, pass_provider: bool) -> String {
     let rq = sh_quote(&runner_bin.display().to_string());
     let provider_arg = if pass_provider {
-        " --provider \"${0##*/}\""
+        " --provider \"${p##*/}\""
     } else {
         ""
     };
     format!(
-        "#!/bin/sh\ncase \"$0\" in\n  /*/*) d=${{0%/*}}; r=${{d%/*}} ;;\n  *) d=${{0%/*}}; [ \"$d\" = \"$0\" ] && d=.; r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127 ;;\nesac\nexec {rq} {subcommand}{provider_arg} --state-dir \"$r/fake\" -- \"$@\"\n"
+        "#!/bin/sh\np=$0\nh=0\nwhile [ -L \"$p\" ]; do\n  h=$((h + 1))\n  [ \"$h\" -le 40 ] || exit 127\n  case \"$p\" in */*) d=${{p%/*}} ;; *) d=. ;; esac\n  if [ -x /usr/bin/readlink ]; then t=$(/usr/bin/readlink \"$p\") || exit 127\n  elif [ -x /bin/readlink ]; then t=$(/bin/readlink \"$p\") || exit 127\n  else exit 127\n  fi\n  case \"$t\" in /*) p=$t ;; *) p=$d/$t ;; esac\ndone\ncase \"$p\" in\n  /*/*) d=${{p%/*}}; if [ \"$h\" -gt 0 ]; then r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127; else r=${{d%/*}}; fi ;;\n  *) d=${{p%/*}}; [ \"$d\" = \"$p\" ] && d=.; r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127 ;;\nesac\nexec {rq} {subcommand}{provider_arg} --state-dir \"$r/fake\" -- \"$@\"\n"
     )
 }
 
@@ -2542,6 +2542,70 @@ mod tests {
                     .expect("symlink match");
             assert_eq!(resolved, Some(real));
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_wrapper_script_follows_symlinks_under_minimal_path() {
+        let base = std::env::temp_dir().join(format!(
+            "af-jr-wrapper-sym-{}-{}",
+            std::process::id(),
+            SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = TempRootGuard(base.clone());
+        let sb = base.join("sb");
+        let bin = sb.join("bin");
+        let other = base.join("other");
+        let other2 = base.join("other2");
+        let cwd = base.join("cwd");
+        for d in [&bin, &other, &other2, &cwd] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let runner_bin = base.join("fake-runner.sh");
+        write_mode(
+            &runner_bin,
+            b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+            Some(0o555),
+        )
+        .expect("write runner");
+        let wrapper = bin.join("claude");
+        let body = sandbox_wrapper_script(&runner_bin, "fake-cli", true);
+        write_mode(&wrapper, body.as_bytes(), Some(0o555)).expect("write wrapper");
+        let alias = other.join("my-alias");
+        symlink(&wrapper, &alias).expect("symlink alias");
+        let chained = other2.join("chain-alias");
+        symlink(Path::new("../other/my-alias"), &chained).expect("symlink chain");
+        let expected_state = format!(
+            "{}/fake",
+            fs::canonicalize(&sb).expect("canonical sb").display()
+        );
+        for target in [&wrapper, &alias, &chained] {
+            let out = std::process::Command::new(target)
+                .args(["arg with space", "two"])
+                .current_dir(&cwd)
+                .env("PATH", &bin)
+                .output()
+                .expect("run wrapper");
+            assert!(
+                out.status.success(),
+                "wrapper {} failed: {}",
+                target.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let got_state = fs::canonicalize(lines[4].strip_suffix("/fake").expect("fake suffix"))
+                .map(|p| format!("{}/fake", p.display()))
+                .expect("canonical state");
+            assert_eq!(lines[0], "fake-cli");
+            assert_eq!(lines[1], "--provider");
+            assert_eq!(lines[2], "claude");
+            assert_eq!(lines[3], "--state-dir");
+            assert_eq!(got_state, expected_state);
+            assert_eq!(&lines[5..], &["--", "arg with space", "two"]);
         }
     }
 }

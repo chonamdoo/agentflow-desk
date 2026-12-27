@@ -103,7 +103,10 @@ fn shared_init_repo_template() -> PathBuf {
                 )
             );
             let target = git_cache.join(&key);
-            if !target.is_dir() {
+            if !target.join(".git/HEAD").is_file() {
+                if target.exists() {
+                    let _ = fs::remove_dir_all(&target);
+                }
                 let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = git_cache.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
                 fs::create_dir_all(&tmp).expect("create repo template dir");
@@ -115,7 +118,7 @@ fn shared_init_repo_template() -> PathBuf {
                 run_git_sync(&tmp, &["commit", "-m", "init"]);
                 if let Err(err) = fs::rename(&tmp, &target) {
                     let _ = fs::remove_dir_all(&tmp);
-                    if !target.is_dir() {
+                    if !target.join(".git/HEAD").is_file() {
                         panic!("publish git template {}: {err}", target.display());
                     }
                 }
@@ -3014,10 +3017,17 @@ impl WorkFolder {
     }
 }
 
+#[derive(Clone)]
 struct GitTemplate {
     repo: PathBuf,
     origin: PathBuf,
     main_oid: String,
+}
+
+fn is_cleanup_git_template_ready(dir: &Path) -> bool {
+    dir.join("repo/.git/HEAD").is_file()
+        && dir.join("origin.git/HEAD").is_file()
+        && dir.join("main.oid").is_file()
 }
 
 fn shared_git_template() -> GitTemplate {
@@ -3032,7 +3042,10 @@ fn shared_git_template() -> GitTemplate {
                 )
             );
             let target = git_cache.join(&key);
-            if !target.join("repo").is_dir() || !target.join("origin.git").is_dir() {
+            if !is_cleanup_git_template_ready(&target) {
+                if target.exists() {
+                    let _ = fs::remove_dir_all(&target);
+                }
                 let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = git_cache.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
                 let repo = tmp.join("repo");
@@ -3046,7 +3059,7 @@ fn shared_git_template() -> GitTemplate {
                 fs::write(tmp.join("main.oid"), format!("{main_oid}\n")).expect("write main oid");
                 if let Err(err) = fs::rename(&tmp, &target) {
                     let _ = fs::remove_dir_all(&tmp);
-                    if !target.join("repo").is_dir() || !target.join("origin.git").is_dir() {
+                    if !is_cleanup_git_template_ready(&target) {
                         panic!("publish cleanup git template {}: {err}", target.display());
                     }
                 }
@@ -3064,16 +3077,6 @@ fn shared_git_template() -> GitTemplate {
             }
         })
         .clone()
-}
-
-impl Clone for GitTemplate {
-    fn clone(&self) -> Self {
-        Self {
-            repo: self.repo.clone(),
-            origin: self.origin.clone(),
-            main_oid: self.main_oid.clone(),
-        }
-    }
 }
 
 struct CleanupLab {
