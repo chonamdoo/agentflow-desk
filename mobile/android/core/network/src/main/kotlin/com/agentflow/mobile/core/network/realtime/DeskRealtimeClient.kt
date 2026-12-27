@@ -282,6 +282,7 @@ object DeskRealtimeEventParser {
                         status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
                         timestampEpochMs = timestampMs,
                         effectiveAutonomy = sessionObj?.optionalString("effectiveAutonomy"),
+                        autonomy = sessionObj?.optionalString("autonomy"),
                     )
                 }
             }

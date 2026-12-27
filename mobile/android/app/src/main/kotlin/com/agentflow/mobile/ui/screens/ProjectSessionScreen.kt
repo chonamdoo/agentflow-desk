@@ -317,7 +317,8 @@ fun ProjectSessionScreen(
     val showsApprovalsAtEnd = parityState.toolApprovals.isNotEmpty() ||
         (hasApprovalNotice && parityState.noticeQuestionId == state.lastQuestionId)
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
-    val streamNote = liveStreamNoteKo(LocalProviderDirectory.current.entry(state.session?.provider))
+    val sessionProvider = LocalProviderDirectory.current.entry(state.session?.provider)
+    val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
@@ -602,13 +603,14 @@ fun ProjectSessionScreen(
             } else {
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
             }
-            val hasLiveNotes = state.limitState != null || state.turnTiming != null || state.worktreeConflicts.isNotEmpty()
+            val activeTurnTiming = state.turnTiming.takeIf { isTurnActive }
+            val hasLiveNotes = state.limitState != null || activeTurnTiming != null || state.worktreeConflicts.isNotEmpty()
             if (hasLiveNotes && !state.isDeleted) {
                 item(key = "session-live-notes") {
                     SessionLiveNotes(
                         limit = state.limitState,
                         limitCheckedAtEpochMs = state.limitCheckedAtEpochMs,
-                        turnTiming = state.turnTiming.takeIf { isTurnActive },
+                        turnTiming = activeTurnTiming,
                         conflicts = state.worktreeConflicts,
                     )
                 }
@@ -1134,7 +1136,7 @@ fun ProjectSessionScreen(
                 isArchived = session?.isArchived == true,
                 actions = workItemsActions,
                 onDismiss = { todoSheetOpen = false },
-                streamNote = streamNote,
+                streamNote = liveTodoNoteKo(sessionProvider),
             )
         }
         if (subagentSheetOpen && state.subagents.items.isNotEmpty()) {

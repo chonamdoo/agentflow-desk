@@ -792,6 +792,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
     ): Result<List<WorktreeConflictNotice>> = runSuspendCatching {
         hostRepository.requireHost()
         val response = conflictApi?.getWorktreeConflicts(projectId)
+        check(response == null || response.isSuccessful || response.code() == 404) { "worktree-conflicts HTTP ${response?.code()}" }
         response?.body()?.takeIf { response.isSuccessful }?.conflicts.orEmpty().mapNotNull { pair ->
             val other = when (sessionId) {
                 pair.sessionA.id -> pair.sessionB

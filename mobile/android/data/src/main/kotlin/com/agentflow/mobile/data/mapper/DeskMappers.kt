@@ -1256,6 +1256,7 @@ object DeskMappers {
                 threads = dto.focused?.threads.orEmpty() + dto.threads,
                 turns = dto.focused?.turns.orEmpty() + dto.turns,
                 queuedMessages = queuedMessages,
+                turnTiming = dto.turnTiming,
             ),
             fallbackSessionId,
         )

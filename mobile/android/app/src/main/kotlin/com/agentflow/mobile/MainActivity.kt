@@ -209,8 +209,8 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStart() {
-        super.onStart()
         ongoingStatusNotifier.onAppForegrounded()
+        super.onStart()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

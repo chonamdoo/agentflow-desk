@@ -21,6 +21,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -45,10 +46,14 @@ import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.liveTodoNoteKo
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import kotlinx.collections.immutable.persistentListOf
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -80,7 +85,16 @@ class ServerMetaNotesScreenTest {
         }
     }
 
+    private fun assertScrollPillClear() {
+        val tags = listOf("session-autonomy", "session-stream-unsupported", "session-turn-timing", "session-limit-note", "session-conflict-note")
+        val pills = compose.onAllNodesWithTag("scroll-to-end", useUnmergedTree = true).fetchSemanticsNodes()
+        tags.flatMap { compose.onAllNodesWithTag(it, useUnmergedTree = true).fetchSemanticsNodes() }.forEach { note ->
+            pills.forEach { pill -> assertFalse("scroll-to-end covers a note", pill.boundsInRoot.overlaps(note.boundsInRoot)) }
+        }
+    }
+
     private fun capture(name: String) {
+        assertScrollPillClear()
         val width = "${RuntimeEnvironment.getApplication().resources.configuration.screenWidthDp}"
         val scale = if (RuntimeEnvironment.getApplication().resources.configuration.fontScale > 1f) "-large" else ""
         val dirPath = System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
@@ -175,6 +189,11 @@ class ServerMetaNotesScreenTest {
         compose.onNodeWithText("초기화까지 7시간 41분 남음", substring = true).assertExists()
         compose.onNodeWithText("이번 답 12분 경과 · 시간 한도까지 17분 남음", substring = true).assertExists()
         compose.onNodeWithTag("session-conflict-note").assertExists()
+        assertNull(liveTodoNoteKo(ProviderEntry(id = ProviderId("half"), displayName = "half", liveTodoStream = true, liveSubagentStream = false)))
+        assertEquals(
+            "이 AI는 할 일 목록을 실시간으로 알려 주지 않아요.",
+            liveTodoNoteKo(providers.entries.single()),
+        )
         measure("session-turn-timing", "session-limit-note", "session-conflict-note")
         capture("session-bottom")
         repeat(6) {

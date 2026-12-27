@@ -448,6 +448,7 @@ data class SessionWindowResponseDto(
     val focused: SessionFocusedTurnDto? = null,
     val earlierTurns: Int = 0,
     val hasMoreTurns: Boolean = false,
+    val turnTiming: JsonElement? = null,
 )
 
 @Serializable

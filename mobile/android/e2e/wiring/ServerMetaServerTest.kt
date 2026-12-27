@@ -1,11 +1,19 @@
 package com.agentflow.mobile.e2e
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.lifecycle.Lifecycle
+import androidx.test.core.app.ActivityScenario
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.SoftwareAndroidKeyStore
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.EvidenceTarget
@@ -15,7 +23,10 @@ import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.liveStreamNoteKo
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.core.network.storage.KeystoreTokenCipher
+import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
 import java.io.File
+import java.security.Security
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CoroutineScope
@@ -27,15 +38,22 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w320dp-h1600dp-xhdpi")
 class ServerMetaServerTest : WiringServerCase() {
+
+    private companion object {
+        const val ONGOING_ID = 1001
+    }
 
     private val resetsAt: Instant = Instant.now().plus(462, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.SECONDS)
 
@@ -84,6 +102,52 @@ class ServerMetaServerTest : WiringServerCase() {
     }
 
     @Test
+    fun leavingTheAppDropsTheCountAndReturningRestoresItFromTheRealServer() {
+        val botId = call("POST", "/api/bots", """{"slug":"meta-bot","displayName":"멈춘 봇","kind":"specialist","role":"ops"}""")
+            .getValue("bot").jsonObject.text("botId")
+        fun stopRun(run: String) = sqlite(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, " +
+                "state, token_budget, created_at, updated_at) VALUES ('$run', '$botId', 'custom', 'chain-$run', 'owner', 0, 2, 1, " +
+                "'NEEDS_YOU', 1000, 1, 1);",
+        )
+        stopRun("run-first")
+
+        val app = RuntimeEnvironment.getApplication()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val manager = app.getSystemService(NotificationManager::class.java)
+        fun ongoing() = Shadows.shadowOf(manager).getNotification(ONGOING_ID)
+            ?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+
+        SoftwareAndroidKeyStore.key.set(null)
+        Security.addProvider(SoftwareAndroidKeyStore)
+        val store = EncryptedHostProfileStore(app, KeystoreTokenCipher(), json)
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val host = Device(token, MobileScope.MOBILE_STANDARD.wire).host
+        runBlocking {
+            store.saveProfiles(listOf(host))
+            store.saveToken(host.id, token)
+        }
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            await { ongoing() == BoardProjection.ongoingText(0, 1) }
+
+            scenario.moveToState(Lifecycle.State.CREATED)
+            compose.waitForIdle()
+            assertNull(ongoing())
+
+            stopRun("run-second")
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            await { ongoing() == BoardProjection.ongoingText(0, 2) }
+        } finally {
+            scenario.close()
+            runBlocking {
+                store.saveProfiles(emptyList())
+                store.saveToken(host.id, null)
+            }
+        }
+    }
+
+    @Test
     fun theRealServersAutonomyStreamsTimingRiskConflictAndLimitReachThePhone() {
         val work = File(root, "meta-project").apply { mkdirs() }
         git(work, "init", "-q", "-b", "main")
@@ -123,7 +187,7 @@ class ServerMetaServerTest : WiringServerCase() {
 
             fun pushedAutonomy() = synchronized(events) {
                 events.filterIsInstance<DeskRealtimeEvent.SessionUpdated>()
-                    .any { it.sessionId == first && it.effectiveAutonomy == "supervised" }
+                    .any { it.sessionId == first && it.autonomy == "full" && it.effectiveAutonomy == "supervised" }
             }
             var attempt = 0
             while (!pushedAutonomy() && attempt < 40) {
@@ -142,6 +206,9 @@ class ServerMetaServerTest : WiringServerCase() {
             await { load(first).turnTiming != null }
             val timing = requireNotNull(load(first).turnTiming)
             assertNotNull(timing.budgetMs)
+            val itemId = load(first).messages.first().messageId
+            val window = runBlocking { phone.sessions.loadSessionAround(first, itemId).getOrThrow() }
+            assertEquals(timing.turnId, window.turnTiming?.turnId)
             File(root, "release").writeText("")
             await { active(first) == "0" }
 

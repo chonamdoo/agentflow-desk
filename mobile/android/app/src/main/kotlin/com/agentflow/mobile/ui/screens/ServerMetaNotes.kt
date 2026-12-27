@@ -21,6 +21,7 @@ import com.agentflow.mobile.core.model.TurnTiming
 import com.agentflow.mobile.core.model.TurnTimingHarness
 import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.hidesScrollToEnd
 import kotlinx.coroutines.delay
 
 private const val SHOWN_PATHS = 3
@@ -39,10 +40,16 @@ internal fun liveStreamNoteKo(provider: ProviderEntry?): String? {
     return "이 AI는 $subject 실시간으로 알려 주지 않아요."
 }
 
+internal fun liveTodoNoteKo(provider: ProviderEntry?): String? =
+    liveStreamNoteKo(provider?.copy(liveSubagentStream = null))
+
 @Composable
 internal fun SessionMetaHeader(autonomyLine: String?, streamNote: String?) {
     if (autonomyLine == null && streamNote == null) return
-    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+    Column(
+        modifier = Modifier.hidesScrollToEnd(true),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
         autonomyLine?.let { MetaLine(it, "session-autonomy") }
         streamNote?.let { MetaLine(it, "session-stream-unsupported") }
     }
@@ -66,13 +73,18 @@ internal fun SessionLiveNotes(
     conflicts: List<WorktreeConflictNotice>,
     clock: () -> Long = System::currentTimeMillis,
 ) {
-    val now by produceState(clock()) {
-        while (true) {
+    val ticking = turnTiming != null || limit != null
+    val now by produceState(clock(), ticking) {
+        value = clock()
+        while (ticking) {
             delay(CLOCK_TICK_MS)
             value = clock()
         }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+    Column(
+        modifier = Modifier.hidesScrollToEnd(true),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
         TurnTimingHarness.labelKo(turnTiming, now)?.let { MetaLine(it, "session-turn-timing") }
         limit?.let {
             NaraNote(

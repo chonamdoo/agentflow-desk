@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.mapper
 import com.agentflow.mobile.core.model.DiffRiskBriefing
 import com.agentflow.mobile.core.network.dto.ProviderDescriptorDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
+import com.agentflow.mobile.core.network.dto.SessionWindowResponseDto
 import com.agentflow.mobile.core.network.dto.SnapshotRunnerDto
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -59,6 +60,19 @@ class ServerMetaMapperTest {
         assertEquals(1_798_329_660_000L, running.activeTurnStartedAtEpochMs)
         assertEquals(1_798_329_600_000L, queued.activeTurnStartedAtEpochMs)
         assertNull(detail("""{"session":{"id":"s1"},$turns}""").turnTiming)
+    }
+
+    @Test
+    fun aFocusedSessionWindowKeepsTheTurnTiming() {
+        val window = DeskMappers.mapSessionWindow(
+            json.decodeFromString<SessionWindowResponseDto>(
+                """{"session":{"id":"s1"},"turnTiming":{"turnId":"t1","startedAtMs":1798329660000,"budgetMs":1800000}}""",
+            ),
+            "s1",
+        )
+
+        assertEquals("t1", window.turnTiming?.turnId)
+        assertEquals(1_798_329_660_000L, window.activeTurnStartedAtEpochMs)
     }
 
     @Test
