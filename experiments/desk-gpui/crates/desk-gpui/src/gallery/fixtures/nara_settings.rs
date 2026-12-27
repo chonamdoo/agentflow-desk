@@ -1,4 +1,6 @@
-use desk_protocol::{Capabilities, Project};
+use desk_protocol::{
+    Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason, Project,
+};
 use gpui::{AppContext, IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 use serde_json::{Value, json};
 
@@ -23,6 +25,7 @@ pub const SETTINGS_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraSettings, SET
     "blocked", Blocked, settings_blocked, || sv(&["id:settings-idle-compaction-section", "40부터 90까지의 정수를 넣어 주세요."]), None;
     "busy", Busy, settings_busy, || sv(&["표시 언어", "쉬는 대화 미리 압축", "저장 중"]), None;
     "english", Dense, settings_english, || sv(&["id:settings-idle-compaction-section", "Display language", "Idle compaction", "Min 70%", "!text:쉬는 대화 미리 압축", "!text:최소 70%"]), None;
+    "english-network", Dense, settings_english_network, || sv(&["Self-update: Turned off", "Mobile device", "Read only", "Can view screens only. Approving and running are blocked. · 192.0.2.10", "!hangul"]), None;
 );
 
 fn sample_projects() -> Vec<Project> {
@@ -136,6 +139,32 @@ fn settings_english(fx: &mut FixtureCx) -> GalleryView {
         }),
         super::all_available_caps(),
         |_| {},
+    )
+}
+
+fn settings_english_network(fx: &mut FixtureCx) -> GalleryView {
+    let mut caps = super::all_available_caps();
+    caps.items.insert(
+        CapabilityId::AppSelfUpdate.id().to_string(),
+        CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        },
+    );
+    build_nara_settings_pane(
+        fx,
+        json!({ "appearance": { "language": "en" } }),
+        caps,
+        |pane| {
+            pane.active_tab = SettingsTab::UpdatesNetwork;
+            pane.connected_devices = vec![
+                serde_json::from_value(json!({
+                    "id": "device-1",
+                    "scope": "mobile:readonly",
+                    "address": "192.0.2.10"
+                }))
+                .expect("remote device"),
+            ];
+        },
     )
 }
 

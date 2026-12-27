@@ -34,7 +34,7 @@ use gpui::{
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
-use crate::banners::capability_reason_ko;
+use crate::banners::capability_reason;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
@@ -53,7 +53,7 @@ use crate::ui_components::nara::{
     nara_form_with_slot,
 };
 use crate::ui_components::{
-    device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
+    device_scope_summary, format_remote_device_name, render_device_scope_pill,
 };
 
 #[path = "settings_auto_context.rs"]
@@ -897,7 +897,6 @@ fn sync_idle_compaction_min_used_buffer(
 }
 
 pub(crate) const IDLE_COMPACTION_CLARIFICATION_KO: &str = "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.";
-pub(crate) const IDLE_COMPACTION_RANGE_ERROR_KO: &str = "40부터 90까지의 정수를 넣어 주세요.";
 
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 Nara를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE_EN: &str = "This is a development build with ad-hoc signing, so permissions reset every time it is rebuilt. If they were reset, remove Nara in System Settings and allow it again. With ad-hoc signing, a bot's computer control connection can be refused even after you allow permissions again, so rebuild with a proper signature.";
@@ -946,7 +945,7 @@ fn pane_capability_unavailable_text(
 ) -> &'static str {
     match resolve_pane_capability_state(caps, id) {
         Some(CapabilityState::Available) => lang.text("사용 가능", "Available"),
-        Some(CapabilityState::Unavailable { reason }) => capability_reason_ko(reason),
+        Some(CapabilityState::Unavailable { reason }) => capability_reason(reason, lang),
         None => lang.text("서버 기능 확인 중", "Checking server features"),
     }
 }
@@ -2790,7 +2789,11 @@ impl SettingsPane {
         let lang = self.display_lang;
         let pw = self.network_password_input.text().to_string();
         if let Err(err) = validate_network_password(&pw) {
-            self.notice = Some((err.to_string(), true));
+            self.notice = Some((
+                lang.text(err, "The network password must be at least 8 characters.")
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -3423,8 +3426,17 @@ impl SettingsPane {
         if !(IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR..=IDLE_COMPACTION_MIN_USED_PERCENT_CEILING)
             .contains(&pct)
         {
-            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
-            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            self.idle_compaction_error = Some(
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+            );
+            self.notice = Some((
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -3456,8 +3468,17 @@ impl SettingsPane {
         let Some(pct) =
             parse_idle_compaction_min_used_percent(self.idle_compaction_min_used_input.text())
         else {
-            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
-            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            self.idle_compaction_error = Some(
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+            );
+            self.notice = Some((
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         };
@@ -3905,7 +3926,6 @@ this.spawn_computer_action(cx, async move {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let lang = self.display_lang;
         let show_custom_editor = self
             .response_style_ui
             .is_custom_editor_visible(&self.settings.response_style);
@@ -4050,18 +4070,11 @@ this.spawn_computer_action(cx, async move {
                         cx,
                     ));
             let meta_hint = if over_limit {
-                match lang_mode {
-                    NaraDisplayLang::Ko => {
-                        lang_format!(
-                            lang,
-                            "최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.",
-                            "You can enter up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters."
-                        )
-                    }
-                    NaraDisplayLang::En => {
-                        format!("Up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters.")
-                    }
-                }
+                lang_format!(
+                    lang_mode,
+                    "최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.",
+                    "Up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters."
+                )
             } else if draft_trimmed.is_empty() {
                 lang_mode
                     .text(
@@ -7292,8 +7305,8 @@ this.spawn_update_action(cx, async move {
             .flex_col()
             .gap(px(space::S2U));
         for (ix, device) in devices.iter().enumerate() {
-            let display_name = format_remote_device_name(&device.label);
-            let scope_summary = device_scope_summary_ko(device.scope.as_deref());
+            let display_name = format_remote_device_name(&device.label, lang);
+            let scope_summary = device_scope_summary(device.scope.as_deref(), lang);
             let host_meta = device
                 .address
                 .as_deref()
@@ -7340,7 +7353,11 @@ this.spawn_update_action(cx, async move {
                                         .text_color(rgb(palette.fg))
                                         .child(display_name),
                                 )
-                                .child(render_device_scope_pill(palette, device.scope.as_deref()))
+                                .child(render_device_scope_pill(
+                                    palette,
+                                    device.scope.as_deref(),
+                                    lang,
+                                ))
                                 .when(device.current, |r| {
                                     r.child(status_pill(
                                         palette,
@@ -8160,7 +8177,7 @@ pub fn measure_settings_pane_layout_in_window(
                     id: "gemini".to_string(),
                     label: "Gemini".to_string(),
                     available: false,
-                    reason: Some("API 키 필요".to_string()),
+                    reason: Some("API key required".to_string()),
                     default_model: Some("imagen-3".to_string()),
                 },
             ],
@@ -8200,15 +8217,27 @@ pub fn measure_settings_pane_layout_in_window(
             active_sessions: Vec::new(),
             estop_active: false,
         });
-        p.computer_feedback = Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false));
         p.capabilities = Some(Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
-            items: BTreeMap::from([(
-                CapabilityId::AfParallelReview.id().to_string(),
-                CapabilityState::Available,
-            )]),
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::VoiceSpeech.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: desk_protocol::CapabilityUnavailableReason::NotBuilt,
+                    },
+                ),
+            ]),
             ..Default::default()
         });
+        p.connected_devices = vec![RemoteDevice {
+            id: "device-1".to_string(),
+            scope: Some("mobile:readonly".to_string()),
+            ..Default::default()
+        }];
         let mut review_models = HashMap::new();
         review_models.insert(
             "claude".to_string(),
@@ -8347,11 +8376,20 @@ pub fn measure_settings_pane_layout_in_window(
                 SettingsTab::Environment => &[("auto", "default"), ("full", "default")],
                 _ => &[("auto", "default")],
             };
+            factory_stop.update(cx, |ctrl, _| ctrl.display_lang = lang);
             for &(autonomy_default, style_preset) in variants {
                 pane.update(cx, |p, cx| {
                     p.apply_display_lang(lang);
                     p.theme_mode = mode;
                     p.active_tab = tab;
+                    p.computer_feedback = Some((
+                        lang.text(
+                            "손쉬운 사용 설정 화면을 열었습니다.",
+                            "Opened the Accessibility settings.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
                     p.settings.autonomy.default = autonomy_default.to_string();
                     p.settings.response_style.preset = style_preset.to_string();
                     p.response_style_ui.custom_editor_open = style_preset == "custom";
@@ -8404,7 +8442,31 @@ pub fn measure_settings_pane_layout_in_window(
                         AvailableSpace::Definite(px(container_w)),
                         AvailableSpace::Definite(px(win_h)),
                     );
+                    #[cfg(feature = "gallery-observe")]
+                    window.observe_begin();
                     root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+                    #[cfg(feature = "gallery-observe")]
+                    {
+                        let nodes = window.observe_take();
+                        let korean: Vec<&str> = nodes
+                            .iter()
+                            .filter_map(|node| node.text.as_ref().map(|text| text.text.as_str()))
+                            .filter(|text| {
+                                *text != UiCopyKey::SettingsLanguageKo.en()
+                                    && crate::ui_components::nara::has_hangul(text)
+                            })
+                            .collect();
+                        if nodes.is_empty()
+                            || (lang == NaraDisplayLang::En
+                                && style_preset == "default"
+                                && !korean.is_empty())
+                        {
+                            return Err(format!(
+                                "English {tab:?} at {win_w}x{win_h}: nodes={} korean={korean:?}",
+                                nodes.len()
+                            ));
+                        }
+                    }
                     pane.update(cx, |p, _| {
                         p.layout_probe = None;
                     });

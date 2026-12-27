@@ -1069,7 +1069,7 @@ pub fn format_relative_time_ko(ts: &str, now_secs: i64) -> String {
 
 /// Derives a readable device label from a raw browser user-agent or device label.
 pub fn parse_device_display_name(raw: &str) -> String {
-    format_remote_device_name(raw)
+    format_remote_device_name(raw, crate::ui_components::nara::NaraDisplayLang::Ko)
 }
 
 /// Returns whether a base URL targets a loopback host that phones cannot reach directly.
@@ -3271,7 +3271,11 @@ impl MobilePairingView {
                     .when(device.current, |row| {
                         row.child(status_pill(palette, "●", "현재 기기", StatusTone::Done))
                     })
-                    .child(render_device_scope_pill(palette, device.scope.as_deref()))
+                    .child(render_device_scope_pill(
+                        palette,
+                        device.scope.as_deref(),
+                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                    ))
                     .when(device.biometric_key_registered, |row| {
                         row.child(status_pill(palette, "✓", "생체인증", StatusTone::Done))
                     }),

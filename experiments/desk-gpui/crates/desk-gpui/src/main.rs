@@ -1130,6 +1130,7 @@ fn cap_qa_verdicts_cache(cache: &mut HashMap<String, OverallQaVerdict>) {
 }
 
 struct ProviderAccountSearchInput {
+    display_lang: ui_components::nara::NaraDisplayLang,
     pub focus_handle: FocusHandle,
     composer: ComposerBuffer,
     theme_mode: ThemeMode,
@@ -1146,6 +1147,7 @@ impl ProviderAccountSearchInput {
         on_clear: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
+            display_lang: ui_components::nara::NaraDisplayLang::Ko,
             focus_handle: cx.focus_handle(),
             composer: ComposerBuffer::new(),
             theme_mode: ThemeMode::Dark,
@@ -1380,6 +1382,7 @@ impl EntityInputHandler for ProviderAccountSearchInput {
 }
 
 struct ProviderAccountSearchHook {
+    lang: ui_components::nara::NaraDisplayLang,
     entity: Entity<ProviderAccountSearchInput>,
     palette: &'static ThemePalette,
     text: String,
@@ -1443,7 +1446,12 @@ impl Element for ProviderAccountSearchHook {
             return None;
         }
         let display: SharedString = if self.text.is_empty() {
-            "검색어 입력 중… (Esc로 닫기)".into()
+            self.lang
+                .text(
+                    "검색어 입력 중… (Esc로 닫기)",
+                    "Type to search… (Esc to close)",
+                )
+                .into()
         } else {
             self.text.clone().into()
         };
@@ -1585,6 +1593,7 @@ impl Render for ProviderAccountSearchInput {
                     .border_color(palette.tint_border(palette.running))
             })
             .child(ProviderAccountSearchHook {
+                lang: self.display_lang,
                 entity: cx.entity().clone(),
                 palette,
                 text,
@@ -21069,6 +21078,10 @@ impl DeskApp {
                 modal.state.display_lang = resolved;
                 cx.notify();
             });
+            self.provider_account_search_input.update(cx, |input, cx| {
+                input.display_lang = resolved;
+                cx.notify();
+            });
             self.task_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
@@ -25575,7 +25588,7 @@ impl DeskApp {
 
         let connections_card = (page == SettingsPage::Connections).then(|| {
             let channel_chips =
-                crate::ui_components::render_connections_channel_chips(palette, None);
+                crate::ui_components::render_connections_channel_chips(palette, None, self.display_lang);
             let (conn_bg, conn_fg) = primary_action_style(palette, true);
             div()
                 .relative()
@@ -28075,8 +28088,11 @@ impl Render for DeskApp {
                 self.project_tab,
                 self.bots_pane.read(cx).viewing_pages(),
             ),
+            self.display_lang,
         );
-        if let Some(cap_banner) = render_surface_capability_banner(palette, &unavailable_caps) {
+        if let Some(cap_banner) =
+            render_surface_capability_banner(palette, &unavailable_caps, self.display_lang)
+        {
             workspace_col = workspace_col.child(cap_banner);
         }
 
@@ -34154,37 +34170,49 @@ mod tests {
         let hs_missing = collect_unavailable_capabilities(
             Some(&caps),
             surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat),
+            ui_components::nara::NaraDisplayLang::Ko,
         );
         assert_eq!(hs_missing.len(), 1);
         assert_eq!(hs_missing[0].id, CapabilityId::OncallRepro);
-        assert_eq!(hs_missing[0].reason_ko, "비활성화됨");
+        assert_eq!(hs_missing[0].reason_label, "비활성화됨");
         assert!(
-            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &hs_missing)
-                .is_some()
+            render_surface_capability_banner(
+                ThemePalette::for_mode(ThemeMode::Dark),
+                &hs_missing,
+                ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_some()
         );
 
         let ac_missing = collect_unavailable_capabilities(
             Some(&caps),
             surface_capabilities_for_mode(CenterMode::AgentConfig, ProjectTab::Chat),
+            ui_components::nara::NaraDisplayLang::Ko,
         );
         assert!(ac_missing.is_empty());
         assert!(
-            render_surface_capability_banner(ThemePalette::for_mode(ThemeMode::Dark), &ac_missing)
-                .is_none()
+            render_surface_capability_banner(
+                ThemePalette::for_mode(ThemeMode::Dark),
+                &ac_missing,
+                ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_none()
         );
 
         let auto_missing = collect_unavailable_capabilities(
             Some(&caps),
             surface_capabilities_for_mode(CenterMode::Automations, ProjectTab::Chat),
+            ui_components::nara::NaraDisplayLang::Ko,
         );
         assert_eq!(auto_missing.len(), 1);
         assert_eq!(auto_missing[0].id, CapabilityId::AutomationsImport);
-        assert_eq!(auto_missing[0].reason_ko, "미지원 기능");
+        assert_eq!(auto_missing[0].reason_label, "미지원 기능");
 
         assert!(
             collect_unavailable_capabilities(
                 None,
-                surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat)
+                surface_capabilities_for_mode(CenterMode::HealthStudio, ProjectTab::Chat),
+                ui_components::nara::NaraDisplayLang::Ko,
             )
             .is_empty()
         );

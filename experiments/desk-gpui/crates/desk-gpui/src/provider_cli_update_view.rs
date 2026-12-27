@@ -539,7 +539,14 @@ pub fn render_cli_updates_panel(
                 .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.text_tertiary))
                 .child(if state.cli_auto_update_available {
-                    format!("{AUTO_UPDATE_CONSENT_SUMMARY} {AUTO_UPDATE_CONSENT_RETRY_NOTE}")
+                    format!(
+                        "{} {}",
+                        lang.text(AUTO_UPDATE_CONSENT_SUMMARY, AUTO_UPDATE_CONSENT_SUMMARY_EN),
+                        lang.text(
+                            AUTO_UPDATE_CONSENT_RETRY_NOTE,
+                            AUTO_UPDATE_CONSENT_RETRY_NOTE_EN
+                        ),
+                    )
                 } else {
                     lang.text("자동 업데이트 기능이 열리기 전에는 수동 업데이트만 사용할 수 있습니다. 상태 조회만으로는 설치를 실행하지 않습니다.", "Until automatic updates open, only manual updates are available. Viewing the status never starts an install.")
                         .to_string()

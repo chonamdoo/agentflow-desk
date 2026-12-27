@@ -17,6 +17,7 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, render_provider_accounts_settings_with_search,
 };
 use crate::theme::ThemePalette;
+use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &[
     "provider_accounts_view.rs",
@@ -34,6 +35,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "subscription-rail", Dense, subscription_rail, || sv(&["73%", "0%", "—"]), None;
     "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
     "cli-update-tab", Typical, cli_update_tab, || sv(&["제공자 CLI 업데이트", "자동 업데이트", "설치 후 기능 확인 (버전 판정과 분리)"]), None;
+    "cli-update-tab-english", Typical, cli_update_tab_english, || sv(&["Provider CLI updates", "!hangul"]), None;
     "billing-inactive", Typical, billing_inactive, || sv(&["결제 중단", "결제 중단 · 자동 전환에서 제외됨 · 남은 계정으로 실행", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다", "15% 남음"]), None;
     "billing-inactive-off", Typical, billing_inactive_off, || sv(&["결제 중단", "결제 중단 · 자동 전환 꺼짐 · 다른 계정을 직접 선택하세요", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다"]), None;
 );
@@ -88,7 +90,7 @@ fn subscription_rail(fx: &mut FixtureCx) -> GalleryView {
                         index,
                         &meter,
                         palette,
-                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                        NaraDisplayLang::Ko,
                     )
                     .into_any_element()
                 }),
@@ -143,6 +145,14 @@ fn cli_update(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
+    cli_update_tab_in(fx, NaraDisplayLang::Ko)
+}
+
+fn cli_update_tab_english(fx: &mut FixtureCx) -> GalleryView {
+    cli_update_tab_in(fx, NaraDisplayLang::En)
+}
+
+fn cli_update_tab_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
     let mut cli_updates = BTreeMap::new();
     cli_updates.insert(
         "codex".to_string(),
@@ -193,6 +203,7 @@ fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
         registry: sample_registry(),
         installed_providers: installed(),
         active_tab: crate::provider_accounts_view::ProviderSettingsTab::CliUpdates,
+        display_lang: lang,
         cli_update_available: true,
         cli_auto_update_available: true,
         cli_updates,

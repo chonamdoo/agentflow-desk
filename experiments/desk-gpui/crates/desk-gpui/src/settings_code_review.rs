@@ -16,7 +16,7 @@ use gpui::{
     SharedString, Styled, div, prelude::*, px, rgb, rgba,
 };
 
-use crate::banners::capability_reason_ko;
+use crate::banners::capability_reason;
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius,
     space, status_pill, type_scale,
@@ -2171,7 +2171,7 @@ pub fn render_code_review_settings<T: 'static>(
 
     if !parallel_available {
         let reason_text = match resolve_capability_state(caps, CapabilityId::AfParallelReview) {
-            Some(CapabilityState::Unavailable { reason }) => capability_reason_ko(reason),
+            Some(CapabilityState::Unavailable { reason }) => capability_reason(reason, lang),
             None => lang.text("서버 기능 확인 중", "Checking server features"),
             Some(CapabilityState::Available) => lang.text("사용 가능", "Available"),
         };

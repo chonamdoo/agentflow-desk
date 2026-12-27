@@ -608,6 +608,7 @@ pub(crate) fn render_custom_flow_chip(
 pub(crate) fn render_connections_channel_chips(
     palette: &ThemePalette,
     probe: Option<&ChildLayoutProbe>,
+    lang: NaraDisplayLang,
 ) -> Div {
     let mut channel_chips = div()
         .w_full()
@@ -615,7 +616,13 @@ pub(crate) fn render_connections_channel_chips(
         .flex()
         .flex_wrap()
         .gap(px(space::S1_5U));
-    for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
+    for name in [
+        "Slack",
+        "Discord",
+        "Telegram",
+        "Gmail",
+        lang.text("소셜", "Social"),
+    ] {
         channel_chips = channel_chips.child(
             div()
                 .flex_shrink_0()
@@ -2809,10 +2816,10 @@ pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Di
         .child(label.to_string())
 }
 
-pub fn format_remote_device_name(raw: &str) -> String {
+pub fn format_remote_device_name(raw: &str, lang: NaraDisplayLang) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "모바일 기기".to_string();
+        return lang.text("모바일 기기", "Mobile device").to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.contains("mozilla/") && !lower.contains("applewebkit") && trimmed.len() <= 48 {
@@ -2824,9 +2831,9 @@ pub fn format_remote_device_name(raw: &str) -> String {
         "iPad"
     } else if lower.contains("android") {
         if lower.contains("mobile") {
-            "Android 스마트폰"
+            lang.text("Android 스마트폰", "Android phone")
         } else {
-            "Android 태블릿"
+            lang.text("Android 태블릿", "Android tablet")
         }
     } else if lower.contains("mac os") {
         "Mac"
@@ -2835,7 +2842,7 @@ pub fn format_remote_device_name(raw: &str) -> String {
     } else if lower.contains("linux") {
         "Linux"
     } else {
-        "기기"
+        lang.text("기기", "Device")
     };
     let browser = if lower.contains("edg/") {
         Some("Edge")
@@ -2854,28 +2861,55 @@ pub fn format_remote_device_name(raw: &str) -> String {
     }
 }
 
-pub fn device_scope_pill_spec(scope: Option<&str>) -> (&'static str, &'static str, StatusTone) {
-    match scope.map(str::trim).unwrap_or("") {
-        "mobile:readonly" | "readonly" | "read_only" => ("○", "읽기 전용", StatusTone::Idle),
-        "qa:node" => ("●", "QA 노드", StatusTone::Done),
-        "desktop:attach" => ("●", "데스크톱 연결", StatusTone::Running),
-        _ => ("●", "표준 제어", StatusTone::Running),
-    }
-}
-
-pub fn device_scope_summary_ko(scope: Option<&str>) -> &'static str {
+pub fn device_scope_pill_spec(
+    scope: Option<&str>,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     match scope.map(str::trim).unwrap_or("") {
         "mobile:readonly" | "readonly" | "read_only" => {
-            "화면 조회만 가능하고 승인이나 실행은 막혀 있습니다."
+            ("○", lang.text("읽기 전용", "Read only"), StatusTone::Idle)
         }
-        "qa:node" => "QA 검증 작업만 실행할 수 있습니다.",
-        "desktop:attach" => "원격 데스크톱 연결 권한이 허용되어 있습니다.",
-        _ => "화면 조회와 승인·원격 제어를 할 수 있습니다.",
+        "qa:node" => ("●", lang.text("QA 노드", "QA node"), StatusTone::Done),
+        "desktop:attach" => (
+            "●",
+            lang.text("데스크톱 연결", "Desktop connection"),
+            StatusTone::Running,
+        ),
+        _ => (
+            "●",
+            lang.text("표준 제어", "Standard control"),
+            StatusTone::Running,
+        ),
     }
 }
 
-pub fn render_device_scope_pill(palette: &'static ThemePalette, scope: Option<&str>) -> Div {
-    let (glyph, label, tone) = device_scope_pill_spec(scope);
+pub fn device_scope_summary(scope: Option<&str>, lang: NaraDisplayLang) -> &'static str {
+    match scope.map(str::trim).unwrap_or("") {
+        "mobile:readonly" | "readonly" | "read_only" => lang.text(
+            "화면 조회만 가능하고 승인이나 실행은 막혀 있습니다.",
+            "Can view screens only. Approving and running are blocked.",
+        ),
+        "qa:node" => lang.text(
+            "QA 검증 작업만 실행할 수 있습니다.",
+            "Can run QA checks only.",
+        ),
+        "desktop:attach" => lang.text(
+            "원격 데스크톱 연결 권한이 허용되어 있습니다.",
+            "Allowed to connect to the remote desktop.",
+        ),
+        _ => lang.text(
+            "화면 조회와 승인·원격 제어를 할 수 있습니다.",
+            "Can view screens, approve, and control remotely.",
+        ),
+    }
+}
+
+pub fn render_device_scope_pill(
+    palette: &'static ThemePalette,
+    scope: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Div {
+    let (glyph, label, tone) = device_scope_pill_spec(scope, lang);
     status_pill(palette, glyph, label, tone)
 }
 

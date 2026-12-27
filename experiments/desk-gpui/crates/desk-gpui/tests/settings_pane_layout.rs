@@ -2929,6 +2929,10 @@ fn expect_every_pane_language(
         ("set/code_review", settings.code_review.display_lang),
         ("set/accounts", app.provider_accounts_state.display_lang),
         (
+            "set/account_search",
+            app.provider_account_search_input.read(cx).display_lang,
+        ),
+        (
             "set/add_account",
             app.add_account_modal.read(cx).state.display_lang,
         ),

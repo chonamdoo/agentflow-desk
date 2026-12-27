@@ -7181,7 +7181,11 @@ fn measure_main_chip_rows(
                 "project-tasks-custom-flows",
                 flow_list,
             ))
-            .child(render_connections_channel_chips(palette, Some(&probe)));
+            .child(render_connections_channel_chips(
+                palette,
+                Some(&probe),
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ));
         let wrapper = div()
             .w(px(width))
             .on_children_prepainted(move |children, _, _| {

@@ -222,8 +222,17 @@ fn parse_run_automation_value(
     Ok(RunAutomationOutcome::Started { run, session_id })
 }
 
-const ACTION_KIND: &str = "동작 종류";
-const ACTION_KIND_EN: &str = "Action type";
+type ClashLabel = [&'static str; 2];
+
+const CLASH_NAME: ClashLabel = ["이름", "Name"];
+const CLASH_DESCRIPTION: ClashLabel = ["설명", "Description"];
+const CLASH_ENABLED: ClashLabel = ["켜짐", "Enabled"];
+const CLASH_CONDITION: ClashLabel = ["조건", "Condition"];
+const CLASH_ACTION: ClashLabel = ["동작", "Action"];
+const CLASH_REQUEST: ClashLabel = ["요청", "Request"];
+const CLASH_MESSAGE: ClashLabel = ["메시지", "Message"];
+const CLASH_SAFEGUARDS: ClashLabel = ["보호 설정", "Safeguards"];
+const ACTION_KIND: ClashLabel = ["동작 종류", "Action type"];
 const DELETED_NOTICE: &str = "자동화가 삭제되어 목록을 새로 고쳤습니다.";
 const DELETED_NOTICE_EN: &str = "The automation was deleted, so the list was refreshed.";
 
@@ -1009,15 +1018,14 @@ impl AutomationDraft {
         base: &AutomationRecord,
         latest: &AutomationRecord,
         extended_guards: bool,
-        lang: NaraDisplayLang,
-    ) -> (Self, Vec<&'static str>) {
+    ) -> (Self, Vec<ClashLabel>) {
         fn pick<T: Clone + PartialEq>(
             mine: &T,
             before: &T,
             now: &T,
             edited: bool,
-            label: &'static str,
-            clashes: &mut Vec<&'static str>,
+            label: ClashLabel,
+            clashes: &mut Vec<ClashLabel>,
         ) -> T {
             if !edited {
                 return now.clone();
@@ -1036,7 +1044,7 @@ impl AutomationDraft {
                 &before.name,
                 &now.name,
                 was_typed(&self.name, &before.name),
-                lang.text("이름", "Name"),
+                CLASH_NAME,
                 &mut clashes,
             ),
             description: pick(
@@ -1044,7 +1052,7 @@ impl AutomationDraft {
                 &before.description,
                 &now.description,
                 was_typed(&self.description, &before.description),
-                lang.text("설명", "Description"),
+                CLASH_DESCRIPTION,
                 &mut clashes,
             ),
             enabled: pick(
@@ -1052,7 +1060,7 @@ impl AutomationDraft {
                 &before.enabled,
                 &now.enabled,
                 self.enabled != before.enabled,
-                lang.text("켜짐", "Enabled"),
+                CLASH_ENABLED,
                 &mut clashes,
             ),
             kind: self.kind,
@@ -1094,7 +1102,7 @@ impl AutomationDraft {
                     &before.cron,
                     &now.cron,
                     was_typed(&self.cron, &before.cron),
-                    lang.text("조건", "Condition"),
+                    CLASH_CONDITION,
                     &mut clashes,
                 );
             } else if self.kind == Some(TriggerKindFilter::Event) {
@@ -1133,11 +1141,11 @@ impl AutomationDraft {
                     was_typed(&self.filter_branches, &before.filter_branches),
                 );
                 if trig_clash {
-                    clashes.push(lang.text("조건", "Condition"));
+                    clashes.push(CLASH_CONDITION);
                 }
             }
         } else if latest.trigger != base.trigger {
-            clashes.push(lang.text("조건", "Condition"));
+            clashes.push(CLASH_CONDITION);
         }
         let action_kind_edited = self.action_kind != before.action_kind;
         let prompt_edited = before.action_kind.is_some_and(ActionKind::takes_prompt)
@@ -1152,7 +1160,7 @@ impl AutomationDraft {
                 || self.triage_auto_start != before.triage_auto_start);
         if action_kind_edited {
             if latest.action != base.action {
-                clashes.push(lang.text("동작", "Action"));
+                clashes.push(CLASH_ACTION);
             }
         } else if !prompt_edited && !msg_edited && !instr_edited && !policy_edited {
             next.action_kind = now.action_kind;
@@ -1169,7 +1177,7 @@ impl AutomationDraft {
             next.triage_comment = now.triage_comment;
             next.triage_close_rejected = now.triage_close_rejected;
             next.triage_auto_start = now.triage_auto_start;
-            clashes.push(lang.text(ACTION_KIND, ACTION_KIND_EN));
+            clashes.push(ACTION_KIND);
         } else if (msg_edited && now.action_kind != Some(ActionKind::MessagePm))
             || ((instr_edited || policy_edited) && now.action_kind != Some(ActionKind::Triage))
         {
@@ -1190,7 +1198,7 @@ impl AutomationDraft {
             if self.triage_auto_start == before.triage_auto_start {
                 next.triage_auto_start = now.triage_auto_start;
             }
-            clashes.push(lang.text(ACTION_KIND, ACTION_KIND_EN));
+            clashes.push(ACTION_KIND);
         } else {
             next.action_kind = now.action_kind;
             if prompt_edited {
@@ -1199,7 +1207,7 @@ impl AutomationDraft {
                     &before.prompt,
                     &now.prompt,
                     true,
-                    lang.text("요청", "Request"),
+                    CLASH_REQUEST,
                     &mut clashes,
                 );
             } else {
@@ -1211,7 +1219,7 @@ impl AutomationDraft {
                     &before.message,
                     &now.message,
                     true,
-                    lang.text("메시지", "Message"),
+                    CLASH_MESSAGE,
                     &mut clashes,
                 );
             } else {
@@ -1248,7 +1256,7 @@ impl AutomationDraft {
                     triage_clash = true;
                 }
                 if triage_clash {
-                    clashes.push(lang.text("동작", "Action"));
+                    clashes.push(CLASH_ACTION);
                 }
             } else {
                 next.instructions = now.instructions;
@@ -1341,7 +1349,7 @@ impl AutomationDraft {
                 next.guard_catch_up_missed = now.guard_catch_up_missed;
             }
             if guard_clash {
-                clashes.push(lang.text("보호 설정", "Safeguards"));
+                clashes.push(CLASH_SAFEGUARDS);
             }
         }
         (next, clashes)
@@ -1382,7 +1390,7 @@ enum EditOutcome {
     Unchanged,
     Clash {
         latest: Box<AutomationRecord>,
-        labels: Vec<&'static str>,
+        labels: Vec<ClashLabel>,
     },
     Invalid {
         latest: Box<AutomationRecord>,
@@ -1402,7 +1410,7 @@ async fn send_edits(
         return Ok(EditOutcome::Unchanged);
     }
     let latest = client.get_automation(&base.id).await?;
-    let (merged, labels) = draft.rebase(base, &latest, extended_guards, lang);
+    let (merged, labels) = draft.rebase(base, &latest, extended_guards);
     if !labels.is_empty() {
         return Ok(EditOutcome::Clash {
             latest: Box::new(latest),
@@ -1424,11 +1432,11 @@ async fn send_edits(
     Ok(EditOutcome::Saved(Box::new(saved)))
 }
 
-fn clash_message(labels: &[&str], lang: NaraDisplayLang) -> String {
+fn clash_message(labels: &[ClashLabel], lang: NaraDisplayLang) -> String {
     let values: Vec<&str> = labels
         .iter()
-        .copied()
-        .filter(|label| *label != lang.text(ACTION_KIND, ACTION_KIND_EN))
+        .filter(|label| **label != ACTION_KIND)
+        .map(|[ko, en]| lang.text(ko, en))
         .collect();
     let mut parts = Vec::new();
     if !values.is_empty() {
@@ -2170,10 +2178,9 @@ impl AutomationsPane {
         &mut self,
         base: &AutomationRecord,
         latest: AutomationRecord,
-    ) -> Vec<&'static str> {
-        let lang = self.display_lang;
+    ) -> Vec<ClashLabel> {
         let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
-        let (next, labels) = self.draft().rebase(base, &latest, ext_guards, lang);
+        let (next, labels) = self.draft().rebase(base, &latest, ext_guards);
         self.show_draft(next);
         self.editing = Some(latest);
         labels
@@ -5601,9 +5608,9 @@ mod tests {
         let mut mine = AutomationDraft::of(&base);
         mine.filter_branches = "release".to_string();
         mine.guard_max_concurrent = "2".to_string();
-        let (_, clashes) = mine.rebase(&base, &latest, true, NaraDisplayLang::Ko);
-        assert!(clashes.contains(&"조건"));
-        assert!(clashes.contains(&"보호 설정"));
+        let (_, clashes) = mine.rebase(&base, &latest, true);
+        assert!(clashes.contains(&CLASH_CONDITION));
+        assert!(clashes.contains(&CLASH_SAFEGUARDS));
     }
 
     #[test]
@@ -5622,9 +5629,12 @@ mod tests {
         let mut mine = AutomationDraft::of(&base_session);
         mine.name = "after".to_string();
         mine.prompt = "mine".to_string();
-        let (rebased, clashes) =
-            mine.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
+        let (rebased, clashes) = mine.rebase(&base_session, &remote_triage, true);
         assert_eq!(clashes, vec![ACTION_KIND]);
+        assert!(
+            clash_message(&clashes, NaraDisplayLang::En)
+                .starts_with("The action type changed elsewhere")
+        );
         assert_eq!(rebased.action_kind, Some(ActionKind::Triage));
         assert_eq!(rebased.instructions, "theirs");
         assert_eq!(rebased.prompt, "mine");
@@ -5635,20 +5645,15 @@ mod tests {
         let mut user_switched = AutomationDraft::of(&base_session);
         user_switched.action_kind = Some(ActionKind::MessagePm);
         user_switched.message = "hi".to_string();
-        let (_, switch_clashes) =
-            user_switched.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
-        assert_eq!(switch_clashes, vec!["동작"]);
+        let (_, switch_clashes) = user_switched.rebase(&base_session, &remote_triage, true);
+        assert_eq!(switch_clashes, vec![CLASH_ACTION]);
 
         let mut remote_prompt_kind = base_session.clone();
         remote_prompt_kind.action = json!({ "type": "prompt", "prompt": "ask" });
         let mut mine_prompt = AutomationDraft::of(&base_session);
         mine_prompt.prompt = "updated".to_string();
-        let (merged_kind, kind_clashes) = mine_prompt.rebase(
-            &base_session,
-            &remote_prompt_kind,
-            true,
-            NaraDisplayLang::Ko,
-        );
+        let (merged_kind, kind_clashes) =
+            mine_prompt.rebase(&base_session, &remote_prompt_kind, true);
         assert!(kind_clashes.is_empty());
         assert_eq!(merged_kind.action_kind, Some(ActionKind::Prompt));
         assert_eq!(merged_kind.prompt, "updated");
@@ -5682,8 +5687,7 @@ mod tests {
         let mut local_fields = AutomationDraft::of(&base_triage);
         local_fields.triage_comment = false;
         local_fields.overlap_policy = "queue".to_string();
-        let (merged, merged_clashes) =
-            local_fields.rebase(&base_triage, &remote_fields, true, NaraDisplayLang::Ko);
+        let (merged, merged_clashes) = local_fields.rebase(&base_triage, &remote_fields, true);
         assert!(merged_clashes.is_empty());
         assert!(!merged.triage_comment);
         assert!(merged.triage_auto_start);
@@ -5728,8 +5732,7 @@ mod tests {
 
         let mut mine = AutomationDraft::of(&base_session);
         mine.prompt = "mine".to_string();
-        let (mut after_clash, clashes) =
-            mine.rebase(&base_session, &remote_triage, true, NaraDisplayLang::Ko);
+        let (mut after_clash, clashes) = mine.rebase(&base_session, &remote_triage, true);
         assert_eq!(clashes, vec![ACTION_KIND]);
         assert_eq!(after_clash.action_kind, Some(ActionKind::Triage));
         assert_eq!(after_clash.prompt, "mine");
@@ -5737,7 +5740,7 @@ mod tests {
         after_clash.instructions = "my triage".to_string();
         after_clash.triage_auto_start = true;
         let (second_merged, second_clashes) =
-            after_clash.rebase(&remote_triage, &remote_triage, true, NaraDisplayLang::Ko);
+            after_clash.rebase(&remote_triage, &remote_triage, true);
         assert!(second_clashes.is_empty());
         assert_eq!(second_merged.instructions, "my triage");
         assert!(second_merged.triage_auto_start);
@@ -5759,12 +5762,11 @@ mod tests {
         let mut mine_msg = AutomationDraft::of(&base_msg);
         mine_msg.name = "msg-2".to_string();
         mine_msg.message = "new msg".to_string();
-        let (msg_after_clash, msg_clashes) =
-            mine_msg.rebase(&base_msg, &remote_session, true, NaraDisplayLang::Ko);
+        let (msg_after_clash, msg_clashes) = mine_msg.rebase(&base_msg, &remote_session, true);
         assert_eq!(msg_clashes, vec![ACTION_KIND]);
         assert_eq!(msg_after_clash.action_kind, Some(ActionKind::StartSession));
         let (msg_second, msg_second_clashes) =
-            msg_after_clash.rebase(&remote_session, &remote_session, true, NaraDisplayLang::Ko);
+            msg_after_clash.rebase(&remote_session, &remote_session, true);
         assert!(msg_second_clashes.is_empty());
         assert!(
             msg_second
@@ -5798,20 +5800,12 @@ mod tests {
         mine_triage.name = "tri-2".to_string();
         mine_triage.instructions = "edited".to_string();
         mine_triage.triage_auto_start = true;
-        let (tri_after_clash, tri_clashes) = mine_triage.rebase(
-            &base_triage,
-            &remote_sess_from_triage,
-            true,
-            NaraDisplayLang::Ko,
-        );
+        let (tri_after_clash, tri_clashes) =
+            mine_triage.rebase(&base_triage, &remote_sess_from_triage, true);
         assert_eq!(tri_clashes, vec![ACTION_KIND]);
         assert_eq!(tri_after_clash.action_kind, Some(ActionKind::StartSession));
-        let (tri_second, tri_second_clashes) = tri_after_clash.rebase(
-            &remote_sess_from_triage,
-            &remote_sess_from_triage,
-            true,
-            NaraDisplayLang::Ko,
-        );
+        let (tri_second, tri_second_clashes) =
+            tri_after_clash.rebase(&remote_sess_from_triage, &remote_sess_from_triage, true);
         assert!(tri_second_clashes.is_empty());
         assert!(
             tri_second
@@ -5830,8 +5824,7 @@ mod tests {
         let mut round_trip = AutomationDraft::of(&base_session);
         round_trip.name = "renamed".to_string();
         round_trip.triage_auto_start = true;
-        let (rt_merged, rt_clashes) =
-            round_trip.rebase(&base_session, &base_session, true, NaraDisplayLang::Ko);
+        let (rt_merged, rt_clashes) = round_trip.rebase(&base_session, &base_session, true);
         assert!(rt_clashes.is_empty());
         assert!(
             rt_merged
@@ -5852,7 +5845,7 @@ mod tests {
         let mut user_triage = AutomationDraft::of(&base_session);
         user_triage.action_kind = Some(ActionKind::Triage);
         let (invalid_merged, invalid_clashes) =
-            user_triage.rebase(&base_session, &remote_manual, true, NaraDisplayLang::Ko);
+            user_triage.rebase(&base_session, &remote_manual, true);
         assert!(invalid_clashes.is_empty());
         assert!(
             post_rebase_invalid_triage(&invalid_merged, &remote_manual, NaraDisplayLang::Ko)

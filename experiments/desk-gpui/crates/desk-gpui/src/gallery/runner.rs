@@ -331,6 +331,12 @@ fn render_group(
                         "FAIL fixture-forbid-text {key} forbidden text {text:?} rendered"
                     ));
                 }
+            } else if wanted == "!hangul" {
+                for text in drawn.hangul_texts() {
+                    failures.push(format!(
+                        "FAIL fixture-forbid-hangul {key} English view rendered {text:?}"
+                    ));
+                }
             } else if !drawn.has_text(&wanted) {
                 failures.push(format!(
                     "FAIL fixture-expect {key} no text node reads {wanted:?}"
@@ -390,6 +396,14 @@ impl Rendered {
         self.nodes
             .iter()
             .any(|node| node.text.as_ref().is_some_and(|text| text.text == wanted))
+    }
+
+    pub(super) fn hangul_texts(&self) -> Vec<&str> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.text.as_ref().map(|text| text.text.as_str()))
+            .filter(|text| crate::ui_components::nara::has_hangul(text))
+            .collect()
     }
 
     pub fn has_id(&self, wanted: &str) -> bool {

@@ -1,6 +1,7 @@
 use desk_protocol::{
     AbortTarget, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason, HostMode,
 };
+use desk_ui_kit::lang_format;
 use gpui::{
     App, Div, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div, prelude::*, px,
     rgb, rgba,
@@ -15,6 +16,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius,
     space, status_pill, transparent, type_scale,
 };
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     render_fill_column_compact, render_fill_column_sm, render_primary_button,
     render_secondary_button,
@@ -895,53 +897,77 @@ pub fn render_vm_runtime_notice(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnavailableCapabilityInfo {
     pub id: CapabilityId,
-    pub label_ko: &'static str,
+    pub label: &'static str,
     pub reason: CapabilityUnavailableReason,
-    pub reason_ko: &'static str,
+    pub reason_label: &'static str,
 }
 
-pub fn capability_label_ko(id: CapabilityId) -> &'static str {
+pub fn capability_label(id: CapabilityId, lang: NaraDisplayLang) -> &'static str {
     match id {
-        CapabilityId::OncallRepro => "문제 재현",
-        CapabilityId::AutomationsImport => "자동화 가져오기",
-        CapabilityId::AutomationsStarter => "자동화 시작 템플릿",
-        CapabilityId::AutomationsTemplates => "자동화 템플릿",
-        CapabilityId::AutomationsUpcoming => "예정 자동화",
-        CapabilityId::AutomationsPowerGate => "자동화 전력 게이트",
-        CapabilityId::ChannelsDelivery => "채널 메시지 전달",
-        CapabilityId::ConnectorsRuntime => "외부 커넥터 실행",
-        CapabilityId::FactorySetType => "팩토리 유형 변경",
-        CapabilityId::FactoryFollowUps => "팩토리 후속 작업",
-        CapabilityId::FactoryRegressionWatch => "병합 뒤 배포 감시",
-        CapabilityId::BotsBrowser => "봇 내장 브라우저",
-        CapabilityId::BotsComputerControl => "봇 컴퓨터 제어",
-        CapabilityId::BotsTemplates => "봇 템플릿 갤러리",
-        CapabilityId::BotsWorkflowDefinitions => "봇 워크플로 정의",
-        CapabilityId::AgentConfigDiff => "에이전트 설정 차이 미리보기",
-        CapabilityId::QaHeadlessBrowser => "QA 헤드리스 브라우저",
-        CapabilityId::QaMobileTooling => "QA 모바일 도구",
-        CapabilityId::QaIosSimulatorInput => "QA iOS 시뮬레이터 입력",
-        CapabilityId::SessionsSideChat => "사이드 대화",
-        CapabilityId::ImagesConnectionTest => "이미지 연결 테스트",
-        CapabilityId::AppSelfUpdate => "앱 자체 업데이트",
-        CapabilityId::VoiceSpeech => "음성 합성",
-        CapabilityId::VoiceLocalStt => "로컬 음성 인식",
+        CapabilityId::OncallRepro => lang.text("문제 재현", "Problem reproduction"),
+        CapabilityId::AutomationsImport => lang.text("자동화 가져오기", "Automation import"),
+        CapabilityId::AutomationsStarter => {
+            lang.text("자동화 시작 템플릿", "Automation starter templates")
+        }
+        CapabilityId::AutomationsTemplates => lang.text("자동화 템플릿", "Automation templates"),
+        CapabilityId::AutomationsUpcoming => lang.text("예정 자동화", "Upcoming automations"),
+        CapabilityId::AutomationsPowerGate => {
+            lang.text("자동화 전력 게이트", "Automation power gate")
+        }
+        CapabilityId::ChannelsDelivery => lang.text("채널 메시지 전달", "Channel message delivery"),
+        CapabilityId::ConnectorsRuntime => {
+            lang.text("외부 커넥터 실행", "External connector runtime")
+        }
+        CapabilityId::FactorySetType => lang.text("팩토리 유형 변경", "Factory type change"),
+        CapabilityId::FactoryFollowUps => lang.text("팩토리 후속 작업", "Factory follow-ups"),
+        CapabilityId::FactoryRegressionWatch => {
+            lang.text("병합 뒤 배포 감시", "Post-merge deploy watch")
+        }
+        CapabilityId::BotsBrowser => lang.text("봇 내장 브라우저", "Bot built-in browser"),
+        CapabilityId::BotsComputerControl => lang.text("봇 컴퓨터 제어", "Bot computer control"),
+        CapabilityId::BotsTemplates => lang.text("봇 템플릿 갤러리", "Bot template gallery"),
+        CapabilityId::BotsWorkflowDefinitions => {
+            lang.text("봇 워크플로 정의", "Bot workflow definitions")
+        }
+        CapabilityId::AgentConfigDiff => {
+            lang.text("에이전트 설정 차이 미리보기", "Agent settings diff preview")
+        }
+        CapabilityId::QaHeadlessBrowser => lang.text("QA 헤드리스 브라우저", "QA headless browser"),
+        CapabilityId::QaMobileTooling => lang.text("QA 모바일 도구", "QA mobile tools"),
+        CapabilityId::QaIosSimulatorInput => {
+            lang.text("QA iOS 시뮬레이터 입력", "QA iOS Simulator input")
+        }
+        CapabilityId::SessionsSideChat => lang.text("사이드 대화", "Side chat"),
+        CapabilityId::ImagesConnectionTest => {
+            lang.text("이미지 연결 테스트", "Image connection test")
+        }
+        CapabilityId::AppSelfUpdate => lang.text("앱 자체 업데이트", "App self-update"),
+        CapabilityId::VoiceSpeech => lang.text("음성 합성", "Speech synthesis"),
+        CapabilityId::VoiceLocalStt => lang.text("로컬 음성 인식", "Local speech recognition"),
         _ => id.id(),
     }
 }
 
-pub fn capability_reason_ko(reason: CapabilityUnavailableReason) -> &'static str {
+pub fn capability_reason(
+    reason: CapabilityUnavailableReason,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match reason {
-        CapabilityUnavailableReason::NotBuilt => "미지원 기능",
-        CapabilityUnavailableReason::UnsupportedPlatform => "현재 플랫폼 미지원",
-        CapabilityUnavailableReason::MissingDependency => "필수 도구 미설치",
-        CapabilityUnavailableReason::Disabled => "비활성화됨",
+        CapabilityUnavailableReason::NotBuilt => lang.text("미지원 기능", "Not supported"),
+        CapabilityUnavailableReason::UnsupportedPlatform => {
+            lang.text("현재 플랫폼 미지원", "Not supported on this platform")
+        }
+        CapabilityUnavailableReason::MissingDependency => {
+            lang.text("필수 도구 미설치", "Required tool not installed")
+        }
+        CapabilityUnavailableReason::Disabled => lang.text("비활성화됨", "Turned off"),
     }
 }
 
 pub fn collect_unavailable_capabilities(
     caps: Option<&Capabilities>,
     required: &[CapabilityId],
+    lang: NaraDisplayLang,
 ) -> Vec<UnavailableCapabilityInfo> {
     let Some(caps) = caps else {
         return Vec::new();
@@ -951,9 +977,9 @@ pub fn collect_unavailable_capabilities(
         .filter_map(|&id| match caps.items.get(id.id()) {
             Some(CapabilityState::Unavailable { reason }) => Some(UnavailableCapabilityInfo {
                 id,
-                label_ko: capability_label_ko(id),
+                label: capability_label(id, lang),
                 reason: *reason,
-                reason_ko: capability_reason_ko(*reason),
+                reason_label: capability_reason(*reason, lang),
             }),
             _ => None,
         })
@@ -963,13 +989,14 @@ pub fn collect_unavailable_capabilities(
 pub fn render_surface_capability_banner(
     palette: &'static ThemePalette,
     items: &[UnavailableCapabilityInfo],
+    lang: NaraDisplayLang,
 ) -> Option<Div> {
     if items.is_empty() {
         return None;
     }
     let summary = items
         .iter()
-        .map(|it| format!("{} ({})", it.label_ko, it.reason_ko))
+        .map(|it| format!("{} ({})", it.label, it.reason_label))
         .collect::<Vec<_>>()
         .join(" · ");
     let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
@@ -1001,13 +1028,17 @@ pub fn render_surface_capability_banner(
                             .min_w(px(space::S9U))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(format!("일부 서버 기능 제한: {summary}")),
+                            .child(lang_format!(
+                                lang,
+                                "일부 서버 기능 제한: {summary}",
+                                "Some server features are limited: {summary}"
+                            )),
                     ),
             )
             .child(status_pill(
                 palette,
                 "▲",
-                format!("제한 {}건", items.len()),
+                lang_format!(lang, "제한 {}건", "{} limited", items.len()),
                 StatusTone::Needs,
             )),
     )
