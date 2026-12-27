@@ -1202,12 +1202,18 @@ fn first_display_text(val: &Value, keys: &[&str], max_chars: usize) -> Option<St
 }
 
 fn non_empty_raw_text(raw: &str) -> Option<Arc<str>> {
-    let bounded = truncate_utf8_chars(raw, MAX_RAW_SUBAGENT_TEXT_CHARS);
-    let cleaned = strip_untrusted_control_and_bidi_chars(bounded, false);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RAW_SUBAGENT_TEXT_CHARS * 4 {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_RAW_SUBAGENT_TEXT_CHARS {
+        return None;
+    }
+    let cleaned = strip_untrusted_control_and_bidi_chars(trimmed, false);
     if cleaned.trim().is_empty() {
         return None;
     }
-    Some(Arc::from(bounded))
+    Some(Arc::from(trimmed))
 }
 
 fn first_raw_text(val: &Value, keys: &[&str]) -> Option<Arc<str>> {
@@ -2058,12 +2064,12 @@ mod tests {
     }
 
     #[test]
-    fn oversized_subagent_text_is_capped_and_shared_across_codex_children() {
+    fn oversized_subagent_text_is_dropped_and_bounded_text_is_trimmed_and_shared() {
         let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
         let secret = "amber-harbor-lantern-9472";
         let big_desc = format!("{} {} {}", "d".repeat(232), secret, "x".repeat(65_536));
         let big_summary = format!("{} {} {}", "s".repeat(232), secret, "y".repeat(65_536));
-        let events = parser.observe_value(&json!({
+        let dropped = parser.observe_value(&json!({
             "type": "item.completed",
             "item": {
                 "id": "wait-big",
@@ -2076,6 +2082,60 @@ mod tests {
                 "agents_states": {
                     "child-1": { "status": "completed" },
                     "child-2": { "status": "completed" }
+                }
+            }
+        }));
+        assert_eq!(dropped.len(), 2);
+        for ev in &dropped {
+            match ev {
+                NormalizedProgressEvent::Subagent {
+                    description,
+                    summary,
+                    ..
+                } => {
+                    assert!(description.is_none());
+                    assert!(summary.is_none());
+                }
+                NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                    panic!("expected subagent")
+                }
+            }
+        }
+
+        let just_over_limit = "a".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS + 1);
+        assert!(non_empty_raw_text(&just_over_limit).is_none());
+
+        let padded_secret = format!("{}{secret}", " ".repeat(4_089));
+        let trimmed_secret = non_empty_raw_text(&padded_secret).expect("trimmed secret preserved");
+        assert_eq!(trimmed_secret.as_ref(), secret);
+
+        let shared_desc = format!(
+            "{} {} {}",
+            "d".repeat(232),
+            secret,
+            "x".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS - 232 - 2 - secret.len())
+        );
+        let shared_summary = format!(
+            "{} {} {}",
+            "s".repeat(232),
+            secret,
+            "y".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS - 232 - 2 - secret.len())
+        );
+        assert_eq!(shared_desc.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert_eq!(shared_summary.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        let events = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-bounded",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "completed",
+                "receiver_thread_ids": ["child-3", "child-4"],
+                "description": shared_desc,
+                "summary": shared_summary,
+                "agents_states": {
+                    "child-3": { "status": "completed" },
+                    "child-4": { "status": "completed" }
                 }
             }
         }));

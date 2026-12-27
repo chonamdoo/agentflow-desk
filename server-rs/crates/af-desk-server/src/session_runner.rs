@@ -20632,6 +20632,37 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let sanitized_malformed = super::sanitize_subagent_text(&known, &malformed_marker)
             .expect("sanitized malformed marker");
         assert_eq!(sanitized_malformed, format!("{}[REDA…", "a".repeat(235)));
+
+        let mut parser = crate::providers::live_progress::LiveProgressParser::new(
+            crate::providers::StreamDialect::CodexJsonl,
+        );
+        let padded_events = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-padded",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "completed",
+                "receiver_thread_ids": ["child-padded"],
+                "description": format!("{}{secret}", " ".repeat(4_089)),
+                "agents_states": {
+                    "child-padded": { "status": "completed" }
+                }
+            }
+        }));
+        assert_eq!(padded_events.len(), 1);
+        let parsed_desc = match &padded_events[0] {
+            crate::providers::live_progress::NormalizedProgressEvent::Subagent {
+                description: Some(d),
+                ..
+            } => d,
+            _ => panic!("expected subagent with preserved trimmed secret"),
+        };
+        let sanitized_padded =
+            super::sanitize_subagent_text(&known, parsed_desc).expect("sanitized padded secret");
+        assert!(!sanitized_padded.contains(secret));
+        assert!(!sanitized_padded.contains(&secret[..7]));
+        assert!(af_redact::is_exact_redacted_marker(&sanitized_padded));
     }
 
     #[test]
