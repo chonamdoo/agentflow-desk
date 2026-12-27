@@ -85,6 +85,7 @@ export * from "./runner/workspace-fs";
 export * from "./runners";
 export * from "./search";
 export * from "./search-text";
+export * from "./secret-request";
 export * from "./self-improvement";
 export * from "./session-files";
 export * from "./session-todos";

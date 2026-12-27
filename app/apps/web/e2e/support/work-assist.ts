@@ -15,6 +15,7 @@ export interface WorkAssistServer extends E2eServer {
 
 export async function startWorkAssistServer(
   extraEnv: Record<string, string> = {},
+  adjustEnv: (base: string, env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv = (_base, env) => env,
 ): Promise<WorkAssistServer> {
   let holdFile = "";
   let editFile = "";
@@ -52,7 +53,12 @@ if (!process.argv.includes("--version")) {
       writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
         mode: 0o755,
       });
-      return { ...env, ...extraEnv, AFDESK_TEST: "1", AFDESK_TEST_PROVIDER_BIN: bin };
+      return adjustEnv(base, {
+        ...env,
+        ...extraEnv,
+        AFDESK_TEST: "1",
+        AFDESK_TEST_PROVIDER_BIN: bin,
+      });
     },
   });
   return { ...server, holdFile, editFile };

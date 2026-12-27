@@ -42,6 +42,7 @@ import { useUiStore } from "@/stores/ui";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
+import { SessionSecretRequests } from "./session-secret-requests";
 import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
@@ -284,6 +285,13 @@ export function ThreadView({
     );
   }
 
+  const requestCards = history ? undefined : (
+    <>
+      <SessionToolApprovalsList sessionId={sessionId} />
+      <SessionSecretRequests key={sessionId} sessionId={sessionId} archived={sessionArchived} />
+    </>
+  );
+
   return (
     <div
       className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
@@ -324,16 +332,16 @@ export function ThreadView({
             !history && !isArchivedRole(session) && Boolean(pinnedQuestion || suppressFollowups)
           }
           contentClassName="pb-12"
-          footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
+          footer={requestCards}
         />
       ) : firstMessage ? (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
           <FirstMessage input={firstMessage} status={session.status} />
-          {!history ? (
+          {requestCards && (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
-              <SessionToolApprovalsList sessionId={sessionId} />
+              {requestCards}
             </div>
-          ) : null}
+          )}
         </div>
       ) : isLoading || !transcript || !threadId ? (
         <div className="flex-1">
@@ -342,11 +350,11 @@ export function ThreadView({
       ) : (
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
-          {!history ? (
+          {requestCards && (
             <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
-              <SessionToolApprovalsList sessionId={sessionId} />
+              {requestCards}
             </div>
-          ) : null}
+          )}
         </div>
       )}
       {!history &&

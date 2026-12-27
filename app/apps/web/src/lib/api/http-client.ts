@@ -118,6 +118,7 @@ import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
 import { parseRiskBriefing } from "./risk-briefing-api";
+import { httpSecretRequestsApi } from "./secret-requests-api";
 import { httpSelfImprovementApi } from "./self-improvement-api";
 import { httpStudiosApi } from "./studios-api";
 import { openTerminalSocket } from "./terminal-channel";
@@ -708,6 +709,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     botBackups: httpBotBackupsApi(http),
     selfImprovement: httpSelfImprovementApi(http),
     mobileAccess: httpMobileAccessApi(http),
+    secretRequests: httpSecretRequestsApi(http),
     prFeedbackFix: httpPrFeedbackFixApi(http),
     turnTiming: httpTurnTimingApi(http),
     worktreeConflicts: httpWorktreeConflictsApi(http),

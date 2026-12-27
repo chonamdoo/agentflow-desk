@@ -51,6 +51,7 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { DeviceQuerySupport } from "./device-query-support";
+import { MobileSecretRequestsRow } from "./mobile-secret-requests-row";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { PersonalStyleDevices } from "./personal-style-devices";
 import {
@@ -892,6 +893,9 @@ export function NetworkSettings() {
     return (
       <SettingsSection title={t("settings.network.title")}>
         <p className="p-4 text-[13px] text-muted-foreground">{t("settings.network.unavailable")}</p>
+        {error instanceof ApiRequestError && error.status === 403 && (
+          <MobileSecretRequestsRow ownerDevice={false} />
+        )}
       </SettingsSection>
     );
   }
@@ -934,6 +938,7 @@ export function NetworkSettings() {
             onCheckedChange={(enabled) => toggle.mutate(enabled)}
           />
         </SettingRow>
+        <MobileSecretRequestsRow ownerDevice={canManageTailscale} />
         {!remote && (
           <SettingRow
             label={t("settings.network.password")}

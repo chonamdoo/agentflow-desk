@@ -19,6 +19,7 @@ import { mockMobileAccessApi } from "../mobile-access-api";
 import { mockPrFeedbackFixApi } from "../pr-feedback-fix-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
+import { mockSecretRequestsApi } from "../secret-requests-api";
 import { mockSelfImprovementApi } from "../self-improvement-api";
 import { mockStudiosApi } from "../studios-api";
 import { mockTurnTimingApi } from "../turn-timing-api";
@@ -853,6 +854,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
     mobileAccess: mockMobileAccessApi(),
+    secretRequests: mockSecretRequestsApi(),
     prFeedbackFix: mockPrFeedbackFixApi(),
     turnTiming: mockTurnTimingApi(),
     worktreeConflicts: mockWorktreeConflictsApi(),

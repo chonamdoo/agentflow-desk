@@ -43,7 +43,7 @@ import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
-import { mobileAccountManagementKey } from "./api/mobile-access-api";
+import { mobileAccessKey } from "./api/mobile-access-api";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
 import { invalidateAutomations, isAutomationEvent, isScheduleCalendarEvent } from "./automations";
@@ -64,6 +64,12 @@ import {
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
 import { setupKey } from "./queries";
+import {
+  allSecretRequestsKey,
+  applySecretRequestUpdate,
+  forgetSecretRequests,
+  reloadSecretRequests,
+} from "./secret-requests";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -290,6 +296,12 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     const id = env.payload.sessionId || env.sessionId;
     if (id) invalidateSessionToolApprovals(queryClient, id);
     invalidatePendingToolApprovals(queryClient);
+  }
+  if (env.type === "session.secret_request.updated") {
+    applySecretRequestUpdate(queryClient, env.payload);
+  }
+  if (env.type === "session.archived") {
+    void reloadSecretRequests(queryClient, env.payload.session.id);
   }
 }
 
@@ -738,6 +750,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       if (env.type === "session.deleted") {
         useTranscriptsStore.getState().removeSession(env.payload.sessionId);
+        forgetSecretRequests(queryClient, env.payload.sessionId);
         void queryClient.removeQueries({ queryKey: usageKeys.session(env.payload.sessionId) });
       }
       if (
@@ -757,7 +770,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
-        rereadFromStart(mobileAccountManagementKey);
+        rereadFromStart(mobileAccessKey);
+        rereadFromStart(allSecretRequestsKey);
         void queryClient.invalidateQueries({ queryKey: usageKeys.sessions });
         invalidateLimitResumeSessions(queryClient);
       }
@@ -794,7 +808,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       predicate: (q) => q.queryKey[0] !== "snapshot" && q.queryKey[0] !== "swarm-batches",
     });
     refreshActiveSwarmBatches(queryClient);
-    rereadFromStart(mobileAccountManagementKey);
+    rereadFromStart(mobileAccessKey);
   };
 
   const rereadFromStart = (queryKey: QueryKey) => {

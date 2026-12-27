@@ -3,10 +3,12 @@ import { useCallback } from "react";
 import { useLocaleStore } from "@/stores/locale";
 import { enAutomations } from "./messages/en-automations";
 import { enPages } from "./messages/en-pages";
+import { enSecretRequest } from "./messages/en-secret-request";
 import { enSettings } from "./messages/en-settings";
 import { enShell } from "./messages/en-shell";
 import { koAutomations } from "./messages/ko-automations";
 import { koPages } from "./messages/ko-pages";
+import { koSecretRequest } from "./messages/ko-secret-request";
 import { koSettings } from "./messages/ko-settings";
 import { koShell } from "./messages/ko-shell";
 
@@ -15,6 +17,7 @@ const enMessages = {
   ...enSettings,
   ...enPages,
   ...enAutomations,
+  ...enSecretRequest,
 } as const;
 
 export type MessageKey = keyof typeof enMessages;
@@ -25,6 +28,7 @@ const koMessages: Record<MessageKey, string> = {
   ...koSettings,
   ...koPages,
   ...koAutomations,
+  ...koSecretRequest,
 };
 
 export const MESSAGES: Record<UiLanguage, Record<MessageKey, string>> = {
