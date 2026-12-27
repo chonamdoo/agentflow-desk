@@ -510,25 +510,31 @@ setup_mock_host "$H_SYM" "mid-1" "vol-sym-1" "mid-1" "vol-sym-1"
 mkdir -p "$H_SYM/victim" "$H_SYM/home/afdesk/.agentflow-desk"
 chmod 0755 "$H_SYM/victim"
 ln -s "$H_SYM/victim" "$H_SYM/home/afdesk/.agentflow-desk/profiles"
-if run_hostctl "$H_SYM" boot-guard 2>/dev/null; then
+SYM_ERR="$TMP_DIR/sym.err"
+if run_hostctl "$H_SYM" boot-guard 2>"$SYM_ERR"; then
   fail "hostctl boot-guard: must reject symlink at profiles target"
 elif [ ! -e "$H_SYM/run/afdesk/start-ok" ] && \
+     grep -q 'refusing symlink' "$SYM_ERR" && \
+     ! grep -Fq "$H_SYM/home/afdesk/.agentflow-desk/profiles" "$H_SYM/mock-binds.log" && \
      python3 -c 'import os, stat, sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o755' "$H_SYM/victim"; then
   pass "hostctl boot-guard: rejects symlink at profiles target without touching victim mode or start-ok"
 else
-  fail "hostctl boot-guard: symlink rejection modified victim or wrote start-ok"
+  fail "hostctl boot-guard: symlink rejection modified victim, bound target, or missed error"
 fi
 
 H_DSYM="$TMP_DIR/h-dangling-symlink"
 setup_mock_host "$H_DSYM" "mid-1" "vol-dsym-1" "mid-1" "vol-dsym-1"
 mkdir -p "$H_DSYM/home/afdesk/.agentflow-desk"
 ln -s "$H_DSYM/does-not-exist" "$H_DSYM/home/afdesk/.agentflow-desk/agy-gated"
-if run_hostctl "$H_DSYM" boot-guard 2>/dev/null; then
+DSYM_ERR="$TMP_DIR/dsym.err"
+if run_hostctl "$H_DSYM" boot-guard 2>"$DSYM_ERR"; then
   fail "hostctl boot-guard: must reject dangling symlink at agy-gated target"
-elif [ ! -e "$H_DSYM/run/afdesk/start-ok" ]; then
-  pass "hostctl boot-guard: rejects dangling symlink at agy-gated target without start-ok"
+elif [ ! -e "$H_DSYM/run/afdesk/start-ok" ] && \
+     grep -q 'refusing symlink' "$DSYM_ERR" && \
+     ! grep -Fq "$H_DSYM/home/afdesk/.agentflow-desk/agy-gated" "$H_DSYM/mock-binds.log"; then
+  pass "hostctl boot-guard: rejects dangling symlink at agy-gated target without binding or start-ok"
 else
-  fail "hostctl boot-guard: dangling symlink rejection wrote start-ok"
+  fail "hostctl boot-guard: dangling symlink rejection bound target, missed error, or wrote start-ok"
 fi
 
 H_NE_PROF="$TMP_DIR/h-nonempty-profiles"
@@ -571,6 +577,63 @@ else
   fail "hostctl quarantine: stays resilient when mount/remount fails"
 fi
 
+H_QPRIV="$TMP_DIR/h-quarantine-make-private-fail"
+setup_mock_host "$H_QPRIV" "mid-1" "vol-snap-qp" "mid-1" "vol-orig-qp"
+mkdir -p "$H_QPRIV/var/lib/afdesk/profiles" "$H_QPRIV/var/lib/afdesk/agy-gated" \
+  "$H_QPRIV/home/afdesk/.agentflow-desk/profiles" "$H_QPRIV/home/afdesk/.agentflow-desk/agy-gated"
+if AFDESK_HOSTCTL_MOCK_MAKE_PRIVATE_FAIL=1 run_hostctl "$H_QPRIV" boot-guard 2>/dev/null && \
+   [ "$(cat "$H_QPRIV/run/afdesk/mode")" = "quarantine" ] && \
+   [ ! -e "$H_QPRIV/run/afdesk/start-ok" ] && \
+   [ -f "$H_QPRIV/mock-tailscale-reset" ] && \
+   ! grep -Fq "$H_QPRIV/var/lib/afdesk/profiles ->" "$H_QPRIV/mock-binds.log" && \
+   ! grep -Fq "$H_QPRIV/var/lib/afdesk/agy-gated ->" "$H_QPRIV/mock-binds.log"; then
+  pass "hostctl quarantine: creates zero new secret binds when make-private fails"
+else
+  fail "hostctl quarantine: creates zero new secret binds when make-private fails"
+fi
+
+H_Q_ADOPT="$TMP_DIR/h-quarantine-adopt-nonempty-data"
+setup_mock_host "$H_Q_ADOPT" "mid-1" "vol-snap-qa" "mid-1" "vol-orig-qa"
+mkdir -p "$H_Q_ADOPT/var/lib/afdesk/profiles" "$H_Q_ADOPT/var/lib/afdesk/agy-gated" \
+  "$H_Q_ADOPT/home/afdesk/.agentflow-desk/profiles" "$H_Q_ADOPT/home/afdesk/.agentflow-desk/agy-gated" \
+  "$H_Q_ADOPT/data/desk-home/profiles" "$H_Q_ADOPT/data/desk-home/agy-gated"
+printf '{"token":"leaked"}\n' > "$H_Q_ADOPT/data/desk-home/profiles/oauth.json"
+printf '{"session":"leaked"}\n' > "$H_Q_ADOPT/data/desk-home/agy-gated/state.json"
+run_hostctl "$H_Q_ADOPT" boot-guard 2>/dev/null
+QA_ERR="$TMP_DIR/qa-adopt.err"
+if run_hostctl "$H_Q_ADOPT" adopt-begin --original-retired i-0oldqa 2>"$QA_ERR"; then
+  fail "hostctl adopt-begin: must refuse non-empty /data/desk-home/profiles after quarantine"
+elif [ "$(cat "$H_Q_ADOPT/run/afdesk/mode")" = "quarantine" ] && \
+     [ "$(cat "$H_Q_ADOPT/mock-mount-state")" = "ro" ] && \
+     [ ! -e "$H_Q_ADOPT/run/afdesk/start-ok" ] && \
+     grep -q 'non-empty' "$QA_ERR"; then
+  pass "hostctl adopt-begin: refuses non-empty /data/desk-home/profiles after quarantine and rolls back to ro"
+else
+  fail "hostctl adopt-begin: non-empty /data/desk-home/profiles did not roll back to quarantine + ro"
+fi
+
+rm -f "$H_Q_ADOPT/data/desk-home/profiles/oauth.json"
+if run_hostctl "$H_Q_ADOPT" adopt-begin --original-retired i-0oldqa 2>/dev/null; then
+  fail "hostctl adopt-begin: must refuse non-empty /data/desk-home/agy-gated after quarantine"
+elif [ "$(cat "$H_Q_ADOPT/run/afdesk/mode")" = "quarantine" ] && \
+     [ "$(cat "$H_Q_ADOPT/mock-mount-state")" = "ro" ] && \
+     [ ! -e "$H_Q_ADOPT/run/afdesk/start-ok" ]; then
+  pass "hostctl adopt-begin: refuses non-empty /data/desk-home/agy-gated after quarantine and rolls back to ro"
+else
+  fail "hostctl adopt-begin: non-empty /data/desk-home/agy-gated did not roll back to quarantine + ro"
+fi
+
+rm -f "$H_Q_ADOPT/data/desk-home/agy-gated/state.json"
+run_hostctl "$H_Q_ADOPT" adopt-begin --original-retired i-0oldqa
+printf '{"late":"leaked"}\n' > "$H_Q_ADOPT/data/desk-home/profiles/late.json"
+if run_hostctl "$H_Q_ADOPT" adopt-commit 2>/dev/null; then
+  fail "hostctl adopt-commit: must refuse non-empty /data/desk-home/profiles"
+elif [ "$(cat "$H_Q_ADOPT/run/afdesk/mode")" = "adopting" ] && [ ! -e "$H_Q_ADOPT/run/afdesk/start-ok" ]; then
+  pass "hostctl adopt-commit: refuses non-empty /data/desk-home/profiles without start-ok"
+else
+  fail "hostctl adopt-commit: non-empty /data/desk-home/profiles corrupted state"
+fi
+
 H_SYNC="$TMP_DIR/h-sync-secret-mounts"
 setup_mock_host "$H_SYNC" "mid-1" "vol-sync-1" "mid-1" "vol-sync-1"
 mkdir -p "$H_SYNC/run/afdesk" "$H_SYNC/home/afdesk/.agentflow-desk"
@@ -589,9 +652,25 @@ else
   pass "hostctl sync-secret-mounts: refuses quarantine mode"
 fi
 
+H_SYNC_FAIL="$TMP_DIR/h-sync-stale-start-ok"
+setup_mock_host "$H_SYNC_FAIL" "mid-1" "vol-sync-f" "mid-1" "vol-sync-f"
+mkdir -p "$H_SYNC_FAIL/run/afdesk" "$H_SYNC_FAIL/home/afdesk/.agentflow-desk" "$H_SYNC_FAIL/data/desk-home/profiles"
+printf 'normal\n' > "$H_SYNC_FAIL/run/afdesk/mode"
+printf 'ok\n' > "$H_SYNC_FAIL/run/afdesk/start-ok"
+printf '{"token":"legacy"}\n' > "$H_SYNC_FAIL/data/desk-home/profiles/oauth.json"
+if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC_FAIL" \
+    bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts 2>/dev/null; then
+  fail "hostctl sync-secret-mounts: must fail on non-empty /data/desk-home/profiles"
+elif [ ! -e "$H_SYNC_FAIL/run/afdesk/start-ok" ]; then
+  pass "hostctl sync-secret-mounts: clears stale start-ok when mount sync fails"
+else
+  fail "hostctl sync-secret-mounts: left stale start-ok after failure"
+fi
+
 printf 'normal\n' > "$H_SYNC/run/afdesk/mode"
 if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC" \
     bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts && \
+   [ -f "$H_SYNC/run/afdesk/start-ok" ] && \
    python3 - "$H_SYNC" <<'PY'
 import os, stat, sys
 root = sys.argv[1]
@@ -605,9 +684,9 @@ for name in ("profiles", "agy-gated"):
     assert f"{secret_root} -> {secret_target} (rw)" in binds
 PY
 then
-  pass "hostctl sync-secret-mounts: mounts and verifies profiles and agy-gated on already-booted VM"
+  pass "hostctl sync-secret-mounts: mounts, verifies, and writes start-ok on already-booted VM"
 else
-  fail "hostctl sync-secret-mounts: mounts and verifies profiles and agy-gated on already-booted VM"
+  fail "hostctl sync-secret-mounts: mounts, verifies, and writes start-ok on already-booted VM"
 fi
 
 PROV_VERIFY_FN="$TMP_DIR/provision-verify-secret.sh"

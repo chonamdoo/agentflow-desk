@@ -174,7 +174,7 @@ mount_data_ro() {
 
 mount_data_rw() {
   if [ "$TEST_MODE" -eq 1 ]; then
-    mkdir -p "$DATA_MOUNT"
+    mkdir -p "$DATA_MOUNT" || return 1
     atomic_write "$ROOT/mock-mount-state" 0644 "rw"
     return 0
   fi
@@ -193,6 +193,17 @@ assert_safe_mount_path() {
   fi
 }
 
+assert_data_secret_dir_empty() {
+  local name="$1"
+  local data_dir="$DATA_MOUNT/desk-home/$name"
+  local root_dir="$BINDING_DIR/$name"
+  assert_safe_mount_path "$data_dir" || return 1
+  if [ -d "$data_dir" ] && [ -n "$(find "$data_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    echo "afdesk-hostctl: refusing non-empty $data_dir; move existing credentials to $root_dir, verify $data_dir is empty, and revoke/re-login credentials that may remain in prior 28-day /data snapshots" >&2
+    return 1
+  fi
+}
+
 ensure_bind_mount() {
   local src="$1"
   local dst="$2"
@@ -206,7 +217,7 @@ ensure_bind_mount() {
       if [ "$access" = "ro" ]; then
         mkdir -p "$dst" 2>/dev/null || return 0
       else
-        mkdir -p "$dst"
+        mkdir -p "$dst" || return 1
       fi
     fi
     printf '%s -> %s (%s)\n' "$src" "$dst" "$access" >> "$ROOT/mock-binds.log"
@@ -220,11 +231,11 @@ ensure_bind_mount() {
     if [ "$access" = "ro" ]; then
       mkdir -p "$dst" 2>/dev/null || return 0
     else
-      mkdir -p "$dst"
+      mkdir -p "$dst" || return 1
     fi
   fi
   if ! mountpoint -q "$dst"; then
-    mount --bind "$src" "$dst"
+    mount --bind "$src" "$dst" || return 1
   fi
   if [ "$access" = "ro" ]; then
     mount -o remount,ro,bind "$dst"
@@ -235,7 +246,7 @@ ensure_bind_mount() {
 
 ensure_desk_home_private() {
   if [ "$TEST_MODE" -eq 1 ]; then
-    if [ "${AFDESK_HOSTCTL_MOCK_REMOUNT_FAIL:-0}" = "1" ]; then
+    if [ "${AFDESK_HOSTCTL_MOCK_REMOUNT_FAIL:-0}" = "1" ] || [ "${AFDESK_HOSTCTL_MOCK_MAKE_PRIVATE_FAIL:-0}" = "1" ]; then
       echo "afdesk-hostctl: mock make-private failure for $DESK_HOME_BIND_TARGET" >&2
       return 1
     fi
@@ -264,13 +275,13 @@ is_secret_dir_mounted_from_root() {
 ensure_root_secret_dir_bind_rw() {
   local root_dir="$1"
   local bind_target="$2"
-  assert_safe_mount_path "$root_dir"
-  assert_safe_mount_path "$DESK_HOME_BIND_TARGET"
-  assert_safe_mount_path "$bind_target"
-  mkdir -p "$root_dir"
-  chmod 0700 "$root_dir"
+  assert_safe_mount_path "$root_dir" || return 1
+  assert_safe_mount_path "$DESK_HOME_BIND_TARGET" || return 1
+  assert_safe_mount_path "$bind_target" || return 1
+  mkdir -p "$root_dir" || return 1
+  chmod 0700 "$root_dir" || return 1
   if [ "$TEST_MODE" -eq 0 ] && id -u "$AFDESK_USER" >/dev/null 2>&1; then
-    chown "$AFDESK_USER:$AFDESK_USER" "$root_dir"
+    chown "$AFDESK_USER:$AFDESK_USER" "$root_dir" || return 1
   fi
   if ! is_secret_dir_mounted_from_root "$root_dir" "$bind_target"; then
     if [ "$TEST_MODE" -eq 0 ] && mountpoint -q "$bind_target" 2>/dev/null; then
@@ -282,10 +293,34 @@ ensure_root_secret_dir_bind_rw() {
       return 1
     fi
     if [ ! -d "$bind_target" ]; then
-      mkdir "$bind_target"
+      mkdir "$bind_target" || return 1
     fi
   fi
   ensure_bind_mount "$root_dir" "$bind_target" "rw"
+}
+
+remount_existing_secret_dir_ro() {
+  local root_dir="$1"
+  local bind_target="$2"
+  if [ "$TEST_MODE" -eq 1 ]; then
+    if [ "${AFDESK_HOSTCTL_MOCK_REMOUNT_FAIL:-0}" = "1" ]; then
+      echo "afdesk-hostctl: mock remount failure for $bind_target" >&2
+      return 1
+    fi
+    if [ -L "$DESK_HOME_BIND_TARGET" ] || [ -L "$bind_target" ]; then
+      return 1
+    fi
+    if [ -f "$ROOT/mock-mounts.log" ] && grep -Fxq "$root_dir -> $bind_target" "$ROOT/mock-mounts.log"; then
+      printf '%s -> %s (ro)\n' "$root_dir" "$bind_target" >> "$ROOT/mock-binds.log"
+    fi
+    return 0
+  fi
+  if [ -L "$root_dir" ] || [ -L "$DESK_HOME_BIND_TARGET" ] || [ -L "$bind_target" ]; then
+    return 1
+  fi
+  if mountpoint -q "$bind_target" 2>/dev/null; then
+    mount -o remount,ro,bind "$bind_target"
+  fi
 }
 
 ensure_root_secret_dir_bind_ro() {
@@ -375,7 +410,7 @@ verify_secret_dir_mount() {
 }
 
 verify_all_secret_dir_mounts() {
-  verify_secret_dir_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET"
+  verify_secret_dir_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" || return 1
   verify_secret_dir_mount "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET"
 }
 
@@ -415,17 +450,25 @@ PY
 
 enter_quarantine() {
   local reason="$1"
+  local desk_private=0
   rm -f "$START_OK_FILE"
   if [ "$TEST_MODE" -eq 1 ] || mountpoint -q "$DATA_MOUNT" 2>/dev/null; then
     mount_data_ro || true
     ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "ro" || true
     if [ ! -L "$DESK_HOME_BIND_TARGET" ]; then
       ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "ro" || true
-      ensure_desk_home_private || true
+      if ensure_desk_home_private; then
+        desk_private=1
+      fi
     fi
   fi
-  ensure_root_secret_dir_bind_ro "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" || true
-  ensure_root_secret_dir_bind_ro "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" || true
+  if [ "$desk_private" -eq 1 ]; then
+    ensure_root_secret_dir_bind_ro "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" || true
+    ensure_root_secret_dir_bind_ro "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" || true
+  else
+    remount_existing_secret_dir_ro "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" || true
+    remount_existing_secret_dir_ro "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" || true
+  fi
   atomic_write "$MODE_FILE" 0644 "quarantine"
   reset_tailscale_serve
   echo "afdesk-hostctl: entered quarantine ($reason)" >&2
@@ -484,6 +527,8 @@ cmd_boot_guard() {
   assert_safe_mount_path "$DESK_HOME_BIND_TARGET"
   ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
   ensure_desk_home_private
+  assert_data_secret_dir_empty "profiles"
+  assert_data_secret_dir_empty "agy-gated"
   ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET"
   ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET"
   verify_all_secret_dir_mounts
@@ -591,13 +636,21 @@ cmd_adopt_begin() {
   fi
   assert_server_stopped
   rm -f "$START_OK_FILE"
-  mount_data_rw
-  ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw"
-  assert_safe_mount_path "$DESK_HOME_BIND_TARGET"
-  ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
-  ensure_desk_home_private
-  ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET"
-  ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET"
+  if ! {
+    mount_data_rw &&
+    ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw" &&
+    assert_safe_mount_path "$DESK_HOME_BIND_TARGET" &&
+    ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw" &&
+    ensure_desk_home_private &&
+    assert_data_secret_dir_empty "profiles" &&
+    assert_data_secret_dir_empty "agy-gated" &&
+    ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" &&
+    ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" &&
+    verify_all_secret_dir_mounts
+  }; then
+    enter_quarantine "adopt-begin failed"
+    exit 1
+  fi
   local meta
   meta=$(python3 - "$retired_id" <<'PY'
 import datetime, json, sys
@@ -630,10 +683,14 @@ cmd_adopt_commit() {
     echo "afdesk-hostctl: adopt-commit refused (machineId or lsblk SERIAL is empty)" >&2
     exit 1
   fi
+  assert_data_secret_dir_empty "profiles"
+  assert_data_secret_dir_empty "agy-gated"
   verify_all_secret_dir_mounts
   write_binding_file "$cur_mid" "$cur_serial"
   atomic_write "$MODE_FILE" 0644 "boot-hold"
   recover_before_start
+  assert_data_secret_dir_empty "profiles"
+  assert_data_secret_dir_empty "agy-gated"
   verify_all_secret_dir_mounts
   atomic_write "$START_OK_FILE" 0644 "ok"
 }
@@ -649,11 +706,12 @@ cmd_sync_secret_mounts() {
   fi
   local mode
   mode=$(read_mode)
-  if [ "$mode" = "quarantine" ] || [ "$mode" = "adopting" ]; then
-    echo "afdesk-hostctl: sync-secret-mounts refused in mode '$mode'" >&2
+  if [ "$mode" != "boot-hold" ] && [ "$mode" != "normal" ]; then
+    echo "afdesk-hostctl: sync-secret-mounts refused in mode '${mode:-missing}' (requires boot-hold or normal)" >&2
     exit 1
   fi
   assert_server_stopped
+  rm -f "$START_OK_FILE"
   assert_safe_mount_path "$DESK_HOME_BIND_TARGET"
   if [ "$TEST_MODE" -eq 0 ]; then
     if ! mountpoint -q "$DATA_MOUNT"; then
@@ -667,9 +725,12 @@ cmd_sync_secret_mounts() {
     ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
   fi
   ensure_desk_home_private
+  assert_data_secret_dir_empty "profiles"
+  assert_data_secret_dir_empty "agy-gated"
   ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET"
   ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET"
   verify_all_secret_dir_mounts
+  atomic_write "$START_OK_FILE" 0644 "ok"
 }
 
 main() {
