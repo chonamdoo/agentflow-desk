@@ -26840,8 +26840,7 @@ fn build_status_bar_element(
                     win.remaining_percent,
                     severity,
                     win.resets_at_short.as_deref().filter(|_| show_reset),
-                    bar_width,
-                    win_color,
+                    (bar_width, win_color),
                     palette,
                     lang,
                 ));

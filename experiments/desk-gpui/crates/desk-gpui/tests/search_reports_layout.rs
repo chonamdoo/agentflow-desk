@@ -633,8 +633,7 @@ fn measure_shell_quota(
             pct,
             status,
             reset,
-            20.0,
-            palette.done,
+            (20.0, palette.done),
             palette,
             crate::ui_components::nara::NaraDisplayLang::Ko,
         )

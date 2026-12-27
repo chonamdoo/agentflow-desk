@@ -1576,12 +1576,12 @@ impl ProviderAccountsViewState {
                     id: &a.id,
                     provider: &a.provider_kind,
                     label: &a.label,
+                    auth_warning: warning,
                 },
                 &raw,
                 now,
                 offset,
                 fallback,
-                warning,
                 lang,
             ));
         }
@@ -1650,12 +1650,12 @@ impl ProviderAccountsViewState {
                         id: &account,
                         provider,
                         label,
+                        auth_warning: false,
                     },
                     &raw,
                     now,
                     offset,
                     lang.text("한도 미확인", "Limit unknown"),
-                    false,
                     lang,
                 ));
             }
@@ -1858,6 +1858,7 @@ struct MeterAccount<'a> {
     id: &'a str,
     provider: &'a str,
     label: &'a str,
+    auth_warning: bool,
 }
 
 fn build_account_meter(
@@ -1867,7 +1868,6 @@ fn build_account_meter(
     now: i64,
     offset: Option<chrono::FixedOffset>,
     fallback: &str,
-    auth_warning: bool,
     lang: NaraDisplayLang,
 ) -> StatusBarQuotaMeter {
     let mut windows: Vec<_> = raw
@@ -1908,7 +1908,7 @@ fn build_account_meter(
         .then(|| fallback.to_string()),
         is_warning: primary_window
             .as_ref()
-            .map_or(auth_warning, |w| w.is_warning),
+            .map_or(account.auth_warning, |w| w.is_warning),
         is_limited: primary_window.as_ref().is_some_and(|w| w.is_limited),
         primary_window,
         windows,

@@ -1911,20 +1911,19 @@ pub(crate) fn reconcile_vision_save_success(
     submitted_text: &str,
     current_editor_text: &str,
     vision_raw: &mut String,
-    lang: NaraDisplayLang,
-) -> Option<&'static str> {
+) -> Option<[&'static str; 2]> {
     if current_generation != submitted_generation || active_project_id != Some(submitted_project_id)
     {
         return None;
     }
     *vision_raw = submitted_text.to_string();
     if current_editor_text == submitted_text {
-        Some(lang.text("비전 문서를 저장했습니다.", "Vision doc saved."))
+        Some(["비전 문서를 저장했습니다.", "Vision doc saved."])
     } else {
-        Some(lang.text(
+        Some([
             "이전 내용을 저장했습니다. 이어서 수정한 내용을 반영하려면 다시 저장해 주세요.",
             "The earlier text was saved. Save again to include your later edits.",
-        ))
+        ])
     }
 }
 
@@ -4727,7 +4726,7 @@ impl FactoryIncidentsPane {
                             pane.vision_conflict_latest = None;
                             pane.vision_read = Some(saved);
                             let current_text = pane.vision_text().to_string();
-                            if let Some(msg) = reconcile_vision_save_success(
+                            if let Some([ko, en]) = reconcile_vision_save_success(
                                 pane.vision_save_generation,
                                 save_gen,
                                 pane.active_project_id.as_deref(),
@@ -4735,9 +4734,9 @@ impl FactoryIncidentsPane {
                                 &submitted_text,
                                 &current_text,
                                 &mut pane.vision_raw,
-                            pane.display_lang) {
+                            ) {
                                 pane.error_message = None;
-                                pane.status_message = Some(msg.to_string());
+                                pane.status_message = Some(pane.display_lang.text(ko, en).to_string());
                             }
                             pane.vision_save_generation =
                                 pane.vision_save_generation.wrapping_add(1);
@@ -9799,7 +9798,6 @@ mod tests {
             "A 저장본",
             "B 편집본",
             &mut vision_raw,
-            NaraDisplayLang::Ko,
         );
         assert_eq!(switched, None);
         assert_eq!(vision_raw, "기존 내용");
@@ -9812,7 +9810,6 @@ mod tests {
             "A 구 저장본",
             "A 새로 불러온 본문",
             &mut vision_raw,
-            NaraDisplayLang::Ko,
         );
         assert_eq!(switched_back_aba, None);
         assert_eq!(vision_raw, "기존 내용");
@@ -9825,7 +9822,6 @@ mod tests {
             "A 저장본",
             "A 저장본 + 추가 입력",
             &mut vision_raw,
-            NaraDisplayLang::Ko,
         );
         assert!(with_newer_edit.is_some());
         assert_eq!(vision_raw, "A 저장본");
@@ -9838,9 +9834,11 @@ mod tests {
             "A 최종본",
             "A 최종본",
             &mut vision_raw,
-            NaraDisplayLang::Ko,
         );
-        assert_eq!(exact_match, Some("비전 문서를 저장했습니다."));
+        assert_eq!(
+            exact_match,
+            Some(["비전 문서를 저장했습니다.", "Vision doc saved."])
+        );
         assert_eq!(vision_raw, "A 최종본");
 
         let mut in_flight = std::collections::HashSet::new();

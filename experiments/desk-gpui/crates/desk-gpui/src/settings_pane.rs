@@ -1885,6 +1885,7 @@ impl SettingsPane {
             incoming_lang,
             (from_patch, settled, lang_seq),
         );
+        self.apply_display_lang(self.display_lang);
         let (popped_kind, saved_style) = if from_patch {
             self.pending_patch_kinds.resolve_patch_success(
                 &mut self.settings,
@@ -1994,6 +1995,7 @@ impl SettingsPane {
             );
             self.language_sync
                 .apply_error(&mut self.settings, &mut self.display_lang, lang_seq);
+            self.apply_display_lang(self.display_lang);
             let rolled_back_idle = popped_kind == Some(PendingSettingsPatchKind::IdleCompaction);
             self.sync_compaction_input();
             self.sync_idle_compaction_input(

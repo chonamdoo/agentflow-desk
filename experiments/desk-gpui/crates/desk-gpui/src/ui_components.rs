@@ -1009,8 +1009,7 @@ pub(crate) fn render_shell_quota_window(
     remaining: Option<u8>,
     status: Option<&str>,
     reset: Option<&str>,
-    bar_width: f32,
-    color: u32,
+    (bar_width, color): (f32, u32),
     palette: &ThemePalette,
     lang: NaraDisplayLang,
 ) -> Div {
