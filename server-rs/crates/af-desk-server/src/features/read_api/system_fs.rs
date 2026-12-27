@@ -45,8 +45,24 @@ const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
 const DOCKER_DETECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DOCKER_DETAIL_CHARS: usize = 200;
+const MAX_DOCKER_VERSION_CHARS: usize = 64;
 const DOCKER_INSTALL_FIX: &str = "Docker Desktop 또는 Docker Engine을 설치하세요";
 const DOCKER_START_FIX: &str = "Docker Desktop 또는 Docker 서비스를 시작한 뒤 다시 시도하세요";
+const DOCKER_UNSUPPORTED_RUNTIME_REASON: &str =
+    "Docker가 감지됐지만 컨테이너 실행은 아직 지원하지 않습니다";
+const DOCKER_ISOLATED_PASSTHROUGH_KEYS: &[&str] = &[
+    "NO_PROXY",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DockerBackendStatus {
@@ -70,6 +86,15 @@ impl DockerBackendStatus {
             "fix": self.fix,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DockerProbeLaunch {
+    program: PathBuf,
+    timeout: Duration,
+    path: String,
+    home: PathBuf,
+    isolated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,16 +124,64 @@ fn sanitize_docker_detail(raw: &str) -> String {
     }
 }
 
+fn parse_docker_server_version(stdout: &str) -> Option<String> {
+    let candidate = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if candidate.len() > MAX_DOCKER_VERSION_CHARS
+        || !candidate.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !candidate.contains('.')
+        || !candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    {
+        return None;
+    }
+    let redacted = redact_sensitive_text_untruncated(candidate);
+    (redacted == candidate).then_some(redacted)
+}
+
+fn effective_probe_search_path(env: &SetupProbeEnv) -> String {
+    if !env.use_enriched_home_dirs {
+        return env.path.clone();
+    }
+    let sys_refs: Vec<&Path> = env.system_dirs.iter().map(PathBuf::as_path).collect();
+    crate::providers::drivers::build_enriched_path_with_system_dirs(
+        Some(&env.home),
+        Some(&env.path),
+        &sys_refs,
+    )
+}
+
+fn is_isolated_docker_passthrough_env_key(key: &str) -> bool {
+    DOCKER_ISOLATED_PASSTHROUGH_KEYS.contains(&key)
+}
+
+fn apply_docker_probe_env(cmd: &mut tokio::process::Command, launch: &DockerProbeLaunch) {
+    if launch.isolated {
+        cmd.env_clear();
+        for (key, value) in std::env::vars() {
+            if is_isolated_docker_passthrough_env_key(&key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+    crate::publish_credential::strip_publish_credential_env_with_isolation(cmd, launch.isolated);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    cmd.env("PATH", &launch.path).env("HOME", &launch.home);
+}
+
 fn is_docker_daemon_unreachable(stderr: &str, stdout: &str) -> bool {
     let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
     [
         "cannot connect to the docker daemon",
         "is the docker daemon running",
-        "error during connect",
+        "docker.sock",
+        "dial unix",
         "connection refused",
-        "no such file or directory",
         "daemon is not running",
-        "failed to connect",
+        "failed to connect to the docker api",
         "docker engine is not running",
         "pipe/docker",
     ]
@@ -139,12 +212,12 @@ fn classify_docker_probe_outcome(outcome: DockerProbeOutcome) -> DockerBackendSt
             code: Some(0),
             stdout,
             ..
-        } => match stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
+        } => match parse_docker_server_version(&stdout) {
             Some(version) => DockerBackendStatus {
-                available: true,
-                code: "ok",
-                version: Some(version.to_string()),
-                reason: None,
+                available: false,
+                code: "detect_failed",
+                version: Some(version),
+                reason: Some(DOCKER_UNSUPPORTED_RUNTIME_REASON.to_string()),
                 fix: None,
             },
             None => DockerBackendStatus {
@@ -192,29 +265,21 @@ fn classify_docker_probe_outcome(outcome: DockerProbeOutcome) -> DockerBackendSt
     }
 }
 
-async fn run_docker_version_probe(
-    program: PathBuf,
-    timeout: Duration,
-    path: String,
-    home: PathBuf,
-) -> DockerProbeOutcome {
-    let mut cmd = tokio::process::Command::new(program);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+async fn run_docker_version_probe(launch: DockerProbeLaunch) -> DockerProbeOutcome {
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    apply_docker_probe_env(&mut cmd, &launch);
     cmd.args(["version", "--format", "{{.Server.Version}}"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PATH", path)
-        .env("HOME", home);
+        .kill_on_drop(true);
 
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return DockerProbeOutcome::SpawnError(err.to_string()),
     };
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    match tokio::time::timeout(launch.timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => DockerProbeOutcome::Exited {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -230,7 +295,7 @@ async fn detect_docker_backend_with<F, Fut>(
     run_probe: F,
 ) -> DockerBackendStatus
 where
-    F: FnOnce(PathBuf, Duration, String, PathBuf) -> Fut,
+    F: FnOnce(DockerProbeLaunch) -> Fut,
     Fut: Future<Output = DockerProbeOutcome>,
 {
     let Some(program) = find_executable("docker", probe_env) else {
@@ -242,14 +307,16 @@ where
             fix: Some(DOCKER_INSTALL_FIX.to_string()),
         };
     };
-    let timeout = probe_env.command_timeout.min(DOCKER_DETECT_TIMEOUT);
-    let outcome = run_probe(
+    let isolated = !probe_env.use_enriched_home_dirs
+        || crate::providers::drivers::isolated_bin_dir_from_env().is_some();
+    let launch = DockerProbeLaunch {
         program,
-        timeout,
-        probe_env.path.clone(),
-        probe_env.home.clone(),
-    )
-    .await;
+        timeout: probe_env.command_timeout.min(DOCKER_DETECT_TIMEOUT),
+        path: effective_probe_search_path(probe_env),
+        home: probe_env.home.clone(),
+        isolated,
+    };
+    let outcome = run_probe(launch).await;
     classify_docker_probe_outcome(outcome)
 }
 
@@ -1607,6 +1674,16 @@ mod is_executable_tests {
         path: &str,
         raw_query: Option<&str>,
     ) -> (StatusCode, Value) {
+        call_route_with_discovery(db, data_dir, path, raw_query, None).await
+    }
+
+    async fn call_route_with_discovery(
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        path: &str,
+        raw_query: Option<&str>,
+        model_discovery: Option<&Arc<crate::model_discovery::ModelDiscoveryCache>>,
+    ) -> (StatusCode, Value) {
         let host_state =
             crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
         let ctx = Batch1Context {
@@ -1618,7 +1695,7 @@ mod is_executable_tests {
             version: "test",
             started_at: std::time::Instant::now(),
             host_state: &host_state,
-            model_discovery: None,
+            model_discovery,
             usage_cache: None,
             csp_host: None,
             skip_csp: true,
@@ -1855,11 +1932,24 @@ mod is_executable_tests {
             std::process::id(),
             af_desk_db::write::new_uuid()
         ));
-        fs::create_dir_all(&root).expect("mkdir root");
+        let fake_home = root.join("home");
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&fake_home).expect("mkdir fake home");
+        fs::create_dir_all(&empty_bin).expect("mkdir empty bin");
+        let discovery = Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&root),
+                Some(fake_home),
+                Some(empty_bin.display().to_string()),
+                true,
+            ),
+        );
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
         );
-        let (st, json) = call_route(&db, &root, "/execution/backends", None).await;
+        let (st, json) =
+            call_route_with_discovery(&db, &root, "/execution/backends", None, Some(&discovery))
+                .await;
         assert_eq!(st, StatusCode::OK);
         let backends = json["backends"].as_array().expect("backends array");
         assert_eq!(backends.len(), 2);
@@ -1878,27 +1968,23 @@ mod is_executable_tests {
         assert_eq!(docker["id"], "docker");
         assert_eq!(docker["backend"], "docker");
         assert_eq!(docker["label"], "Docker");
-        let available = docker["available"]
-            .as_bool()
-            .expect("docker available bool");
-        if available {
-            assert_eq!(docker["code"], "ok");
-            assert!(docker["version"].as_str().is_some_and(|s| !s.is_empty()));
-            assert!(docker["reason"].is_null());
-            assert!(docker["fix"].is_null());
-        } else {
-            assert!(
-                matches!(
-                    docker["code"].as_str(),
-                    Some("not_found" | "daemon_down" | "detect_failed")
-                ),
-                "unexpected docker code: {docker}"
-            );
-            assert!(docker["version"].is_null());
-            assert!(docker["reason"].as_str().is_some_and(|s| !s.is_empty()));
-        }
+        assert_eq!(docker["available"], false);
+        assert_eq!(docker["code"], "not_found");
+        assert!(docker["version"].is_null());
+        assert!(docker["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(docker["fix"].as_str().is_some_and(|s| !s.is_empty()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).expect("mkdir script dir");
+        let path = dir.join("docker");
+        fs::write(&path, script).expect("write script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        path
     }
 
     #[tokio::test]
@@ -1909,15 +1995,18 @@ mod is_executable_tests {
             af_desk_db::write::new_uuid()
         ));
         let empty_bin = root.join("empty-bin");
-        let fake_bin = root.join("fake-bin");
+        let ready_bin = root.join("ready-bin");
+        let down_bin = root.join("down-bin");
+        let fail_bin = root.join("fail-bin");
+        let slow_bin = root.join("slow-bin");
+        let env_bin = root.join("env-bin");
         let fake_home = root.join("home");
         fs::create_dir_all(&empty_bin).expect("empty bin");
-        fs::create_dir_all(&fake_bin).expect("fake bin");
         fs::create_dir_all(&fake_home).expect("fake home");
 
         let missing_env =
             SetupProbeEnv::for_isolated_path(empty_bin, fake_home.clone(), Duration::from_secs(2));
-        let missing = detect_docker_backend_with(&missing_env, |_, _, _, _| async {
+        let missing = detect_docker_backend_with(&missing_env, |_| async {
             panic!("probe must not run when binary is missing")
         })
         .await;
@@ -1927,24 +2016,24 @@ mod is_executable_tests {
         assert!(missing.reason.as_deref().is_some_and(|s| !s.is_empty()));
         assert!(missing.fix.as_deref().is_some_and(|s| !s.is_empty()));
 
-        let fake_docker = fake_bin.join("docker");
-        fs::write(&fake_docker, "#!/bin/sh\necho 29.6.1\n").expect("write fake docker");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755))
-                .expect("chmod fake docker");
-        }
+        let fake_docker = write_executable_script(&ready_bin, "#!/bin/sh\necho 29.6.1\n");
+        #[cfg(not(unix))]
+        let fake_docker = {
+            fs::create_dir_all(&ready_bin).expect("ready bin");
+            let p = ready_bin.join("docker");
+            fs::write(&p, "stub").expect("write fake docker");
+            p
+        };
+
         let present_env = SetupProbeEnv::for_isolated_path(
-            fake_bin.clone(),
+            ready_bin.clone(),
             fake_home.clone(),
             Duration::from_secs(10),
         );
-
-        let mut observed_timeout = None;
-        let ready = detect_docker_backend_with(&present_env, |program, timeout, _, _| {
-            assert_eq!(program, fake_docker);
-            observed_timeout = Some(timeout);
+        let mut observed_launch = None;
+        let ready = detect_docker_backend_with(&present_env, |launch| {
+            observed_launch = Some(launch);
             async {
                 DockerProbeOutcome::Exited {
                     code: Some(0),
@@ -1954,12 +2043,29 @@ mod is_executable_tests {
             }
         })
         .await;
-        assert_eq!(observed_timeout, Some(DOCKER_DETECT_TIMEOUT));
-        assert!(ready.available);
-        assert_eq!(ready.code, "ok");
+        let launch = observed_launch.expect("launch captured");
+        assert_eq!(launch.program, fake_docker);
+        assert_eq!(launch.timeout, DOCKER_DETECT_TIMEOUT);
+        assert_eq!(launch.path, ready_bin.display().to_string());
+        assert!(launch.isolated);
+        assert!(!ready.available);
+        assert_eq!(ready.code, "detect_failed");
         assert_eq!(ready.version.as_deref(), Some("29.6.1"));
-        assert!(ready.reason.is_none());
+        assert_eq!(
+            ready.reason.as_deref(),
+            Some(DOCKER_UNSUPPORTED_RUNTIME_REASON)
+        );
         assert!(ready.fix.is_none());
+
+        let mut enriched_env =
+            SetupProbeEnv::for_isolated_path(ready_bin, fake_home.clone(), Duration::from_secs(2));
+        enriched_env.use_enriched_home_dirs = true;
+        enriched_env.system_dirs = vec![root.join("extra-sys-bin")];
+        let enriched_path = effective_probe_search_path(&enriched_env);
+        assert!(
+            enriched_path.contains(&root.join("extra-sys-bin").display().to_string()),
+            "expected enriched system dir in {enriched_path}"
+        );
 
         let daemon_down = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
             code: Some(1),
@@ -1971,19 +2077,63 @@ mod is_executable_tests {
         assert!(daemon_down.version.is_none());
         assert!(daemon_down.fix.is_some());
 
+        let broken_shim = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+            code: Some(127),
+            stdout: String::new(),
+            stderr: "sh: /missing/docker-shim: No such file or directory".to_string(),
+        });
+        assert!(!broken_shim.available);
+        assert_eq!(broken_shim.code, "detect_failed");
+
+        let tls_error = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "error during connect: Get https://127.0.0.1:2376/v1.45/version: x509: certificate signed by unknown authority".to_string(),
+        });
+        assert!(!tls_error.available);
+        assert_eq!(tls_error.code, "detect_failed");
+
+        let generic_fail = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: "Authorization: Bearer CANARY_TAIL_SECRET".to_string(),
+        });
+        assert!(!generic_fail.available);
+        assert_eq!(generic_fail.code, "detect_failed");
+        let generic_reason = generic_fail.reason.as_deref().unwrap_or("");
+        assert!(
+            !generic_reason.contains("CANARY_TAIL_SECRET"),
+            "{generic_reason}"
+        );
+
+        let long_detail = sanitize_docker_detail(&"x".repeat(MAX_DOCKER_DETAIL_CHARS + 50));
+        assert_eq!(long_detail.chars().count(), MAX_DOCKER_DETAIL_CHARS + 1);
+        assert!(long_detail.ends_with('…'));
+
         let timed_out = classify_docker_probe_outcome(DockerProbeOutcome::TimedOut);
         assert!(!timed_out.available);
         assert_eq!(timed_out.code, "daemon_down");
         assert!(timed_out.fix.is_some());
 
-        let empty_ver = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
-            code: Some(0),
-            stdout: "  \n".to_string(),
-            stderr: String::new(),
-        });
-        assert!(!empty_ver.available);
-        assert_eq!(empty_ver.code, "detect_failed");
-        assert!(empty_ver.version.is_none());
+        for invalid in [
+            "  \n",
+            "Loading docker wrapper...\n29.6.1\n",
+            "2026\n",
+            "Bearer CANARY_TAIL_SECRET\n",
+            &format!("{}\n", "1.2".repeat(30)),
+        ] {
+            let parsed = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+                code: Some(0),
+                stdout: invalid.to_string(),
+                stderr: String::new(),
+            });
+            assert!(!parsed.available);
+            assert_eq!(parsed.code, "detect_failed");
+            assert!(
+                parsed.version.is_none(),
+                "unexpected version for {invalid:?}"
+            );
+        }
 
         let spawn_err = classify_docker_probe_outcome(DockerProbeOutcome::SpawnError(
             "permission denied".to_string(),
@@ -1995,27 +2145,71 @@ mod is_executable_tests {
         {
             let real_ready =
                 detect_docker_backend_with(&present_env, run_docker_version_probe).await;
-            assert!(real_ready.available);
-            assert_eq!(real_ready.code, "ok");
+            assert!(!real_ready.available);
+            assert_eq!(real_ready.code, "detect_failed");
             assert_eq!(real_ready.version.as_deref(), Some("29.6.1"));
+            assert_eq!(
+                real_ready.reason.as_deref(),
+                Some(DOCKER_UNSUPPORTED_RUNTIME_REASON)
+            );
 
-            fs::write(
-                &fake_docker,
+            write_executable_script(
+                &down_bin,
                 "#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n",
-            )
-            .expect("write down docker");
-            let real_down =
-                detect_docker_backend_with(&present_env, run_docker_version_probe).await;
+            );
+            let down_env = SetupProbeEnv::for_isolated_path(
+                down_bin,
+                fake_home.clone(),
+                Duration::from_secs(2),
+            );
+            let real_down = detect_docker_backend_with(&down_env, run_docker_version_probe).await;
             assert!(!real_down.available);
             assert_eq!(real_down.code, "daemon_down");
 
-            fs::write(
-                &fake_docker,
+            write_executable_script(&fail_bin, "#!/bin/sh\necho 'unexpected flag' >&2\nexit 2\n");
+            let fail_env = SetupProbeEnv::for_isolated_path(
+                fail_bin,
+                fake_home.clone(),
+                Duration::from_secs(2),
+            );
+            let real_fail = detect_docker_backend_with(&fail_env, run_docker_version_probe).await;
+            assert!(!real_fail.available);
+            assert_eq!(real_fail.code, "detect_failed");
+            assert!(
+                real_fail
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("unexpected flag"))
+            );
+
+            let env_script = write_executable_script(
+                &env_bin,
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\n' \"${DOCKER_HOST-}\" \"${DOCKER_CONTEXT-}\" \"${AFDESK_TOKEN-}\" \"${GH_TOKEN-}\"\n",
+            );
+            let mut env_cmd = tokio::process::Command::new(&env_script);
+            env_cmd
+                .env("DOCKER_HOST", "unix:///tmp/leaked.sock")
+                .env("DOCKER_CONTEXT", "leaked-ctx")
+                .env(crate::config::TOKEN_ENV_VAR, "leaked-token")
+                .env("GH_TOKEN", "leaked-gh");
+            let env_launch = DockerProbeLaunch {
+                program: env_script,
+                timeout: Duration::from_secs(2),
+                path: env_bin.display().to_string(),
+                home: fake_home.clone(),
+                isolated: true,
+            };
+            apply_docker_probe_env(&mut env_cmd, &env_launch);
+            let env_out = env_cmd.output().await.expect("env script output");
+            assert!(env_out.status.success());
+            assert_eq!(String::from_utf8_lossy(&env_out.stdout).trim(), "|||");
+
+            write_executable_script(
+                &slow_bin,
                 "#!/bin/sh\nif [ -x /bin/sleep ]; then exec /bin/sleep 2; else exec /usr/bin/sleep 2; fi\n",
-            )
-            .expect("write slow docker");
+            );
             let short_env =
-                SetupProbeEnv::for_isolated_path(fake_bin, fake_home, Duration::from_millis(120));
+                SetupProbeEnv::for_isolated_path(slow_bin, fake_home, Duration::from_millis(120));
             let real_timeout =
                 detect_docker_backend_with(&short_env, run_docker_version_probe).await;
             assert!(!real_timeout.available);
