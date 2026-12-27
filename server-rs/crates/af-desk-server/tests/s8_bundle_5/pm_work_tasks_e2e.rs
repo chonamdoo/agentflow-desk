@@ -3773,6 +3773,7 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
             })
         )]),
     );
+    fx.rule("# follow", json!([{ "hold": "follow" }]));
     let plan = fx
         .plan(
             &desk,
@@ -3793,6 +3794,15 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
                         "acceptanceCommand": "cargo test"
                     })
                 ),
+                slice(
+                    "follow",
+                    "codex",
+                    json!({
+                        "kind": "ad",
+                        "completion": "human_approval",
+                        "dependsOn": ["gate"]
+                    })
+                ),
             ]),
         )
         .await;
@@ -3805,6 +3815,8 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
         .await;
     assert_eq!(task(&review, "app")["status"], "waiting");
     assert_eq!(task(&review, "app")["reason"], "dependency");
+    assert_eq!(task(&review, "follow")["status"], "waiting");
+    assert_eq!(task(&review, "follow")["reason"], "dependency");
 
     fx.ok(
         Method::PATCH,
@@ -3832,23 +3844,41 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
             &[
                 ("gate", "done", None),
                 ("app", "paused", Some("provider_disabled")),
+                ("follow", "paused", Some("provider_disabled")),
             ],
         )
         .await;
     let app = task(&paused, "app");
+    let follow = task(&paused, "follow");
     assert_eq!(app["canPause"], false, "{app}");
     assert_eq!(app["canResume"], false, "{app}");
+    assert_eq!(follow["canPause"], false, "{follow}");
+    assert_eq!(follow["canResume"], false, "{follow}");
+    assert!(follow["sessionId"].is_null(), "{follow}");
     assert!(
         app["activity"]
             .as_str()
             .is_some_and(|text| text.contains("Codex")),
         "{app}"
     );
+    assert!(
+        follow["activity"]
+            .as_str()
+            .is_some_and(|text| text.contains("Codex")),
+        "{follow}"
+    );
     assert!(fx.af_calls("start").is_empty());
 
     fx.refused(
         Method::POST,
         &desk.action(&app, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_disabled"),
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &desk.action(&follow, "resume"),
         None,
         (StatusCode::CONFLICT, "provider_disabled"),
     )
@@ -3901,7 +3931,13 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
         Some(json!({ "providers": { "disabled": [] } })),
     )
     .await;
-    fx.until_status(&desk, &[("app", "running", None)]).await;
+    let restarted = fx
+        .until_status(
+            &desk,
+            &[("app", "running", None), ("follow", "running", None)],
+        )
+        .await;
+    assert!(task(&restarted, "follow")["sessionId"].is_string());
     tokio::time::timeout(TIMEOUT, async {
         while fx.af_calls("start").is_empty() {
             tokio::time::sleep(POLL).await;
@@ -3910,4 +3946,51 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
     .await
     .expect("af start after re-enabling provider");
     assert_eq!(fx.af_calls("start").len(), 1);
+    fx.release("follow");
+}
+
+#[tokio::test]
+async fn blocked_run_cannot_be_resumed() {
+    let fx = Fx::start("blocked-no-resume").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "app",
+                    "claude",
+                    json!({
+                        "kind": "dev",
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+                slice(
+                    "note",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let running = fx.until_status(&desk, &[("app", "running", None)]).await;
+    let app = task(&running, "app");
+    let app_id = app["id"].as_str().unwrap().to_string();
+    fx.board(&desk, &app_id, "run-1", json!({ "card_state": "BLOCKED" }));
+    let blocked = fx
+        .until_status(&desk, &[("app", "needs_review", Some("run_blocked"))])
+        .await;
+    let blocked_app = task(&blocked, "app");
+    assert_eq!(blocked_app["canResume"], false, "{blocked_app}");
+    let (status, body) = fx
+        .call(Method::POST, &desk.action(&blocked_app, "resume"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "work_task_not_resumable", "{body}");
+    assert!(fx.af_calls("resume").is_empty());
 }

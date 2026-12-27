@@ -175,12 +175,16 @@ impl WorkSnapshot {
 
     pub fn for_past_attempt(&self, task: PmWorkTask, runs: HashMap<String, RunFacts>) -> Self {
         let estop_epoch = task.slice.authorized_estop_epoch;
+        let mut session_providers = HashMap::new();
+        if let Some(provider) = self.session_providers.get(&task.slice.slice_id) {
+            session_providers.insert(task.slice.slice_id.clone(), provider.clone());
+        }
         Self {
             session_id: self.session_id.clone(),
             project_id: self.project_id.clone(),
             tasks: vec![task],
             notes: HashMap::new(),
-            session_providers: HashMap::new(),
+            session_providers,
             provider_refusals: HashMap::new(),
             runs,
             answers: PmAnswerSummary::default(),
@@ -310,6 +314,7 @@ impl WorkSnapshot {
 
     fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
         !self.provider_refusals.contains_key(&task.slice.slice_id)
+            && !self.is_mcp_unsupported(task)
             && self.is_unfinished(task)
             && !self.estop
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
@@ -328,6 +333,9 @@ impl WorkSnapshot {
             return Standing::new(WorkStatus::Failed, code);
         }
         if task.session_id.is_none() || !task.outbox.is_empty() {
+            if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
+                return Standing::new(WorkStatus::Paused, &refusal.code);
+            }
             return self.queued(task);
         }
         match task.turn.as_ref().map(|turn| turn.status.as_str()) {
@@ -373,10 +381,10 @@ impl WorkSnapshot {
                 .and_then(Value::as_str)
                 .and_then(one_line);
         }
+        if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
+            return one_line(&refusal.message);
+        }
         if !task.runs_in_session() {
-            if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
-                return one_line(&refusal.message);
-            }
             if was_refused(task) {
                 return one_line(WORKFLOW_REFUSED);
             }

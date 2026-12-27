@@ -2528,6 +2528,12 @@ mod tests {
         unknown["provider"] = json!("synthetic-coder");
         let result = call(&f.server, PM_TOOL_START_SESSION, unknown).await;
         assert_eq!(error_code(&result), "unknown_provider");
+        assert!(
+            result["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{result}"
+        );
         assert_valid(&result, PM_TOOL_START_SESSION);
         assert_eq!(f.backend.start_count(), 0);
         assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
@@ -2539,6 +2545,12 @@ mod tests {
         disabled["provider"] = json!(disabled_provider);
         let result = call(&f.server, PM_TOOL_START_SESSION, disabled).await;
         assert_eq!(error_code(&result), "provider_disabled");
+        assert!(
+            result["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{result}"
+        );
         assert_valid(&result, PM_TOOL_START_SESSION);
         assert_eq!(f.backend.start_count(), 0);
         assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());

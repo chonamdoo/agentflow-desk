@@ -4783,7 +4783,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `waiting` | 대기 | `dependency`, `slot`, `host_hold` |
 | `running` | 진행 중 | `null` |
 | `needs_review` | 확인 필요 | `result`, `question`, `send`, `send_check`, `no_result`, `provider_mcp_unsupported`, `start_unknown`, `run_needs_you`, `run_blocked` |
-| `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted` |
+| `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted`, `provider_disabled`, `unknown_provider`, `unsupported_af_coding_provider`, `provider_not_selected` |
 | `failed` | 실패 | `turn_failed`, `start_failed`, `run_failed`, `cancelled`, `withdrawn` |
 | `done` | 완료 | `null` |
 

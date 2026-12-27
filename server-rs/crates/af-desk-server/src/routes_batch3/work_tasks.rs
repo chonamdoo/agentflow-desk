@@ -149,14 +149,28 @@ pub(crate) async fn handle_work_tasks(
         {
             return Some(db_error_response(err, &ctx.as_batch1()));
         }
-        if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
-            return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
-        }
-        if snapshot.is_mcp_unsupported(task) {
+        if !snapshot.can_resume_task(task) {
+            if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
+                return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
+            }
+            if snapshot.is_mcp_unsupported(task) {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "provider_mcp_unsupported",
+                    "This task's provider does not support MCP tools to submit results",
+                ));
+            }
+            if snapshot.estop {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "estop_active",
+                    "Emergency stop is active",
+                ));
+            }
             return Some(ctx.err(
                 StatusCode::CONFLICT,
-                "provider_mcp_unsupported",
-                "This task's provider does not support MCP tools to submit results",
+                "work_task_not_resumable",
+                "This work task cannot be resumed",
             ));
         }
     }

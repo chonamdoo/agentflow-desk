@@ -92,16 +92,16 @@ impl ToolAnnotations {
     }
 }
 
-/// Returns the strict nullable error object schema `{code, message, missing} | null` for unified envelopes.
+/// Returns the strict nullable error object schema `{code, message, missing?} | null` for unified envelopes.
 pub fn envelope_error_schema() -> Value {
     json!({
         "type": ["object", "null"],
         "properties": {
             "code": { "type": "string", "minLength": 1 },
             "message": { "type": "string", "minLength": 1 },
-            "missing": { "type": ["string", "null"], "minLength": 1 },
+            "missing": { "type": "string", "minLength": 1 },
         },
-        "required": ["code", "message", "missing"],
+        "required": ["code", "message"],
         "additionalProperties": false,
     })
 }
@@ -132,21 +132,24 @@ pub fn ok_envelope(schema_id: &str, data: Value) -> Value {
     })
 }
 
-/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message, missing}, data: null}`.
+/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message, missing?}, data: null}`.
 pub fn err_envelope_with_missing(
     schema_id: &str,
     code: &str,
     message: &str,
     missing: Option<&str>,
 ) -> Value {
+    let mut error = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(missing) = missing {
+        error["missing"] = json!(missing);
+    }
     json!({
         "schema": schema_id,
         "ok": false,
-        "error": {
-            "code": code,
-            "message": message,
-            "missing": missing,
-        },
+        "error": error,
         "data": Value::Null,
     })
 }
@@ -572,6 +575,13 @@ fn reject_unsupported_schema_keywords(obj: &Map<String, Value>, path: &str) -> R
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn is_optional_envelope_error_missing(path: &str, prop_key: &str, prop_schema: &Value) -> bool {
+    path.ends_with(".properties.error")
+        && prop_key == "missing"
+        && *prop_schema == json!({ "type": "string", "minLength": 1 })
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: schema node must be an object"));
@@ -618,8 +628,10 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
                 ));
             }
         }
-        for prop_key in props.keys() {
-            if !required_set.contains(prop_key.as_str()) {
+        for (prop_key, prop_schema) in props {
+            if !required_set.contains(prop_key.as_str())
+                && !is_optional_envelope_error_missing(path, prop_key, prop_schema)
+            {
                 return Err(format!(
                     "{path}: property '{prop_key}' is missing from required"
                 ));
@@ -763,8 +775,36 @@ mod tests {
             .expect("ok envelope must validate");
 
         let err_res = err_tool_call_result("afdesk.sample/1", "not_found", "item not found");
+        assert!(
+            err_res["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{err_res}"
+        );
         validate_tool_call_result_envelope(&err_res, &schema, "err_result")
             .expect("error envelope must validate");
+
+        let err_with_missing = err_tool_call_result_with_missing(
+            "afdesk.sample/1",
+            "unsupported_af_coding_provider",
+            "unsupported",
+            Some("attached"),
+        );
+        assert_eq!(
+            err_with_missing["structuredContent"]["error"]["missing"],
+            "attached"
+        );
+        validate_tool_call_result_envelope(&err_with_missing, &schema, "err_with_missing")
+            .expect("error envelope with missing must validate");
+
+        let mut null_missing = err_res.clone();
+        null_missing["structuredContent"]["error"]["missing"] = Value::Null;
+        null_missing["content"][0]["text"] =
+            Value::String(null_missing["structuredContent"].to_string());
+        assert!(
+            validate_tool_call_result_envelope(&null_missing, &schema, "null_missing").is_err(),
+            "missing: null must be rejected"
+        );
     }
 
     #[test]

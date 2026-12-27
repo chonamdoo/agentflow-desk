@@ -586,4 +586,53 @@ fn approved_check_run_with_provider_refusal_reports_refusal_instead_of_waiting_s
     assert_eq!(view["canPause"], false);
     assert_eq!(view["canResume"], false);
     assert!(!snap.can_resume_task(&snap.tasks[0]));
+
+    let approved_session = with(session_task(None), |task| {
+        task.slice.state = SliceState::Approved;
+        task.session_id = None;
+    });
+    let mut sess_snap = snapshot(vec![approved_session]);
+    sess_snap.provider_refusals.insert(
+        "slice-poster".to_string(),
+        FactoryWorkerRefusal {
+            provider: Some("codex".to_string()),
+            code: "provider_disabled".to_string(),
+            missing: None,
+            message: "Codex이(가) 꺼져 있어요. 설정에서 켤 수 있어요.".to_string(),
+        },
+    );
+    let sess_view = first(&sess_snap);
+    assert_eq!(sess_view["status"], "paused");
+    assert_eq!(sess_view["reason"], "provider_disabled");
+    assert_eq!(
+        sess_view["activity"],
+        "Codex이(가) 꺼져 있어요. 설정에서 켤 수 있어요."
+    );
+    assert_eq!(sess_view["canPause"], false);
+    assert_eq!(sess_view["canResume"], false);
+    assert!(!sess_snap.can_resume_task(&sess_snap.tasks[0]));
+}
+
+#[test]
+fn for_past_attempt_preserves_session_provider_override() {
+    let mcp_provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| provider.skill_transport() != SkillTransport::Host)
+        .expect("mcp provider");
+    let host_provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| provider.skill_transport() == SkillTransport::Host);
+    if let Some(host_provider) = host_provider {
+        let past = with(session_task(Some("completed")), |task| {
+            task.slice.pinned_provider = mcp_provider.id().to_string();
+        });
+        let mut parent = snapshot(Vec::new());
+        parent
+            .session_providers
+            .insert("slice-poster".to_string(), host_provider.id().to_string());
+        let view = first(&parent.for_past_attempt(past, HashMap::new()));
+        assert_eq!(view["status"], "needs_review");
+        assert_eq!(view["reason"], "provider_mcp_unsupported");
+        assert_eq!(view["canResume"], false);
+    }
 }
