@@ -141,9 +141,9 @@ macro_rules! supported_providers {
                 }
             }
 
-            pub const fn has_manual_home_pty_env(self) -> bool {
+            pub const fn supports_manual_home_env(self) -> bool {
                 match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::HAS_MANUAL_HOME_PTY_ENV),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_MANUAL_HOME_ENV),+
                 }
             }
 
@@ -171,15 +171,116 @@ macro_rules! supported_providers {
                 }
             }
 
-            pub const fn has_dedicated_subscription_probe(self) -> bool {
+            pub const fn marks_stale_on_probe_failure(self) -> bool {
                 match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::HAS_DEDICATED_SUBSCRIPTION_PROBE),+
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MARKS_STALE_ON_PROBE_FAILURE),+
                 }
             }
 
-            pub const fn uses_coordinated_auth(self) -> bool {
+            pub fn resolve_manual_home_env(
+                self,
+                data_dir: &Path,
+                home_dir: &Path,
+                env_home_override: Option<&str>,
+                account: Option<&Value>,
+            ) -> Option<ManualHomeEnv> {
                 match self {
-                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::USES_COORDINATED_AUTH),+
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.resolve_manual_home_env(data_dir, home_dir, env_home_override, account)
+                    }),+
+                }
+            }
+
+            pub async fn probe_subscription_account_for_route(
+                self,
+                input: &RouteSubscriptionProbeInput<'_>,
+            ) -> Option<RouteSubscriptionProbeOutcome> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.probe_subscription_account_for_route(input).await
+                    }),+
+                }
+            }
+
+            pub async fn acquire_logout_guard(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+            ) -> AccountLogoutGuard {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.acquire_logout_guard(data_dir, account_id).await
+                    }),+
+                }
+            }
+
+            pub async fn logout_account_for_route(
+                self,
+                req: &RouteAccountLogoutRequest<'_>,
+            ) -> RouteAccountLogoutOutcome {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.logout_account_for_route(req).await
+                    }),+
+                }
+            }
+
+            pub async fn preflight_turn_account(
+                self,
+                data_dir: &Path,
+                account_id: Option<&str>,
+            ) -> Result<Option<i64>, (&'static str, String)> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.preflight_turn_account(data_dir, account_id).await
+                    }),+
+                }
+            }
+
+            pub fn reconcile_turn_error(
+                self,
+                data_dir: &Path,
+                account_id: Option<&str>,
+                started_generation: i64,
+                code: &'static str,
+                message: &str,
+            ) -> (&'static str, String) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.reconcile_turn_error(data_dir, account_id, started_generation, code, message)
+                    }),+
+                }
+            }
+
+            pub fn should_preflight_subscription_turn(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                env: &BTreeMap<String, String>,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.should_preflight_subscription_turn(data_dir, account_id, env)
+                    }),+
+                }
+            }
+
+            pub fn default_host_account_value(self) -> Option<Value> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.default_host_account_value()),+
+                }
+            }
+
+            pub async fn preflight_subscription_turn(
+                self,
+                account: &Value,
+                data_dir: &Path,
+                probe_env: &SetupProbeEnv,
+            ) -> Result<Option<u64>, (&'static str, String)> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.preflight_subscription_turn(account, data_dir, probe_env).await
+                    }),+
                 }
             }
 
@@ -613,39 +714,10 @@ fn is_agy_provider_str(raw: &str) -> bool {
     })
 }
 
-pub fn default_mcp_provider_id() -> &'static str {
-    SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.provider_id().registration().default_mcp_provider)
-        .map_or(
-            af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID,
-            SupportedProvider::id,
-        )
-}
-
-pub fn manual_home_pty_provider() -> Option<SupportedProvider> {
-    SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.has_manual_home_pty_env())
-}
-
 pub fn host_usage_provider() -> Option<SupportedProvider> {
     SupportedProvider::ALL
         .into_iter()
         .find(|p| p.tracks_host_usage_in_setup_cache())
-}
-
-pub fn subagent_stop_provider_id() -> Option<&'static str> {
-    SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.descriptor().capabilities.subagent_stop)
-        .map(SupportedProvider::id)
-}
-
-pub fn coordinated_auth_provider() -> Option<SupportedProvider> {
-    SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.uses_coordinated_auth())
 }
 
 pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
@@ -1948,6 +2020,70 @@ pub struct PostUpdateAuthCheckInput {
     pub resolved_profile_dir: Option<PathBuf>,
 }
 
+pub struct ManualHomeEnv {
+    pub home_dir: String,
+    pub env: BTreeMap<String, String>,
+    pub legacy_fallback_used: bool,
+}
+
+pub struct AccountLogoutGuard {
+    inner: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl AccountLogoutGuard {
+    pub fn none() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn holding<T: Send + Sync + 'static>(guard: T) -> Self {
+        Self {
+            inner: Some(Box::new(guard)),
+        }
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.as_deref()?.downcast_ref::<T>()
+    }
+}
+
+pub struct RouteAccountLogoutRequest<'a> {
+    pub data_dir: &'a Path,
+    pub account_id: &'a str,
+    pub account: &'a Value,
+    pub isolated: bool,
+    pub profile_dir: Option<&'a Path>,
+    pub probe_env: &'a SetupProbeEnv,
+    pub guard: &'a AccountLogoutGuard,
+}
+
+pub enum RouteAccountLogoutOutcome {
+    LoggedOut {
+        auth_generation: Option<i64>,
+        snapshot: Box<crate::provider_secrets_store::AccountProbeSnapshot>,
+    },
+    Unsupported(String),
+    Failed {
+        status: http::StatusCode,
+        code: &'static str,
+        message: String,
+    },
+}
+
+pub struct RouteSubscriptionProbeInput<'a> {
+    pub account: &'a Value,
+    pub data_dir: &'a Path,
+    pub env: &'a SetupProbeEnv,
+    pub profile_dir: Option<&'a Path>,
+    pub previous_snapshot: Option<&'a crate::provider_secrets_store::AccountProbeSnapshot>,
+    pub quota_status: Option<&'a str>,
+    pub refresh_token: bool,
+}
+
+pub struct RouteSubscriptionProbeOutcome {
+    pub snapshot: crate::provider_secrets_store::AccountProbeSnapshot,
+    pub should_persist: bool,
+}
+
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
@@ -1959,13 +2095,12 @@ pub trait ProviderAdapter:
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability::UNKNOWN_FAIL_CLOSED;
     const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
-    const HAS_MANUAL_HOME_PTY_ENV: bool = false;
+    const SUPPORTS_MANUAL_HOME_ENV: bool = false;
     const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = false;
     const EFFORT_GATED_BY_CLASS_B: bool = false;
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
-    const HAS_DEDICATED_SUBSCRIPTION_PROBE: bool = false;
-    const USES_COORDINATED_AUTH: bool = false;
+    const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
 
     fn format_headless_worker_args(
@@ -1979,13 +2114,112 @@ pub trait ProviderAdapter:
 
     fn check_post_update_account_auth(
         &self,
-        _input: PostUpdateAuthCheckInput,
-    ) -> impl Future<Output = crate::provider_update_auto::AccountAuthCheckState> + Send {
-        async {
-            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
-                reason_code: "account_auth_check_unavailable".to_string(),
+        input: PostUpdateAuthCheckInput,
+    ) -> impl Future<Output = crate::provider_update_auto::AccountAuthCheckState> + Send;
+
+    fn resolve_manual_home_env(
+        &self,
+        _data_dir: &Path,
+        _home_dir: &Path,
+        _env_home_override: Option<&str>,
+        _account: Option<&Value>,
+    ) -> Option<ManualHomeEnv> {
+        None
+    }
+
+    fn probe_subscription_account_for_route(
+        &self,
+        _input: &RouteSubscriptionProbeInput<'_>,
+    ) -> impl Future<Output = Option<RouteSubscriptionProbeOutcome>> + Send {
+        async { None }
+    }
+
+    fn acquire_logout_guard(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+    ) -> impl Future<Output = AccountLogoutGuard> + Send {
+        async { AccountLogoutGuard::none() }
+    }
+
+    fn logout_account_for_route(
+        &self,
+        req: &RouteAccountLogoutRequest<'_>,
+    ) -> impl Future<Output = RouteAccountLogoutOutcome> + Send
+    where
+        Self: Sync,
+    {
+        let logout_ctx = AccountLogoutContext {
+            data_dir: req.data_dir,
+            account_id: req.account_id,
+            account: req.account,
+            profile_dir: req.profile_dir,
+            probe_env: req.probe_env,
+        };
+        async move {
+            match self.logout_isolated_account(&logout_ctx).await {
+                Ok(_) => RouteAccountLogoutOutcome::LoggedOut {
+                    auth_generation: None,
+                    snapshot: Box::new(
+                        crate::provider_secrets_store::AccountProbeSnapshot::needs_login(
+                            None,
+                            None,
+                            "Account logged out".to_string(),
+                        ),
+                    ),
+                },
+                Err(AccountLogoutError::Unsupported) => RouteAccountLogoutOutcome::Unsupported(
+                    "Individual official CLI logout is not supported for this provider account"
+                        .to_string(),
+                ),
+                Err(AccountLogoutError::Failed(msg)) => RouteAccountLogoutOutcome::Failed {
+                    status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "account_logout_failed",
+                    message: msg,
+                },
             }
         }
+    }
+
+    fn preflight_turn_account(
+        &self,
+        _data_dir: &Path,
+        _account_id: Option<&str>,
+    ) -> impl Future<Output = Result<Option<i64>, (&'static str, String)>> + Send {
+        async { Ok(None) }
+    }
+
+    fn reconcile_turn_error(
+        &self,
+        _data_dir: &Path,
+        _account_id: Option<&str>,
+        _started_generation: i64,
+        code: &'static str,
+        message: &str,
+    ) -> (&'static str, String) {
+        (code, message.to_string())
+    }
+
+    fn should_preflight_subscription_turn(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _env: &BTreeMap<String, String>,
+    ) -> bool {
+        false
+    }
+
+    fn default_host_account_value(&self) -> Option<Value> {
+        None
+    }
+
+    fn preflight_subscription_turn(
+        &self,
+        _account: &Value,
+        _data_dir: &Path,
+        _probe_env: &SetupProbeEnv,
+    ) -> impl Future<Output = Result<Option<u64>, (&'static str, String)>> + Send {
+        async { Ok(None) }
     }
 
     fn resolve_model_orchestration(
@@ -3863,6 +4097,15 @@ pub(crate) mod tests {
             ) -> OrchestrationCapability {
                 OrchestrationCapability::UNKNOWN_FAIL_CLOSED
             }
+
+            async fn check_post_update_account_auth(
+                &self,
+                _input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                    reason_code: "account_auth_check_unavailable".to_string(),
+                }
+            }
         }
 
         struct FourthMultiAdapter;
@@ -3952,6 +4195,15 @@ pub(crate) mod tests {
                 _query: &ModelOrchestrationQuery<'_>,
             ) -> OrchestrationCapability {
                 OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+            }
+
+            async fn check_post_update_account_auth(
+                &self,
+                _input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                    reason_code: "account_auth_check_unavailable".to_string(),
+                }
             }
         }
 
@@ -4879,11 +5131,13 @@ pub(crate) mod tests {
 
     #[test]
     fn provider_descriptor_helpers_resolve_without_name_branching_and_ignore_unknown_ids() {
-        assert_eq!(default_mcp_provider_id(), "claude");
-        assert_eq!(manual_home_pty_provider(), Some(SupportedProvider::Agy));
         assert_eq!(host_usage_provider(), Some(SupportedProvider::Agy));
-        assert_eq!(subagent_stop_provider_id(), Some("claude"));
-        assert_eq!(coordinated_auth_provider(), Some(SupportedProvider::Codex));
+        assert!(SupportedProvider::Agy.supports_manual_home_env());
+        assert!(!SupportedProvider::Claude.supports_manual_home_env());
+        assert!(!SupportedProvider::Codex.supports_manual_home_env());
+        assert!(SupportedProvider::Codex.marks_stale_on_probe_failure());
+        assert!(!SupportedProvider::Claude.marks_stale_on_probe_failure());
+        assert!(!SupportedProvider::Agy.marks_stale_on_probe_failure());
         assert!(is_agy_provider_str("agy"));
         assert!(is_agy_provider_str("antigravity"));
         assert!(!is_agy_provider_str("claude"));
@@ -4909,6 +5163,21 @@ pub(crate) mod tests {
         assert_eq!(
             SupportedProvider::Agy.format_headless_worker_args(&mut Vec::new(), None, &[]),
             Err("unsupported")
+        );
+        assert!(
+            SupportedProvider::Claude
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .is_none()
+        );
+        assert!(
+            SupportedProvider::Codex
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .is_none()
+        );
+        assert!(
+            SupportedProvider::Agy
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .is_some()
         );
     }
 }

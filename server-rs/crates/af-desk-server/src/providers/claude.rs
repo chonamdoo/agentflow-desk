@@ -1446,6 +1446,67 @@ impl ProviderAdapter for ClaudeAdapter {
         }
     }
 
+    fn should_preflight_subscription_turn(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        !env.contains_key("ANTHROPIC_API_KEY")
+            && super::claude_auth::should_run_live_claude_preflight(data_dir, account_id)
+    }
+
+    fn default_host_account_value(&self) -> Option<Value> {
+        Some(super::claude_auth::host_default_claude_account_value())
+    }
+
+    async fn preflight_subscription_turn(
+        &self,
+        account: &Value,
+        data_dir: &Path,
+        probe_env: &SetupProbeEnv,
+    ) -> Result<Option<u64>, (&'static str, String)> {
+        super::claude_auth::preflight_claude_subscription_turn(account, data_dir, probe_env)
+            .await
+            .map(|preflight| Some(preflight.auth_generation))
+            .map_err(|pre_err| (pre_err.code, pre_err.message))
+    }
+
+    async fn logout_account_for_route(
+        &self,
+        req: &super::RouteAccountLogoutRequest<'_>,
+    ) -> super::RouteAccountLogoutOutcome {
+        match super::claude_auth::logout_claude_isolated_account(
+            req.account,
+            req.data_dir,
+            req.probe_env,
+        )
+        .await
+        {
+            Ok(logged_out) => super::RouteAccountLogoutOutcome::LoggedOut {
+                auth_generation: Some(logged_out.auth_generation as i64),
+                snapshot: Box::new(
+                    crate::provider_secrets_store::AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        "Claude Code 로그인이 필요합니다".to_string(),
+                    ),
+                ),
+            },
+            Err(super::claude_auth::ClaudeLogoutError::Unsupported(msg)) => {
+                super::RouteAccountLogoutOutcome::Unsupported(msg)
+            }
+            Err(
+                super::claude_auth::ClaudeLogoutError::NotInstalled(msg)
+                | super::claude_auth::ClaudeLogoutError::Failed(msg),
+            ) => super::RouteAccountLogoutOutcome::Failed {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "account_logout_failed",
+                message: msg,
+            },
+        }
+    }
+
     fn resolve_model_orchestration(
         &self,
         query: &ModelOrchestrationQuery<'_>,

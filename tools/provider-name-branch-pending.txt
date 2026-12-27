@@ -41,6 +41,6 @@ server-rs/crates/af-desk-db/src/read.rs 1
 server-rs/crates/af-desk-db/src/write_usage.rs 1
 server-rs/crates/af-desk-server/src/providers/drivers.rs 2
 server-rs/crates/af-desk-server/src/quota_summary.rs 3
-server-rs/crates/af-journey-runner/src/fake_cli.rs 4
-server-rs/crates/af-journey-runner/src/state_model.rs 15
+server-rs/crates/af-journey-runner/src/fake_cli.rs 30
+server-rs/crates/af-journey-runner/src/state_model.rs 18
 server-rs/crates/af-protocol/src/policy.rs 3

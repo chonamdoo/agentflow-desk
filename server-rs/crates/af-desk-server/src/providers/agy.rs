@@ -318,10 +318,105 @@ impl ProviderAdapter for AgyAdapter {
         },
     };
 
-    const HAS_MANUAL_HOME_PTY_ENV: bool = true;
+    const SUPPORTS_MANUAL_HOME_ENV: bool = true;
     const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = true;
     const EFFORT_GATED_BY_CLASS_B: bool = true;
     const REQUIRES_EXACT_PROFILE_DIR: bool = true;
+
+    fn resolve_manual_home_env(
+        &self,
+        data_dir: &Path,
+        home_dir: &Path,
+        env_home_override: Option<&str>,
+        account: Option<&Value>,
+    ) -> Option<super::ManualHomeEnv> {
+        let resolved = resolve_agy_account_env(data_dir, home_dir, env_home_override, account);
+        Some(super::ManualHomeEnv {
+            home_dir: resolved.agy_home,
+            env: resolved.env,
+            legacy_fallback_used: resolved.legacy_fallback_used,
+        })
+    }
+
+    async fn probe_subscription_account_for_route(
+        &self,
+        input: &super::RouteSubscriptionProbeInput<'_>,
+    ) -> Option<super::RouteSubscriptionProbeOutcome> {
+        let desc = &Self::DESCRIPTOR;
+        if find_executable(desc.binary_name, input.env).is_none() {
+            return Some(super::RouteSubscriptionProbeOutcome {
+                snapshot: crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                    format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+                )),
+                should_persist: true,
+            });
+        }
+        let env_agy_home = if super::drivers::isolated_bin_dir_from_env().is_some()
+            || !input.env.use_enriched_home_dirs
+        {
+            None
+        } else {
+            std::env::var("AGY_HOME").ok()
+        };
+        let resolved = resolve_agy_account_env(
+            input.data_dir,
+            &input.env.home,
+            env_agy_home.as_deref(),
+            Some(input.account),
+        );
+        let agy_path = PathBuf::from(&resolved.agy_home);
+        let isolated = resolved
+            .env
+            .contains_key(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV);
+        let initialized = if isolated {
+            agy_path.parent() == Some(input.data_dir.join("profiles").as_path())
+                && crate::agy_account::is_agy_dir_initialized(
+                    &agy_path,
+                    crate::agy_account::AgyDir::IsolatedCli,
+                )
+        } else {
+            crate::agy_account::is_agy_dir_initialized(&agy_path, crate::agy_account::AgyDir::Host)
+        };
+        let snapshot = if !initialized {
+            crate::provider_secrets_store::AccountProbeSnapshot {
+                auth_state: "needs_login".to_string(),
+                last_checked_at: af_desk_db::write::now_iso(),
+                error_message: Some(if isolated {
+                    "이 계정의 격리 로그인 명령을 복사해 다시 로그인해 주세요".to_string()
+                } else {
+                    "Antigravity 로그인이 필요합니다".to_string()
+                }),
+                quota_status: Some("manual_only".to_string()),
+                verification_state: Some("needs_login".to_string()),
+                isolation_status: Some(if isolated {
+                    "isolated_verified".to_string()
+                } else {
+                    "host_shared".to_string()
+                }),
+                failure_class: Some("cli_auth_expired".to_string()),
+                ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+            }
+        } else {
+            crate::provider_secrets_store::AccountProbeSnapshot {
+                auth_state: "unknown".to_string(),
+                last_checked_at: af_desk_db::write::now_iso(),
+                error_message: Some("세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                verification_state: Some("unverified".to_string()),
+                isolation_status: Some(if isolated {
+                    "isolated_verified".to_string()
+                } else {
+                    "host_shared".to_string()
+                }),
+                identity_source: Some("none".to_string()),
+                ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+            }
+        };
+        Some(super::RouteSubscriptionProbeOutcome {
+            snapshot,
+            should_persist: true,
+        })
+    }
 
     async fn check_post_update_account_auth(
         &self,

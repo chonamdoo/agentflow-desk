@@ -332,6 +332,8 @@ provider_registry! {
 pub const DEFAULT_SESSION_PROVIDER_ID: &str = ProviderId::Claude.id();
 pub const DEFAULT_BOT_PROVIDER_ID: &str = ProviderId::Codex.id();
 pub const DEFAULT_AUTOMATION_PROVIDER_ID: &str = ProviderId::Claude.id();
+pub const DEFAULT_ACTIVE_ENV_PROVIDER_ID: &str = ProviderId::Agy.id();
+pub const DEFAULT_MCP_PROVIDER_ID: &str = ProviderId::Claude.id();
 
 pub const HOST_DEFAULT_ACCOUNT_ID: &str = "default";
 pub const HOST_ALIAS_ACCOUNT_ID: &str = "host";

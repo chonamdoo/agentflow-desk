@@ -2980,6 +2980,20 @@ fn collect_native_subagent_files(spec: NativeScanSpec<'_>, ext: &str, out: &mut 
     }
 }
 
+fn config_root_owner_provider_id(dir_name: &str) -> &'static str {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| {
+            p.descriptor()
+                .config_root
+                .is_some_and(|r| r.dir == dir_name)
+        })
+        .map_or(
+            af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID,
+            SupportedProvider::id,
+        )
+}
+
 fn collect_claude_rule_files_recursive(
     base_dir: &Path,
     cur_dir: &Path,
@@ -3016,7 +3030,7 @@ fn collect_claude_rule_files_recursive(
                 root: "project",
                 rel_path: &rel_path,
                 role: "rule",
-                provider: crate::providers::default_mcp_provider_id(),
+                provider: config_root_owner_provider_id(".claude"),
                 scope: "project",
                 kind: "rule",
                 name,
@@ -3059,7 +3073,7 @@ fn collect_auto_memory_files(auto_mem_dir: &Path, project_id: Option<&str>, out:
             root: "auto_memory",
             rel_path: file_name,
             role: "auto_memory",
-            provider: crate::providers::default_mcp_provider_id(),
+            provider: config_root_owner_provider_id(".claude"),
             scope: "local",
             kind: "auto_memory",
             name: file_name,
@@ -3866,7 +3880,7 @@ fn discover_loaded_mcp_entries(
         {
             push_mcp_map_entries(
                 servers,
-                crate::providers::default_mcp_provider_id(),
+                af_protocol::providers::DEFAULT_MCP_PROVIDER_ID,
                 "project",
                 &mcp_json.display().to_string(),
                 clean_pid,
@@ -3881,7 +3895,7 @@ fn discover_loaded_mcp_entries(
         && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
     {
         let file_str = claude_json.display().to_string();
-        let mcp_provider = crate::providers::default_mcp_provider_id();
+        let mcp_provider = af_protocol::providers::DEFAULT_MCP_PROVIDER_ID;
         if let Some(Value::Object(servers)) = root.get("mcpServers") {
             push_mcp_map_entries(
                 servers,

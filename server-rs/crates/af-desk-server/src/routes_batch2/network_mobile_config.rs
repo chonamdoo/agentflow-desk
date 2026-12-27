@@ -2201,7 +2201,7 @@ fn pretty_json_with_newline(val: &Value) -> String {
 }
 
 static AGENT_CONFIG_MCP_LOCK: Mutex<()> = Mutex::new(());
-const SHARED_MCP_PROVIDER: &str = af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID;
+const SHARED_MCP_PROVIDER: &str = af_protocol::providers::DEFAULT_MCP_PROVIDER_ID;
 const STORED_MCP_FILE_NAME: &str = "agent-config-mcp.json";
 
 fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
@@ -2507,10 +2507,9 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         }) {
             return Err(format!("Field `{field}` must be a string"));
         }
-        let default_mcp = crate::providers::default_mcp_provider_id();
         return apply_scoped_mcp_remove(
             old_val,
-            text("provider").unwrap_or(default_mcp),
+            text("provider").unwrap_or(SHARED_MCP_PROVIDER),
             text("scope").unwrap_or("user"),
             text("projectId"),
             name,

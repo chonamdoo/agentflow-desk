@@ -346,7 +346,7 @@ pub async fn handle(
                     window_meta.insert(
                         (
                             crate::providers::agy_usage_probe::HOST_PROVIDER_ID.to_string(),
-                            crate::providers::agy_usage_probe::HOST_ACCOUNT_ID.to_string(),
+                            crate::providers::agy_usage_probe::host_account_id(),
                             window_id,
                         ),
                         crate::quota_summary::WindowScopeMeta {

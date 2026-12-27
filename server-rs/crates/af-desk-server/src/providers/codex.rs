@@ -479,8 +479,159 @@ impl ProviderAdapter for CodexAdapter {
         },
     };
 
-    const HAS_DEDICATED_SUBSCRIPTION_PROBE: bool = true;
-    const USES_COORDINATED_AUTH: bool = true;
+    const MARKS_STALE_ON_PROBE_FAILURE: bool = true;
+
+    async fn probe_subscription_account_for_route(
+        &self,
+        input: &super::RouteSubscriptionProbeInput<'_>,
+    ) -> Option<super::RouteSubscriptionProbeOutcome> {
+        let desc = &Self::DESCRIPTOR;
+        let Some(bin) = crate::setup_status::find_executable(desc.binary_name, input.env) else {
+            return Some(super::RouteSubscriptionProbeOutcome {
+                snapshot: crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                    format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+                )),
+                should_persist: true,
+            });
+        };
+        let out = super::codex_auth::probe_codex_account_for_route(
+            super::codex_auth::CodexRouteProbeInput {
+                bin: &bin,
+                data_dir: input.data_dir,
+                account: input.account,
+                profile_dir: input.profile_dir,
+                probe_env: input.env,
+                previous_snapshot: input.previous_snapshot,
+                quota_status: input.quota_status,
+                refresh_token: input.refresh_token,
+            },
+        )
+        .await;
+        Some(super::RouteSubscriptionProbeOutcome {
+            snapshot: out.snapshot,
+            should_persist: out.should_persist,
+        })
+    }
+
+    async fn acquire_logout_guard(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+    ) -> super::AccountLogoutGuard {
+        super::AccountLogoutGuard::holding(
+            super::codex_auth::global_codex_coordinator()
+                .lock_account_for_logout(data_dir, account_id)
+                .await,
+        )
+    }
+
+    async fn logout_account_for_route(
+        &self,
+        req: &super::RouteAccountLogoutRequest<'_>,
+    ) -> super::RouteAccountLogoutOutcome {
+        let Some(bin) =
+            crate::setup_status::find_executable(Self::DESCRIPTOR.binary_name, req.probe_env)
+        else {
+            return super::RouteAccountLogoutOutcome::Unsupported(
+                "Codex CLI가 설치되지 않아 개별 로그아웃을 실행할 수 없습니다".to_string(),
+            );
+        };
+        let codex_req = super::codex_auth::CodexProbeRequest {
+            bin: &bin,
+            data_dir: req.data_dir,
+            account_id: req.account_id,
+            isolated: req.isolated,
+            profile_dir: req.profile_dir,
+            probe_env: req.probe_env,
+            previous_bound: None,
+        };
+        let Some(exclusive_guard) = req
+            .guard
+            .downcast_ref::<super::codex_auth::CodexAccountExclusiveGuard>()
+        else {
+            return super::RouteAccountLogoutOutcome::Failed {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "account_logout_failed",
+                message: "Missing exclusive Codex logout guard".to_string(),
+            };
+        };
+        match super::codex_auth::global_codex_coordinator()
+            .logout_account_with_lock(&codex_req, exclusive_guard)
+            .await
+        {
+            Ok(result) => super::RouteAccountLogoutOutcome::LoggedOut {
+                auth_generation: Some(result.auth_generation),
+                snapshot: Box::new(crate::provider_secrets_store::AccountProbeSnapshot {
+                    auth_state: "needs_login".to_string(),
+                    last_checked_at: af_desk_db::write::now_iso(),
+                    error_message: Some(
+                        "Codex 로그아웃이 완료되었습니다. 다시 로그인하세요".to_string(),
+                    ),
+                    verification_state: Some(result.verification_state.as_str().to_string()),
+                    isolation_status: Some(
+                        super::codex_auth::CodexIsolationStatus::IsolatedVerified
+                            .as_str()
+                            .to_string(),
+                    ),
+                    identity_source: Some(
+                        super::codex_auth::CodexIdentitySource::None
+                            .as_str()
+                            .to_string(),
+                    ),
+                    auth_generation: Some(result.auth_generation),
+                    failure_class: Some(
+                        super::codex_auth::CodexAuthFailureClass::CliAuthExpired
+                            .as_str()
+                            .to_string(),
+                    ),
+                    ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+                }),
+            },
+            Err(super::codex_auth::CodexLogoutError::Unsupported(msg)) => {
+                super::RouteAccountLogoutOutcome::Unsupported(msg)
+            }
+            Err(super::codex_auth::CodexLogoutError::Failed(msg)) => {
+                super::RouteAccountLogoutOutcome::Failed {
+                    status: http::StatusCode::BAD_GATEWAY,
+                    code: "account_logout_failed",
+                    message: msg,
+                }
+            }
+        }
+    }
+
+    async fn preflight_turn_account(
+        &self,
+        data_dir: &Path,
+        account_id: Option<&str>,
+    ) -> Result<Option<i64>, (&'static str, String)> {
+        super::codex_auth::preflight_codex_turn_account(data_dir, account_id)
+            .await
+            .map(|preflight| Some(preflight.started_generation))
+    }
+
+    fn reconcile_turn_error(
+        &self,
+        data_dir: &Path,
+        account_id: Option<&str>,
+        started_generation: i64,
+        code: &'static str,
+        message: &str,
+    ) -> (&'static str, String) {
+        let rec = super::codex_auth::reconcile_codex_turn_error(
+            data_dir,
+            account_id,
+            started_generation,
+            code,
+            message,
+        );
+        if rec.persist_needs_login
+            && let (Some(acct_id), Some(snap)) = (account_id, rec.updated_snapshot.as_ref())
+        {
+            crate::account_selection::persist_probe_entry(data_dir, acct_id, snap);
+        }
+        (rec.code, rec.message)
+    }
 
     fn format_headless_worker_args(
         &self,
