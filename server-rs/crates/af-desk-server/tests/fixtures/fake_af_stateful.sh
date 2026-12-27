@@ -97,8 +97,14 @@ run_json() {
 card_json() {
   d="$st/runs/$1"
   provider=$(read_file "$d/provider" claude)
-  printf '{"key":"%s","origin":"%s","provider":"%s","card_state":"%s","host":%s,"run":"%s"}' \
-    "$(cat "$d/origin")" "$(cat "$d/origin")" "$provider" "$(card_state_of "$1")" "$(host_json_of "$1")" "$1"
+  req=$(read_file "$d/request" "")
+  if [ -n "$req" ]; then
+    req_json=$(printf '"%s"' "$req")
+  else
+    req_json=null
+  fi
+  printf '{"key":"%s","origin":"%s","provider":"%s","card_state":"%s","host":%s,"request_id":%s,"run":"%s"}' \
+    "$(cat "$d/origin")" "$(cat "$d/origin")" "$provider" "$(card_state_of "$1")" "$(host_json_of "$1")" "$req_json" "$1"
 }
 
 all_runs() {

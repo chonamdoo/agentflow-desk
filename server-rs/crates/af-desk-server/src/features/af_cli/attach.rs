@@ -731,6 +731,52 @@ impl NeedsInteractiveCause {
     }
 }
 
+fn match_board_projects(
+    projects: &[ProjectRecord],
+    board_projects: &[(String, Option<String>)],
+) -> (
+    BTreeSet<String>,
+    BTreeMap<String, af_protocol::policy::AutonomyLevel>,
+) {
+    use af_protocol::policy::AutonomyLevel;
+    let mut project_kills = BTreeSet::new();
+    let mut project_autonomies = BTreeMap::new();
+    for (board_id, board_path) in board_projects {
+        let board_canon = board_path
+            .as_deref()
+            .map(|bp| fs::canonicalize(bp).unwrap_or_else(|_| PathBuf::from(bp)));
+        let mut matched_kill = false;
+        let mut matched_autonomy = None;
+        for p in projects {
+            if p.archived_at.is_some() {
+                continue;
+            }
+            let path_matches = board_canon.as_deref().is_some_and(|bc| {
+                board_path.as_deref() == Some(p.path.as_str())
+                    || fs::canonicalize(&p.path).unwrap_or_else(|_| PathBuf::from(&p.path)) == bc
+            });
+            if p.id == *board_id || path_matches {
+                if p.kill_switch {
+                    matched_kill = true;
+                }
+                if matched_autonomy.is_none() {
+                    matched_autonomy = Some(
+                        AutonomyLevel::from_str_lossy(p.autonomy.as_deref())
+                            .unwrap_or(AutonomyLevel::Supervised),
+                    );
+                }
+            }
+        }
+        if matched_kill {
+            project_kills.insert(board_id.clone());
+        }
+        if let Some(level) = matched_autonomy {
+            project_autonomies.insert(board_id.clone(), level);
+        }
+    }
+    (project_kills, project_autonomies)
+}
+
 #[derive(Debug, Clone)]
 struct NeedsInteractiveSnapshot {
     settings_readable: bool,
@@ -1153,41 +1199,9 @@ impl AfAttachSupervisor {
                 };
                 match db.list_projects(true) {
                     Ok(projects) => {
-                        for (board_id, board_path) in board_projects {
-                            let board_canon = board_path.as_deref().map(|bp| {
-                                fs::canonicalize(bp).unwrap_or_else(|_| PathBuf::from(bp))
-                            });
-                            let mut matched_kill = false;
-                            let mut matched_autonomy = None;
-                            for p in &projects {
-                                if p.archived_at.is_some() {
-                                    continue;
-                                }
-                                let path_matches = board_canon.as_deref().is_some_and(|bc| {
-                                    board_path.as_deref() == Some(p.path.as_str())
-                                        || fs::canonicalize(&p.path)
-                                            .unwrap_or_else(|_| PathBuf::from(&p.path))
-                                            == bc
-                                });
-                                if p.id == board_id || path_matches {
-                                    if p.kill_switch {
-                                        matched_kill = true;
-                                    }
-                                    if matched_autonomy.is_none() {
-                                        matched_autonomy = Some(
-                                            AutonomyLevel::from_str_lossy(p.autonomy.as_deref())
-                                                .unwrap_or(AutonomyLevel::Supervised),
-                                        );
-                                    }
-                                }
-                            }
-                            if matched_kill {
-                                project_kills.insert(board_id.clone());
-                            }
-                            if let Some(level) = matched_autonomy {
-                                project_autonomies.insert(board_id, level);
-                            }
-                        }
+                        let (kills, autonomies) = match_board_projects(&projects, &board_projects);
+                        project_kills = kills;
+                        project_autonomies = autonomies;
                     }
                     Err(_) => {
                         global_kill = true;
@@ -2864,5 +2878,28 @@ mod tests {
         );
         assert_eq!(bot_l1, NeedsInteractiveCause::ProjectSupervised);
         assert!(!bot_l1.next_actions().contains(&"raise_owner_cap"));
+    }
+
+    #[test]
+    fn match_board_projects_suppresses_when_any_matching_project_has_kill_switch() {
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let (first, _) = db
+            .create_project(&json!({
+                "id": "board-proj",
+                "name": "First",
+                "path": "/tmp/shared-kill-switch-repo",
+            }))
+            .expect("create first");
+        let mut second = first.clone();
+        second.id = "second-proj".to_string();
+        second.kill_switch = true;
+        let (kills, _) = match_board_projects(
+            &[first, second],
+            &[(
+                "board-proj".to_string(),
+                Some("/tmp/shared-kill-switch-repo".to_string()),
+            )],
+        );
+        assert!(kills.contains("board-proj"));
     }
 }

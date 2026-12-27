@@ -608,17 +608,19 @@ async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
 #[tokio::test]
 async fn both_caps_narrow_work_a_bot_starts() {
     let mut cap = CapFixture::start("cap-bot").await;
-    for (round, (owner, unattended, expected)) in [
-        ("full", "full", "auto"),
-        ("full", "auto", "auto"),
-        ("full", "supervised", "supervised"),
-        ("full", "read_only", "supervised"),
-        ("supervised", "full", "supervised"),
+    let attach = cap.fx.server().af_attach().expect("attach supervisor");
+    for (round, (owner, unattended, expected, expected_cause)) in [
+        ("full", "full", "auto", None),
+        ("full", "auto", "auto", None),
+        ("full", "supervised", "supervised", Some("unattended_cap")),
+        ("full", "read_only", "supervised", Some("unattended_cap")),
+        ("supervised", "full", "supervised", Some("owner_cap")),
     ]
     .into_iter()
     .enumerate()
     {
         cap.set_caps(json!(owner), json!(unattended)).await;
+        let mut delegated_runs = Vec::new();
         for provider in coding_providers() {
             let bot = format!("bot-cap-{round}-{}", provider.id());
             let run = cap.delegate(provider, &bot, 3).await;
@@ -628,6 +630,35 @@ async fn both_caps_narrow_work_a_bot_starts() {
                 "ownerCap={owner} unattendedCap={unattended} {}",
                 provider.id()
             );
+            delegated_runs.push(run);
+        }
+        if let Some(expected_cause) = expected_cause {
+            wait_until_async("delegated runs report needs_interactive_session", || {
+                let status = attach.attach_status();
+                delegated_runs.iter().all(|run| {
+                    status.runs.get(run).and_then(|s| s.reason.as_deref())
+                        == Some("needs_interactive_session")
+                })
+            })
+            .await;
+            let (st, inbox) = cap.fx.request(Method::GET, "/api/inbox", json!({})).await;
+            assert_eq!(st, StatusCode::OK, "{inbox}");
+            let items = inbox.as_array().expect("inbox items");
+            for run in delegated_runs {
+                let item = items
+                    .iter()
+                    .find(|item| {
+                        item["kind"] == "attach_needs_interactive"
+                            && item["resolution"]["af"]["run"] == run.as_str()
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing attach_needs_interactive for run={run}: {items:?}")
+                    });
+                assert_eq!(
+                    item["resolution"]["af"]["cause"], expected_cause,
+                    "ownerCap={owner} unattendedCap={unattended} item={item}"
+                );
+            }
         }
     }
     cap.fx.shutdown_server().await;

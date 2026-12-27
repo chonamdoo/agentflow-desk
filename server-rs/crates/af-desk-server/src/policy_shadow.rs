@@ -2537,7 +2537,15 @@ pub fn record_af_start_cause_db(db: &DeskDb, request_id: &str, cause: &str) {
         return;
     }
     let key = format!("{AF_START_CAUSE_PREFIX}{trimmed_req}");
-    if let Err(err) = db.set_policy_flag(&key, trimmed_cause) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let res = db.with_write_tx(|tx| {
+        tx.execute(
+            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            af_desk_db::rusqlite::params![&key, trimmed_cause, now_ms],
+        )?;
+        Ok(())
+    });
+    if let Err(err) = res {
         eprintln!("policy_shadow: failed to record af start cause '{key}': {err}");
     }
 }
@@ -4336,6 +4344,18 @@ mod tests {
         )
         .expect("corrupt settings fails closed to supervised without denying");
         assert_eq!(corrupt.effective_autonomy, AutonomyLevel::Supervised);
+    }
+
+    #[test]
+    fn record_af_start_cause_preserves_first_recorded_cause() {
+        let (_, db) = temp_db();
+        record_af_start_cause_db(&db, "req-retry", "owner_cap");
+        record_af_start_cause_db(&db, "req-retry", "project_supervised");
+        let (_, causes) = list_af_start_flags_db(&db, &["req-retry".to_string()]);
+        assert_eq!(
+            causes.get("req-retry").map(String::as_str),
+            Some("owner_cap")
+        );
     }
 
     #[test]
