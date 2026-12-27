@@ -2556,6 +2556,10 @@ pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static st
     }
 }
 
+pub(crate) fn is_pm_blocking_inbox_kind(kind: &str) -> bool {
+    matches!(kind.trim(), "question" | "approval")
+}
+
 pub(crate) fn start_fresh_pm_block_reason(
     status: &str,
     open_requests: usize,
@@ -9572,7 +9576,9 @@ impl DeskApp {
         let items = inbox
             .open_items
             .iter()
-            .filter(|it| it.session_id.as_deref() == Some(session_id))
+            .filter(|it| {
+                it.session_id.as_deref() == Some(session_id) && is_pm_blocking_inbox_kind(&it.kind)
+            })
             .count();
         let approvals = inbox
             .tool_approvals
@@ -15386,12 +15392,12 @@ impl DeskApp {
                 bot_id,
                 block_id,
                 item_id,
-                checked: _,
+                checked,
                 result,
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.apply_bot_result_checklist_item_patched(
-                        &bot_id, &block_id, &item_id, result, cx,
+                        &bot_id, &block_id, &item_id, checked, result, cx,
                     );
                 });
             }
@@ -35899,5 +35905,11 @@ mod tests {
         assert!(start_fresh_pm_block_reason("starting", 0).is_some());
         assert!(start_fresh_pm_block_reason("idle", 0).is_none());
         assert!(start_fresh_pm_block_reason("completed", 0).is_none());
+        assert!(is_pm_blocking_inbox_kind("question"));
+        assert!(is_pm_blocking_inbox_kind("approval"));
+        assert!(!is_pm_blocking_inbox_kind("message"));
+        assert!(!is_pm_blocking_inbox_kind("run_failed"));
+        assert!(!is_pm_blocking_inbox_kind("automation_result"));
+        assert!(!is_pm_blocking_inbox_kind("pr_review"));
     }
 }

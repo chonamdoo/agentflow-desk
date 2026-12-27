@@ -2098,7 +2098,12 @@ pub(crate) fn merge_checklist_item_update(
         let is_target = item.item_id == updated_item_id;
         let has_newer_pending =
             !is_target && pending_items.is_some_and(|p| p.contains_key(&item.item_id));
-        if !has_newer_pending {
+        let is_older = items_by_id.get(&item.item_id).is_some_and(|prev| {
+            !prev.updated_at.is_empty()
+                && !item.updated_at.is_empty()
+                && item.updated_at < prev.updated_at
+        });
+        if !has_newer_pending && !is_older {
             items_by_id.insert(item.item_id.clone(), item);
         }
     }
@@ -2113,6 +2118,77 @@ pub(crate) fn merge_checklist_item_update(
         items: merged_items,
         is_run_done_truth: incoming.is_run_done_truth,
         creates_approval: incoming.creates_approval,
+    }
+}
+
+fn apply_checklist_loaded_state(
+    key: (String, String),
+    result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
+    checklists: &mut HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
+    errors: &mut HashMap<(String, String), (bool, String)>,
+    overrides: &mut HashMap<(String, String), HashMap<String, bool>>,
+    loaded_keys: &mut HashSet<(String, String)>,
+) {
+    match result {
+        Ok(view) => {
+            if !matches!(errors.get(&key), Some((true, _))) {
+                errors.remove(&key);
+            }
+            let pending_snapshot = overrides.get(&key).cloned();
+            let existing = checklists.get(&key);
+            let merged = merge_checklist_item_update(existing, view, "", pending_snapshot.as_ref());
+            if let Some(pending) = overrides.get_mut(&key) {
+                for item in &merged.items {
+                    if pending.get(&item.item_id) == Some(&item.checked) {
+                        pending.remove(&item.item_id);
+                    }
+                }
+                if pending.is_empty() {
+                    overrides.remove(&key);
+                }
+            }
+            checklists.insert(key, merged);
+        }
+        Err((not_found, err)) => {
+            loaded_keys.remove(&key);
+            if !not_found && !matches!(errors.get(&key), Some((true, _))) {
+                errors.insert(key, (false, err));
+            }
+        }
+    }
+}
+
+fn apply_checklist_patched_state(
+    key: (String, String),
+    item_id: &str,
+    checked: bool,
+    result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+    checklists: &mut HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
+    errors: &mut HashMap<(String, String), (bool, String)>,
+    overrides: &mut HashMap<(String, String), HashMap<String, bool>>,
+) -> bool {
+    if let Some(pending) = overrides.get_mut(&key) {
+        if pending.get(item_id) == Some(&checked) {
+            pending.remove(item_id);
+        }
+        if pending.is_empty() {
+            overrides.remove(&key);
+        }
+    }
+    match result {
+        Ok(view) => {
+            errors.remove(&key);
+            let pending_snapshot = overrides.get(&key).cloned();
+            let existing = checklists.get(&key);
+            let merged =
+                merge_checklist_item_update(existing, view, item_id, pending_snapshot.as_ref());
+            checklists.insert(key, merged);
+            true
+        }
+        Err(err) => {
+            errors.insert(key, (true, err));
+            false
+        }
     }
 }
 
@@ -6587,33 +6663,14 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         let key = (bot_id.to_string(), block_id.to_string());
-        match result {
-            Ok(view) => {
-                self.result_checklist_errors_by_key.remove(&key);
-                let pending_snapshot = self.result_checklist_overrides.get(&key).cloned();
-                let existing = self.result_checklists_by_key.get(&key);
-                let merged =
-                    merge_checklist_item_update(existing, view, "", pending_snapshot.as_ref());
-                if let Some(pending) = self.result_checklist_overrides.get_mut(&key) {
-                    for item in &merged.items {
-                        if pending.get(&item.item_id) == Some(&item.checked) {
-                            pending.remove(&item.item_id);
-                        }
-                    }
-                    if pending.is_empty() {
-                        self.result_checklist_overrides.remove(&key);
-                    }
-                }
-                self.result_checklists_by_key.insert(key, merged);
-            }
-            Err((not_found, err)) => {
-                self.result_checklist_loaded_keys.remove(&key);
-                if !not_found {
-                    self.result_checklist_errors_by_key
-                        .insert(key, (false, err));
-                }
-            }
-        }
+        apply_checklist_loaded_state(
+            key,
+            result,
+            &mut self.result_checklists_by_key,
+            &mut self.result_checklist_errors_by_key,
+            &mut self.result_checklist_overrides,
+            &mut self.result_checklist_loaded_keys,
+        );
         cx.notify();
     }
 
@@ -6622,37 +6679,29 @@ impl BotsPane {
         bot_id: &str,
         block_id: &str,
         item_id: &str,
+        checked: bool,
         result: Result<desk_protocol::parity::BotResultChecklistView, String>,
         cx: &mut Context<Self>,
     ) {
         let key = (bot_id.to_string(), block_id.to_string());
-        if let Some(pending) = self.result_checklist_overrides.get_mut(&key) {
-            pending.remove(item_id);
-            if pending.is_empty() {
-                self.result_checklist_overrides.remove(&key);
-            }
-        }
-        match result {
-            Ok(view) => {
-                self.result_checklist_errors_by_key.remove(&key);
-                let pending_snapshot = self.result_checklist_overrides.get(&key).cloned();
-                let existing = self.result_checklists_by_key.get(&key);
-                let merged =
-                    merge_checklist_item_update(existing, view, item_id, pending_snapshot.as_ref());
-                self.result_checklists_by_key.insert(key, merged);
-            }
-            Err(err) => {
-                self.result_checklist_errors_by_key
-                    .insert(key.clone(), (true, err));
-                self.result_checklist_loaded_keys.remove(&key);
-                if let Some(loader) = self.on_load_result_checklist.clone()
-                    && desk_protocol::parity::is_result_checklists_available(
-                        self.parity_capabilities.as_ref(),
-                    )
-                {
-                    self.result_checklist_loaded_keys.insert(key);
-                    loader(bot_id.to_string(), block_id.to_string());
-                }
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            item_id,
+            checked,
+            result,
+            &mut self.result_checklists_by_key,
+            &mut self.result_checklist_errors_by_key,
+            &mut self.result_checklist_overrides,
+        );
+        if !ok {
+            self.result_checklist_loaded_keys.remove(&key);
+            if let Some(loader) = self.on_load_result_checklist.clone()
+                && desk_protocol::parity::is_result_checklists_available(
+                    self.parity_capabilities.as_ref(),
+                )
+            {
+                self.result_checklist_loaded_keys.insert(key);
+                loader(bot_id.to_string(), block_id.to_string());
             }
         }
         cx.notify();
@@ -29686,6 +29735,135 @@ mod bot_tone_picker_tests {
         assert!(item1.checked);
         assert!(item2.checked);
         assert_eq!(merged.conversation_id.as_deref(), Some("conv-1"));
+    }
+
+    #[test]
+    fn checklist_save_error_survives_subsequent_get_ok_and_get_err() {
+        let key = ("bot-1".to_string(), "blk-1".to_string());
+        let mut checklists = HashMap::new();
+        let mut errors = HashMap::new();
+        let mut overrides: HashMap<(String, String), HashMap<String, bool>> = HashMap::new();
+        let mut loaded_keys = HashSet::new();
+        overrides
+            .entry(key.clone())
+            .or_default()
+            .insert("item-1".to_string(), true);
+
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            true,
+            Err("conflict".to_string()),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(!ok);
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        let view = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: false,
+                updated_at: "2026-01-01T00:00:01Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        apply_checklist_loaded_state(
+            key.clone(),
+            Ok(view.clone()),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+            &mut loaded_keys,
+        );
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        apply_checklist_loaded_state(
+            key.clone(),
+            Err((false, "network".to_string())),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+            &mut loaded_keys,
+        );
+        assert_eq!(errors.get(&key), Some(&(true, "conflict".to_string())));
+
+        let ok_patch = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            false,
+            Ok(view),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(ok_patch);
+        assert!(!errors.contains_key(&key));
+    }
+
+    #[test]
+    fn checklist_patch_preserves_newer_pending_and_updated_at_snapshot() {
+        let key = ("bot-1".to_string(), "blk-1".to_string());
+        let mut checklists = HashMap::new();
+        let mut errors = HashMap::new();
+        let mut overrides: HashMap<(String, String), HashMap<String, bool>> = HashMap::new();
+        let newer_view = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: true,
+                updated_at: "2026-01-01T00:00:05Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        checklists.insert(key.clone(), newer_view);
+        overrides
+            .entry(key.clone())
+            .or_default()
+            .insert("item-1".to_string(), true);
+
+        let older_resp = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![desk_protocol::parity::BotResultChecklistItemView {
+                item_id: "item-1".to_string(),
+                checked: false,
+                updated_at: "2026-01-01T00:00:02Z".to_string(),
+            }],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let ok = apply_checklist_patched_state(
+            key.clone(),
+            "item-1",
+            false,
+            Ok(older_resp),
+            &mut checklists,
+            &mut errors,
+            &mut overrides,
+        );
+        assert!(ok);
+        assert_eq!(
+            overrides.get(&key).and_then(|m| m.get("item-1")),
+            Some(&true)
+        );
+        assert!(
+            checklists[&key]
+                .items
+                .iter()
+                .find(|i| i.item_id == "item-1")
+                .unwrap()
+                .checked
+        );
     }
 
     #[test]
