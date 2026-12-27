@@ -137,7 +137,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
-import com.agentflow.mobile.ui.components.ConversationDisconnectedNote
+import com.agentflow.mobile.ui.components.HostConnectionLine
 import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
@@ -370,14 +370,32 @@ fun BriefingScreen(
         val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
         val showConnectionGuide = contentState == HomeContentState.Unpaired && !hasConversation &&
             !estopActive && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
+        val connectionNotice = home.activeHost?.takeIf { hostOffline && !home.authExpired }?.let { host ->
+            HomeBriefingHelpers.resolveConnectionNotice(
+                hostName = host.displayName,
+                isReconnecting = home.isReconnecting,
+                lastSnapshotAt = home.snapshot?.generatedAt,
+                nowMs = nowMs,
+            )
+        }
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
             title = "Nara",
-            statusPill = topStatusPill.takeUnless { showConnectionGuide },
+            isUnpaired = showConnectionGuide,
+            statusPill = topStatusPill.takeUnless {
+                showConnectionGuide || (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
+            },
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
         )
+        if (connectionNotice != null) {
+            HostConnectionLine(
+                notice = connectionNotice,
+                onReconnect = onRetry,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+            )
+        }
 
         val isConversationLoading = contentState == HomeContentState.Loading || (state.isLoading && state.messages.isEmpty())
         val showStarters = !hasConversation && !isConversationLoading && showFollowUps && contentState is HomeContentState.Loaded && !hostOffline
@@ -506,15 +524,6 @@ fun BriefingScreen(
                 color = tokens.fg2,
             )
         }
-        val showDisconnected = hostOffline && hasConversation && !home.authExpired
-        if (showDisconnected) {
-            ConversationDisconnectedNote(
-                hasDraft = state.input.isNotBlank() || state.attachments.isNotEmpty(),
-                isReconnecting = home.isLoading,
-                onReconnect = onRetry,
-                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-            )
-        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
@@ -608,7 +617,7 @@ fun BriefingScreen(
             errorBanner = if (botUnavailable) {
                 { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
             } else if (state.resultIsError && !state.resultMessage.isNullOrBlank() &&
-                !(showDisconnected && HomeBriefingHelpers.isConnectivityError(state.resultMessage))
+                !(connectionNotice != null && HomeBriefingHelpers.isConnectivityError(state.resultMessage))
             ) {
                 {
                     NoticeBox(
@@ -756,6 +765,7 @@ private fun HomeTopChrome(
     projectSlot: (@Composable () -> Unit)?,
     projectSelected: Boolean,
     title: String,
+    isUnpaired: Boolean,
     statusPill: HomeStatusPill?,
     onOpenDrawer: () -> Unit,
     onClickStatusPill: () -> Unit,
@@ -790,13 +800,13 @@ private fun HomeTopChrome(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (statusPill == null) {
+        if (isUnpaired) {
             Text(
                 text = "연결 안 됨",
                 style = MaterialTheme.typography.labelLarge,
                 color = tokens.fg2,
             )
-        } else {
+        } else if (statusPill != null) {
             FloatingConnectionStatusPill(
                 pill = statusPill,
                 onClick = onClickStatusPill,

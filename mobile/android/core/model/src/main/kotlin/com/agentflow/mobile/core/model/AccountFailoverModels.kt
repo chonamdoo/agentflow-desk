@@ -164,7 +164,7 @@ object FailoverNoticeCopy {
 
     fun quotaBadgeLabel(remainingPercent: Int?, isLimited: Boolean): String = when {
         isLimited -> "한도 도달 (0%)"
-        remainingPercent != null -> "잔여 ${remainingPercent}%"
+        remainingPercent != null -> "${remainingPercent}% 남음"
         else -> "정보 미제공"
     }
 }

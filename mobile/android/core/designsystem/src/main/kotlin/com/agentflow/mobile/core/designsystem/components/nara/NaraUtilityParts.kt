@@ -56,6 +56,7 @@ fun NaraNum(
     limitRatio: Float? = null,
     measuredAt: String? = null,
     state: NaraLoadState = NaraLoadState.READY,
+    isCritical: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     Column(
@@ -72,7 +73,7 @@ fun NaraNum(
         Text(
             text = display,
             style = MaterialTheme.typography.displaySmall,
-            color = if (state == NaraLoadState.FAILED) tokens.failed else tokens.fg,
+            color = if (state == NaraLoadState.FAILED || isCritical) tokens.failed else tokens.fg,
         )
         if (limitRatio != null && state != NaraLoadState.FAILED) {
             Box(

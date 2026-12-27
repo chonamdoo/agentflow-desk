@@ -157,6 +157,15 @@ class NaraToolsUsageSettingsTest {
                         resetsAtEpochMs = 1_765_003_600_000L,
                         stale = false,
                         key = "primary",
+                        measuredAtEpochMs = 1_764_999_820_000L,
+                    ),
+                    LimitWindowRow(
+                        label = "주간 한도",
+                        usedPercent = 65,
+                        level = LimitLevel.OK,
+                        resetsAtEpochMs = 1_765_000_000_000L + (2 * 24 + 11) * 3_600_000L,
+                        stale = false,
+                        key = "weekly",
                     ),
                 ),
                 budgets = listOf(
@@ -173,7 +182,13 @@ class NaraToolsUsageSettingsTest {
         )
         compose.onAllNodesWithText("값을 받지 못했어요").assertCountEquals(0)
         compose.onNodeWithText("5시간 한도").assertIsDisplayed()
-        compose.onNodeWithText("100 % 사용").assertIsDisplayed()
+        compose.onNodeWithText("0% 남음").assertIsDisplayed()
+        compose.onNodeWithText("1시간 0분 뒤 초기화").assertIsDisplayed()
+        compose.onNodeWithText("3분 전 확인").assertIsDisplayed()
+        compose.onAllNodesWithText("한도 도달").assertCountEquals(1)
+        compose.onNode(hasScrollAction()).performScrollToNode(hasText("35% 남음"))
+        compose.onNodeWithText("2일 11시간 뒤 초기화").assertIsDisplayed()
+        compose.onAllNodesWithText("% 사용", substring = true).assertCountEquals(0)
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("한도 초과"))
         compose.onNodeWithText("한도 초과").assertIsDisplayed()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText(NaraPhoneLock.DESKTOP_ONLY_NOTICE))

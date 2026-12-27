@@ -70,13 +70,23 @@ data class HomeUiState(
     val errorMessage: String? = null,
     val authExpired: Boolean = false,
     val connectionLost: Boolean = false,
+    val failedLoads: Int = 0,
+    val reconnectRequested: Boolean = false,
 ) {
     val isHostOffline: Boolean
         get() = activeHost != null && !authExpired && (connectionLost || !errorMessage.isNullOrBlank())
+
+    val isReconnecting: Boolean
+        get() = isHostOffline && (reconnectRequested || failedLoads < RECONNECT_FAILURE_LIMIT)
+
+    private companion object {
+        const val RECONNECT_FAILURE_LIMIT = 2
+    }
 }
 
 sealed interface HomeUiIntent {
     data object Refresh : HomeUiIntent
+    data object Reconnect : HomeUiIntent
     data class SnapshotLoaded(val snapshot: DeskSnapshot) : HomeUiIntent
     data class LoadFailed(val message: String, val authExpired: Boolean = false) : HomeUiIntent
     data class HostChanged(val host: HostProfile?, val vpn: VpnTransportState) : HomeUiIntent
@@ -95,6 +105,7 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
     override fun reduce(state: HomeUiState, intent: HomeUiIntent): Reduction<HomeUiState, HomeUiEffect> =
         when (intent) {
             HomeUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
+            HomeUiIntent.Reconnect -> Reduction(state.copy(reconnectRequested = true))
             is HomeUiIntent.SnapshotLoaded -> Reduction(
                 state.copy(
                     isLoading = false,
@@ -102,6 +113,8 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                     errorMessage = null,
                     authExpired = false,
                     connectionLost = false,
+                    failedLoads = 0,
+                    reconnectRequested = false,
                 ),
             )
             is HomeUiIntent.LoadFailed -> Reduction(
@@ -110,6 +123,8 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                     errorMessage = intent.message,
                     authExpired = intent.authExpired,
                     connectionLost = !intent.authExpired,
+                    failedLoads = if (intent.authExpired) 0 else state.failedLoads + 1,
+                    reconnectRequested = false,
                 ),
             )
             is HomeUiIntent.HostChanged -> Reduction(
@@ -118,6 +133,8 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
                     vpnState = intent.vpn,
                     authExpired = if (intent.host != state.activeHost) false else state.authExpired,
                     connectionLost = if (intent.host != state.activeHost) false else state.connectionLost,
+                    failedLoads = if (intent.host != state.activeHost) 0 else state.failedLoads,
+                    reconnectRequested = state.reconnectRequested && intent.host == state.activeHost,
                     snapshot = state.snapshot.takeIf { intent.host == state.activeHost },
                     errorMessage = state.errorMessage.takeIf { intent.host == state.activeHost },
                     isLoading = state.isLoading && intent.host == state.activeHost,

@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +32,8 @@ fun HostResourcesSheet(
     currentProjectId: String?,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
+    onShowPressure: () -> Unit = {},
 ) {
     if (!state.sheetOpen) return
     NaraSheet(
@@ -41,6 +45,8 @@ fun HostResourcesSheet(
         HostResourcesSheetBody(
             state = state,
             currentProjectId = currentProjectId,
+            onHidePressure = onHidePressure,
+            onShowPressure = onShowPressure,
         )
     }
 }
@@ -50,12 +56,10 @@ fun HostResourcesSheetBody(
     state: HostResourcesUiState,
     currentProjectId: String?,
     modifier: Modifier = Modifier,
+    onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
+    onShowPressure: () -> Unit = {},
 ) {
-    val alert = if (state.offline) {
-        null
-    } else {
-        HostResourcesFormatter.formatPressureAlert(state.resources, compact = false)
-    }
+    val alert = HostResourcesFormatter.formatPressureAlert(state.visiblePressure, compact = false)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -76,10 +80,38 @@ fun HostResourcesSheetBody(
                 modifier = Modifier.testTag("host-resource-detail-note"),
             )
         }
+        if (state.isPressureHidden) {
+            NaraRow(
+                title = "숨긴 알림 다시 보기",
+                onClick = onShowPressure,
+                modifier = Modifier.testTag("host-pressure-show"),
+            )
+        } else if (onHidePressure != null && HostPressureHidePolicy.canHide(alert?.kind)) {
+            HostPressureHideRows(onHide = onHidePressure)
+        }
         HostServersSection(
             servers = state.servers,
             currentProjectId = currentProjectId,
         )
+    }
+}
+
+@Composable
+private fun HostPressureHideRows(onHide: (HostPressureHideMode) -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth().testTag("host-pressure-hide")) {
+        Text(
+            text = "이 기기에서 알림 숨기기",
+            style = MaterialTheme.typography.labelMedium,
+            color = AgentFlowTokens.colors.fg3,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+        )
+        HostPressureHideMode.entries.forEach { mode ->
+            NaraRow(
+                title = mode.label,
+                onClick = { onHide(mode) },
+                modifier = Modifier.testTag("host-pressure-hide-${mode.name}"),
+            )
+        }
     }
 }
 

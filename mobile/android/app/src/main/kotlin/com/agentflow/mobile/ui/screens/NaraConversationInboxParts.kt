@@ -13,13 +13,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -37,7 +42,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -47,6 +54,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationEntry
+import kotlinx.coroutines.delay
 
 internal object NaraInboxSiftPolicy {
     val PROTECTED_KINDS: Set<String> = setOf(
@@ -98,6 +106,7 @@ internal data class NaraDeckEntry(
     val icon: ImageVector = DsIcons.Info,
     val isCritical: Boolean = false,
     val onClick: (() -> Unit)? = null,
+    val startedAtEpochMs: Long? = null,
 )
 
 private val INACCESSIBLE_ERROR_CODES = setOf(
@@ -137,7 +146,20 @@ internal fun NaraPendingQueueBubble(
     noticeMessage: String? = null,
     controlsEnabled: Boolean = true,
 ) {
+    var sheetOpen by rememberSaveable { mutableStateOf(false) }
+    if (sheetOpen && items.isEmpty()) sheetOpen = false
     if (items.isEmpty() && noticeMessage.isNullOrBlank()) return
+    if (sheetOpen) {
+        NaraPendingQueueSheet(
+            items = items,
+            offline = offline,
+            controlsEnabled = controlsEnabled,
+            noticeMessage = noticeMessage,
+            onSendNow = onSendNow,
+            onCancel = onCancel,
+            onDismiss = { sheetOpen = false },
+        )
+    }
     val tokens = AgentFlowTokens.colors
     val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(
@@ -160,11 +182,7 @@ internal fun NaraPendingQueueBubble(
         val earlierCount = (items.size - 1).coerceAtLeast(0)
         val buttonsEnabled = !offline && controlsEnabled && !latest.busy
         if (earlierCount > 0) {
-            Text(
-                text = "기다리는 말 $earlierCount",
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.fg3,
-            )
+            PendingQueueOpenRow(earlierCount) { sheetOpen = true }
         }
         Column(
             modifier = Modifier
@@ -220,16 +238,145 @@ internal fun NaraPendingQueueBubble(
                 )
             }
             Text(
-                text = when {
-                    offline -> "연결이 끊겨 대기 말 작업을 잠시 잠갔어요."
-                    !controlsEnabled -> "지금은 대기 말을 바꾸거나 바로 보낼 수 없어요."
-                    else -> NaraStoppedWorkCopy.SEND_NOW_WARNING
-                },
+                text = queueGuideText(offline, controlsEnabled),
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg3,
             )
         }
     }
+}
+
+private fun queueGuideText(offline: Boolean, controlsEnabled: Boolean): String = when {
+    offline -> "연결이 끊겨 대기 말 작업을 잠시 잠갔어요."
+    !controlsEnabled -> "지금은 대기 말을 바꾸거나 바로 보낼 수 없어요."
+    else -> NaraStoppedWorkCopy.SEND_NOW_WARNING
+}
+
+@Composable
+private fun PendingQueueOpenRow(count: Int, onOpen: () -> Unit) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    val source = remember { MutableInteractionSource() }
+    val focused by source.collectIsFocusedAsState()
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .naraFocusBorder(focused, shape)
+            .clickable(
+                interactionSource = source,
+                indication = null,
+                role = Role.Button,
+                onClick = onOpen,
+            )
+            .padding(horizontal = AgentFlowSpacing.s2u)
+            .testTag("nara-queue-open"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
+        Text(
+            text = "기다리는 말 $count",
+            style = MaterialTheme.typography.labelMedium,
+            color = tokens.fg3,
+        )
+        Icon(
+            imageVector = DsIcons.Chevron,
+            contentDescription = null,
+            tint = tokens.fg4,
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+        )
+    }
+}
+
+@Composable
+private fun NaraPendingQueueSheet(
+    items: List<NaraQueuedMessageItem>,
+    offline: Boolean,
+    controlsEnabled: Boolean,
+    noticeMessage: String?,
+    onSendNow: (String) -> Unit,
+    onCancel: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    NaraSheet(title = "기다리는 말", onDismiss = onDismiss, sheetId = "session-queue") {
+        Text(
+            text = queueGuideText(offline, controlsEnabled),
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg2,
+            modifier = Modifier.fillMaxWidth().testTag("nara-queue-sheet-guide"),
+        )
+        if (!noticeMessage.isNullOrBlank()) {
+            Text(
+                text = noticeMessage,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg2,
+                modifier = Modifier.fillMaxWidth().testTag("nara-queue-sheet-notice"),
+            )
+        }
+        LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+            itemsIndexed(items, key = { _, item -> item.messageId }) { index, item ->
+                if (index > 0) HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                val enabled = !offline && controlsEnabled && !item.busy
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = AgentFlowSpacing.s2u)
+                        .testTag("nara-queue-sheet-row-${item.messageId}"),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    Text(
+                        text = item.text.ifBlank { "(첨부 또는 빈 말)" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (item.busy) {
+                            Text(
+                                text = "처리 중…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        QueueInlineButton(
+                            label = "지금 보내기",
+                            enabled = enabled,
+                            emphasized = true,
+                            onClick = { onSendNow(item.messageId) },
+                            testTag = "nara-queue-sheet-send-now-${item.messageId}",
+                        )
+                        QueueInlineButton(
+                            label = "취소",
+                            enabled = enabled,
+                            emphasized = false,
+                            onClick = { onCancel(item.messageId) },
+                            testTag = "nara-queue-sheet-cancel-${item.messageId}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberElapsedLabel(startedAtEpochMs: Long?): String? {
+    if (startedAtEpochMs == null) return null
+    var nowMs by remember(startedAtEpochMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(startedAtEpochMs) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    return WorkingElapsedFormatter.format(nowMs - startedAtEpochMs)
 }
 
 @Composable
@@ -383,6 +530,10 @@ private fun NaraDeckRow(
     testTag: String,
 ) {
     val tokens = AgentFlowTokens.colors
+    val detail = listOfNotNull(
+        rememberElapsedLabel(entry.startedAtEpochMs),
+        entry.detail?.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
     val rowShape = RoundedCornerShape(AgentFlowRadius.md)
     val clickableModifier = if (onClick != null) {
         val source = remember { MutableInteractionSource() }
@@ -422,9 +573,9 @@ private fun NaraDeckRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!entry.detail.isNullOrBlank()) {
+            if (detail.isNotEmpty()) {
                 Text(
-                    text = entry.detail,
+                    text = detail,
                     style = MaterialTheme.typography.labelMedium,
                     color = tokens.fg3,
                     maxLines = 1,

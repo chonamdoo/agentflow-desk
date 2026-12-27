@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,6 +17,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.model.SubagentItem
 import com.agentflow.mobile.core.model.SubagentStatus
 import com.agentflow.mobile.domain.subagent.SubagentItemNotice
 import com.agentflow.mobile.domain.subagent.SubagentUiState
+import com.agentflow.mobile.ui.components.ProgressRing
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 
 @Composable
@@ -172,7 +173,7 @@ private fun SubagentItemCard(
                     stats.toolUses?.let { add("도구 ${it}회") }
                     stats.totalTokens?.let { add("${it} tok") }
                     stats.durationMs?.let { ms ->
-                        if (ms >= 1_000L) add("${ms / 1_000L}초") else add("${ms}ms")
+                        if (ms >= 1_000L) add(WorkingElapsedFormatter.format(ms)) else add("${ms}ms")
                     }
                 }
                 if (parts.isNotEmpty()) {
@@ -190,7 +191,7 @@ private fun SubagentItemCard(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CircularProgressIndicator(
+                    ProgressRing(
                         modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                         strokeWidth = AgentFlowBorder.thick,
                         color = tokens.fg3,

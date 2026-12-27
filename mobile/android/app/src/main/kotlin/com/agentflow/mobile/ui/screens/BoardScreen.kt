@@ -14,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -53,6 +52,7 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
+import com.agentflow.mobile.ui.components.ProgressRing
 import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
@@ -227,7 +227,7 @@ fun BoardScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                     ) {
-                        CircularProgressIndicator(
+                        ProgressRing(
                             modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
                             strokeWidth = AgentFlowBorder.focus,
                             color = tokens.fg3,

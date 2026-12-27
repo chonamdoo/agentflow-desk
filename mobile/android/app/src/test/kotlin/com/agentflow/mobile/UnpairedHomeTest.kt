@@ -148,9 +148,14 @@ class UnpairedHomeTest {
         compose.onNodeWithText("연결한 뒤에 보낼 수 있어요.").assertDoesNotExist()
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = home.copy(connectionLost = true) }
-        compose.onNodeWithText("연결 끊김").assertIsDisplayed()
-        compose.onNodeWithTag("home-status-pill").performClick()
+        compose.onNodeWithText("Studio Mac에 다시 연결하는 중").assertIsDisplayed()
+        compose.onNodeWithText("다시 연결").assertDoesNotExist()
+        compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
+        compose.runOnIdle { home = home.copy(failedLoads = 2) }
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onNodeWithText("다시 연결").performClick()
         compose.runOnIdle { home = home.copy(authExpired = true) }
+        compose.onNodeWithTag("host-connection-line").assertDoesNotExist()
         compose.onNodeWithText("재연결 필요").assertIsDisplayed()
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = HomeUiState() }

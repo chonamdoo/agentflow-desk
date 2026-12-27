@@ -48,9 +48,22 @@ data class HostResourcesUiState(
     val serversLoaded: Boolean = false,
     val offline: Boolean = false,
     val sheetOpen: Boolean = false,
+    val hiddenPressureKind: HostPressureKind? = null,
 ) {
+    val isPressureHidden: Boolean
+        get() = !offline && hiddenPressureKind != null &&
+            HostResourcesFormatter.resolvePressureKind(resources) == hiddenPressureKind
+
+    val visiblePressure: HostResourcesSnapshotDto?
+        get() = when {
+            offline || resources == null -> null
+            !isPressureHidden -> resources
+            resources.diskLow -> resources.copy(pressureKind = HostPressureKind.DISK.wire)
+            else -> null
+        }
+
     val activePressureKind: HostPressureKind?
-        get() = if (offline) null else HostResourcesFormatter.resolvePressureKind(resources)
+        get() = HostResourcesFormatter.resolvePressureKind(visiblePressure)
 
     fun visibleProjectServers(currentProjectId: String?): List<HostLocalServerDto> =
         HostResourcesFormatter.sortAndFilterServers(
@@ -76,11 +89,13 @@ object HostResourcesUiReducer {
         servers: List<HostLocalServerDto>,
         serversLoaded: Boolean,
         offline: Boolean = previous.offline,
+        hiddenPressureKind: HostPressureKind? = previous.hiddenPressureKind,
     ): HostResourcesUiState = previous.copy(
         resources = resources,
         servers = servers,
         serversLoaded = serversLoaded,
         offline = offline,
+        hiddenPressureKind = hiddenPressureKind,
     )
 
     fun onOfflineChanged(

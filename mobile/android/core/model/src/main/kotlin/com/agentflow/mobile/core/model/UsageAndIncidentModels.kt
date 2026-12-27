@@ -96,7 +96,14 @@ data class LimitWindowRow(
     val resetsAtEpochMs: Long?,
     val stale: Boolean,
     val key: String = "",
-)
+    val measuredAtEpochMs: Long? = null,
+) {
+    val remainingPercent: Int?
+        get() = usedPercent?.let { (100 - it).coerceIn(0, 100) }
+
+    val isReached: Boolean
+        get() = level == LimitLevel.LIMITED || remainingPercent == 0
+}
 
 enum class BudgetLevel(val labelKo: String) {
     OK("정상"),

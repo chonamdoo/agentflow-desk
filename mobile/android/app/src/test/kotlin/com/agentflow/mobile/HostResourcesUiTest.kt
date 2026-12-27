@@ -42,6 +42,9 @@ import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 import com.agentflow.mobile.core.network.dto.HostResourcesSnapshotDto
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.ui.components.HostPressureHide
+import com.agentflow.mobile.ui.components.HostPressureHideMode
+import com.agentflow.mobile.ui.components.HostPressureHidePolicy
 import com.agentflow.mobile.ui.components.HostPressureKind
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesSheet
@@ -199,6 +202,49 @@ class HostResourcesUiTest {
 
         state = HostResourcesUiReducer.onOfflineChanged(state, offline = false)
         assertTrue(state.showServerCard("proj-a"))
+    }
+
+    @Test
+    fun hidingOverloadNeverHidesDiskAndEndsOnKindChangeCalmOrTimeout() {
+        val now = 1_000_000L
+        val untilCalm = HostPressureHidePolicy.start(HostPressureKind.CPU, HostPressureHideMode.UNTIL_CALM, now)!!
+        val oneHour = HostPressureHidePolicy.start(HostPressureKind.CPU, HostPressureHideMode.ONE_HOUR, now)!!
+        assertNull(HostPressureHidePolicy.start(HostPressureKind.DISK, HostPressureHideMode.ONE_HOUR, now))
+        assertNull(HostPressureHide.decode("disk||"))
+        assertEquals(oneHour, HostPressureHide.decode(oneHour.encode()))
+
+        assertNull(HostPressureHidePolicy.advance(untilCalm, HostPressureKind.MEMORY, now))
+        assertNull(HostPressureHidePolicy.advance(oneHour, HostPressureKind.MEMORY, now))
+        assertEquals(oneHour, HostPressureHidePolicy.advance(oneHour, null, now + 59 * 60_000L))
+        assertNull(HostPressureHidePolicy.advance(oneHour, HostPressureKind.CPU, now + 60 * 60_000L))
+
+        val calm = HostPressureHidePolicy.advance(untilCalm, HostPressureKind.DISK, now)!!
+        val flapped = HostPressureHidePolicy.advance(calm, HostPressureKind.CPU, now + 119_000L)!!
+        assertNull(flapped.calmSinceEpochMs)
+        assertNull(HostPressureHidePolicy.advance(calm, HostPressureKind.CPU, now + 120_000L))
+
+        val hidden = HostResourcesUiState(resources = cpuSnapshot, hiddenPressureKind = HostPressureKind.CPU)
+        assertEquals(HostPressureKind.DISK, hidden.activePressureKind)
+        assertFalse(hidden.copy(resources = cpuSnapshot.copy(diskLow = false)).showPressureCard())
+        assertTrue(hidden.copy(resources = memorySnapshot).showPressureCard())
+    }
+
+    @Test
+    fun sheetOffersTwoHideChoicesForOverloadButNoneForDisk() {
+        var uiState by mutableStateOf(HostResourcesUiState(resources = memorySnapshot, sheetOpen = true))
+        val chosen = mutableListOf<HostPressureHideMode>()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                HostResourcesSheetBody(state = uiState, currentProjectId = null, onHidePressure = { chosen += it })
+            }
+        }
+        compose.onNodeWithText("풀릴 때까지").performClick()
+        compose.onNodeWithText("1시간").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(HostPressureHideMode.UNTIL_CALM, HostPressureHideMode.ONE_HOUR), chosen)
+            uiState = uiState.copy(resources = diskSnapshot)
+        }
+        compose.onAllNodesWithTag("host-pressure-hide").assertCountEquals(0)
     }
 
     @Test
@@ -410,6 +456,7 @@ class HostResourcesUiTest {
                         HostResourcesSheetBody(
                             state = uiState,
                             currentProjectId = "proj-a",
+                            onHidePressure = {},
                         )
                     }
                 }

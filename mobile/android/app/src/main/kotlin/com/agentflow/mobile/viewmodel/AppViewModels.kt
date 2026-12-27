@@ -318,6 +318,8 @@ class HomeViewModel internal constructor(
                         errorMessage = null,
                         authExpired = false,
                         connectionLost = false,
+                        failedLoads = 0,
+                        reconnectRequested = false,
                     )
                     onClearAlerts()
                     return@collect
@@ -362,10 +364,12 @@ class HomeViewModel internal constructor(
         val reduction = HomeReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
-        if (intent == HomeUiIntent.Refresh) {
+        if (intent == HomeUiIntent.Refresh || intent == HomeUiIntent.Reconnect) {
             refresh()
         }
     }
+
+    fun reconnect() = dispatch(HomeUiIntent.Reconnect)
 
     fun selectFilter(filter: BoardFilter) = dispatch(HomeUiIntent.SelectFilter(filter))
 

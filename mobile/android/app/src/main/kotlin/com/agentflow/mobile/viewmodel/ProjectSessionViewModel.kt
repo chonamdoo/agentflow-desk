@@ -85,6 +85,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @Immutable
 data class SessionWorkItemsUiState(
@@ -865,7 +866,6 @@ class ProjectSessionViewModel internal constructor(
                 inputText = restoredDraft.composer.text,
                 attachments = restoredDraft.composer.attachments,
                 isLoading = true,
-                turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
                 recall = restoredRecall,
                 subagents = resetSubagents,
             )
@@ -3738,9 +3738,17 @@ class ProjectSessionViewModel internal constructor(
         return outcome
     }
 
-    private fun resolveTurnStartMs(serverUpdatedAtEpochMs: Long): Long {
+    private fun resolveTurnStartMs(
+        serverStartedAtEpochMs: Long?,
+        currentStartedAtEpochMs: Long?,
+        serverUpdatedAtEpochMs: Long,
+    ): Long {
         val now = clockMs()
-        return if (serverUpdatedAtEpochMs in 1L..now) serverUpdatedAtEpochMs else now
+        val serverStart = serverStartedAtEpochMs?.takeIf { it in 1L..now }
+            ?: return currentStartedAtEpochMs ?: serverUpdatedAtEpochMs.takeIf { it in 1L..now } ?: now
+        val sameMoment = currentStartedAtEpochMs != null &&
+            abs(currentStartedAtEpochMs - serverStart) < TURN_START_TOLERANCE_MS
+        return if (sameMoment) currentStartedAtEpochMs else serverStart
     }
 
     private fun applyLoadedDetail(
@@ -3772,7 +3780,11 @@ class ProjectSessionViewModel internal constructor(
             lastProgressTurnId = null
         }
         val resolvedTurnStart = if (turnActive) {
-            current.turnStartedAtEpochMs ?: resolveTurnStartMs(mergedSession.updatedAtEpochMs)
+            resolveTurnStartMs(
+                serverStartedAtEpochMs = detail.activeTurnStartedAtEpochMs,
+                currentStartedAtEpochMs = current.turnStartedAtEpochMs,
+                serverUpdatedAtEpochMs = mergedSession.updatedAtEpochMs,
+            )
         } else {
             null
         }
@@ -4066,6 +4078,7 @@ class ProjectSessionViewModel internal constructor(
         const val MAX_POLL_BACKOFF_MS = 15_000L
         const val MAX_ACTIVE_POLLS = 310
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4
+        const val TURN_START_TOLERANCE_MS = 3_000L
         const val MAX_TERMINAL_TURN_IDS = 64
         const val MAX_SILENT_POLL_FAILURES = 3
         const val SIDE_CHAT_MAX_POLLS = 120

@@ -1212,6 +1212,10 @@ object DeskMappers {
             ?.let { turnId -> dto.turns.firstOrNull { it.id == turnId }?.status }
             ?.let { status -> com.agentflow.mobile.core.model.resolveOuterTurnState(status) }
         val followups = extractActiveFollowups(sortedItems, threadsById, session.sessionId)
+        val activeTurnStartedAt = dto.turns
+            .filter { it.sessionId.isBlank() || it.sessionId == session.sessionId }
+            .lastOrNull { it.status.trim().lowercase() in STARTED_TURN_STATUSES }
+            ?.startedAt
         return ProjectSessionDetail(
             session = session,
             messages = messages,
@@ -1223,8 +1227,11 @@ object DeskMappers {
             completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
             automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
             followups = followups,
+            activeTurnStartedAtEpochMs = parseInstantMs(activeTurnStartedAt),
         )
     }
+
+    private val STARTED_TURN_STATUSES = setOf("running", "starting")
 
     fun mapSessionWindow(
         dto: SessionWindowResponseDto,
@@ -1661,6 +1668,8 @@ object DeskMappers {
                         resetsAtEpochMs = parseInstantMs(window.resetsAt),
                         stale = window.stale,
                         key = "${window.provider}:$resolvedAccountId:${window.windowId}",
+                        measuredAtEpochMs = window.usedPercentAt?.takeIf { window.usedPercent != null }?.let(::parseInstantMs)
+                            ?: parseInstantMs(window.observedAt),
                     )
                 }
             },

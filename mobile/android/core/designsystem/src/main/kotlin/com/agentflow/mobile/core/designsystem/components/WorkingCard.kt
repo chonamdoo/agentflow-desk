@@ -68,6 +68,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
@@ -232,11 +233,12 @@ data class WorkingCardModel(
 object WorkingElapsedFormatter {
     fun format(elapsedMs: Long, completed: Boolean = false): String {
         val clamped = elapsedMs.coerceAtLeast(0L)
-        if (clamped >= 60_000L) {
-            val totalSeconds = clamped / 1000L
-            val minutes = totalSeconds / 60L
-            val seconds = totalSeconds % 60L
-            return "$minutes:${seconds.toString().padStart(2, '0')}"
+        val totalSeconds = clamped / 1000L
+        if (totalSeconds >= 3_600L) {
+            return "${totalSeconds / 3_600L}시간 ${totalSeconds % 3_600L / 60L}분"
+        }
+        if (totalSeconds >= 60L) {
+            return "${totalSeconds / 60L}분 ${totalSeconds % 60L}초"
         }
         if (completed) {
             val tenths = (clamped / 100.0).roundToLong()
@@ -244,7 +246,7 @@ object WorkingElapsedFormatter {
             val frac = tenths % 10L
             return if (frac == 0L) "${whole}초" else "${whole}.${frac}초"
         }
-        return "${clamped / 1000L}초"
+        return "${totalSeconds}초"
     }
 }
 
@@ -1041,16 +1043,21 @@ private fun WorkingSpinnerRing(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val transition = rememberInfiniteTransition(label = "working-spinner")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "working-spinner-angle",
-    )
+    val angle = if (LocalNaraMotionPaused.current) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "working-spinner")
+        val moving by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "working-spinner-angle",
+        )
+        moving
+    }
     Canvas(modifier = modifier.size(size)) {
         val strokeWidth = (this.size.minDimension * 0.22f).coerceAtLeast(1.6.dp.toPx())
         rotate(degrees = angle) {

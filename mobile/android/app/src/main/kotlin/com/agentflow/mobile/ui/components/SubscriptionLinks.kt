@@ -81,6 +81,10 @@ internal fun SubscriptionLimit.remainingLabel(): String = when (state) {
     else -> "미확인"
 }
 
+@Composable
+private fun SubscriptionLimit.remainingColor() =
+    if (state == "available" && remainingPercent == 0) AgentFlowTokens.colors.failed else AgentFlowTokens.colors.fg
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SubscriptionStrip(
@@ -138,7 +142,7 @@ internal fun SubscriptionStrip(
                                     strokeWidth = AgentFlowBorder.thick,
                                 )
                             }
-                            Text(row.remainingLabel(), color = colors.fg, style = MaterialTheme.typography.labelMedium)
+                            Text(row.remainingLabel(), color = row.remainingColor(), style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
@@ -159,7 +163,7 @@ internal fun SubscriptionStrip(
         ) {
             SheetHeaderBar(row.displayName) { selected = null }
             row.label?.let { Text(it, color = colors.fg2) }
-            Text(row.remainingLabel(), color = colors.fg)
+            Text(row.remainingLabel(), color = row.remainingColor())
             val now = System.currentTimeMillis()
             row.resetsAtEpochMs?.takeIf { it > now }?.let { Text(UiFormat.resetsLabel(now, it), color = colors.fg2) }
             row.observedAtEpochMs?.takeIf { it in 1..now }?.let { Text("${UiFormat.relativeAgo(now, it)} 확인", color = colors.fg2) }
