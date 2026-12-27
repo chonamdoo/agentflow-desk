@@ -1124,25 +1124,33 @@ pub fn resolve_local_slash_command_for_provider(
     if let Some(ws) = workspace_dir {
         for dir in provider.descriptor().skills.project_command_dirs {
             if has_existing_symlinked_provider_root(ws, dir) {
-                return None;
+                continue;
             }
             let path = ws.join(dir).join(&rel_path);
-            if fs::symlink_metadata(&path).is_ok() {
-                let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
-                    return None;
-                };
-                return parse_local_markdown_entry(&raw, command_name, "slash_command");
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                        return None;
+                    };
+                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
             }
         }
     }
     if let Some(home) = home_dir {
         for dir in provider.descriptor().skills.user_command_dirs {
             let path = home.join(dir).join(&rel_path);
-            if fs::symlink_metadata(&path).is_ok() {
-                let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
-                    return None;
-                };
-                return parse_local_markdown_entry(&raw, command_name, "slash_command");
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                        return None;
+                    };
+                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
             }
         }
     }
@@ -5589,6 +5597,119 @@ mod tests {
                             "sym-cmd",
                         )
                         .is_none()
+                    );
+                }
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn round2_user_dir_order_symlink_root_skip_and_access_error_fail_closed() {
+        let root = std::env::temp_dir().join(format!("af-slash-r2-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        for provider in SupportedProvider::ALL {
+            let desc = provider.descriptor();
+            if let Some(primary_user) = desc.skills.user_dir
+                && let Some(extra_user) = desc.skills.extra_user_dirs.first()
+            {
+                let slug = format!("dup-user-{}", provider.id());
+                let primary_dir = home_dir.join(primary_user).join(&slug);
+                let extra_dir = home_dir.join(extra_user).join(&slug);
+                fs::create_dir_all(&primary_dir).unwrap();
+                fs::create_dir_all(&extra_dir).unwrap();
+                fs::write(
+                    primary_dir.join("SKILL.md"),
+                    format!("---\nname: {slug}\ndescription: primary\n---\nPRIMARY_BODY\n"),
+                )
+                .unwrap();
+                fs::write(
+                    extra_dir.join("SKILL.md"),
+                    format!("---\nname: {slug}\ndescription: extra\n---\nEXTRA_BODY\n"),
+                )
+                .unwrap();
+                let resolved = resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    &slug,
+                )
+                .expect("primary user skill wins");
+                assert_eq!(
+                    resolved.instructions_md,
+                    "PRIMARY_BODY",
+                    "{}",
+                    provider.id()
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let outside = root.join("outside-cmds");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(
+                outside.join("shared-cmd.md"),
+                "---\ndescription: outside\n---\nOUTSIDE\n",
+            )
+            .unwrap();
+            for provider in SupportedProvider::ALL {
+                let Some(proj_cmd_dir) = provider.descriptor().skills.project_command_dirs.first()
+                else {
+                    continue;
+                };
+                let Some(user_cmd_dir) = provider.descriptor().skills.user_command_dirs.first()
+                else {
+                    continue;
+                };
+                let user_cmd_file = home_dir.join(user_cmd_dir).join("shared-cmd.md");
+                fs::create_dir_all(user_cmd_file.parent().unwrap()).unwrap();
+                fs::write(&user_cmd_file, "---\ndescription: user\n---\nUSER_OK\n").unwrap();
+
+                let sym_ws = root.join(format!("ws-sym-{}", provider.id()));
+                let proj_cmd_path = sym_ws.join(proj_cmd_dir);
+                fs::create_dir_all(proj_cmd_path.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&outside, &proj_cmd_path).unwrap();
+                let resolved = resolve_local_slash_command_for_provider(
+                    Some(&sym_ws),
+                    Some(&home_dir),
+                    provider,
+                    "shared-cmd",
+                )
+                .expect("symlinked project command root skips project layer and runs user command");
+                assert_eq!(resolved.instructions_md, "USER_OK");
+
+                let denied_ws = root.join(format!("ws-denied-{}", provider.id()));
+                let denied_dir = denied_ws.join(proj_cmd_dir);
+                fs::create_dir_all(&denied_dir).unwrap();
+                fs::write(
+                    denied_dir.join("shared-cmd.md"),
+                    "---\ndescription: proj\n---\nPROJ_SECRET\n",
+                )
+                .unwrap();
+                let is_root = fs::metadata(&denied_dir).is_ok()
+                    && std::env::var("EUID").as_deref() == Ok("0");
+                if !is_root {
+                    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o000)).unwrap();
+                    let denied = resolve_local_slash_command_for_provider(
+                        Some(&denied_ws),
+                        Some(&home_dir),
+                        provider,
+                        "shared-cmd",
+                    );
+                    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                    assert!(
+                        denied.is_none(),
+                        "non-NotFound metadata error must fail closed without falling back to user command"
                     );
                 }
             }

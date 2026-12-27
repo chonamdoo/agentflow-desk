@@ -20,7 +20,6 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 const MAX_LISTED_FILES: usize = 5_000;
 const MAX_SLASH_COMMANDS: usize = 500;
 const MAX_SLASH_COMMAND_DEPTH: usize = 8;
-const MAX_COMMAND_HEAD_BYTES: u64 = 8_192;
 const MAX_SLASH_DESCRIPTION_CHARS: usize = 200;
 const MAX_ARGUMENT_HINT_CHARS: usize = 80;
 
@@ -581,19 +580,30 @@ pub(super) fn read_slash_commands_for_context(
                 );
             }
         }
-        for (dir, _) in crate::providers::feature_flags::user_skill_dirs() {
-            if !provider_filter
-                .allows_dir(|provider| provider.descriptor().skills.reads_user_skill_dir(dir))
-            {
-                continue;
+        match provider_filter {
+            CommandProviderFilter::Only(provider) => {
+                for dir in provider.descriptor().skills.user_skill_dirs() {
+                    if !has_symlinked_ancestor_under(home, dir) {
+                        scan_skills_dir(
+                            &home.join(dir),
+                            crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
+                            &mut out,
+                        );
+                    }
+                }
             }
-            if !has_symlinked_ancestor_under(home, dir) {
-                scan_skills_dir(
-                    &home.join(dir),
-                    crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
-                    &mut out,
-                );
+            CommandProviderFilter::All => {
+                for (dir, _) in crate::providers::feature_flags::user_skill_dirs() {
+                    if !has_symlinked_ancestor_under(home, dir) {
+                        scan_skills_dir(
+                            &home.join(dir),
+                            crate::providers::feature_flags::sole_reader_of_user_skill_dir(dir),
+                            &mut out,
+                        );
+                    }
+                }
             }
+            CommandProviderFilter::SharedOnly => {}
         }
     }
     if let Some(root) = root {
@@ -666,6 +676,21 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn read_validated_markdown(path: &Path, max_bytes: u64) -> Option<String> {
+    let (file, meta) = af_skill_bundle::fs_no_follow::open_regular_no_follow(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let (_, body) = split_front_matter(&text);
+    (!body.trim().is_empty()).then_some(text)
+}
+
 fn scan_skills_dir(
     skills_dir: &Path,
     provider: Option<&'static str>,
@@ -674,6 +699,8 @@ fn scan_skills_dir(
     let Ok(read_dir) = fs::read_dir(skills_dir) else {
         return;
     };
+    let max_skill_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
+        + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
     let mut entries: Vec<_> = read_dir.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -695,8 +722,10 @@ fn scan_skills_dir(
             continue;
         }
         let skill_md = entry.path().join("SKILL.md");
-        if is_regular_non_symlink_file(&skill_md) {
-            let (description, argument_hint) = read_command_metadata(&skill_md);
+        if is_regular_non_symlink_file(&skill_md)
+            && let Some(text) = read_validated_markdown(&skill_md, max_skill_bytes)
+        {
+            let (description, argument_hint) = parse_command_metadata(&text);
             out.push(SlashCommandEntry {
                 name,
                 description,
@@ -778,39 +807,12 @@ fn scan_provider_commands_dir(
             if out.len() >= MAX_SLASH_COMMANDS {
                 break;
             }
-            let Ok((file, meta)) = af_skill_bundle::fs_no_follow::open_regular_no_follow(&path)
-            else {
+            let Some(text) = read_validated_markdown(&path, max_command_bytes) else {
                 if let Some(set) = blocked.as_deref_mut() {
                     set.insert(name);
                 }
                 continue;
             };
-            if meta.len() > max_command_bytes {
-                if let Some(set) = blocked.as_deref_mut() {
-                    set.insert(name);
-                }
-                continue;
-            }
-            let mut raw = Vec::new();
-            if file
-                .take(max_command_bytes + 1)
-                .read_to_end(&mut raw)
-                .is_err()
-                || raw.len() as u64 > max_command_bytes
-            {
-                if let Some(set) = blocked.as_deref_mut() {
-                    set.insert(name);
-                }
-                continue;
-            }
-            let text = String::from_utf8_lossy(&raw);
-            let (_, body) = split_front_matter(&text);
-            if body.trim().is_empty() {
-                if let Some(set) = blocked.as_deref_mut() {
-                    set.insert(name);
-                }
-                continue;
-            }
             let (description, argument_hint) = parse_command_metadata(&text);
             out.push(SlashCommandEntry {
                 name,
@@ -868,16 +870,6 @@ fn has_symlinked_ancestor_under(base: &Path, rel_dir: &str) -> bool {
         }
     }
     false
-}
-
-fn read_command_metadata(path: &Path) -> (String, Option<String>) {
-    let Ok((file, _)) = af_skill_bundle::fs_no_follow::open_regular_no_follow(path) else {
-        return (String::new(), None);
-    };
-    let mut buf = Vec::new();
-    let _ = file.take(MAX_COMMAND_HEAD_BYTES).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    parse_command_metadata(&text)
 }
 
 fn parse_command_metadata(text: &str) -> (String, Option<String>) {

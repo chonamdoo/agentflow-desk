@@ -1761,6 +1761,34 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
         "prec-user-vs-af",
         "af desc",
     );
+    write_skill(
+        &home_dir,
+        ".gemini/antigravity-cli/skills",
+        "agy-user-dup",
+        "agy primary desc",
+    );
+    write_skill(
+        &home_dir,
+        ".agents/skills",
+        "agy-user-dup",
+        "agents extra desc",
+    );
+    fs::write(
+        proj_dir.join(".claude/commands/bad-utf8-cmd.md"),
+        [0xff, 0xfe, 0x61],
+    )
+    .expect("write bad utf8 cmd");
+    let empty_skill_dir = proj_dir.join(".claude/skills/empty-body-skill");
+    fs::create_dir_all(&empty_skill_dir).expect("mkdir empty skill");
+    fs::write(
+        empty_skill_dir.join("SKILL.md"),
+        "---\ndescription: empty body\n---\n   \n",
+    )
+    .expect("write empty skill");
+    let bad_utf8_skill_dir = proj_dir.join(".claude/skills/bad-utf8-skill");
+    fs::create_dir_all(&bad_utf8_skill_dir).expect("mkdir bad utf8 skill");
+    fs::write(bad_utf8_skill_dir.join("SKILL.md"), [0xff, 0xfe, 0x62])
+        .expect("write bad utf8 skill");
 
     write_skill(
         &outside_dir,
@@ -1883,6 +1911,9 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
             assert!(find(arr, "btw").is_none(), "url={url}");
             assert!(find(arr, "single-file").is_none(), "url={url}");
             assert!(find(arr, "empty-override").is_none(), "url={url}");
+            assert!(find(arr, "bad-utf8-cmd").is_none(), "url={url}");
+            assert!(find(arr, "empty-body-skill").is_none(), "url={url}");
+            assert!(find(arr, "bad-utf8-skill").is_none(), "url={url}");
             assert!(find(arr, "escaped-user-skill").is_none(), "url={url}");
             assert!(find(arr, "escaped-user-cmd").is_none(), "url={url}");
             assert!(find(arr, "linked-leaf").is_none(), "url={url}");
@@ -1933,6 +1964,13 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                 assert_eq!(
                     find(arr, "prec-user-vs-af").expect("prec")["description"],
                     "user desc",
+                    "url={url}"
+                );
+            }
+            if desc.skills.user_dir == Some(".gemini/antigravity-cli/skills") {
+                assert_eq!(
+                    find(arr, "agy-user-dup").expect("agy dup")["description"],
+                    "agy primary desc",
                     "url={url}"
                 );
             }
