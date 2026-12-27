@@ -583,7 +583,7 @@ impl BotsDb<'_> {
         bot_id: &str,
         owner_confirmed: bool,
         actor: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<String, DbError> {
         if !is_valid_knowledge_folder_id(folder_id) {
             return Err(invalid_folder("Invalid knowledge folder id."));
         }
@@ -620,7 +620,7 @@ impl BotsDb<'_> {
                         "actor": actor,
                     }),
                 )?;
-                Ok(())
+                Ok(canonical_bot_id)
             })
         })
     }
@@ -628,11 +628,11 @@ impl BotsDb<'_> {
     pub fn list_bot_knowledge_folders(
         &self,
         bot_id: &str,
-    ) -> Result<Vec<BotKnowledgeFolderView>, DbError> {
+    ) -> Result<(String, Vec<BotKnowledgeFolderView>), DbError> {
         self.with_conn(|conn| {
             let canonical_bot_id = resolve_canonical_bot_id(conn, bot_id)?;
             let folders = list_knowledge_folders_on_conn(conn)?;
-            Ok(folders
+            let views = folders
                 .iter()
                 .filter_map(|folder| {
                     let binding = folder
@@ -643,7 +643,8 @@ impl BotsDb<'_> {
                     (view.explicitly_bound || view.effective_access != KNOWLEDGE_ACCESS_NONE)
                         .then_some(view)
                 })
-                .collect())
+                .collect();
+            Ok((canonical_bot_id, views))
         })
     }
 

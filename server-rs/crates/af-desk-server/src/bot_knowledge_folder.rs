@@ -262,15 +262,21 @@ fn version_matches(expected: &str, actual: &str) -> bool {
     expected.as_bytes().ct_eq(actual.as_bytes()).into()
 }
 
-type FileLockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+type FileLockMap = HashMap<String, Weak<tokio::sync::Mutex<()>>>;
 
-fn acquire_file_write_lock(folder_id: &str, rel_path: &str) -> Arc<tokio::sync::Mutex<()>> {
+fn canonical_file_lock_key(root_path: &str, rel_path: &str) -> String {
+    let joined = Path::new(root_path).join(rel_path);
+    let normalized = joined.to_string_lossy().replace('\\', "/");
+    fold_segment_ascii_lower(&normalized)
+}
+
+fn acquire_file_write_lock(root_path: &str, rel_path: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<FileLockMap>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = map_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (folder_id.to_string(), rel_path.to_string());
+    let key = canonical_file_lock_key(root_path, rel_path);
     if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
@@ -1676,11 +1682,7 @@ pub async fn handle_bot_knowledge_folder_route(
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| db.list_bot_knowledge_folders(&bid)).await;
         return Some(match res {
-            Ok(views) => {
-                let canonical_bot_id = views
-                    .first()
-                    .map(|v| v.bot_id.clone())
-                    .unwrap_or_else(|| bot_id.clone());
+            Ok((canonical_bot_id, views)) => {
                 let items: Vec<Value> = views
                     .iter()
                     .map(|v| bot_folder_view_to_json(v, include_root_path))
@@ -1709,6 +1711,8 @@ pub async fn handle_bot_knowledge_folder_route(
     match parts.as_slice() {
         [fid] => match *method {
             Method::GET => {
+                let scope = crate::routes_batch3::request_read_scope(ctx);
+                let restricted = scope.is_restricted();
                 let bid = bot_id.clone();
                 let fid_s = (*fid).to_string();
                 let res = run_db(ctx.db, move |db| {
@@ -1716,15 +1720,30 @@ pub async fn handle_bot_knowledge_folder_route(
                 })
                 .await;
                 Some(match res {
-                    Ok(view) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({
-                            "botId": view.bot_id,
-                            "folder": bot_folder_view_to_json(&view, include_root_path),
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(view) => {
+                        if restricted
+                            && (!view.explicitly_bound
+                                || view.allowed_subpaths_invalid
+                                || view.effective_access == KNOWLEDGE_ACCESS_NONE)
+                        {
+                            return Some(
+                                FolderError::not_found(
+                                    "knowledge_folder_not_found",
+                                    format!("Knowledge folder {fid} not found"),
+                                )
+                                .into_response(ctx),
+                            );
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({
+                                "botId": view.bot_id,
+                                "folder": bot_folder_view_to_json(&view, include_root_path),
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -1825,11 +1844,11 @@ pub async fn handle_bot_knowledge_folder_route(
                 })
                 .await;
                 Some(match res {
-                    Ok(()) => {
+                    Ok(canonical_bot_id) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         json_response_opts(
                             StatusCode::OK,
-                            &json!({ "ok": true, "botId": bot_id, "folderId": fid }),
+                            &json!({ "ok": true, "botId": canonical_bot_id, "folderId": fid }),
                             ctx.csp_host,
                             ctx.skip_csp,
                         )
@@ -2079,52 +2098,73 @@ pub async fn handle_bot_knowledge_folder_route(
                         .into_response(ctx),
                     );
                 }
-                let file_lock = acquire_file_write_lock(fid, &rel_path);
-                let _guard = file_lock.lock().await;
                 let root_path = view.root_path.clone();
                 let fid_owned = (*fid).to_string();
                 let rel_owned = rel_path.clone();
                 let content_owned = parsed.content;
                 let expected_version = parsed.expected_version;
-                let (byte_len, version) = match run_fs_blocking(move || {
-                    let root = open_validated_root(&root_path, &data_dir, home.as_deref())?;
-                    write_note_atomic_pinned(
-                        &fid_owned,
-                        &rel_owned,
-                        &root,
-                        &segments,
-                        &content_owned,
-                        append,
-                        expected_version.as_deref(),
-                    )
-                })
-                .await
-                {
-                    Ok(res) => res,
-                    Err(err) => return Some(err.into_response(ctx)),
-                };
-                let ev_fid = (*fid).to_string();
                 let ev_bid = view.bot_id.clone();
-                let ev_rel = rel_path.clone();
                 let ev_mode = mode.to_string();
-                let ev_ver = version.clone();
                 let ev_actor = ctx.actor.to_string();
-                if let Err(err) = run_db(ctx.db, move |db| {
-                    db.record_knowledge_folder_write_event(RecordKnowledgeFolderWriteEventInput {
-                        folder_id: &ev_fid,
-                        bot_id: &ev_bid,
-                        rel_path: &ev_rel,
-                        mode: &ev_mode,
-                        byte_len,
-                        sha256: &ev_ver,
-                        actor: &ev_actor,
+                let db_arc = Arc::clone(ctx.db);
+                let rt_arc = Arc::clone(ctx.realtime);
+                let outcome = tokio::spawn(async move {
+                    let file_lock = acquire_file_write_lock(&root_path, &rel_owned);
+                    let _guard = file_lock.lock().await;
+                    let fs_fid = fid_owned.clone();
+                    let fs_rel = rel_owned.clone();
+                    let fs_root = root_path;
+                    let (byte_len, version) = run_fs_blocking(move || {
+                        let root = open_validated_root(&fs_root, &data_dir, home.as_deref())?;
+                        write_note_atomic_pinned(
+                            &fs_fid,
+                            &fs_rel,
+                            &root,
+                            &segments,
+                            &content_owned,
+                            append,
+                            expected_version.as_deref(),
+                        )
                     })
+                    .await
+                    .map_err(WriteOutcomeError::Folder)?;
+                    let ev_fid = fid_owned;
+                    let ev_rel = rel_owned;
+                    let ev_ver = version.clone();
+                    run_db(&db_arc, move |db| {
+                        db.record_knowledge_folder_write_event(
+                            RecordKnowledgeFolderWriteEventInput {
+                                folder_id: &ev_fid,
+                                bot_id: &ev_bid,
+                                rel_path: &ev_rel,
+                                mode: &ev_mode,
+                                byte_len,
+                                sha256: &ev_ver,
+                                actor: &ev_actor,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(WriteOutcomeError::Db)?;
+                    sync_db_events_and_notify(&db_arc, &rt_arc).await;
+                    Ok::<(usize, String), WriteOutcomeError>((byte_len, version))
                 })
-                .await
-                {
-                    return Some(db_error_response(err, &b1));
-                }
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                .await;
+                let (byte_len, version) = match outcome {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(WriteOutcomeError::Folder(err))) => return Some(err.into_response(ctx)),
+                    Ok(Err(WriteOutcomeError::Db(err))) => return Some(db_error_response(err, &b1)),
+                    Err(_) => {
+                        return Some(
+                            FolderError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "knowledge_write_task_failed",
+                                "Knowledge note write task failed unexpectedly.",
+                            )
+                            .into_response(ctx),
+                        );
+                    }
+                };
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
@@ -2148,6 +2188,11 @@ pub async fn handle_bot_knowledge_folder_route(
         },
         _ => None,
     }
+}
+
+enum WriteOutcomeError {
+    Folder(FolderError),
+    Db(DbError),
 }
 
 #[cfg(test)]
@@ -2242,6 +2287,22 @@ mod tests {
         ));
         assert!(!is_path_within_allowed_subpaths("other/d.md", &allowed));
         assert!(is_path_within_allowed_subpaths("any/e.md", &[]));
+    }
+
+    #[test]
+    fn canonical_lock_key_folds_case_and_overlapping_roots() {
+        assert_eq!(
+            canonical_file_lock_key("/tmp/kb", "team/Note.md"),
+            canonical_file_lock_key("/tmp/kb", "team/note.md")
+        );
+        assert_eq!(
+            canonical_file_lock_key("/tmp/kb", "team/notes/todo.md"),
+            canonical_file_lock_key("/tmp/kb/team", "notes/todo.md")
+        );
+        assert_ne!(
+            canonical_file_lock_key("/tmp/kb", "team/a.md"),
+            canonical_file_lock_key("/tmp/kb", "team/b.md")
+        );
     }
 
     #[test]

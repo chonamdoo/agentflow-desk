@@ -2314,6 +2314,7 @@ async fn material_ref_queued_session_message_rejects_edit_and_allows_delete() {
     harness.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     let harness = Harness::start("d27kf", None).await;
@@ -2383,11 +2384,18 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
         assert_eq!(st, StatusCode::CREATED, "{body}");
     }
 
-    for (bid, slug, harness_name, pid) in [
-        ("bot-a", "bot-a", "claude", "proj-a"),
-        ("bot-b", "bot-b-slug", "codex", "proj-a"),
-        ("bot-c", "bot-c", "agy", "proj-b"),
-        ("knowledge-folders", "kf-colliding-bot", "codex", "proj-b"),
+    let provider_ids: Vec<&str> = af_desk_server::providers::registered_descriptors()
+        .map(|d| d.id)
+        .collect();
+    assert!(!provider_ids.is_empty(), "expected registered providers");
+    let pick_provider = |idx: usize| provider_ids[idx % provider_ids.len()];
+
+    for (bid, slug, provider_idx, pid) in [
+        ("bot-a", "bot-a", 0, "proj-a"),
+        ("bot-b", "bot-b-slug", 1, "proj-a"),
+        ("bot-c", "bot-c", 2, "proj-b"),
+        ("bot-empty", "bot-empty-slug", 0, "proj-a"),
+        ("knowledge-folders", "kf-colliding-bot", 1, "proj-b"),
     ] {
         let (st, _, body) = request_with_body(
             harness.port(),
@@ -2399,7 +2407,7 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
                 "slug": slug,
                 "displayName": bid,
                 "role": "general",
-                "agentHarness": harness_name,
+                "agentHarness": pick_provider(provider_idx),
                 "projectId": pid
             })),
         )
@@ -2878,16 +2886,40 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
         "{ro_write}"
     );
 
-    let (st, _, collide_reg) = request_with_body(
-        harness.port(),
-        Some(&mobile_std),
-        Method::GET,
-        "/api/bots/knowledge-folders/memory",
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND, "{collide_reg}");
-    assert_eq!(collide_reg["error"]["code"], "knowledge_folder_not_found");
+    for (method, path, expected_status, expected_code) in [
+        (
+            Method::GET,
+            "/api/bots/knowledge-folders/memory",
+            StatusCode::NOT_FOUND,
+            "knowledge_folder_not_found",
+        ),
+        (
+            Method::GET,
+            "/api/bots/knowledge-folders/tone",
+            StatusCode::NOT_FOUND,
+            "knowledge_folder_not_found",
+        ),
+        (
+            Method::GET,
+            "/api/bots/knowledge-folders/approvals",
+            StatusCode::NOT_FOUND,
+            "knowledge_folder_not_found",
+        ),
+        (
+            Method::POST,
+            "/api/bots/knowledge-folders/approvals",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ),
+    ] {
+        let (st, _, collide_reg) =
+            request_with_body(harness.port(), Some(TOKEN), method.clone(), path, None).await;
+        assert_eq!(st, expected_status, "{method} {path}: {collide_reg}");
+        assert_eq!(
+            collide_reg["error"]["code"], expected_code,
+            "{method} {path}: {collide_reg}"
+        );
+    }
 
     let (st, _, collide_bot) = request_with_body(
         harness.port(),
@@ -2899,6 +2931,21 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{collide_bot}");
     assert_eq!(collide_bot["error"]["code"], "bot_not_found");
+
+    let (st, _, empty_list) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        "/api/bots/bot-empty-slug/knowledge-folders",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{empty_list}");
+    assert_eq!(empty_list["botId"], "bot-empty", "{empty_list}");
+    assert!(
+        empty_list["folders"].as_array().is_some_and(Vec::is_empty),
+        "{empty_list}"
+    );
 
     let (st, _, unknown_reg) = request_with_body(
         harness.port(),
@@ -2971,6 +3018,35 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{scoped_other}");
+
+    let (st, _, scoped_bot_other) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        &format!("/api/bots/bot-a/knowledge-folders/{other_folder_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{scoped_bot_other}");
+    assert_eq!(
+        scoped_bot_other["error"]["code"],
+        "knowledge_folder_not_found"
+    );
+    assert!(
+        !scoped_bot_other.to_string().contains("Foreign Only KB"),
+        "{scoped_bot_other}"
+    );
+
+    let (st, _, deleted_slug) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::DELETE,
+        &format!("/api/bots/bot-b-slug/knowledge-folders/{folder_id}?confirmedByOwner=true"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deleted_slug}");
+    assert_eq!(deleted_slug["botId"], "bot-b", "{deleted_slug}");
 
     let db = harness.open_db();
     db.with_conn(|conn| {

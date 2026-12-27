@@ -50,7 +50,7 @@ impl DeskDb {
         bot_id: &str,
         owner_confirmed: bool,
         actor: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<String, DbError> {
         self.bots()
             .delete_knowledge_folder_binding(folder_id, bot_id, owner_confirmed, actor)
     }
@@ -58,7 +58,7 @@ impl DeskDb {
     pub fn list_bot_knowledge_folders(
         &self,
         bot_id: &str,
-    ) -> Result<Vec<BotKnowledgeFolderView>, DbError> {
+    ) -> Result<(String, Vec<BotKnowledgeFolderView>), DbError> {
         self.bots().list_bot_knowledge_folders(bot_id)
     }
 
