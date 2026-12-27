@@ -5,8 +5,11 @@ const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?
 const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
 const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
 
-const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘'],wqM=()=>S.wq?.[S.job]||[]
-const WQL=()=>[...(S.wqo===0?[]:WQO),...wqM().slice(0,-1).map(x=>x.t)]
+const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘. 제목은 저장 방식 고침으로 하고, 본문에는 원인과 실제 기기에서 확인하지 못한 점을 꼭 적어 줘'],wqM=()=>S.wq?.[S.job]||[]
+const WQD=()=>S.wqo===0?[]:S.wqo||WQO
+const WQL=()=>[...WQD(),...wqM().slice(0,-1).map(x=>x.t)]
+const wqQ=n=>{const L=[...WQD()],k=L.length;if(+n>=k)return wqT(+n-k);const[t]=L.splice(+n,1);S.wqo=L;return{t,raw:t}}
+const wqR=(t,n)=>sh('row','기다리는 말 줄',`<p title="${esq(t)}">${t}</p><div>${`<button class="lk" data-a="wqs:${n}" aria-describedby="wqw">지금 보내기</button>`}${LK('wqc:'+n,'취소')}${LK('done:입력창에서 고쳐요','고치기')}</div>`,'wqr')
 const wqB=(x,n)=>sh('msg','대기 말',`<p class="me">${x.t}</p><div class="wqa"><span role="status">${x.h?'답이 끝나면 보내요':'대기 중'}</span><button class="lk" data-a="wqn:${n}" aria-describedby="wqd${n}">지금 보내기</button><button class="lk" data-a="wqh:${n}" aria-pressed="${!!x.h}">끝난 뒤</button>${LK('wqx:'+n,'취소')}</div><p class="wqd" id="wqd${n}">지금 보내면 하던 답을 멈춰요</p>`,'wq')
 const wqS=()=>{const L=wqM();return busy()?L.slice(-1).map(x=>wqB(x,L.length-1)).join(''):L.map(x=>C.me(x.t)).join('')}
 const snw=()=>(S.said[S.job]||[]).some(x=>x.t&&x.mo===S.mo)
@@ -21,10 +24,10 @@ const fileG=L=>sh('out','파일 묶음',`<div class="ofh">${i('folder',16)}<b>�
 
 const TDX={J05:'걸음 수 기록 바로잡기',J06:'고칠 테스트 98개',J17:'막내에게 다시 묻기',J16:'자막 확인'}
 const runT=()=>(stpH(logH())+sdS()).match(/class="run (?:run|team going)[^>]*>[\s\S]*?<span class="rt">([^<]+)[\s\S]*?<time class="num">([^<]*)/)
-const dkL=()=>{const L=[],h=hostR(),k=hkind(h),j=jj();if(S.cd=='off')return L
+const dkL=()=>{const L=[],h=hostR(),k=hvis(h),j=jj(),sb=snw()?0:(j.sub?.[S.mo]||[]).length;if(dis())return L
 if(k){const[t,,n]=HTX[k](h);L.push(['note','자원 부족 한 줄',i('warn',20),t,(k=='disk'?n.slice(0,1):n).filter(Boolean).join(' · '),'sheet:pan'])}
 if(S.cd||nd())return L
-const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],`${j.flow[j.cur[S.mo]][0]} ${j.cur[S.mo]+1}/${j.flow.length} · ${r[2]}`,'pan:flow'])
+const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],r[2]+(sb?` · 하위 작업 ${sb}`:''),sb?'sheet:n_c_sub':'pan:flow'])
 if(L.length&&on('todo'))L.push(['todo','할 일 카드',i('todo',20),`할 일 ${j.rows.todo[0]}`,`다음: ${TDX[S.job]}`,'pan:todo'])
 return L}
 const dkC=([p,s,ic,t,v,a],more)=>pt(p=='todo'?'row':p,`<i class="ld">${ic}</i><span class="tx"><b title="${esq(t)}">${t}</b>${v?`<small class="num" title="${esq(v)}">${v}</small>`:''}</span>${more?`<em class="num">외 ${more}</em>${i('d',16)}`:i('r',16)}`,'rw ovi dkc','button',`data-shape="${s}" data-a="${more?'open:dk':a}"${more?' aria-expanded="false"':''}`)
