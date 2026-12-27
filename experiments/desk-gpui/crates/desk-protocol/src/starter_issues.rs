@@ -293,7 +293,7 @@ fn parse_starter_error_body(raw: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-fn is_bidi_or_zero_width(ch: char) -> bool {
+pub(crate) fn is_bidi_or_zero_width(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
@@ -304,7 +304,7 @@ fn is_bidi_or_zero_width(ch: char) -> bool {
     )
 }
 
-fn strip_terminal_escapes(raw: &str) -> String {
+pub(crate) fn strip_terminal_escapes(raw: &str) -> String {
     let mut stripped = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {

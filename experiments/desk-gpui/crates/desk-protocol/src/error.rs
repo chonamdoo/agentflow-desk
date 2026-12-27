@@ -75,6 +75,22 @@ impl DeskError {
         })
     }
 
+    pub fn refusal_message(&self) -> Option<String> {
+        let Self::HttpStatus {
+            status: 400 | 403 | 409 | 422,
+            message,
+        } = self
+        else {
+            return None;
+        };
+        if self.is_read_only_device() {
+            return None;
+        }
+        let body = serde_json::from_str::<serde_json::Value>(message).ok()?;
+        let raw = body.pointer("/error/message")?.as_str()?;
+        sanitize_refusal_message(raw)
+    }
+
     pub fn is_attach_loop_not_running(&self) -> bool {
         matches!(
             self,
@@ -129,4 +145,38 @@ impl DeskError {
                 )
             })
     }
+}
+
+fn sanitize_refusal_message(raw: &str) -> Option<String> {
+    let stripped = crate::starter_issues::strip_terminal_escapes(raw);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if crate::starter_issues::is_bidi_or_zero_width(ch) {
+            continue;
+        }
+        if matches!(
+            ch,
+            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' | '\u{0085}'
+        ) {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.contains("<script")
+    {
+        return None;
+    }
+    let sanitized = crate::mcp::sanitize_mcp_error_message(trimmed);
+    (!sanitized.is_empty()).then_some(sanitized)
 }

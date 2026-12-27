@@ -4577,7 +4577,10 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let req = build_new_session_start_request(submit);
-            let res = client.start_session(&req).await.map_err(|e| e.to_string());
+            let res = client
+                .start_session(&req)
+                .await
+                .map_err(|e| e.refusal_message().unwrap_or_else(|| e.to_string()));
             if matches!(
                 res,
                 Ok(StartSessionOutcome::Started { .. }

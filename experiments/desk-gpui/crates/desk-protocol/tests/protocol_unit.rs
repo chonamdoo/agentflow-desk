@@ -1835,3 +1835,67 @@ mod wave2_2368_protocol {
         );
     }
 }
+
+#[test]
+fn refusal_message_returns_sanitized_server_reason_for_refusal_statuses() {
+    let refusal = |status: u16, body: &str| {
+        desk_protocol::DeskError::HttpStatus {
+            status,
+            message: body.to_string(),
+        }
+        .refusal_message()
+    };
+    assert_eq!(
+        refusal(
+            403,
+            r#"{"error":{"code":"brand_new_refusal","message":" 새 거절 까닭 "}}"#
+        ),
+        Some("새 거절 까닭".to_string())
+    );
+    assert_eq!(
+        refusal(
+            409,
+            r#"{"error":{"code":"invalid_session_cwd","message":"이 프로젝트 폴더의 실제 위치를 확인할 수 없어요."}}"#
+        ),
+        Some("이 프로젝트 폴더의 실제 위치를 확인할 수 없어요.".to_string())
+    );
+    assert_eq!(
+        refusal(
+            400,
+            r#"{"error":{"code":"invalid_headroom_selection","message":"unsupported selection"}}"#
+        ),
+        Some("unsupported selection".to_string())
+    );
+    assert_eq!(
+        refusal(
+            422,
+            r#"{"error":{"code":"validation_failed","message":"폴더 경로가 비어 있어요."}}"#
+        ),
+        Some("폴더 경로가 비어 있어요.".to_string())
+    );
+    let scrubbed = refusal(
+        403,
+        "{\"error\":{\"code\":\"protected_path\",\"message\":\"\\u001b[31mblocked\\u001b[0m\\nBearer secret-jwt \\u202Esk-ant-123456\"}}",
+    )
+    .expect("sanitized message");
+    assert_eq!(scrubbed, "blocked Bearer [REDACTED] [REDACTED]");
+    for body in [
+        "",
+        "{}",
+        "not json",
+        r#"{"error":{"code":"protected_path"}}"#,
+        r#"{"error":{"code":"protected_path","message":" "}}"#,
+        r#"{"error":{"code":"protected_path","message":"<!DOCTYPE html><html><body>err</body></html>"}}"#,
+        r#"{"error":{"code":"protected_path","message":"<script>alert(1)</script>"}}"#,
+        r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#,
+    ] {
+        assert_eq!(refusal(403, body), None, "{body}");
+    }
+    for status in [401, 404, 500, 502] {
+        assert_eq!(
+            refusal(status, r#"{"error":{"code":"other","message":"hidden"}}"#),
+            None,
+            "{status}"
+        );
+    }
+}
