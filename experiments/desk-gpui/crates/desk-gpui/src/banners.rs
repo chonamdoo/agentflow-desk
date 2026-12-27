@@ -129,39 +129,12 @@ pub(crate) const CHECK_ADOPT_HOST_COMMAND: &str = "af-desk-host host adopt";
 pub(crate) const HOLD_EVERYTHING_COMMAND: &str = "af hold --global --pause";
 pub(crate) const FINISH_ADOPT_COMMAND: &str = "af-desk-host host adopt --commit";
 
+const CONFIRMED_CLONED_QUARANTINE_REASONS: &[&str] = &["binding mismatch"];
+
 fn is_confirmed_cloned_quarantine_reason(reason: Option<&str>) -> bool {
-    let Some(raw) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    let uncertain = [
-        "unreadable",
-        "read error",
-        "failed to read",
-        "read failed",
-        "missing",
-        "empty",
-        "cannot read",
-        "읽기 실패",
-        "읽을 수 없",
-        "비어 있",
-    ];
-    if uncertain.iter().any(|word| lower.contains(word)) {
-        return false;
-    }
-    let confirmed_mismatch = [
-        "mismatch",
-        "cloned",
-        "clone",
-        "another machine",
-        "different machine",
-        "different host",
-        "불일치",
-        "복제",
-        "다른 컴퓨터",
-        "다른 기계",
-    ];
-    confirmed_mismatch.iter().any(|word| lower.contains(word))
+    reason
+        .map(str::trim)
+        .is_some_and(|raw| CONFIRMED_CLONED_QUARANTINE_REASONS.contains(&raw))
 }
 
 struct HostNote {
@@ -1279,9 +1252,17 @@ mod tests {
 
         for uncertain_reason in [
             "",
+            "data volume mount failed",
+            "binding file missing",
+            "empty machineId or empty lsblk SERIAL",
+            "invalid or unreadable binding file",
             "host mode is unreadable (permission denied); treated as quarantine.",
-            "empty dataVolumeSerial",
-            "volume mismatch file unreadable",
+            "Host is in quarantine; retire the original instance and run af-desk-host host adopt.",
+            "volume mismatch check failed: permission denied",
+            "no mismatch detected",
+            "volume mismatch",
+            "cloned volume detected",
+            "저장 공간 불일치",
             "읽기 실패",
         ] {
             let unconfirmed = host_note(&HostModeState {
@@ -1296,32 +1277,29 @@ mod tests {
                 !detail.contains("원래 컴퓨터를 없애고"),
                 "{uncertain_reason}: {detail}"
             );
+            assert!(
+                !detail.contains("--original-retired"),
+                "{uncertain_reason}: {detail}"
+            );
         }
 
-        for cloned_reason in [
-            "volume mismatch",
-            "binding mismatch",
-            "cloned volume detected",
-            "저장 공간 불일치",
+        let confirmed = host_note(&HostModeState {
+            mode: HostMode::Quarantine,
+            reason: Some("binding mismatch".to_string()),
+            ..Default::default()
+        })
+        .expect("confirmed mismatch note");
+        assert_eq!(
+            confirmed.commands,
+            ["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]
+        );
+        let detail = confirmed.detail.expect("detail");
+        for part in [
+            "원래 컴퓨터를 없애고",
+            "GitHub 로그인과 Tailscale 연결도 끊으세요",
+            "Nara 서버를 멈추고",
         ] {
-            let confirmed = host_note(&HostModeState {
-                mode: HostMode::Quarantine,
-                reason: Some(cloned_reason.to_string()),
-                ..Default::default()
-            })
-            .expect("confirmed mismatch note");
-            assert_eq!(
-                confirmed.commands,
-                ["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]
-            );
-            let detail = confirmed.detail.expect("detail");
-            for part in [
-                "원래 컴퓨터를 없애고",
-                "GitHub 로그인과 Tailscale 연결도 끊으세요",
-                "Nara 서버를 멈추고",
-            ] {
-                assert!(detail.contains(part), "{cloned_reason}: {part}: {detail}");
-            }
+            assert!(detail.contains(part), "{part}: {detail}");
         }
 
         let copied = note(HostMode::Adopting).expect("copied");
