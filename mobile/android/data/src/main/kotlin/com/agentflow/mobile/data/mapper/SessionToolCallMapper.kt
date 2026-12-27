@@ -31,7 +31,8 @@ internal object SessionToolCallMapper {
             title = item.string("title").ifEmpty { toolName },
             target = target,
             status = when (item.string("status")) {
-                "running" -> SessionToolStatus.RUNNING
+                "in_progress", "running" -> SessionToolStatus.RUNNING
+                "cancelled" -> SessionToolStatus.CANCELLED
                 "failed" -> SessionToolStatus.FAILED
                 "declined" -> SessionToolStatus.DECLINED
                 else -> SessionToolStatus.SUCCEEDED

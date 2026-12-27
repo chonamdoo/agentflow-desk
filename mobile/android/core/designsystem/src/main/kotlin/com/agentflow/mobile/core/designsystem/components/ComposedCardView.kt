@@ -25,10 +25,12 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -44,9 +46,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.A2UiComposer
 import com.agentflow.mobile.core.model.ComposedCard
 import com.agentflow.mobile.core.model.ComposedNode
 import com.agentflow.mobile.core.model.ComposedType
+import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.model.GenUiFormField
 import java.util.Calendar
 import java.util.Locale
@@ -56,6 +60,7 @@ import kotlinx.collections.immutable.persistentListOf
 private val TOUCH = 48.dp
 private const val FOLD_LINES = 3
 private const val CHARS_PER_LINE = 22
+private const val BAR_LINES = 2
 
 @Composable
 fun ComposedCardView(
@@ -73,14 +78,17 @@ fun ComposedCardView(
             restore = { flat -> mutableStateMapOf<String, String>().apply { flat.chunked(2).forEach { put(it[0], it[1]) } } },
         ),
     ) { mutableStateMapOf<String, String>() }
-    val pages = card.pages()
+    val typed = values.toMap()
+    val verdict = remember(card, typed) { A2UiComposer.live(card, typed) }
+    val shown = (verdict as? ComposedVerdict.Rendered)?.card ?: card
+    val pages = shown.pages()
     var page by rememberSaveable(cardId) { mutableIntStateOf(0) }
     var unfolded by rememberSaveable(cardId) { mutableStateOf(false) }
     val current = page.coerceIn(0, pages.lastIndex)
     val lastPage = current == pages.lastIndex
     val blocks = pages[current]
     val folded = if (current == 0) foldedBlocks(blocks) else emptyList()
-    val scope = NodeScope(card, values, onReply, onOpenUrl, lastPage)
+    val scope = NodeScope(shown, values, onReply, onOpenUrl, lastPage, verdict !is ComposedVerdict.Rendered)
 
     Column(
         modifier = modifier.fillMaxWidth().testTag("composed_card_$cardId"),
@@ -105,6 +113,14 @@ fun ComposedCardView(
                 Node(block, scope)
             }
         }
+        if (scope.blocked) {
+            Text(
+                A2UiComposer.REFUSAL_MESSAGE,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("composed_blocked"),
+            )
+        }
         if (pages.size > 1) {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 if (current > 0) {
@@ -124,6 +140,7 @@ private class NodeScope(
     val onReply: ((String) -> Unit)?,
     val onOpenUrl: ((String) -> Unit)?,
     val lastPage: Boolean,
+    val blocked: Boolean,
 ) {
     val enabled: Boolean get() = onReply != null
 
@@ -137,7 +154,7 @@ private fun foldedBlocks(blocks: List<ComposedNode>): List<ComposedNode> {
     val lines = description.flatMap { it.flatten() }.sumOf { node ->
         when {
             node.type == ComposedType.TEXT -> node.text.split('\n').sumOf { (it.length + CHARS_PER_LINE - 1) / CHARS_PER_LINE }
-            node.type.isMedia -> 1
+            node.type.isMedia || node.type == ComposedType.PROGRESS -> BAR_LINES
             else -> 0
         }
     }
@@ -221,7 +238,7 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
             )
         }
         ComposedType.PROGRESS -> Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
-            val fraction = node.value.toFloatOrNull() ?: 0f
+            val fraction = node.value.toFloatOrNull()?.takeIf { it.isFinite() } ?: 0f
             Text("${node.text} ${(fraction * 100).roundToInt()}%".trim(), style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             LinearProgressIndicator(
                 progress = { fraction },
@@ -257,7 +274,9 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
             }
         }
         ComposedType.TEXT_FIELD -> {
-            if (node.key !in scope.values) scope.values[node.key] = node.value
+            LaunchedEffect(node.key) {
+                if (node.key !in scope.values) scope.values[node.key] = node.value
+            }
             GenUiFormFields(
                 fields = persistentListOf(GenUiFormField(node.key, node.text, node.value, node.placeholder)),
                 values = scope.values,
@@ -301,7 +320,7 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
         }
         ComposedType.DATE_TIME -> DateTimeLine(node, scope)
         ComposedType.BUTTON -> if (scope.lastPage) {
-            val active = scope.enabled && node.value != "false" && scope.card.canSend(node, scope.values)
+            val active = scope.enabled && !scope.blocked && node.value != "false"
             val send = { scope.onReply?.invoke(scope.card.reply(node, scope.values)); Unit }
             val tag = Modifier.fillMaxWidth().testTag("composed_button_${node.id}")
             if (node == scope.card.buttons.firstOrNull()) {

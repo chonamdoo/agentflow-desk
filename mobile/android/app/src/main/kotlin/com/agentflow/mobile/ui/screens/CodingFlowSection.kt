@@ -84,7 +84,11 @@ internal fun CodingFlowSection(host: HostProfile, workspace: WorkspaceViewModel,
                         subtitle = listOf(
                             if (flow.readOnly) "기본 흐름" else "내 흐름",
                             flow.summary,
-                            if (flow.valid) "" else "오류가 있어 시작할 수 없어요",
+                            when {
+                                !flow.valid -> "오류가 있어 시작할 수 없어요"
+                                !flow.selectable -> flow.blockedReason.ifBlank { "지금은 시작할 수 없어요" }
+                                else -> ""
+                            },
                         ).filter { it.isNotBlank() }.joinToString("\n"),
                         onClick = { selected = flow },
                     )
@@ -150,7 +154,7 @@ private fun CodingFlowSheet(
     }
 
     val ready = when (step) {
-        FlowStep.VIEW -> writable && flow.valid
+        FlowStep.VIEW -> writable && flow.valid && flow.selectable
         FlowStep.START -> title.isNotBlank() && task.isNotBlank()
         FlowStep.EDIT -> yaml.isNotBlank() && (!flow.readOnly || flowSlug.matches(copyId.trim()))
     }
@@ -159,6 +163,7 @@ private fun CodingFlowSheet(
         sheetId = "coding-flow",
         onDismiss = close,
         primaryLabel = when {
+            !writable -> null
             busy -> "보내는 중…"
             step == FlowStep.VIEW -> "이 흐름으로 시작"
             step == FlowStep.START -> "작업 시작"
@@ -175,6 +180,9 @@ private fun CodingFlowSheet(
             error?.let { NoticeBox("처리하지 못했어요", it, modifier = Modifier.testTag("coding_flow_error")) }
             when (step) {
                 FlowStep.VIEW -> {
+                    if (!flow.selectable && flow.blockedReason.isNotBlank()) {
+                        NoticeBox("이 흐름은 시작할 수 없어요", flow.blockedReason, modifier = Modifier.testTag("coding_flow_blocked"))
+                    }
                     if (flow.summary.isNotBlank()) Text(flow.summary)
                     if (flow.yaml.isNotBlank()) {
                         SelectionContainer {

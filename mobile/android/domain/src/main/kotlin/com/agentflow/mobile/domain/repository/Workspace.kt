@@ -118,6 +118,8 @@ data class CodingFlow(
     val yaml: String,
     val sha256: String,
     val valid: Boolean,
+    val selectable: Boolean = true,
+    val blockedReason: String = "",
 )
 
 data class ProjectPullRequest(

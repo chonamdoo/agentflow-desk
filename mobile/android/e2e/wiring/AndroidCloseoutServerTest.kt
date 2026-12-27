@@ -565,9 +565,9 @@ class AndroidCloseoutServerTest : WiringServerCase() {
         }
     }
 
-    private fun flowsScreen(phone: Phone, project: RegisteredProject): @Composable () -> Unit = {
+    private fun flowsScreen(phone: Phone, projects: List<RegisteredProject>): @Composable () -> Unit = {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-            CodingFlowSection(phone.host, phone.workspace, listOf(project))
+            CodingFlowSection(phone.host, phone.workspace, projects)
         }
     }
 
@@ -611,13 +611,21 @@ class AndroidCloseoutServerTest : WiringServerCase() {
         enableAf()
         val seed = seedProject()
         installKit(seed.work)
-        val shop = RegisteredProject(projectId = seed.projectId, name = "shop", path = seed.work.absolutePath)
+        val aside = File(root, "aside").apply { mkdirs() }
+        git(aside, "init", "-q", "-b", "main")
+        git(aside, "-c", "user.name=wiring", "-c", "user.email=wiring@localhost", "commit", "-q", "--allow-empty", "-m", "init")
+        listOf(aside, seed.work).forEach { call("POST", "/api/af/project-add", """{"path":"${it.absolutePath}"}""") }
         val phone = Phone(MobileScope.MOBILE_STANDARD)
-        val flows = runBlocking { phone.workspace.codingFlows(phone.host, seed.projectId).getOrThrow() }
+        val projects = runBlocking { phone.device.snapshots.fetchSnapshot().getOrThrow() }.projects
+        val shop = projects.single { it.name == "shop" }
+        val other = projects.single { it.name != "shop" }
+        val flows = runBlocking { phone.workspace.codingFlows(phone.host, shop.projectId).getOrThrow() }
         val builtin = flows.first { it.readOnly && it.cloneable && it.valid && it.yaml.isNotBlank() }
         mount(dark = false)
-        show(flowsScreen(phone, shop))
+        show(flowsScreen(phone, listOf(other, shop)))
 
+        await { shows(shop.name) }
+        compose.onNodeWithText(shop.name).performScrollTo().performClick()
         await { shows(builtin.label) }
         compose.onAllNodesWithText(builtin.label).onFirst().performScrollTo().performClick()
         await { exists("coding_flow_edit") }
@@ -626,7 +634,7 @@ class AndroidCloseoutServerTest : WiringServerCase() {
         compose.onNodeWithText("저장").performClick()
         await { shows("작업 흐름을 저장했어요.") || exists("coding_flow_error") }
         assertFalse(exists("coding_flow_error"))
-        val saved = runBlocking { phone.workspace.codingFlows(phone.host, seed.projectId).getOrThrow() }
+        val saved = runBlocking { phone.workspace.codingFlows(phone.host, shop.projectId).getOrThrow() }
             .first { it.id == "closeout-flow" }
         assertFalse(saved.readOnly)
         git(seed.work, "add", "-A")
@@ -665,7 +673,7 @@ class AndroidCloseoutServerTest : WiringServerCase() {
         show(recordsScreen(phone, project(phone, seed)))
         await { shows("읽기 전용 연결") }
         listOf("git_commit", "git_push", "git_pr_sync", "git_merge").forEach { assertFalse(it, exists(it)) }
-        show(flowsScreen(phone, project(phone, seed)))
+        show(flowsScreen(phone, listOf(project(phone, seed))))
         await { shows("이 연결에서는 작업 흐름을 시작하거나 편집할 수 없어요.") }
 
         val blocked = runBlocking {

@@ -974,6 +974,7 @@ enum class SessionToolStatus {
     SUCCEEDED,
     FAILED,
     DECLINED,
+    CANCELLED,
 }
 
 @Immutable

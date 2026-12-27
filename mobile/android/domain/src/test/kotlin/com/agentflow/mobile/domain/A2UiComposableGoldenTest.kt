@@ -2,6 +2,7 @@ package com.agentflow.mobile.domain
 
 import com.agentflow.mobile.core.model.A2UiComposer
 import com.agentflow.mobile.core.model.A2UiPolicyText
+import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.ComposedType
 import com.agentflow.mobile.core.model.ComposedVerdict
@@ -86,21 +87,110 @@ class A2UiComposableGoldenTest {
 
     @Test
     fun theAppRefusesAForgedSurfaceEvenWhenNoServerFilteredIt() {
+        val refusal = golden.text("refusalMessage")
         val failures = listOf("wireRefusedCards", "wireUnknownCards").flatMap { group ->
             cards(group).mapNotNull { card ->
                 val id = card.text("id")
-                val content = JsonObject(mapOf("messages" to card.getValue("messages")))
-                val verdict = A2UiSurfaceReader.surface(content, "forged")?.let(A2UiComposer::compose)
-                val held = if (group == "wireRefusedCards") {
-                    verdict == null || verdict == ComposedVerdict.Refused
-                } else {
-                    verdict == null || verdict is ComposedVerdict.TextOnly
-                }
-                if (held) null else "$id: $verdict"
+                val block = JsonObject(mapOf("messages" to card.getValue("messages")))
+                val entry = JsonObject(mapOf("fenceIndex" to JsonPrimitive(0), "block" to block))
+                val result = evaluate(JsonArray(listOf(entry)))
+                val prose = result as? GenUiGateResult.DegradedToProse ?: return@mapNotNull "$id: $result"
+                val held = group == "wireUnknownCards" || prose.plainText == refusal
+                if (held) null else "$id: '${prose.plainText}'"
             }
         }
         assertEquals(emptyList<String>(), failures)
     }
+
+    @Test
+    fun serverFunctionCallsAreDrawnWithTheirValues() {
+        val card = (shown("comp-28-expression-pluralize-and-trim") as GenUiGateResult.Allowed).payload.composed!!
+        assertEquals(listOf("대기 목록", "2 items", "목록 보기"), card.nodes.map { it.text }.filter { it.isNotEmpty() })
+    }
+
+    @Test
+    fun aReplayedMessageSurfaceIsShownClosed() {
+        val entry = JsonObject(mapOf("fenceIndex" to JsonPrimitive(0), "block" to history("card.reply")))
+        val result = evaluate(JsonArray(listOf(entry))) as GenUiGateResult.Allowed
+        assertEquals(GenUiAllowedKind.COMPOSED, result.kind)
+        assertEquals(false, result.isOpen)
+    }
+
+    @Test
+    fun passwordFieldsAndSecretNamesAreRefusedOnEveryInput() {
+        val refused = listOf(
+            """{"component":"ChoicePicker","label":"PINNumber","options":[{"id":"a","label":"A"}]}""",
+            """{"component":"DateTimeInput","type":"password"}""",
+            """{"component":"Slider","value":{"@path":"/userPin"}}""",
+            """{"component":"CheckBox","label":"OTPValue 저장"}""",
+            """{"component":"TextField","label":"SSNNumber"}""",
+            """{"component":"TextField","label":"<script>"}""",
+        ).filterNot { compose(it) == ComposedVerdict.Refused }
+        assertEquals(emptyList<String>(), refused)
+        assertTrue(compose("""{"component":"TextField","label":"shipping address"}""") is ComposedVerdict.Rendered)
+    }
+
+    @Test
+    fun typedValuesReevaluateTextEnabledAndButtonWords() {
+        val named = surface(
+            """{"id":"root","component":"Card","child":"col"}""",
+            """{"id":"col","component":"Column","children":["name","echo","go"]}""",
+            """{"id":"name","component":"TextField","label":"이름","value":{"@path":"/name"}}""",
+            """{"id":"echo","component":"Text","text":{"@call":"formatString","args":{"value":"${'$'}{/name} 님"}}}""",
+            """{"id":"go","component":"Button","action":{"event":{"name":"card.reply"}},"child":"label",""" +
+                """"enabled":{"@call":"required","args":{"value":{"@path":"/name"}}}}""",
+            """{"id":"label","component":"Text","text":"보내기"}""",
+        ).let(A2UiComposer::compose) as ComposedVerdict.Rendered
+        assertEquals("false", named.card.buttons.single().value)
+        val typed = A2UiComposer.live(named.card, mapOf("/name" to "남두")) as ComposedVerdict.Rendered
+        assertEquals("true", typed.card.buttons.single().value)
+        assertTrue(typed.card.nodes.any { it.text == "남두 님" })
+    }
+
+    @Test
+    fun aNestedFormIsSplitAndTheButtonStaysOnTheLastPage() {
+        val id = cards("composableCards").map { it.text("id") }.first { it.startsWith("comp-30") }
+        val card = (shown(id) as GenUiGateResult.Allowed).payload.composed!!
+        val pages = card.pages().map { page -> page.flatMap { it.flatten() } }
+        assertEquals(2, pages.size)
+        assertEquals(card.inputs, pages.flatten().filter { it.type.isInput })
+        assertEquals(card.buttons, pages.last().filter { it.type == ComposedType.BUTTON })
+    }
+
+    @Test
+    fun splitLabelsAreJudgedAsOnePhraseAndUnreadableConditionsStayClosed() {
+        fun button(first: String, second: String, enabled: String = "true") = surface(
+            """{"id":"root","component":"Card","child":"go"}""",
+            """{"id":"go","component":"Button","children":["a","b"],"enabled":$enabled,"action":{"event":{"name":"card.reply"}}}""",
+            """{"id":"a","component":"Text","text":"$first"}""",
+            """{"id":"b","component":"Text","text":"$second"}""",
+        ).let(A2UiComposer::compose)
+
+        val allowed = button("확인", "후 계속") as ComposedVerdict.Rendered
+        assertEquals("확인 후 계속", allowed.card.buttons.single().text)
+        assertEquals(ComposedVerdict.Refused, button("승", "인"))
+        val closed = listOf(
+            """{"@call":"regex","args":{"value":"a","pattern":"a"}}""",
+            """{"@call":"eq","args":{"a":1}}""",
+            """{"@path":"/missing"}""",
+        ).map { (button("보", "내기", it) as ComposedVerdict.Rendered).card.buttons.single().value }
+        assertEquals(listOf("false", "false", "false"), closed)
+    }
+
+    private fun history(action: String): JsonObject = Json.parseToJsonElement(
+        """{"messages":[{"version":"1.0","createSurface":{"surfaceId":"s","catalogId":"agentflow.a2ui.v1","root":"root",""" +
+            """"components":[{"id":"root","component":"Card","child":"go"},""" +
+            """{"id":"go","component":"Button","text":"보내기","action":{"event":{"name":"$action"}}}],"dataModel":{}}}]}""",
+    ).jsonObject
+
+    private fun surface(vararg components: String): A2UiSurface {
+        val content = Json.parseToJsonElement("""{"components":[${components.joinToString(",")}],"dataModel":{}}""").jsonObject
+        return requireNotNull(A2UiSurfaceReader.unlinked(content, "local"))
+    }
+
+    private fun compose(field: String): ComposedVerdict = A2UiComposer.compose(
+        surface("""{"id":"root","component":"Card","child":"field"}""", """{"id":"field",${field.drop(1)}"""),
+    )
 
     @Test
     fun approvalWordsAreBlockedInTwoTiers() {

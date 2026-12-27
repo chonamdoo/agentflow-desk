@@ -15,6 +15,11 @@ object A2UiPolicyText {
         "private key", "private_key", "seed phrase", "주민등록", "인증번호", "보안코드", "인증 번호", "보안 코드",
     )
     private val secretWords = setOf("otp", "pin", "ssn")
+    private val scriptPatterns = listOf(
+        "<script", "</script", "javascript:", "vbscript:", "data:text/html", "data:application/javascript",
+    )
+    private val eventHandler = Regex("""(?<![a-z0-9])(onerror|onload|onclick|onfocus|onmouseover)\s*=""")
+    private val wordBreaks = Regex("""[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])""")
     private const val EDGE_PUNCTUATION = ".!?,:;…()[]\"'"
 
     fun normalize(text: String): String =
@@ -24,10 +29,19 @@ object A2UiPolicyText {
             .filter { it.isNotEmpty() }
             .joinToString(" ")
 
-    fun isApprovalLabel(label: String): Boolean {
+    fun containsApprovalWord(label: String): Boolean {
         val normalized = normalize(label)
-        if (approvalSubstrings.any { normalized.contains(it) }) return true
-        return normalized.trim { it.isWhitespace() || it in EDGE_PUNCTUATION } in approvalExact
+        return approvalSubstrings.any { normalized.contains(it) }
+    }
+
+    fun isApprovalLabel(label: String): Boolean =
+        containsApprovalWord(label) ||
+            normalize(label).trim { it.isWhitespace() || it in EDGE_PUNCTUATION } in approvalExact
+
+    fun isScript(text: String): Boolean {
+        val lowered = text.lowercase()
+        val compact = lowered.filterNot { it.isWhitespace() }
+        return scriptPatterns.any { it in lowered || it in compact } || eventHandler.containsMatchIn(lowered)
     }
 
     fun isAuthorityTitle(title: String): Boolean {
@@ -38,7 +52,7 @@ object A2UiPolicyText {
     fun isSecretHint(text: String): Boolean {
         val normalized = normalize(text)
         return secretSubstrings.any { normalized.contains(it) } ||
-            normalized.split(Regex("[^a-z0-9]+")).any { it in secretWords }
+            Normalizer.normalize(visible(text), Normalizer.Form.NFKC).split(wordBreaks).any { it.lowercase() in secretWords }
     }
 
     private fun visible(text: String): String {

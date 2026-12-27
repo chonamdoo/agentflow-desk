@@ -29,6 +29,9 @@ enum class ComposedType(val component: String) {
 
     val isMedia: Boolean
         get() = this == IMAGE || this == VIDEO || this == AUDIO
+
+    val isLayout: Boolean
+        get() = this == CARD || this == COLUMN || this == ROW || this == LIST
 }
 
 @Immutable
@@ -47,17 +50,23 @@ data class ComposedNode(
     val step: Float = 0f,
     val showsDate: Boolean = false,
     val showsTime: Boolean = false,
-    val requiredPaths: ImmutableList<String> = persistentListOf(),
     val sentPaths: ImmutableList<String> = persistentListOf(),
     val children: ImmutableList<ComposedNode> = persistentListOf(),
 ) {
     val key: String get() = path.ifEmpty { id }
 
     fun flatten(): List<ComposedNode> = listOf(this) + children.flatMap { it.flatten() }
+
+    fun splitForPages(): List<ComposedNode> {
+        val nested = flatten()
+        val inputs = nested.count { it.type.isInput }
+        val crowded = inputs > 1 || (inputs == 1 && nested.any { it.type == ComposedType.BUTTON })
+        return if (type.isLayout && crowded) children.flatMap { it.splitForPages() } else listOf(this)
+    }
 }
 
 @Immutable
-data class ComposedCard(val root: ComposedNode) {
+data class ComposedCard(val root: ComposedNode, val surface: A2UiSurface? = null) {
     val nodes: List<ComposedNode> get() = root.flatten()
 
     val inputs: List<ComposedNode> get() = nodes.filter { it.type.isInput }
@@ -76,25 +85,27 @@ data class ComposedCard(val root: ComposedNode) {
         }
 
     fun pages(): List<List<ComposedNode>> {
-        val all = blocks
-        val choiceBlocks = all.indices.filter { index -> all[index].flatten().any { it.type == ComposedType.CHOICE } }
-        val inputBlocks = all.indices.filter { index -> all[index].flatten().any { it.type.isInput } }
+        if (inputs.count { it.type == ComposedType.CHOICE } <= 1 && inputs.size <= INPUTS_PER_PAGE) return listOf(blocks)
+        val (actions, body) = blocks.flatMap { it.splitForPages() }.partition { block ->
+            val nested = block.flatten()
+            nested.any { it.type == ComposedType.BUTTON } && nested.none { it.type.isInput }
+        }
+        val choiceBlocks = body.indices.filter { index -> body[index].flatten().any { it.type == ComposedType.CHOICE } }
+        val inputBlocks = body.indices.filter { index -> body[index].flatten().any { it.type.isInput } }
         val splits = when {
             choiceBlocks.size > 1 -> choiceBlocks
             inputBlocks.size > INPUTS_PER_PAGE ->
                 inputBlocks.chunked(INPUTS_PER_PAGE).map { it.last() }
             else -> emptyList()
         }
-        if (splits.size < 2) return listOf(all)
+        if (splits.size < 2) return listOf(blocks)
         var start = 0
         return splits.mapIndexed { page, last ->
-            val end = if (page == splits.lastIndex) all.size else last + 1
-            all.subList(start, end).also { start = end }
+            val lastPage = page == splits.lastIndex
+            val end = if (lastPage) body.size else last + 1
+            body.subList(start, end).also { start = end } + if (lastPage) actions else emptyList()
         }
     }
-
-    fun canSend(button: ComposedNode, values: Map<String, String>): Boolean =
-        button.requiredPaths.all { !valueOf(it, values).isNullOrBlank() }
 
     fun reply(button: ComposedNode, values: Map<String, String>): String {
         val sent = if (button.sentPaths.isEmpty()) inputs else inputs.filter { it.path in button.sentPaths }
@@ -116,9 +127,6 @@ data class ComposedCard(val root: ComposedNode) {
             if (buttons.size > 1) add(button.text)
         }.joinToString("\n").ifBlank { button.text }
     }
-
-    private fun valueOf(path: String, values: Map<String, String>): String? =
-        inputs.firstOrNull { it.path == path }?.let { values[it.key] ?: it.value }
 
     private companion object {
         const val INPUTS_PER_PAGE = 4

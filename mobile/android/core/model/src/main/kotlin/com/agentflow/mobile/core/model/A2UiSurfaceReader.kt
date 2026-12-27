@@ -114,8 +114,12 @@ object A2UiSurfaceReader {
             A2UiReadResult.Invalid
         }
 
-    fun surface(content: JsonObject, blockId: String): A2UiSurface? =
-        (read(content, blockId) as? A2UiReadResult.Ready)?.surface
+    fun unlinked(content: JsonObject, blockId: String): A2UiSurface? =
+        try {
+            (readSources(content, blockId, linked = false) as? A2UiReadResult.Ready)?.surface
+        } catch (rejected: Rejected) {
+            null
+        }
 
     fun check(content: JsonObject, submissionId: String?, session: Boolean = false): A2UiSurfaceCheck? {
         val ready = when (val read = read(content, submissionId.orEmpty())) {
@@ -140,7 +144,7 @@ object A2UiSurfaceReader {
 
     private fun JsonObject.present(key: String): JsonElement? = this[key].takeUnless { it is JsonNull }
 
-    private fun readSources(content: JsonObject, blockId: String): A2UiReadResult {
+    private fun readSources(content: JsonObject, blockId: String, linked: Boolean = true): A2UiReadResult {
         val rawNested = content["content"]
         if (rawNested is JsonArray && rawNested.size > A2UiReplayLimits.MESSAGES) reject()
         val nested = when {
@@ -174,7 +178,7 @@ object A2UiSurfaceReader {
             checkWireCost(listOfNotNull(source["components"], source["dataModel"]), depth = 3, budget)
             state = create(source, budget)
         }
-        checkGraph(state)
+        if (linked) checkGraph(state)
         val surface = A2UiSurface(
             surfaceId = surfaceId,
             root = state.root,
@@ -398,7 +402,7 @@ object A2UiSurfaceReader {
             component = name,
             child = single.firstOrNull()?.let(::exact),
             children = multiple.firstOrNull()?.let(::childList).orEmpty(),
-            props = plainObject(JsonObject(props.filterKeys { it !in structuralKeys }), 0, budget),
+            props = plainObject(JsonObject(props.filterKeys { it !in structuralKeys || (it == "type" && declared != null) }), 0, budget),
         )
     }
 

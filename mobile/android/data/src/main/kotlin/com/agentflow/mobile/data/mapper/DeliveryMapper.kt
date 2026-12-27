@@ -36,6 +36,8 @@ internal object DeliveryMapper {
                 yaml = (item["yaml"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty(),
                 sha256 = item.text("sha256"),
                 valid = item.text("valid") != "false",
+                selectable = item.text("selectable") != "false",
+                blockedReason = item.text("blockedReason"),
             )
         }
 

@@ -526,7 +526,7 @@ class ProjectSessionViewModel internal constructor(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: return
-        val draft = current.inputText.trimEnd()
+        val draft = current.inputText
         editInput(if (draft.isEmpty()) answer else "$draft\n\n$answer")
         closeSideChat()
     }

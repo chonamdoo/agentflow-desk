@@ -29,29 +29,83 @@ object A2UiComposer {
         "approvalgranted", "approval_granted", "preapproved", "pre_approved", "approvaltoken", "approval_token",
     )
     private val textKeys = listOf("text", "title", "label", "description", "alt", "placeholder")
-    private val interpolation = Regex("""\$\{([^}]*)}""")
 
     private class Refusal : RuntimeException()
 
     private class Unreadable : RuntimeException()
 
-    fun compose(surface: A2UiSurface): ComposedVerdict {
+    fun compose(surface: A2UiSurface): ComposedVerdict = verdict(surface) {
+        if (hasScript(surface.dataModel) || surface.components.any { hasScript(it.props) || hasRegex(it.props - "enabled") }) {
+            throw Refusal()
+        }
+        if (hasTrustKey(surface.dataModel)) throw Refusal()
+    }
+
+    fun live(card: ComposedCard, values: Map<String, String>): ComposedVerdict {
+        val surface = card.surface ?: return ComposedVerdict.Rendered(card)
+        var model = surface.dataModel
+        card.inputs.filter { it.path.isNotEmpty() }.forEach { input ->
+            val segments = A2UiJsonPointer.decodeSegments(input.path) ?: return@forEach
+            val current = A2UiJsonPointer.resolve(model, input.path)
+            val typed = values[input.key]
+                ?: input.value.takeIf { input.type == ComposedType.SLIDER && current == null }
+                ?: return@forEach
+            if (typed == input.value && current != null) return@forEach
+            val written: Any = when (input.type) {
+                ComposedType.CHECKBOX -> typed == "true"
+                ComposedType.SLIDER -> typed.toDoubleOrNull() ?: typed
+                ComposedType.CHOICE -> if (current is List<*>) listOf(typed) else typed
+                else -> typed
+            }
+            model = (put(model, segments, written) as Map<*, *>).entries.associate { it.key.toString() to it.value }
+        }
+        return verdict(surface.copy(dataModel = model)) {}
+    }
+
+    private fun verdict(surface: A2UiSurface, check: () -> Unit): ComposedVerdict {
         val byId = surface.components.associateBy { it.id }
         return try {
             surface.components.forEach { inspect(it, byId, surface.dataModel) }
-            if (hasTrustKey(surface.dataModel)) throw Refusal()
+            check()
             if (surface.components.any { ComposedType.entries.none { type -> type.component == it.component } }) {
                 return textOnly(surface)
             }
+            if (surface.components.any { hasUnknownCall(it.props) }) throw Unreadable()
             val counter = IntArray(1)
             val root = build(surface.root, byId, surface.dataModel, emptySet(), counter)
             if (root.type != ComposedType.CARD) throw Unreadable()
-            ComposedVerdict.Rendered(ComposedCard(root))
+            ComposedVerdict.Rendered(ComposedCard(root, surface))
         } catch (refused: Refusal) {
             ComposedVerdict.Refused
         } catch (unreadable: Unreadable) {
             textOnly(surface)
         }
+    }
+
+    private fun put(current: Any?, segments: List<String>, value: Any): Any {
+        val head = segments.firstOrNull() ?: return value
+        val tail = segments.drop(1)
+        val index = head.toIntOrNull()
+        if (current is List<*> && index != null && index in current.indices) {
+            return current.toMutableList().also { it[index] = put(it[index], tail, value) }
+        }
+        val map = (current as? Map<*, *>).orEmpty()
+        return map + (head to put(map[head], tail, value))
+    }
+
+    private fun anyNested(value: Any?, matches: (Any?) -> Boolean): Boolean = matches(value) || when (value) {
+        is Map<*, *> -> value.values.any { anyNested(it, matches) }
+        is List<*> -> value.any { anyNested(it, matches) }
+        else -> false
+    }
+
+    private fun hasScript(value: Any?): Boolean = anyNested(value) { it is String && A2UiPolicyText.isScript(it) }
+
+    private fun hasRegex(value: Any?): Boolean = anyNested(value) { (it as? Map<*, *>)?.get("@call") == "regex" }
+
+    private fun hasUnknownCall(value: Any?): Boolean = anyNested(value) {
+        val name = (it as? Map<*, *>)?.get("@call")
+        name != null && name !in A2UiExpression.functions
     }
 
     private fun textOnly(surface: A2UiSurface): ComposedVerdict =
@@ -68,36 +122,45 @@ object A2UiComposer {
         if (hasTrustKey(node.props)) throw Refusal()
         val shown = textKeys.map { resolveText(node.props[it], model) }
         if (shown.any(A2UiPolicyText::isAuthorityTitle)) throw Refusal()
-        val path = boundPath(node.props["value"])
-        val isField = node.component == ComposedType.TEXT_FIELD.component
-        if (isField) {
-            val hints = listOf(node.id, path, resolveText(node.props["variant"], model)) + shown
-            if (hints.any(A2UiPolicyText::isSecretHint) || resolveText(node.props["variant"], model).equals("obscured", true)) {
-                throw Refusal()
-            }
-        }
+        if (ComposedType.entries.any { it.isInput && it.component == node.component }) inspectInput(node, model)
         if (node.props.containsKey("action") || node.component == ComposedType.BUTTON.component) {
             val action = node.props["action"] as? Map<*, *> ?: throw Refusal()
             val name = (action["event"] as? Map<*, *>)?.get("name") as? String ?: throw Refusal()
             if (action.size != 1 || name !in replyActions) throw Refusal()
-            if (caption(node, byId, model).any(A2UiPolicyText::isApprovalLabel)) throw Refusal()
+            val fragments = subtree(node, byId)
+                .flatMap { item -> textKeys.map { resolveText(item.props[it], model) } }
+                .filter { it.isNotBlank() }
+            if (fragments.any(A2UiPolicyText::containsApprovalWord)) throw Refusal()
+            if (listOf(" ", "").any { A2UiPolicyText.isApprovalLabel(fragments.joinToString(it)) }) throw Refusal()
         }
     }
 
-    private fun caption(
-        button: A2UiComponentNode,
-        byId: Map<String, A2UiComponentNode>,
-        model: Map<String, Any?>,
-    ): List<String> {
+    private fun inspectInput(node: A2UiComponentNode, model: Map<String, Any?>) {
+        val kinds = listOf("variant", "type").map { A2UiPolicyText.normalize(resolveText(node.props[it], model)) }
+        if (kinds.any { it == "password" || it == "obscured" }) throw Refusal()
+        val options = (node.props["options"] as? List<*>).orEmpty().flatMap { item ->
+            val option = item as? Map<*, *>
+            listOf("id", "value", "label").map { resolveText(option?.get(it), model) }
+        }
+        val pointers = mutableListOf<String>()
+        anyNested(node.props) { item ->
+            ((item as? Map<*, *>)?.get("@path") as? String)?.let(pointers::add)
+            false
+        }
+        val labels = listOf("label", "placeholder", "name", "hint", "text", "title").map { resolveText(node.props[it], model) }
+        if ((listOf(node.id) + labels + options + pointers + kinds).any(A2UiPolicyText::isSecretHint)) throw Refusal()
+    }
+
+    private fun subtree(root: A2UiComponentNode, byId: Map<String, A2UiComponentNode>): List<A2UiComponentNode> {
         val seen = mutableSetOf<String>()
-        val texts = mutableListOf<String>()
+        val found = mutableListOf<A2UiComponentNode>()
         fun walk(node: A2UiComponentNode) {
             if (!seen.add(node.id)) return
-            textKeys.forEach { key -> resolveText(node.props[key], model).takeIf { it.isNotBlank() }?.let(texts::add) }
+            found.add(node)
             node.childIds().forEach { id -> byId[id]?.let(::walk) }
         }
-        walk(button)
-        return if (texts.size > 1) texts + texts.joinToString("") + texts.joinToString(" ") else texts
+        walk(root)
+        return found
     }
 
     private fun hasTrustKey(value: Any?): Boolean = when (value) {
@@ -159,7 +222,8 @@ object A2UiComposer {
                 val max = number(props["max"], model)?.takeIf { it > min } ?: (min + 1f)
                 base.copy(
                     path = path,
-                    value = plain((number(props["value"], model) ?: min).coerceIn(min, max)),
+                    value = (number(props["value"], model) ?: min).coerceIn(min, max)
+                        .let { if (it % 1f == 0f) it.toLong().toString() else it.toString() },
                     min = min,
                     max = max,
                     step = number(props["step"], model)?.takeIf { it > 0f } ?: 0f,
@@ -182,19 +246,19 @@ object A2UiComposer {
         byId: Map<String, A2UiComponentNode>,
         model: Map<String, Any?>,
     ): ComposedNode {
-        val caption = caption(node, byId, model).firstOrNull() ?: throw Unreadable()
+        val own = listOf("text", "label").map { resolveText(node.props[it], model) }.firstOrNull { it.isNotBlank() }
+        val caption = own ?: subtree(node, byId)
+            .filter { it.component == ComposedType.TEXT.component }
+            .map { resolveText(it.props["text"], model) }
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .ifBlank { throw Unreadable() }
         val event = (node.props["action"] as? Map<*, *>)?.get("event") as? Map<*, *>
         val context = (event?.get("context") as? Map<*, *>).orEmpty()
-        val enabled = node.props["enabled"] as? Map<*, *>
-        val required = if (enabled?.get("@call") == "required") {
-            listOf(boundPath((enabled["args"] as? Map<*, *>)?.get("value"))).filter { it.isNotEmpty() }
-        } else {
-            emptyList()
-        }
+        val enabled = !node.props.containsKey("enabled") || evaluate(node.props["enabled"], model) == true
         return base.copy(
             text = caption,
-            value = if (node.props["enabled"] == false) "false" else "true",
-            requiredPaths = required.toImmutableList(),
+            value = enabled.toString(),
             sentPaths = context.values.map(::boundPath).filter { it.isNotEmpty() }.toImmutableList(),
         )
     }
@@ -210,36 +274,20 @@ object A2UiComposer {
 
     private fun boundPath(raw: Any?): String = ((raw as? Map<*, *>)?.get("@path") as? String).orEmpty()
 
-    private fun number(raw: Any?, model: Map<String, Any?>): Float? = resolveText(raw, model).toFloatOrNull()
+    private fun number(raw: Any?, model: Map<String, Any?>): Float? =
+        A2UiExpression.number(evaluate(raw, model))?.toFloat()?.takeIf { it.isFinite() }
 
-    private fun plain(value: Any?): String = when (value) {
-        null -> ""
-        is String -> value
-        is Number -> value.toDouble().let { if (it % 1.0 == 0.0) it.toLong().toString() else value.toString() }
-        is Boolean -> value.toString()
-        else -> ""
-    }
-
-    private fun resolveText(raw: Any?, model: Map<String, Any?>, depth: Int = 0): String {
-        if (raw !is Map<*, *>) return plain(raw).trim()
-        if (depth > 3) return ""
-        if (raw.containsKey("@path")) return plain(A2UiJsonPointer.resolve(model, boundPath(raw))).trim()
-        val args = raw["args"] as? Map<*, *> ?: return ""
-        return when (raw["@call"]) {
-            "formatString" -> interpolation.replace(plain(args["value"])) {
-                plain(A2UiJsonPointer.resolve(model, it.groupValues[1].trim()))
-            }.trim()
-            "trim" -> resolveText(args["value"], model, depth + 1).trim()
-            "pluralize" -> {
-                val count = number(args["count"], model)
-                val form = when {
-                    count == 0f && args["zero"] != null -> args["zero"]
-                    count == 1f && args["one"] != null -> args["one"]
-                    else -> args["other"]
-                }
-                resolveText(form, model, depth + 1)
-            }
-            else -> ""
+    private fun evaluate(raw: Any?, model: Map<String, Any?>): Any? =
+        try {
+            A2UiExpression.evaluate(raw, model)
+        } catch (unproven: A2UiExpression.Unproven) {
+            null
         }
-    }
+
+    private fun resolveText(raw: Any?, model: Map<String, Any?>): String =
+        try {
+            A2UiExpression.text(evaluate(raw, model)).trim()
+        } catch (unproven: A2UiExpression.Unproven) {
+            ""
+        }
 }

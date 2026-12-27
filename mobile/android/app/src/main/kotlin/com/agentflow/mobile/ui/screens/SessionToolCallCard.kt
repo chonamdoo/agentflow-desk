@@ -57,6 +57,7 @@ internal fun SessionToolCallCard(call: SessionToolCall, modifier: Modifier = Mod
                     SessionToolStatus.SUCCEEDED -> "성공" to StatusTone.DONE
                     SessionToolStatus.FAILED -> "실패" to StatusTone.FAILED
                     SessionToolStatus.DECLINED -> "거절됨" to StatusTone.IDLE
+                    SessionToolStatus.CANCELLED -> "취소됨" to StatusTone.IDLE
                 }
                 StatusPill(label, tone)
             }

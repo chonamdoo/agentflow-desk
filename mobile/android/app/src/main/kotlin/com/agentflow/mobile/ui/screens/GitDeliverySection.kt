@@ -125,14 +125,15 @@ internal fun GitDeliverySection(
                         if (opened == pr.id) {
                             PullRequestDetail(host, workspace, projectId, pr.id) { detail ->
                                 if (writable) {
-                                    val confirming = confirmMerge == detail.headSha
+                                    val target = listOf(detail.id, detail.baseBranch, detail.headSha).joinToString("\n")
+                                    val confirming = confirmMerge == target
                                     SecondaryActionButton(
                                         if (confirming) "한 번 더 눌러 ${detail.baseBranch}에 병합" else "스쿼시 병합",
                                         {
                                             if (confirming) {
                                                 run(DeliveryAction.Merge(projectId, detail.id, detail.headSha), "병합했어요.")
                                             } else {
-                                                confirmMerge = detail.headSha
+                                                confirmMerge = target
                                             }
                                         },
                                         Modifier.fillMaxWidth().testTag("git_merge"),

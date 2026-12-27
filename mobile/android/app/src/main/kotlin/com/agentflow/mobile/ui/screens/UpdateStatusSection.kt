@@ -118,6 +118,17 @@ fun UpdateStatusSection(
                 onRefreshUpdates = onRefreshUpdates,
                 showRefreshButton = false,
             )
+            if (overview.serverUpdate?.checkConfigured == false && overview.serverUpdateError.isNullOrBlank()) {
+                SecondaryActionButton(
+                    label = if (updatesState.isRefreshing) "상태 확인 중" else "CLI 상태 다시 확인",
+                    onClick = onRefreshUpdates,
+                    enabled = !updatesState.isRefreshing,
+                    icon = DsIcons.Retry,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("provider-cli-readonly-refresh-btn"),
+                )
+            }
             if (overview.systemCliTools.isNotEmpty()) {
                 DsCard(modifier = Modifier.testTag("update-system-cli-card")) {
                     Text(

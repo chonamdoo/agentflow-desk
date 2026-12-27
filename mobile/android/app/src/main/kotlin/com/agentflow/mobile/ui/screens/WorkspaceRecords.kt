@@ -95,7 +95,7 @@ internal fun RegisteredProject.activeProjectSessions() =
 @Composable
 internal fun SessionRecords(host: HostProfile, project: RegisteredProject, workspace: WorkspaceViewModel) {
     val sessions = project.activeProjectSessions()
-    var sessionId by remember { mutableStateOf((sessions.firstOrNull { !it.isSideChat } ?: sessions.firstOrNull())?.sessionId) }
+    var sessionId by remember(project.projectId) { mutableStateOf((sessions.firstOrNull { !it.isSideChat } ?: sessions.firstOrNull())?.sessionId) }
     var page by remember { mutableStateOf(RecordPage.GIT) }
     val session = sessions.firstOrNull { it.sessionId == sessionId }
     WorkspaceChoices(RecordPage.entries, page, { it.label }, { page = it })

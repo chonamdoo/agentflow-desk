@@ -1912,6 +1912,10 @@ fun AgentFlowAppShell(
                         }.toImmutableList()
                     }
                     val onSubmitForm = rememberBotFormSubmit(botLiveViewModel, botLiveState, key.botId)
+                    val answeredCards by botLiveViewModel.answeredCards.collectAsStateWithLifecycle()
+                    val onCardReply = remember(botLiveViewModel, key.botId) {
+                        { cardId: String, reply: String -> botLiveViewModel.sendCardReply(key.botId, cardId, reply) }
+                    }
                     val onSendChatMessage = remember(botLiveViewModel, key.botId) {
                         { botLiveViewModel.sendChatMessage(key.botId) }
                     }
@@ -2027,6 +2031,8 @@ fun AgentFlowAppShell(
                         onRemoveChatAttachment = botLiveViewModel::removeChatAttachment,
                         onChatAttachmentError = botLiveViewModel::reportChatAttachmentError,
                         onSendChatMessage = onSendChatMessage,
+                        answeredCards = answeredCards,
+                        onCardReply = onCardReply,
                         onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,

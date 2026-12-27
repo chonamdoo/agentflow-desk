@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.A2UiIdentity
 import com.agentflow.mobile.core.model.A2UiRawJson
+import com.agentflow.mobile.core.model.A2UiReadResult
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
@@ -344,7 +345,7 @@ object GenUiActivityMapper {
             val text = content.text("text").orEmpty().trim()
             return header.copy(payload = GenUiPayload(fallbackText = text.ifEmpty { A2UiComposer.REFUSAL_MESSAGE }))
         }
-        if (rawComponentType == null && isCatalogSurface(content)) {
+        if (rawComponentType == null) {
             composedRequest(header, content, submissionId, isPastSession)?.let { return it }
         }
         val surface = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)
@@ -419,7 +420,10 @@ object GenUiActivityMapper {
     }
 
     private fun isCatalogSurface(content: JsonObject): Boolean =
-        content.text("catalogId") == A2UiComposer.CATALOG_ID && content["components"] is JsonArray
+        (content.text("catalogId") == A2UiComposer.CATALOG_ID && content["components"] is JsonArray) ||
+            (content["messages"] as? JsonArray).orEmpty().any {
+                ((it as? JsonObject)?.get("createSurface") as? JsonObject)?.text("catalogId") == A2UiComposer.CATALOG_ID
+            }
 
     private fun composedRequest(
         header: GenUiRequest,
@@ -427,16 +431,25 @@ object GenUiActivityMapper {
         submissionId: String?,
         isPastSession: Boolean,
     ): GenUiRequest? {
-        val surface = submissionId?.let { A2UiSurfaceReader.surface(content, it) } ?: return null
+        if (!isCatalogSurface(content) || submissionId == null) return null
+        val refused = header.copy(payload = GenUiPayload(fallbackText = A2UiComposer.REFUSAL_MESSAGE))
+        val unlinked = A2UiSurfaceReader.unlinked(content, submissionId) ?: return null
+        if (A2UiComposer.compose(unlinked) == ComposedVerdict.Refused) return refused
+        val ready = A2UiSurfaceReader.read(content, submissionId) as? A2UiReadResult.Ready ?: return null
         val sessionInput = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)?.result
         if (sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput) return null
-        return when (val verdict = A2UiComposer.compose(surface)) {
+        return when (val verdict = A2UiComposer.compose(ready.surface)) {
             is ComposedVerdict.Rendered -> header.copy(
                 componentType = GenUiAllowedKind.COMPOSED.wireType,
                 payload = GenUiPayload(composed = verdict.card),
+                status = if (isPastSession && ready.replayed && GenUiStatus.rank(header.status) < GenUiStatus.rank(GenUiStatus.SUBMITTED)) {
+                    GenUiStatus.SUBMITTED
+                } else {
+                    header.status
+                },
             )
             is ComposedVerdict.TextOnly -> header.copy(payload = GenUiPayload(fallbackText = verdict.text))
-            ComposedVerdict.Refused -> header.copy(payload = GenUiPayload(fallbackText = A2UiComposer.REFUSAL_MESSAGE))
+            ComposedVerdict.Refused -> refused
         }
     }
 
