@@ -170,8 +170,9 @@ use crate::cli::{
     check_current_process_worktree_guard,
 };
 use crate::cloud_targets::{
-    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry, apply_saved_startup_target,
-    load_registry, resolve_registry_path, save_registry_atomic,
+    CLOUD_PROVISION_COMMAND_HINT, CloudHostProfile, CloudHostsRegistry,
+    EMPTY_REMOTE_HOSTS_MESSAGE, apply_saved_startup_target, load_registry, resolve_registry_path,
+    save_registry_atomic,
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
@@ -2926,7 +2927,15 @@ impl DeskApp {
 
     fn reload_cloud_hosts_registry(&mut self) {
         if let Some(path) = &self.cloud_registry_path {
-            self.cloud_hosts_registry = load_registry(path);
+            match load_registry(path) {
+                Ok(registry) => {
+                    self.cloud_hosts_registry = registry;
+                }
+                Err(err) => {
+                    self.action_notice =
+                        Some((format!("호스트 목록을 읽지 못했습니다: {err}"), true));
+                }
+            }
         }
     }
 
@@ -3263,6 +3272,7 @@ impl DeskApp {
                             attach_port: port_val,
                             provider: None,
                             region: None,
+                            account_or_project: None,
                             gcp_project: None,
                             instance_name: None,
                         };
@@ -3305,7 +3315,7 @@ impl DeskApp {
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.text_secondary))
-                            .child("등록된 클라우드 서버가 없습니다. 아래 명령으로 GCP 서울 서버를 생성·등록하세요."),
+                            .child(EMPTY_REMOTE_HOSTS_MESSAGE),
                     )
                     .child(
                         div()
@@ -3329,7 +3339,7 @@ impl DeskApp {
                                 ));
                                 this.show_target_switcher_menu = false;
                                 this.action_notice = Some((
-                                    "클라우드 서버 구축 명령을 클립보드에 복사했습니다.".to_string(),
+                                    "원격 호스트 연결 명령을 클립보드에 복사했습니다.".to_string(),
                                     false,
                                 ));
                                 cx.notify();
@@ -5775,6 +5785,18 @@ impl DeskApp {
         let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
             this.sync_display_lang(cx);
         });
+        let cloud_registry_path = resolve_registry_path(args.home.as_deref());
+        let (cloud_hosts_registry, cloud_hosts_error) = match cloud_registry_path
+            .as_deref()
+            .map(load_registry)
+        {
+            Some(Ok(registry)) => (registry, None),
+            Some(Err(err)) => (
+                CloudHostsRegistry::default(),
+                Some((format!("호스트 목록을 읽지 못했습니다: {err}"), true)),
+            ),
+            None => (CloudHostsRegistry::default(), None),
+        };
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5796,11 +5818,8 @@ impl DeskApp {
             latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
-            cloud_registry_path: resolve_registry_path(args.home.as_deref()),
-            cloud_hosts_registry: resolve_registry_path(args.home.as_deref())
-                .as_deref()
-                .map(load_registry)
-                .unwrap_or_default(),
+            cloud_registry_path,
+            cloud_hosts_registry,
             show_target_switcher_menu: false,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
@@ -5992,7 +6011,7 @@ impl DeskApp {
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
-            action_notice: None,
+            action_notice: cloud_hosts_error,
             pending_bot_composer_prefill: None,
             pending_new_project_starter: None,
             thread_pending_questions: Vec::new(),
@@ -26999,7 +27018,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
-        let startup_reg = load_registry(&reg_path);
+        let startup_reg = load_registry(&reg_path)?;
         if apply_saved_startup_target(&mut args, &startup_reg) {
             args.validate_mode()?;
         }
