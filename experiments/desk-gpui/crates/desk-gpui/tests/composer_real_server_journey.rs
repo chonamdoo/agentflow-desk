@@ -1567,6 +1567,93 @@ fn verify_thread_running_turn_queue(cx: &mut App, failures: &mut Vec<String>) {
     server_guard.shutdown();
 }
 
+fn verify_pending_stop_finish_send_guard(cx: &mut App, failures: &mut Vec<String>) {
+    use crate::thread_pane::chat_send::{SendFailure, SendIntent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sent: Arc<Mutex<Vec<Arc<SendIntent>>>> = Arc::new(Mutex::new(Vec::new()));
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let sent_cb = Arc::clone(&sent);
+    let interrupts_cb = Arc::clone(&interrupts);
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(move |intent| sent_cb.lock().expect("sent").push(intent)),
+            Arc::new(move || {
+                interrupts_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(|| {}),
+        );
+        pane.begin_session_load("sess-a");
+        pane.displayed_session_id = Some("sess-a".to_string());
+        pane.session_status = "running".to_string();
+        pane.set_send_connection(1, Arc::from("local-guard"));
+        pane.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session("sess-a".to_string()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        pane
+    });
+
+    pane.update(cx, |p, cx| {
+        p.composer.replace_text_in_range(None, "첫 대기 실패");
+        p.trigger_send(cx);
+        let id_a = sent.lock().expect("sent")[0].id;
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(id_a, Err(SendFailure::Rejected("rejected".to_string())), cx);
+        if p.pending_stop_after_send() {
+            failures
+                .push("pending_stop_guard: active queued failure did not clear flag".to_string());
+        }
+
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "다음 대기 성공");
+        p.trigger_send(cx);
+        let id_a2 = sent.lock().expect("sent")[1].id;
+        p.finish_send(id_a2, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 0 {
+            failures
+                .push("pending_stop_guard: stale flag interrupted next queued send".to_string());
+        }
+
+        p.composer.replace_text_in_range(None, "타 세션 지연 실패");
+        p.trigger_send(cx);
+        let id_stale = sent.lock().expect("sent")[2].id;
+        p.begin_session_load("sess-b");
+        p.displayed_session_id = Some("sess-b".to_string());
+        p.session_status = "idle".to_string();
+        p.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session("sess-b".to_string()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(
+            id_stale,
+            Err(SendFailure::Rejected("stale".to_string())),
+            cx,
+        );
+        if !p.pending_stop_after_send() {
+            failures
+                .push("pending_stop_guard: stale session failure cleared active flag".to_string());
+        }
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "세션 B 전송");
+        p.trigger_send(cx);
+        let id_b = sent.lock().expect("sent")[3].id;
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(id_b, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 1 || p.pending_stop_after_send() {
+            failures.push("pending_stop_guard: active session stop did not fire once".to_string());
+        }
+    });
+}
+
 fn verify_thread_draft_helpers(
     pane: &Entity<ThreadPane>,
     cx: &mut App,
@@ -2897,6 +2984,7 @@ pub fn run() {
 
             verify_connection_release(&bots_pane, &bot_id, cx, &mut failures);
             verify_thread_draft_helpers(&thread_pane, cx, &mut failures);
+            verify_pending_stop_finish_send_guard(cx, &mut failures);
             verify_thread_running_turn_queue(cx, &mut failures);
 
             let _ = root_handle.update(cx, |root, _, cx| {

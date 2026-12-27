@@ -174,13 +174,13 @@ impl SendOutbox {
         Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection }), None))
     }
 
-    pub fn record_preserved(
+    pub fn record_preserved_with_failure(
         &mut self,
         origin: Origin,
         text: String,
-        reason: String,
+        failure: SendFailure,
     ) -> Option<u64> {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && failure.reason().trim().is_empty() {
             return None;
         }
         let content = Arc::new(SendContent {
@@ -192,7 +192,7 @@ impl SendOutbox {
         let intent = self.enqueue(origin, content, None);
         let id = intent.id;
         if let Some(entry) = self.entries.get_mut(&id) {
-            entry.failure = Some(SendFailure::Rejected(reason));
+            entry.failure = Some(failure);
         }
         Some(id)
     }
