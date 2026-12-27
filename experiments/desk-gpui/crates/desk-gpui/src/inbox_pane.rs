@@ -211,15 +211,31 @@ pub(crate) fn sent_item_verify_label(
     gate_blocked: bool,
     has_verify_handler: bool,
 ) -> Option<&'static str> {
+    sent_item_verify_label_for_lang(
+        status,
+        session_id,
+        gate_blocked,
+        has_verify_handler,
+        NaraDisplayLang::Ko,
+    )
+}
+
+pub(crate) fn sent_item_verify_label_for_lang(
+    status: NaraSentStatus,
+    session_id: Option<&str>,
+    gate_blocked: bool,
+    has_verify_handler: bool,
+    lang: NaraDisplayLang,
+) -> Option<&'static str> {
     if gate_blocked || !has_verify_handler || normalize_sent_session_id(session_id).is_none() {
         return None;
     }
     match status {
-        NaraSentStatus::Unknown => status.action_label(NaraDisplayLang::Ko),
+        NaraSentStatus::Unknown => status.action_label(lang),
         NaraSentStatus::Sent
         | NaraSentStatus::Read
         | NaraSentStatus::Resolved
-        | NaraSentStatus::Queued => Some("확인"),
+        | NaraSentStatus::Queued => Some(lang.text("확인", "Verify")),
         NaraSentStatus::Sending | NaraSentStatus::Failed | NaraSentStatus::Recalled => None,
     }
 }
@@ -1278,11 +1294,12 @@ fn render_sent_items_view(
         };
         let session_id = pane.sent_sessions.get(&item.id).map(String::as_str);
         let item_id = item.id.clone();
-        let action_slot = sent_item_verify_label(
+        let action_slot = sent_item_verify_label_for_lang(
             item.status,
             session_id,
             pane.gate_blocked,
             pane.on_verify_sent.is_some(),
+            lang,
         )
         .map(|text| {
             nara_action_button(("inbox-sent-verify", ix), text, false, false, palette)
@@ -3289,6 +3306,26 @@ mod tests {
 
     #[test]
     fn sent_verify_button_omitted_without_session_id() {
+        assert_eq!(
+            sent_item_verify_label_for_lang(
+                NaraSentStatus::Resolved,
+                Some("sess-1"),
+                false,
+                true,
+                NaraDisplayLang::En
+            ),
+            Some("Verify")
+        );
+        assert_eq!(
+            sent_item_verify_label_for_lang(
+                NaraSentStatus::Unknown,
+                Some("sess-4"),
+                false,
+                true,
+                NaraDisplayLang::En
+            ),
+            Some("Verify first")
+        );
         assert_eq!(
             sent_item_verify_label(NaraSentStatus::Resolved, Some("sess-1"), false, true),
             Some("확인")

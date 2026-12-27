@@ -1485,12 +1485,38 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
             .map_err(|e| format!("rt: {e}"))?,
     );
 
+    let use_invalid_client = Arc::new(AtomicBool::new(false));
+    let use_invalid_cb = Arc::clone(&use_invalid_client);
+    let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let dispatched_cb = Arc::clone(&dispatched);
+    let client_cb = client.clone();
+    let rt_cb = Arc::clone(&rt);
+
     let initial = rt
         .block_on(client.get_settings_document())
         .map_err(|e| format!("initial GET /api/settings: {e}"))?;
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| {
-        let mut p = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    let active_client = if use_invalid_cb.load(Ordering::Acquire) {
+                        &invalid_client
+                    } else {
+                        &client_cb
+                    };
+                    let res = rt_cb.block_on(active_client.patch_settings_document(&patch));
+                    if let Ok(mut guard) = dispatched_cb.lock() {
+                        guard.push((patch, res));
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
         p.apply_settings_document(initial.clone(), false, cx);
         p
     });
@@ -1501,14 +1527,15 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
         ));
     }
 
-    let en_patch = json!({
-        "appearance": { "language": "en" },
-        "locale": "en"
+    let en_seq = pane.update(cx, |p, cx| p.set_language_with_seq("en", cx));
+    let (en_patch, en_res) = dispatched.lock().expect("dispatched").remove(0);
+    if en_patch != json!({ "appearance": { "language": "en" }, "locale": "en" }) {
+        return Err(format!("unexpected emitted en patch: {en_patch}"));
+    }
+    let en_doc = en_res.map_err(|e| format!("emitted PATCH en failed: {e}"))?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document_for_language_seq(en_doc, true, en_seq, cx)
     });
-    let en_doc = rt
-        .block_on(client.patch_settings_document(&en_patch))
-        .map_err(|e| format!("PATCH en failed: {e}"))?;
-    pane.update(cx, |p, cx| p.apply_settings_document(en_doc, true, cx));
     if pane.read(cx).display_lang != NaraDisplayLang::En
         || pane.read(cx).settings.effective_language() != "en"
     {
@@ -1525,8 +1552,28 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
         ));
     }
     let restart_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let restarted_dispatched: Arc<
+        Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>,
+    > = Arc::new(Mutex::new(Vec::new()));
+    let restarted_dispatched_cb = Arc::clone(&restarted_dispatched);
+    let restarted_client_cb = client.clone();
+    let restarted_rt_cb = Arc::clone(&rt);
     let restarted_pane = cx.new(|cx| {
-        let mut p = SettingsPane::new(cx, restart_stop, SettingsPaneCallbacks::default());
+        let mut p = SettingsPane::new(
+            cx,
+            restart_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    let res = restarted_rt_cb
+                        .block_on(restarted_client_cb.patch_settings_document(&patch));
+                    if let Ok(mut guard) = restarted_dispatched_cb.lock() {
+                        guard.push((patch, res));
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
         p.apply_settings_document(reloaded_en, false, cx);
         p
     });
@@ -1534,52 +1581,61 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
         return Err("restarted SettingsPane did not boot into persisted En language".to_string());
     }
 
-    let ko_patch = json!({
-        "appearance": { "language": "ko" },
-        "locale": "ko"
+    let ko_seq = restarted_pane.update(cx, |p, cx| p.set_language_with_seq("ko", cx));
+    let (ko_patch, ko_res) = restarted_dispatched
+        .lock()
+        .expect("restarted_dispatched")
+        .remove(0);
+    if ko_patch != json!({ "appearance": { "language": "ko" }, "locale": "ko" }) {
+        return Err(format!("unexpected emitted ko patch: {ko_patch}"));
+    }
+    let ko_doc = ko_res.map_err(|e| format!("emitted PATCH ko failed: {e}"))?;
+    restarted_pane.update(cx, |p, cx| {
+        p.apply_settings_document_for_language_seq(ko_doc, true, ko_seq, cx)
     });
-    let ko_doc = rt
-        .block_on(client.patch_settings_document(&ko_patch))
-        .map_err(|e| format!("PATCH ko failed: {e}"))?;
-    restarted_pane.update(cx, |p, cx| p.apply_settings_document(ko_doc, true, cx));
     if restarted_pane.read(cx).display_lang != NaraDisplayLang::Ko
         || restarted_pane.read(cx).settings.effective_language() != "ko"
     {
         return Err("live switch back to Korean did not restore SettingsPane".to_string());
     }
 
-    let rollback_stop = cx.new(|_| FactoryStopControl::new(|_| false));
-    let rollback_pane = cx.new(|cx| {
-        let mut p = SettingsPane::new(
-            cx,
-            rollback_stop,
-            SettingsPaneCallbacks {
-                on_patch_settings: Arc::new(|_| true),
-                ..SettingsPaneCallbacks::default()
-            },
-        );
-        p.apply_settings_document(
-            rt.block_on(client.get_settings_document())
-                .expect("re-fetch ko"),
-            false,
-            cx,
-        );
-        p
+    let ko_refetched = rt
+        .block_on(client.get_settings_document())
+        .map_err(|e| format!("re-fetch ko failed: {e}"))?;
+    if ko_refetched.effective_language() != "ko" {
+        return Err(format!(
+            "Korean setting did not persist on server: {}",
+            ko_refetched.effective_language()
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.apply_settings_document(ko_refetched, false, cx)
     });
-    let err = match rt.block_on(invalid_client.patch_settings_document(&en_patch)) {
+    use_invalid_client.store(true, Ordering::Release);
+    let reject_seq = pane.update(cx, |p, cx| {
+        let seq = p.set_language_with_seq("en", cx);
+        if p.display_lang != NaraDisplayLang::En {
+            return Err("optimistic set_language(en) did not switch display_lang".to_string());
+        }
+        Ok::<_, String>(seq)
+    })?;
+    use_invalid_client.store(false, Ordering::Release);
+    let (rejected_patch, rejected_res) = dispatched.lock().expect("dispatched").remove(0);
+    if rejected_patch != json!({ "appearance": { "language": "en" }, "locale": "en" }) {
+        return Err(format!("unexpected rejected patch: {rejected_patch}"));
+    }
+    let err = match rejected_res {
         Ok(_) => return Err("unauthorized language PATCH must fail".to_string()),
         Err(DeskError::HttpStatus { status, message }) if status == 401 || status == 403 => message,
         Err(other) => return Err(format!("unexpected unauthorized PATCH error: {other:?}")),
     };
-    rollback_pane.update(cx, |p, cx| {
-        p.set_language("en", cx);
-        if p.display_lang != NaraDisplayLang::En {
-            return Err("optimistic set_language(en) did not switch display_lang".to_string());
-        }
-        p.apply_settings_error(err, true, cx);
-        Ok::<_, String>(())
-    })?;
-    if rollback_pane.read(cx).display_lang != NaraDisplayLang::Ko {
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error_for_language_seq(err, true, reject_seq, cx);
+    });
+    if pane.read(cx).display_lang != NaraDisplayLang::Ko
+        || pane.read(cx).settings.effective_language() != "ko"
+    {
         return Err("rejected language PATCH did not roll back display_lang".to_string());
     }
     let after_reject = rt

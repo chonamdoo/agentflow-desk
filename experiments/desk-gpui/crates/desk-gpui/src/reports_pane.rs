@@ -2138,7 +2138,10 @@ fn render_af_run_usage_section(
             .map(|v| format_tokens_compact(v.round() as i64))
             .unwrap_or_else(|| "—".to_string());
         let (cost_text, cost_sub) = if summary.turns == 0 {
-            ("—".to_string(), "집계된 턴 없음".to_string())
+            (
+                "—".to_string(),
+                lang.text("집계된 턴 없음", "No tracked turns").to_string(),
+            )
         } else {
             (
                 format_nullable_cost_ko(
@@ -2147,9 +2150,14 @@ fn render_af_run_usage_section(
                     summary.unpriced_turns,
                 ),
                 if summary.unpriced_turns > 0 {
-                    format!("미책정 {}턴", summary.unpriced_turns)
+                    match lang {
+                        NaraDisplayLang::Ko => format!("미책정 {}턴", summary.unpriced_turns),
+                        NaraDisplayLang::En => {
+                            format!("{} unpriced turns", summary.unpriced_turns)
+                        }
+                    }
                 } else {
-                    "전 턴 단가 반영".to_string()
+                    lang.text("전 턴 단가 반영", "All turns priced").to_string()
                 },
             )
         };
@@ -2165,10 +2173,16 @@ fn render_af_run_usage_section(
                     render_kpi_tile(
                         lang.text("완료 실행당 토큰", "Tokens / completed run"),
                         per_run,
-                        format!(
-                            "완료 {}/{} 실행",
-                            summary.completed_runs, summary.total_runs
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "완료 {}/{} 실행",
+                                summary.completed_runs, summary.total_runs
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{}/{} runs completed",
+                                summary.completed_runs, summary.total_runs
+                            ),
+                        },
                         state,
                         lang,
                         palette,
@@ -2179,10 +2193,16 @@ fn render_af_run_usage_section(
                     render_kpi_tile(
                         lang.text("완료 작업당 토큰", "Tokens / completed task"),
                         per_task,
-                        format!(
-                            "완료 {}/{} 작업",
-                            summary.completed_tasks, summary.total_tasks
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "완료 {}/{} 작업",
+                                summary.completed_tasks, summary.total_tasks
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{}/{} tasks completed",
+                                summary.completed_tasks, summary.total_tasks
+                            ),
+                        },
                         state,
                         lang,
                         palette,
@@ -2194,11 +2214,18 @@ fn render_af_run_usage_section(
                     render_kpi_tile(
                         lang.text("추적 실행 토큰", "Tracked run tokens"),
                         val,
-                        format!(
-                            "{}턴 · {}세션",
-                            format_grouped_int(summary.turns),
-                            format_grouped_int(summary.sessions)
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "{}턴 · {}세션",
+                                format_grouped_int(summary.turns),
+                                format_grouped_int(summary.sessions)
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{} turns · {} sessions",
+                                format_grouped_int(summary.turns),
+                                format_grouped_int(summary.sessions)
+                            ),
+                        },
                         state,
                         lang,
                         palette,
@@ -2229,14 +2256,17 @@ fn render_af_run_usage_section(
                     .justify_center()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("집계된 작업 사용량이 없습니다."),
+                    .child(lang.text(
+                        "집계된 작업 사용량이 없습니다.",
+                        "No tracked task usage yet.",
+                    )),
             );
         }
         for row in af_tasks.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
-                ("완료", StatusTone::Done)
+                (lang.text("완료", "Done"), StatusTone::Done)
             } else {
-                ("진행 중", StatusTone::Idle)
+                (lang.text("진행 중", "Running"), StatusTone::Idle)
             };
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
@@ -2267,11 +2297,19 @@ fn render_af_run_usage_section(
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
                 NaraHistRow {
-                    timestamp: format!("{}/{}실행", row.completed_runs, row.runs),
+                    timestamp: match lang {
+                        NaraDisplayLang::Ko => format!("{}/{}실행", row.completed_runs, row.runs),
+                        NaraDisplayLang::En => {
+                            format!("{}/{} runs", row.completed_runs, row.runs)
+                        }
+                    },
                     summary: title,
-                    actor: format!("{}턴", row.turns),
+                    actor: match lang {
+                        NaraDisplayLang::Ko => format!("{}턴", row.turns),
+                        NaraDisplayLang::En => format!("{} turns", row.turns),
+                    },
                     revertable: false,
-                    non_revert_reason: Some("감시 기록".to_string()),
+                    non_revert_reason: Some(lang.text("감시 기록", "Audit log").to_string()),
                     state: if row.completed {
                         PartState::Done
                     } else {
@@ -2330,9 +2368,15 @@ fn render_af_run_usage_section(
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
                 NaraHistRow {
-                    timestamp: format!("{}세션", row.sessions),
+                    timestamp: match lang {
+                        NaraDisplayLang::Ko => format!("{}세션", row.sessions),
+                        NaraDisplayLang::En => format!("{} sessions", row.sessions),
+                    },
                     summary: truncate_utf8_preview(&label, 34, "…"),
-                    actor: format!("{}턴", row.turns),
+                    actor: match lang {
+                        NaraDisplayLang::Ko => format!("{}턴", row.turns),
+                        NaraDisplayLang::En => format!("{} turns", row.turns),
+                    },
                     revertable: false,
                     non_revert_reason: Some(lang.text("감시 기록", "Audit log").to_string()),
                     state: if row.completed {

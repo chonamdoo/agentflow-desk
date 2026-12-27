@@ -2645,8 +2645,24 @@ fn verify_live_language_layout_and_switching(
     };
     use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey, has_hangul};
 
+    let patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let patches_cb = Arc::clone(&patches);
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
-    let pane = cx.new(|cx| SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default()));
+    let pane = cx.new(|cx| {
+        SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    if let Ok(mut guard) = patches_cb.lock() {
+                        guard.push(patch);
+                    }
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        )
+    });
     let initial_doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
         "appearance": { "language": "ko" },
         "locale": "ko",
@@ -2702,7 +2718,37 @@ fn verify_live_language_layout_and_switching(
     }
 
     for lang in [NaraDisplayLang::En, NaraDisplayLang::Ko] {
-        pane.update(cx, |p, _| p.display_lang = lang);
+        let code = match lang {
+            NaraDisplayLang::En => "en",
+            NaraDisplayLang::Ko => "ko",
+        };
+        let seq = pane.update(cx, |p, cx| p.set_language_with_seq(code, cx));
+        let emitted = patches
+            .lock()
+            .expect("patches")
+            .pop()
+            .ok_or_else(|| format!("set_language({code}) emitted no patch"))?;
+        if emitted != json!({ "appearance": { "language": code }, "locale": code }) {
+            return Err(format!("unexpected patch for {code}: {emitted}"));
+        }
+        let doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+            "appearance": { "language": code },
+            "locale": code,
+            "compaction": {
+                "autoCompactThresholdPercent": 60,
+                "idleCompactEnabled": true,
+                "idleCompactMinUsedPercent": 50
+            }
+        }))
+        .map_err(|e| format!("parse {code} language doc: {e}"))?;
+        pane.update(cx, |p, cx| {
+            p.apply_settings_document_for_language_seq(doc, true, seq, cx);
+        });
+        if pane.read(cx).display_lang != lang {
+            return Err(format!(
+                "expected display_lang={lang:?} after set_language({code})"
+            ));
+        }
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let palette = ThemePalette::for_mode(mode);
             for width in [360.0_f32, 900.0_f32, 1280.0_f32] {
@@ -2846,7 +2892,141 @@ impl Render for ProbeRoot {
                             "settings_pane_layout: all {} CoreText/Taffy checks passed",
                             rows.len()
                         );
-                        std::process::exit(0);
+                        let handle = window.window_handle();
+                        cx.spawn(async move |cx| {
+                            let res = handle.update(cx, |_, window, cx| {
+                                use clap::Parser;
+                                let rt = Arc::new(
+                                    tokio::runtime::Builder::new_multi_thread()
+                                        .worker_threads(2)
+                                        .enable_all()
+                                        .build()
+                                        .map_err(|e| format!("tokio runtime: {e}"))?,
+                                );
+                                let (ui_tx, ui_rx) = async_channel::unbounded();
+                                let backend = Arc::new(BackendController::new(rt, ui_tx));
+                                let bench = Arc::new(Mutex::new(crate::bench::BenchTracker::new(None, None)));
+                                let args = crate::cli::Args::parse_from(["desk-gpui"]);
+                                let app = cx.new(|cx| {
+                                    DeskApp::new(
+                                        window,
+                                        cx,
+                                        &args,
+                                        backend.clone(),
+                                        bench,
+                                        ui_rx,
+                                        None,
+                                        crate::backend::ConnectionMode::Local {
+                                            is_standalone: false,
+                                            identity: None,
+                                        },
+                                        None,
+                                        None,
+                                    )
+                                });
+                                let en_doc: desk_protocol::SettingsDocument =
+                                    serde_json::from_value(json!({
+                                        "appearance": { "language": "en" },
+                                        "locale": "en"
+                                    }))
+                                    .map_err(|e| format!("parse en_doc: {e}"))?;
+                                let ko_doc: desk_protocol::SettingsDocument =
+                                    serde_json::from_value(json!({
+                                        "appearance": { "language": "ko" },
+                                        "locale": "ko"
+                                    }))
+                                    .map_err(|e| format!("parse ko_doc: {e}"))?;
+                                let old_pane = app.read(cx).settings_pane.clone();
+                                old_pane.update(cx, |p, cx| {
+                                    p.apply_settings_document(en_doc, false, cx);
+                                });
+                                Ok::<_, String>((app, old_pane.entity_id(), ko_doc))
+                            });
+                            let (app, old_id, ko_doc) = match res {
+                                Ok(Ok(val)) => val,
+                                Ok(Err(e)) => {
+                                    eprintln!("FAIL: {e}");
+                                    std::process::exit(1);
+                                }
+                                Err(e) => {
+                                    eprintln!("FAIL: window update error: {e}");
+                                    std::process::exit(1);
+                                }
+                            };
+                            let step2 = cx.update(|cx| {
+                                let a = app.read(cx);
+                                if a.display_lang != crate::ui_components::nara::NaraDisplayLang::En
+                                    || a.task_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::En
+                                {
+                                    return Err(
+                                        "initial settings_pane language change did not propagate to DeskApp"
+                                            .to_string(),
+                                    );
+                                }
+                                let session_slot = Arc::new(Mutex::new(None::<String>));
+                                app.update(cx, |a, cx| {
+                                    a.handle_backend_msg(
+                                        BackendMsg::ConnectionGenerationChanged,
+                                        &session_slot,
+                                        cx,
+                                    );
+                                });
+                                let new_pane = app.read(cx).settings_pane.clone();
+                                if new_pane.entity_id() == old_id {
+                                    return Err(
+                                        "expected reconnect to replace settings_pane entity"
+                                            .to_string(),
+                                    );
+                                }
+                                if new_pane.read(cx).display_lang
+                                    != crate::ui_components::nara::NaraDisplayLang::En
+                                {
+                                    return Err(
+                                        "replaced settings_pane did not preserve display_lang=En"
+                                            .to_string(),
+                                    );
+                                }
+                                new_pane.update(cx, |p, cx| {
+                                    p.apply_settings_document(ko_doc, false, cx);
+                                });
+                                Ok::<_, String>(())
+                            });
+                            if let Err(e) = step2 {
+                                eprintln!("FAIL: {e}");
+                                std::process::exit(1);
+                            }
+                            let step3 = cx.update(|cx| {
+                                let a = app.read(cx);
+                                if a.display_lang != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.task_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.diff_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.inbox_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.reports_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.thread_pane.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                    || a.factory_stop.read(cx).display_lang
+                                        != crate::ui_components::nara::NaraDisplayLang::Ko
+                                {
+                                    return Err(
+                                        "replaced settings_pane language change did not propagate across DeskApp panes"
+                                            .to_string(),
+                                    );
+                                }
+                                Ok::<_, String>(())
+                            });
+                            if let Err(e) = step3 {
+                                eprintln!("FAIL: {e}");
+                                std::process::exit(1);
+                            }
+                            println!("verify_reconnect_language_observer: PASSED");
+                            std::process::exit(0);
+                        })
+                        .detach();
                     }
                     Ok(Err(err)) => {
                         eprintln!("FAIL: {err}");

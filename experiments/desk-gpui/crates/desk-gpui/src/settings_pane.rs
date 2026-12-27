@@ -781,11 +781,184 @@ const DICTATION_LANGUAGES: &[(&str, &str)] = &[
 const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small", "small.en"];
 
 /// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
+fn apply_lang_to_document(doc: &mut SettingsDocument, lang: NaraDisplayLang) {
+    let code = match lang {
+        NaraDisplayLang::Ko => "ko",
+        NaraDisplayLang::En => "en",
+    };
+    doc.appearance.language = code.to_string();
+    doc.locale = Some(code.to_string());
+}
+
+fn response_style_preset_label(
+    preset_id: &str,
+    ko_fallback: &'static str,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match (preset_id, lang) {
+        ("default", NaraDisplayLang::En) => "Simple & concise",
+        ("concise", NaraDisplayLang::En) => "Practical & brief",
+        ("friendly", NaraDisplayLang::En) => "Friendly & collaborative",
+        ("custom", NaraDisplayLang::En) => "Custom",
+        ("none", NaraDisplayLang::En) => "Off",
+        _ => ko_fallback,
+    }
+}
+
+fn response_style_preset_desc(
+    preset_id: &str,
+    ko_fallback: &'static str,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match (preset_id, lang) {
+        ("default", NaraDisplayLang::En) => {
+            "Default: plain language (ELI5) and short sentences (ASD-STE100)."
+        }
+        ("concise", NaraDisplayLang::En) => {
+            "Answers with conclusions, evidence, and next actions only."
+        }
+        ("friendly", NaraDisplayLang::En) => {
+            "Guides context and options in a warm, collaborative tone."
+        }
+        ("custom", NaraDisplayLang::En) => "Applies the tone rules below to all agents.",
+        ("none", NaraDisplayLang::En) => {
+            "Uses each model's default tone with shared instructions only."
+        }
+        _ => ko_fallback,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LanguagePatchTracker {
+    committed_lang: NaraDisplayLang,
+    language_patch_seq: u64,
+    highest_confirmed_lang_seq: u64,
+    pending_language_patches: VecDeque<(u64, NaraDisplayLang)>,
+    pending_patch_is_language: VecDeque<bool>,
+}
+
+impl LanguagePatchTracker {
+    fn preserve(
+        &mut self,
+        confirmed: &mut SettingsDocument,
+        current: &mut SettingsDocument,
+        lang: NaraDisplayLang,
+    ) {
+        self.committed_lang = lang;
+        apply_lang_to_document(confirmed, lang);
+        apply_lang_to_document(current, lang);
+    }
+
+    fn record_dispatch(&mut self, requested_lang: Option<NaraDisplayLang>) -> Option<u64> {
+        if let Some(lang) = requested_lang {
+            self.language_patch_seq = self.language_patch_seq.saturating_add(1);
+            let seq = self.language_patch_seq;
+            self.pending_language_patches.push_back((seq, lang));
+            self.pending_patch_is_language.push_back(true);
+            Some(seq)
+        } else {
+            self.pending_patch_is_language.push_back(false);
+            None
+        }
+    }
+
+    fn pop_lang_seq(&mut self, explicit_seq: Option<u64>) -> Option<u64> {
+        if let Some(seq) = explicit_seq {
+            if let Some(pos) = self
+                .pending_language_patches
+                .iter()
+                .position(|(pending_seq, _)| *pending_seq == seq)
+            {
+                self.pending_language_patches.remove(pos);
+            }
+            if let Some(pos) = self.pending_patch_is_language.iter().position(|&v| v) {
+                self.pending_patch_is_language.remove(pos);
+            }
+            Some(seq)
+        } else if self.pending_patch_is_language.pop_front().unwrap_or(false) {
+            self.pending_language_patches
+                .pop_front()
+                .map(|(seq, _)| seq)
+        } else {
+            None
+        }
+    }
+
+    fn apply_document(
+        &mut self,
+        confirmed: &mut SettingsDocument,
+        current: &mut SettingsDocument,
+        display_lang: &mut NaraDisplayLang,
+        incoming_lang: NaraDisplayLang,
+        from_patch: bool,
+        settled: bool,
+        explicit_seq: Option<u64>,
+    ) {
+        let optimistic_lang = *display_lang;
+        let had_pending_lang_before = !self.pending_language_patches.is_empty();
+        let popped_lang_seq = if from_patch {
+            self.pop_lang_seq(explicit_seq)
+        } else {
+            None
+        };
+        if let Some(seq) = popped_lang_seq {
+            if seq >= self.highest_confirmed_lang_seq {
+                self.highest_confirmed_lang_seq = seq;
+                self.committed_lang = incoming_lang;
+            }
+            apply_lang_to_document(confirmed, self.committed_lang);
+            if seq == self.language_patch_seq {
+                *display_lang = incoming_lang;
+                apply_lang_to_document(current, incoming_lang);
+            } else {
+                *display_lang = optimistic_lang;
+                apply_lang_to_document(current, optimistic_lang);
+            }
+        } else if from_patch && had_pending_lang_before {
+            apply_lang_to_document(confirmed, self.committed_lang);
+            *display_lang = optimistic_lang;
+            apply_lang_to_document(current, optimistic_lang);
+        } else if self.pending_language_patches.is_empty() {
+            self.committed_lang = incoming_lang;
+            if settled || from_patch {
+                *display_lang = incoming_lang;
+                apply_lang_to_document(current, incoming_lang);
+            }
+        }
+    }
+
+    fn apply_error(
+        &mut self,
+        current: &mut SettingsDocument,
+        display_lang: &mut NaraDisplayLang,
+        explicit_seq: Option<u64>,
+    ) {
+        let optimistic_lang = *display_lang;
+        let popped_lang_seq = self.pop_lang_seq(explicit_seq);
+        if let Some(seq) = popped_lang_seq {
+            if seq == self.language_patch_seq {
+                *display_lang = self.committed_lang;
+                apply_lang_to_document(current, self.committed_lang);
+            } else {
+                *display_lang = optimistic_lang;
+                apply_lang_to_document(current, optimistic_lang);
+            }
+        } else if !self.pending_language_patches.is_empty() {
+            *display_lang = optimistic_lang;
+            apply_lang_to_document(current, optimistic_lang);
+        } else {
+            *display_lang = self.committed_lang;
+            apply_lang_to_document(current, self.committed_lang);
+        }
+    }
+}
+
 pub struct SettingsPane {
     pub focus_handle: FocusHandle,
     factory_stop: Entity<FactoryStopControl>,
     pub theme_mode: ThemeMode,
     pub display_lang: NaraDisplayLang,
+    language_sync: LanguagePatchTracker,
     pub active_tab: SettingsTab,
     pub(crate) grouped_navigation: bool,
     pub settings: SettingsDocument,
@@ -863,6 +1036,7 @@ impl SettingsPane {
             factory_stop,
             theme_mode: ThemeMode::Dark,
             display_lang: NaraDisplayLang::Ko,
+            language_sync: LanguagePatchTracker::default(),
             active_tab: SettingsTab::General,
             grouped_navigation: false,
             settings: SettingsDocument::default(),
@@ -1057,26 +1231,37 @@ impl SettingsPane {
         );
     }
 
-    pub fn sync_display_lang(&mut self) {
-        self.display_lang = NaraDisplayLang::from_code(Some(self.settings.effective_language()));
+    pub fn preserve_display_lang(&mut self, lang: NaraDisplayLang) {
+        self.display_lang = lang;
+        self.language_sync
+            .preserve(&mut self.settings_sync.confirmed, &mut self.settings, lang);
     }
 
     pub fn set_language(&mut self, code: &str, cx: &mut Context<Self>) {
+        let _ = self.set_language_with_seq(code, cx);
+    }
+
+    pub fn set_language_with_seq(&mut self, code: &str, cx: &mut Context<Self>) -> Option<u64> {
         let normalized = if code.trim().eq_ignore_ascii_case("en") {
             "en"
         } else {
             "ko"
         };
+        let requested = NaraDisplayLang::from_code(Some(normalized));
         let patch = json!({
             "appearance": { "language": normalized },
             "locale": normalized
         });
-        if self.dispatch_settings_patch(patch) {
-            self.settings.appearance.language = normalized.to_string();
-            self.settings.locale = Some(normalized.to_string());
-            self.sync_display_lang();
-        }
+        let accepted = self.dispatch_settings_patch_kind_with_lang(patch, false, Some(requested));
+        let seq = if accepted {
+            apply_lang_to_document(&mut self.settings, requested);
+            self.display_lang = requested;
+            Some(self.language_sync.language_patch_seq)
+        } else {
+            None
+        };
         cx.notify();
+        seq
     }
 
     fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
@@ -1084,6 +1269,15 @@ impl SettingsPane {
     }
 
     fn dispatch_settings_patch_kind(&mut self, patch: Value, is_idle_compaction: bool) -> bool {
+        self.dispatch_settings_patch_kind_with_lang(patch, is_idle_compaction, None)
+    }
+
+    fn dispatch_settings_patch_kind_with_lang(
+        &mut self,
+        patch: Value,
+        is_idle_compaction: bool,
+        language_request: Option<NaraDisplayLang>,
+    ) -> bool {
         let dispatched = (self.callbacks.on_patch_settings)(patch);
         let accepted = self
             .settings_sync
@@ -1091,10 +1285,14 @@ impl SettingsPane {
         if accepted {
             self.pending_patch_is_idle_compaction
                 .push_back(is_idle_compaction);
+            self.language_sync.record_dispatch(language_request);
         } else {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
-            self.sync_display_lang();
+            if self.language_sync.pending_language_patches.is_empty() {
+                apply_lang_to_document(&mut self.settings, self.language_sync.committed_lang);
+                self.display_lang = self.language_sync.committed_lang;
+            }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
             self.busy = false;
@@ -1134,7 +1332,12 @@ impl SettingsPane {
             );
         }
         if self.settings_sync.pending_patches == 0 {
-            self.sync_display_lang();
+            if self.language_sync.pending_language_patches.is_empty() {
+                let confirmed =
+                    NaraDisplayLang::from_code(Some(self.settings.effective_language()));
+                self.language_sync.committed_lang = confirmed;
+                self.display_lang = confirmed;
+            }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
         }
@@ -1271,10 +1474,31 @@ impl SettingsPane {
         from_patch: bool,
         cx: &mut Context<Self>,
     ) {
+        self.apply_settings_document_for_language_seq(doc, from_patch, None, cx);
+    }
+
+    pub fn apply_settings_document_for_language_seq(
+        &mut self,
+        doc: SettingsDocument,
+        from_patch: bool,
+        lang_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let incoming_style = doc.response_style.clone();
+        let incoming_lang = NaraDisplayLang::from_code(Some(doc.effective_language()));
         self.settings_sync
             .apply_settings_document(&mut self.settings, doc, from_patch);
-        let saved_style = if from_patch || self.settings_sync.pending_patches == 0 {
+        let settled = self.settings_sync.pending_patches == 0;
+        self.language_sync.apply_document(
+            &mut self.settings_sync.confirmed,
+            &mut self.settings,
+            &mut self.display_lang,
+            incoming_lang,
+            from_patch,
+            settled,
+            lang_seq,
+        );
+        let saved_style = if from_patch || settled {
             self.response_style_ui.apply_settings_document(
                 &mut self.settings.response_style,
                 incoming_style,
@@ -1290,12 +1514,10 @@ impl SettingsPane {
                 .pop_front()
                 .unwrap_or(false);
         let any_idle_remaining = self.pending_patch_is_idle_compaction.iter().any(|&v| v);
-        let settled = self.settings_sync.pending_patches == 0;
         if popped_idle && !any_idle_remaining {
             self.idle_compaction_error = None;
         }
         if from_patch || settled {
-            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
@@ -1319,6 +1541,16 @@ impl SettingsPane {
     }
 
     pub fn apply_settings_error(&mut self, err: String, from_patch: bool, cx: &mut Context<Self>) {
+        self.apply_settings_error_for_language_seq(err, from_patch, None, cx);
+    }
+
+    pub fn apply_settings_error_for_language_seq(
+        &mut self,
+        err: String,
+        from_patch: bool,
+        lang_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         if from_patch {
             self.busy = false;
             let _ = self
@@ -1326,11 +1558,12 @@ impl SettingsPane {
                 .apply_settings_error(&mut self.settings, true);
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.language_sync
+                .apply_error(&mut self.settings, &mut self.display_lang, lang_seq);
             let rolled_back_idle = self
                 .pending_patch_is_idle_compaction
                 .pop_front()
                 .unwrap_or(false);
-            self.sync_display_lang();
             self.sync_compaction_input();
             self.sync_idle_compaction_input(
                 rolled_back_idle && self.settings_sync.pending_patches == 0,
@@ -3043,12 +3276,18 @@ impl SettingsPane {
         } else {
             self.settings.response_style.normalized_preset()
         };
+        let lang_mode = self.display_lang;
         let selected_desc = RESPONSE_STYLE_PRESETS
             .iter()
             .find(|(preset_id, _, _)| *preset_id == active_preset)
-            .map(|(_, _, desc)| *desc)
-            .unwrap_or_else(|| self.settings.response_style.description_ko());
-        let lang_mode = self.display_lang;
+            .map(|(preset_id, _, desc)| response_style_preset_desc(preset_id, desc, lang_mode))
+            .unwrap_or_else(|| {
+                response_style_preset_desc(
+                    active_preset,
+                    self.settings.response_style.description_ko(),
+                    lang_mode,
+                )
+            });
         let mut card = Self::render_section_card(
             palette,
             UiCopyKey::SettingsResponseStyleTitle.text(lang_mode),
@@ -3058,9 +3297,10 @@ impl SettingsPane {
         let mut preset_pills = div().max_w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for &(preset_id, label, _) in RESPONSE_STYLE_PRESETS {
             let active = active_preset == preset_id;
+            let display_label = response_style_preset_label(preset_id, label, lang_mode);
             preset_pills = preset_pills.child(Self::render_pill_button(
                 format!("settings-response-style-{preset_id}"),
-                label,
+                display_label,
                 active,
                 palette,
                 move |this, _, cx| {
@@ -3103,7 +3343,7 @@ impl SettingsPane {
         card = card
             .child(Self::render_setting_row(
                 palette,
-                "말투 프리셋",
+                lang_mode.text("말투 프리셋", "Tone preset"),
                 None,
                 self.probe_children("response-style-pills", preset_pills),
             ))
@@ -3121,9 +3361,14 @@ impl SettingsPane {
                         .text_size(px(type_scale::legacy::T11_5))
                         .line_height(px(type_scale::legacy::LH_17))
                         .text_color(rgb(palette.fg2))
-                        .child(format!(
-                            "{selected_desc} Claude · Codex · Antigravity에 공통 지침 (INSTRUCTIONS.md)과 함께 적용됩니다."
-                        )),
+                        .child(match lang_mode {
+                            NaraDisplayLang::Ko => format!(
+                                "{selected_desc} Claude · Codex · Antigravity에 공통 지침 (INSTRUCTIONS.md)과 함께 적용됩니다."
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{selected_desc} Applied with shared instructions (INSTRUCTIONS.md) across Claude · Codex · Antigravity."
+                            ),
+                        }),
                 ),
             );
 
@@ -8237,5 +8482,122 @@ mod tests {
         assert!(IDLE_COMPACTION_CLARIFICATION_KO.contains("1시간 캐시"));
         assert!(!IDLE_COMPACTION_CLARIFICATION_KO.contains("Codex"));
         assert!(!IDLE_COMPACTION_CLARIFICATION_KO.contains("AGY"));
+    }
+
+    #[test]
+    fn language_patch_rolls_back_immediately_during_concurrent_non_language_patch() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang;
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        assert_eq!(lang_sync.record_dispatch(None), None);
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let en_seq = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        display_lang = NaraDisplayLang::En;
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+
+        assert_eq!(sync.pending_patches, 2);
+        let _ = sync.apply_settings_error(&mut current, true);
+        lang_sync.apply_error(&mut current, &mut display_lang, en_seq);
+
+        assert_eq!(sync.pending_patches, 1);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+    }
+
+    #[test]
+    fn language_patch_ignores_out_of_order_ko_en_ko_responses() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang;
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq1_ko = lang_sync.record_dispatch(Some(NaraDisplayLang::Ko));
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq2_en = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq3_ko = lang_sync.record_dispatch(Some(NaraDisplayLang::Ko));
+
+        display_lang = NaraDisplayLang::Ko;
+        apply_lang_to_document(&mut current, NaraDisplayLang::Ko);
+
+        sync.pending_patches = sync.pending_patches.saturating_sub(1);
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            true,
+            false,
+            seq3_ko,
+        );
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+
+        sync.pending_patches = sync.pending_patches.saturating_sub(1);
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::En,
+            true,
+            false,
+            seq2_en,
+        );
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+
+        sync.pending_patches = sync.pending_patches.saturating_sub(1);
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            true,
+            true,
+            seq1_ko,
+        );
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+    }
+
+    #[test]
+    fn language_patch_error_for_stale_request_does_not_overwrite_newer_choice() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang;
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq1_en = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq2_en = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        display_lang = NaraDisplayLang::En;
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+
+        let _ = sync.apply_settings_error(&mut current, true);
+        lang_sync.apply_error(&mut current, &mut display_lang, seq1_en);
+        assert_eq!(display_lang, NaraDisplayLang::En);
+        assert_eq!(current.effective_language(), "en");
+
+        sync.pending_patches = sync.pending_patches.saturating_sub(1);
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::En,
+            true,
+            true,
+            seq2_en,
+        );
+        assert_eq!(display_lang, NaraDisplayLang::En);
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
     }
 }

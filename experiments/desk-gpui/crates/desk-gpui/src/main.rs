@@ -355,7 +355,6 @@ enum SettingsPage {
 struct SettingsLink {
     group: &'static str,
     title: &'static str,
-    detail: &'static str,
     page: SettingsPage,
 }
 
@@ -405,6 +404,38 @@ impl SettingsLink {
             SettingsPage::Usage => UiCopyKey::SettingsLinkUsageTitle.text(lang),
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
+            }
+        }
+    }
+
+    fn detail_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => {
+                UiCopyKey::SettingsLinkGeneralDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Media) => {
+                UiCopyKey::SettingsLinkMediaDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Shortcuts) => {
+                UiCopyKey::SettingsLinkShortcutsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Models) => {
+                UiCopyKey::SettingsLinkModelsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::CodeReview) => {
+                UiCopyKey::SettingsLinkCodeReviewDetail.text(lang)
+            }
+            SettingsPage::ReviewOutcomes => UiCopyKey::SettingsLinkReviewOutcomesDetail.text(lang),
+            SettingsPage::Native(SettingsTab::Environment) => {
+                UiCopyKey::SettingsLinkEnvironmentDetail.text(lang)
+            }
+            SettingsPage::Bots => UiCopyKey::SettingsLinkBotsDetail.text(lang),
+            SettingsPage::Flow => UiCopyKey::SettingsLinkFlowDetail.text(lang),
+            SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsDetail.text(lang),
+            SettingsPage::Usage => UiCopyKey::SettingsLinkUsageDetail.text(lang),
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
+                UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
             }
         }
     }
@@ -459,73 +490,61 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     SettingsLink {
         group: "개인 설정",
         title: "일반",
-        detail: "테마와 색상, 대화 방식과 앱 정보",
         page: SettingsPage::Native(SettingsTab::General),
     },
     SettingsLink {
         group: "개인 설정",
         title: "알림과 음성",
-        detail: "알림음, 받아쓰기, 음성 읽기와 이미지 생성",
         page: SettingsPage::Native(SettingsTab::Media),
     },
     SettingsLink {
         group: "개인 설정",
         title: "단축키",
-        detail: "화면 이동, 패널과 작성기 키보드 조작",
         page: SettingsPage::Native(SettingsTab::Shortcuts),
     },
     SettingsLink {
         group: "작업 공간",
         title: "모델 · 계정",
-        detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰",
-        detail: "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드",
         page: SettingsPage::Native(SettingsTab::CodeReview),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰 평가",
-        detail: "프로젝트별 후속 수정과 모델별 리뷰 결과",
         page: SettingsPage::ReviewOutcomes,
     },
     SettingsLink {
         group: "작업 공간",
         title: "권한과 프로젝트",
-        detail: "실행 권한, 프로젝트 환경, 시크릿과 GitHub",
         page: SettingsPage::Native(SettingsTab::Environment),
     },
     SettingsLink {
         group: "작업 공간",
         title: "봇 관리",
-        detail: "프로필, 색상과 자동화",
         page: SettingsPage::Bots,
     },
     SettingsLink {
         group: "작업 공간",
         title: "작업 흐름과 에이전트",
-        detail: "프로젝트 지침, 작업 단계, 팩토리와 예약 작업",
         page: SettingsPage::Flow,
     },
     SettingsLink {
         group: "작업 공간",
         title: "연결과 채널",
-        detail: "MCP 서버, 도구와 메시지 수신",
         page: SettingsPage::Connections,
     },
     SettingsLink {
         group: "시스템",
         title: "사용량과 예산",
-        detail: "리포트, 비용, 예산 알림과 CSV 내보내기",
         page: SettingsPage::Usage,
     },
     SettingsLink {
         group: "시스템",
         title: "기기와 업데이트",
-        detail: "네트워크, 모바일 연결과 문제 해결 정보",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
     },
 ];
@@ -2775,6 +2794,7 @@ pub struct DeskApp {
     thread_draft_origin: Option<thread_pane::chat_send::Origin>,
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
     _question_tab_entry_subscription: gpui::Subscription,
+    _settings_pane_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -5682,6 +5702,9 @@ impl DeskApp {
                 }
                 this.handle_unfocused_question_tab_entry(event, window, cx);
             });
+        let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5880,6 +5903,7 @@ impl DeskApp {
             thread_draft_origin: None,
             _draft_owner_subscriptions: Vec::new(),
             _question_tab_entry_subscription: question_tab_entry_subscription,
+            _settings_pane_subscription: settings_pane_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5975,10 +5999,6 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
-        cx.observe(&app.settings_pane, |this, _, cx| {
-            this.sync_display_lang(cx);
-        })
-        .detach();
         app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
@@ -8969,6 +8989,7 @@ impl DeskApp {
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
             desk_protocol::CapabilityId::AfParallelReview,
@@ -8980,12 +9001,12 @@ impl DeskApp {
             })
             .map(|link| DirectoryEntry {
                 id: link.title.into(),
-                title: link.title.into(),
-                detail: format!("{} · {}", link.group, link.detail),
+                title: link.title_label(lang).into(),
+                detail: format!("{} · {}", link.group_label(lang), link.detail_label(lang)),
             })
             .collect();
         self.open_directory(
-            "설정 검색",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
             entries,
             |this, id, _, cx| {
                 if let Some(link) = SETTINGS_LINKS.iter().find(|link| link.title == id) {
@@ -9470,19 +9491,8 @@ impl DeskApp {
             self.self_improvement_settings_busy = false;
             self.self_improvement_settings_error = None;
             self.self_improvement_project_state = None;
-            let active_tab = self.settings_pane.read(cx).active_tab;
             self.sync_factory_stop(cx);
-            self.settings_pane = Self::new_settings_pane(
-                &self.backend,
-                generation,
-                &self.settings_document_connection,
-                self.factory_stop.clone(),
-                cx,
-            );
-            self.settings_pane.update(cx, |p, _| {
-                p.active_tab = active_tab;
-                p.theme_mode = self.theme_mode;
-            });
+            self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
             self.provider_registry = Default::default();
             *self
@@ -19055,10 +19065,36 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    pub(crate) fn replace_settings_pane_for_reconnect(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let active_tab = self.settings_pane.read(cx).active_tab;
+        let preserved_lang = self.display_lang;
+        self.settings_pane = Self::new_settings_pane(
+            &self.backend,
+            generation,
+            &self.settings_document_connection,
+            self.factory_stop.clone(),
+            cx,
+        );
+        self.settings_pane.update(cx, |p, _| {
+            p.active_tab = active_tab;
+            p.theme_mode = self.theme_mode;
+            p.preserve_display_lang(preserved_lang);
+        });
+        self.install_settings_pane_observer(cx);
+    }
+
+    fn install_settings_pane_observer(&mut self, cx: &mut Context<Self>) {
+        self._settings_pane_subscription = cx.observe(&self.settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
+    }
+
     fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
-        let resolved = ui_components::nara::NaraDisplayLang::from_code(Some(
-            self.settings_pane.read(cx).settings.effective_language(),
-        ));
+        let resolved = self.settings_pane.read(cx).display_lang;
         if self.display_lang != resolved {
             self.display_lang = resolved;
             self.task_pane.update(cx, |pane, cx| {
@@ -23376,7 +23412,10 @@ impl DeskApp {
                             } else {
                                 space::S4U
                             }))
-                            .child("기본 모델, 프로바이더와 계정 전환"),
+                            .child(
+                                ui_components::nara::UiCopyKey::SettingsLinkModelsDetail
+                                    .text(self.display_lang),
+                            ),
                     )
                     .child(self.settings_pane.update(cx, |pane, cx| {
                         pane.render_primary_roles(palette, wide_content, cx)
@@ -23387,7 +23426,11 @@ impl DeskApp {
                             .flex_col()
                             .w_full()
                             .child(
-                                ui_components::render_settings_section("계정", palette).pt(px(
+                                ui_components::render_settings_section(
+                                    self.display_lang.text("계정", "Accounts"),
+                                    palette,
+                                )
+                                .pt(px(
                                     if wide_content {
                                         theme::SHELL_METRICS.settings.section_inset()
                                     } else {
