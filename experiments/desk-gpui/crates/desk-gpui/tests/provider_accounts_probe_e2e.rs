@@ -503,9 +503,12 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
             status: 400,
             message,
         }) => {
-            assert!(
-                message.contains("invalid_request"),
-                "expected invalid_request in 400 body: {message}"
+            let err_json: Value =
+                serde_json::from_str(&message).expect("400 error body must be valid JSON");
+            assert_eq!(
+                err_json["error"]["code"].as_str(),
+                Some("invalid_request"),
+                "expected error.code=invalid_request in 400 body: {message}"
             );
         }
         other => panic!("expected 400 invalid_request, got {other:?}"),
@@ -525,9 +528,12 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
             status: 404,
             message,
         }) => {
-            assert!(
-                message.contains("turn_not_found"),
-                "expected turn_not_found in 404 body: {message}"
+            let err_json: Value =
+                serde_json::from_str(&message).expect("404 error body must be valid JSON");
+            assert_eq!(
+                err_json["error"]["code"].as_str(),
+                Some("turn_not_found"),
+                "expected error.code=turn_not_found in 404 body: {message}"
             );
         }
         other => panic!("expected 404 turn_not_found, got {other:?}"),

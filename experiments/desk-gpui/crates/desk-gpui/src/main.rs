@@ -1897,6 +1897,26 @@ pub(crate) fn normalize_session_slash_provider(
     Some(norm)
 }
 
+pub(crate) fn resolve_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    picker_has_catalog: bool,
+    enabled_provider_ids: &[String],
+    raw: &str,
+) -> Option<String> {
+    let norm = normalize_session_slash_provider(registry, raw)?;
+    if !picker_has_catalog {
+        return Some(norm);
+    }
+    if provider_accounts_view::is_provider_in_disabled_list(registry, &norm, disabled_providers) {
+        return None;
+    }
+    enabled_provider_ids
+        .iter()
+        .any(|id| normalize_session_provider_id(registry, id).eq_ignore_ascii_case(&norm))
+        .then_some(norm)
+}
+
 pub(crate) fn select_draft_slash_provider(
     registry: &desk_protocol::ProviderRegistry,
     disabled_providers: &[String],
@@ -8851,9 +8871,21 @@ impl DeskApp {
                     .get(&sid)
                     .cloned()
             });
-            let provider = raw_provider
-                .as_deref()
-                .and_then(|p| normalize_session_slash_provider(&self.provider_registry, p));
+            let picker_has_catalog = !self.picker_providers.is_empty();
+            let enabled_ids: Vec<String> = self
+                .enabled_picker_providers()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            let provider = raw_provider.as_deref().and_then(|p| {
+                resolve_session_slash_provider(
+                    &self.provider_registry,
+                    disabled,
+                    picker_has_catalog,
+                    &enabled_ids,
+                    p,
+                )
+            });
             let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
             if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
                 return;
@@ -34077,6 +34109,23 @@ mod tests {
                 &disabled,
                 &[Some("AUTO".to_string()), Some("alpha".to_string())],
             ),
+            None
+        );
+        let enabled_ids = vec!["beta".to_string()];
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "alpha"),
+            None
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "beta"),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, false, &[], "alpha"),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &[], "alpha"),
             None
         );
     }
