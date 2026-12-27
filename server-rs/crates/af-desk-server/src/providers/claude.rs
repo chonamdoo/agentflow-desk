@@ -1197,6 +1197,14 @@ impl ProviderAdapter for ClaudeAdapter {
                     path_prefix: "/oauth/authorize",
                 },
                 super::OAuthOriginSpec {
+                    host: "claude.com",
+                    path_prefix: "/cai/oauth/authorize",
+                },
+                super::OAuthOriginSpec {
+                    host: "platform.claude.com",
+                    path_prefix: "/oauth/authorize",
+                },
+                super::OAuthOriginSpec {
                     host: "console.anthropic.com",
                     path_prefix: "/oauth/authorize",
                 },
@@ -5162,6 +5170,28 @@ mod tests {
         assert!(super::claude_exec_args_non_interactive(&args(&[
             "--dangerously-skip-permissions",
         ])));
+    }
+
+    #[test]
+    fn oauth_origins_include_current_and_legacy_official_authorize_endpoints() {
+        let origins: Vec<(&str, &str)> =
+            <super::ClaudeAdapter as crate::providers::ProviderAdapter>::DESCRIPTOR
+                .setup
+                .oauth_origins
+                .iter()
+                .map(|o| (o.host, o.path_prefix))
+                .collect();
+        for expected in [
+            ("claude.ai", "/oauth/authorize"),
+            ("claude.com", "/cai/oauth/authorize"),
+            ("platform.claude.com", "/oauth/authorize"),
+            ("console.anthropic.com", "/oauth/authorize"),
+        ] {
+            assert!(
+                origins.contains(&expected),
+                "missing {expected:?} in {origins:?}"
+            );
+        }
     }
 
     fn test_transport_with_args(args: Vec<String>) -> crate::providers::TurnTransport {

@@ -3411,6 +3411,111 @@ async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
     );
     assert_eq!(patch_bad_acc_err["error"]["code"], "account_unavailable");
 
+    let (dis_st, dis_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [providers[1]] } })),
+        )
+        .await;
+    assert_eq!(dis_st, StatusCode::OK, "{dis_body}");
+    let target_sid_dis = &primary_sessions[0].3;
+    let target_acc_dis = &primary_sessions[1].1;
+    let (patch_dis_st, patch_dis_err) = fx
+        .api_bearer(
+            Method::PATCH,
+            &format!("/api/sessions/{target_sid_dis}"),
+            Some(json!({
+                "provider": providers[1],
+                "accountId": target_acc_dis
+            })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(patch_dis_st, StatusCode::CONFLICT, "{patch_dis_err}");
+    assert_eq!(patch_dis_err["error"]["code"], "provider_disabled");
+    {
+        let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).expect("open db");
+        let audits = db
+            .list_account_audit_events(Some(target_acc_dis), 20)
+            .expect("audits");
+        assert!(
+            !audits.iter().any(|a| {
+                a.action == "session_switch_account"
+                    && a.outcome == "allowed"
+                    && a.session_id.as_deref() == Some(target_sid_dis.as_str())
+            }),
+            "failed PATCH must not record allowed audit: {audits:?}"
+        );
+    }
+    let (redis_st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [] } })),
+        )
+        .await;
+    assert_eq!(redis_st, StatusCode::OK);
+
+    let fx_ma = ServerFx::start(
+        "m-acc-02-unver",
+        &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")],
+    )
+    .await;
+    let pid_ma = fx_ma.create_project("Mobile Unver", "proj-a").await;
+    let sid_ma = fx_ma.create_session(&pid_ma, providers[0], None).await["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let unver_acc = format!("acc-unver-{}", providers[1]);
+    fx_ma
+        .create_account(&unver_acc, providers[1], "Unverified Acc")
+        .await;
+    let (en_ma_st, _) = fx_ma
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowConversationAccountSwitch": true } })),
+        )
+        .await;
+    assert_eq!(en_ma_st, StatusCode::OK);
+    let (tok_ma, _) = fx_ma
+        .pair_mobile("m-unver-std", "mobile:standard", &[&pid_ma])
+        .await;
+    let (unver_st, unver_err) = fx_ma
+        .api_bearer(
+            Method::PATCH,
+            &format!("/api/sessions/{sid_ma}"),
+            Some(json!({
+                "provider": providers[1],
+                "accountId": unver_acc
+            })),
+            &tok_ma,
+        )
+        .await;
+    assert_eq!(unver_st, StatusCode::CONFLICT, "{unver_err}");
+    assert_eq!(unver_err["error"]["code"], "account_identity_unverified");
+    {
+        let db = DeskDb::open(&fx_ma.sub("data/agentflow.db"), None).expect("open db");
+        let audits = db
+            .list_account_audit_events(Some(&unver_acc), 20)
+            .expect("audits");
+        assert!(
+            !audits
+                .iter()
+                .any(|a| a.action == "session_switch_account" && a.outcome == "allowed"),
+            "unverified PATCH must not record allowed audit: {audits:?}"
+        );
+        assert!(
+            audits.iter().any(|a| {
+                a.action == "session_switch_account"
+                    && a.outcome == "denied"
+                    && a.reason_code.as_deref() == Some("account_identity_unverified")
+            }),
+            "unverified PATCH must record denied audit: {audits:?}"
+        );
+    }
+
     let (auto_st, auto_body) = fx
         .api(
             Method::POST,

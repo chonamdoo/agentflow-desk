@@ -158,17 +158,6 @@ pub fn validate_success_redirect_uri(location: &str, assigned_port: u16) -> Opti
     {
         return None;
     }
-    if trimmed.starts_with('/') {
-        if trimmed.starts_with("//") {
-            return None;
-        }
-        let path_end = trimmed.find('?').unwrap_or(trimmed.len());
-        let raw_path = &trimmed[..path_end];
-        if raw_path != "/success" || !is_safe_non_root_callback_path(raw_path) {
-            return None;
-        }
-        return Some(trimmed.to_owned());
-    }
     let parsed = Url::parse(trimmed).ok()?;
     if parsed.scheme() != "http"
         || !parsed.username().is_empty()
@@ -804,11 +793,9 @@ mod tests {
             validate_success_redirect_uri("http://[::1]:41234/success", 41234),
             Some("/success".to_owned())
         );
-        assert_eq!(
-            validate_success_redirect_uri("/success?ok=1", 41234),
-            Some("/success?ok=1".to_owned())
-        );
         for bad in [
+            "/success?ok=1",
+            "/success",
             "http://169.254.169.254:41234/success",
             "http://localhost:9999/success",
             "http://localhost:41234/other",

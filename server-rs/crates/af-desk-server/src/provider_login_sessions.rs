@@ -442,7 +442,10 @@ fn is_allowed_oauth_authorize_url(
     parsed: &url::Url,
     allowed_oauth_origins: &[(String, String)],
 ) -> bool {
-    if allowed_oauth_origins.is_empty() {
+    if allowed_oauth_origins.is_empty() || parsed.scheme() != "https" {
+        return false;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
         return false;
     }
     let Some(url::Host::Domain(host)) = parsed.host() else {
@@ -450,7 +453,16 @@ fn is_allowed_oauth_authorize_url(
     };
     let path = parsed.path();
     allowed_oauth_origins.iter().any(|(allowed_host, prefix)| {
-        host.eq_ignore_ascii_case(allowed_host) && path.starts_with(prefix.as_str())
+        let norm_prefix = prefix.trim_end_matches('/');
+        let path_matches = if norm_prefix.is_empty() {
+            false
+        } else {
+            path == norm_prefix
+                || path
+                    .strip_prefix(norm_prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        host.eq_ignore_ascii_case(allowed_host) && path_matches
     })
 }
 
@@ -3009,6 +3021,49 @@ mod tests {
         assert!(auth_url.starts_with("https://auth.openai.com/oauth/authorize"));
         assert_eq!(port, 1455);
         assert_eq!(path, "/auth/callback");
+
+        let (_, bad_port_redir, bad_port_flag) = codex_scan.push_bytes(
+            b"https://auth.openai.com:8443/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        );
+        assert!(!bad_port_flag);
+        assert!(
+            bad_port_redir.is_none(),
+            "non-default OAuth port must be rejected"
+        );
+        let (_, prefix_bypass_redir, prefix_bypass_flag) = codex_scan.push_bytes(
+            b"https://auth.openai.com/oauth/authorize-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        );
+        assert!(!prefix_bypass_flag);
+        assert!(
+            prefix_bypass_redir.is_none(),
+            "prefix-bypass OAuth path must be rejected"
+        );
+        let mut multi_origin_scan = OutputScanState::new(vec![
+            ("claude.com".to_owned(), "/cai/oauth/authorize".to_owned()),
+            (
+                "platform.claude.com".to_owned(),
+                "/oauth/authorize".to_owned(),
+            ),
+            ("accounts.google.com".to_owned(), "/o/oauth2/".to_owned()),
+        ]);
+        for accepted_line in [
+            "https://claude.com/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+            "https://platform.claude.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        ] {
+            let (_, redir, bad) = multi_origin_scan.push_bytes(accepted_line.as_bytes());
+            assert!(!bad, "accepted={accepted_line}");
+            assert!(redir.is_some(), "accepted={accepted_line}");
+        }
+        for rejected_line in [
+            "https://claude.com:8443/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+            "https://platform.claude.com/oauth/authorize-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+            "https://accounts.google.com/o/oauth2-extra?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        ] {
+            let (_, redir, bad) = multi_origin_scan.push_bytes(rejected_line.as_bytes());
+            assert!(!bad, "rejected={rejected_line}");
+            assert!(redir.is_none(), "rejected={rejected_line}");
+        }
 
         assert_eq!(
             extract_device_user_code_from_line("User code: ABCD-1234"),
