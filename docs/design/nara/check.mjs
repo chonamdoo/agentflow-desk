@@ -1230,6 +1230,14 @@ const remote = async ([device, width, height, light]) => {
       for (const am of [0, 1]) for (const id of ["hadd", "hadd_ex", "hadd_new"]) { start(am); at = id; HD.view(id); draw(); expect(sheet().innerText.includes(HNO) && ![...sheet().querySelectorAll(".list button:not(.fold), .list input")].some(e => !e.disabled), "휴대폰에서 컴퓨터를 추가할 수 있음"); }
       start(0); HD.view("host"); draw(); expect(!button("실행 컴퓨터 추가") && sheet().innerText.includes(HNO), "휴대폰에 컴퓨터 추가가 있음");
       start(0); Z.v["acct//휴대폰에서 로그인하기"] = true; HD.view("login"); draw(); expect(names().length === 3, "컴퓨터에서 켠 설정을 휴대폰이 안 따름");
+      for (const am of [0, 1]) {
+        start(am); at = "보기만 하는 휴대폰"; S.host = "seoul"; HD.view("acct"); S.mp = "ro"; draw(); expect(!amo() && !$$(".log .lk").some(e => ["로그인", "이어 하기"].includes(e.innerText.trim())), "보기만 하는데 로그인 버튼이 있음");
+        HD.view("login"); draw(); expect(!names().length && sheet().innerText.includes("로그인은 컴퓨터에서 해요."), "보기만 하는데 로그인 시트를 쓸 수 있음"); S.mp = ""; draw(); expect(amo() === !!am, "보기만을 풀었는데 설정을 안 따름");
+      }
+    } else for (const id of ["acct1", "acctadd", "keys"]) {
+      start(0); at = `${id} 옆 칸과 로그인 스위치`; HD.view(id); draw(); const flip = () => $$('[role="switch"][aria-label="휴대폰에서 로그인하기"]')[0]; expect($$(".dock").length === 1 && flip().getAttribute("aria-checked") === "false", "옆 칸이 없거나 처음에 켜져 있음");
+      for (const v of [1, 0, 1]) { flip().click(); expect(S.am === v && Z.v[LGK] === !!v && flip().getAttribute("aria-checked") === String(!!v), "옆 칸이 열려 있을 때 누른 값이 안 맞음"); }
+      HD.go("acct"); draw(); expect(flip().getAttribute("aria-checked") === "true", "옆 칸을 닫으면 값이 바뀜");
     }
 
     start(1); at = "실행 컴퓨터";
@@ -1271,7 +1279,13 @@ const remote = async ([device, width, height, light]) => {
     click("Codex"); click("확인하고 로그인"); svE("lg.wait"); draw(); svE("lg.check"); draw(); svE("lg.ok"); draw(); expect(names().join() === "대화로 돌아가기", "돌아가는 버튼");
     click("대화로 돌아가기"); expect(document.activeElement.id === "msg" && $$("#msg")[0].value === line && S.at === "new" && !Object.values(S.said).flat().length, "글, 초점, 보내기");
     expect(!send().disabled && !$$(".pgx > .note0").length, "로그인했는데 잠겨 있음"); send().click(); expect(S.at === "chat" && Object.values(S.said).flat().length === 1, "보내지 못함");
-    clear("보낸 대화"); expect($$("#log")[0].innerText.includes(line) && !srvs().length, "보낸 말이 안 보이거나 앞 컴퓨터의 서버가 남음"); HD.go("pj"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화로 못 돌아감"); HD.hsw("mac"); HD.tab("chat"); draw(); expect(S.job === "J05" && jj() === J.J05 && $$("#log")[0].innerText.trim().length > 50, "이 Mac의 대화가 안 돌아옴"); HD.hsw("seoul"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화가 사라짐");
+    clear("보낸 대화"); expect($$("#log")[0].innerText.includes(line) && !srvs().length, "보낸 말이 안 보이거나 앞 컴퓨터의 서버가 남음");
+    at = "보낸 대화의 결과"; const pans = () => { S.open.all = true; if (ph()) S.sheet = "pan"; else S.ov = 2; draw(); return $$('[data-a^="pan:"]').filter(e => e.dataset.a !== "pan:" && box(e).width); };
+    const kinds2 = [...new Set(pans().map(e => e.dataset.a))]; expect(PK.every(k => kinds2.includes(`pan:${k}`)), `모두 보기에 빠진 줄 ${kinds2}`);
+    const inside = k => { const e = $$(ph() ? ".ovr" : ".dock"); expect(S.pan === k && S.job === "@seoul" && e.length === 1 && e[0].querySelector(".list").innerText.trim() && !/fix\/save|WorkoutStore|62%|1,900원|고치기/.test(e[0].innerText), `${k}가 안 열리거나 비었거나 앞 컴퓨터의 값이 있음`); clear(k); HD.pan(""); draw(); };
+    for (const a of kinds2) { pans().find(e => e.dataset.a === a).click(); inside(a.slice(4)); }
+    for (const k of ["info", "flow"]) { HD.view(`x_${k}`); draw(); inside(k); }
+    S.open = {}; S.ov = 1; S.sheet = ""; draw(); at = "새 대화"; HD.go("pj"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화로 못 돌아감"); HD.hsw("mac"); HD.tab("chat"); draw(); expect(S.job === "J05" && jj() === J.J05 && $$("#log")[0].innerText.trim().length > 50, "이 Mac의 대화가 안 돌아옴"); HD.hsw("seoul"); HD.tab("chat"); draw(); expect(S.at === "chat" && $$("#log")[0].innerText.includes(line), "보낸 대화가 사라짐");
     start(1); at = "우리집 모델"; S.host = "seoul"; HD.go("new"); Z.v["new//누구에게"] = "우리집 모델"; draw(); expect(send().disabled && !!$$(".pgx > .note0").length && !button("지금 로그인") && strong() === (ph() ? "컴퓨터 바꾸기" : "우리집 모델 연결"), `계정이 없는 우리집 모델 ${strong()}`); if (!ph()) { click("우리집 모델 연결"); click("연결하기"); expect(!sheet() && !send().disabled && document.activeElement.id === "msg", "우리집 모델을 연결해도 잠겨 있음"); }
     start(1); at = "계정 자세히에서 바꾸기"; S.ac = CX; HD.go("acct"); HD.ac1(CX); draw(); HD.hsw("seoul"); draw(); expect(S.at === "acct" && !button("로그아웃") && !button("계정 삭제"), "계정이 없는 컴퓨터에 로그아웃이나 삭제가 남음");
     start(1); S.ac = CL; HD.go("acct"); HD.ac1(CL); HD.hsw("mini"); draw(); expect(S.at === "acct1", "계정이 있는데 목록으로 나감");

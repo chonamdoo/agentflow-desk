@@ -86,7 +86,7 @@ todo:j=>({J05:[['ok','원인 찾기','Claude'],['ok','고치기','Codex'],['ok',
 links:j=>(j=='J05'?[['pr','PR #482 저장 방식 고침','리뷰 통과','열림'],['issue','이슈 #479 새 OS에서 저장 실패','보고 3,180건','열림']]:[['pr','PR #517 되살림','검사 통과','열림'],['pr','PR #509 겹치는 테스트 지움','내가 머지함','머지'],['issue','이슈 #488 가끔 실패하는 테스트','','열림']]).map(x=>C.row(i(x[0],16),x[1],x[2],x[3],x[0]=='pr'?'go:pr1':'go:issue1')).join(''),
 files:j=>({J06:[['folder','테스트 폴더','412개','']],J17:[['card','방문 때 물을 것','글 1쪽','']],J16:[['folder','인터뷰 원본','31개 · 42시간','']],J30:[['folder','청구서','30개','']]}[j]||[]).map(x=>C.row(i(x[0],16),x[1],x[2],x[3])).join('')+(j=='J17'?V.doc('<ol><li>밤에 간호사가 몇 명 있나요?</li><li>열이 나면 누구에게 먼저 연락하나요?</li><li>면회는 언제 되나요?</li><li>한 달 비용에 빠진 것이 있나요?</li></ol>'):''),
 side:j=>C.row(logo('agy'),'저장 실패를 막는 다른 방법','답을 마침','')+C.row(i('plus',16),'사이드 챗 열기','',''),
-info:j=>info(J[j].p,J[j].k=='bot'?'봇 규칙':'PM이 고르기','자동'),
-flow:j=>J[j].flow.length?C.flow(J[j].flow,J[j].cur[S.mo],J[j].bad[S.mo])+AC(act('eg:지금 단계는 왜 필요해?','이 단계 물어보기')):CP('단계가 없는 대화예요.'),live:()=>STG()}
+info:j=>info((J[j]||FJ).p,(J[j]||FJ).k=='bot'?'봇 규칙':'PM이 고르기','자동'),
+flow:j=>(J[j]||FJ).flow.length?C.flow((J[j]||FJ).flow,(J[j]||FJ).cur[S.mo],(J[j]||FJ).bad[S.mo])+AC(act('eg:지금 단계는 왜 필요해?','이 단계 물어보기')):CP('단계가 없는 대화예요.'),live:()=>STG()}
 const DF=[['WorkoutStore.kt',31,12,[['','84','  val file = store.path(id)'],['del','85','- val out = file.open("rw")'],['add','85','+ val out = store.openForWrite(id)'],['add','86','+   ?: return SaveResult.Retry'],['','87','  out.write(record)']]],['WorkoutStoreTest.kt',11,5,[['add','40','+ repeat(30) { save(sample) }'],['add','41','+ assertEquals(30, store.count())']]]]
 const PPL=()=>C.pick('사람 찾기',[['<b>김</b>','김 팀장','배포 권한 있음',''],['<b>이</b>','이 대리','배포 권한 있음 · 휴가','',''],['<b>나</b>','내가 다시 로그인','3분쯤 걸려요','','']].map(x=>[...x.slice(0,4),'yes']))

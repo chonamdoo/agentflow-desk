@@ -296,9 +296,9 @@ AI가 만드는 카드(A2UI)로는 비밀 값을 받지 않습니다. 이 규칙
 | `cancelled` | 시트를 닫고 `로그인을 취소했어요`를 잠깐 띄움. 다음에 들어오면 `recheckRequired`의 화면 | 없음 |
 | `recheckRequired`이고 위 상태를 이미 보였음 | 회색 `로그인됐는지 확인하지 못했어요` | `다시 확인`, `닫기` |
 
-`expired`와 `cancelled`에는 `recheckRequired: true`가 함께 옵니다. 그래서 보이는 차례를 정합니다.
+`expired`와 `cancelled`에는 `recheckRequired: true`가 함께 옵니다. 서버는 `failed`에도 `recheckRequired: true`를 함께 보낼 수 있습니다. 그래서 보이는 차례를 정합니다.
 
-1. `state`를 먼저 봅니다. `expired`는 만료 화면을 보입니다. `cancelled`는 시트를 닫습니다.
+1. `state`를 먼저 봅니다. `expired`는 만료 화면을 보입니다. `cancelled`는 시트를 닫습니다. `failed`는 `recheckRequired`가 함께 와도 실패 화면을 보입니다. 시안은 `failed` 뒤에 재확인을 거치지 않고 바로 `다시 시도`로 갑니다.
 2. 그 뒤 같은 컴퓨터의 같은 AI에서 `로그인`을 다시 누르면 재확인 화면을 보입니다. 만료 화면에서 `다시 시도`를 누르면 재확인 없이 새로 시작합니다.
 3. `다시 확인`은 `verifying`으로 갑니다. 로그인돼 있으면 `연결됐어요`, 아니면 `로그인하지 못했어요`입니다. 거기서 `다시 시도`로 새로 시작합니다.
 
