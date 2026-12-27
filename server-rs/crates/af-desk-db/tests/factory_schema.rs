@@ -767,6 +767,12 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
         .expect("merge preserves paused while draining");
     assert_eq!(paused["state"], "paused");
 
+    let redrain_paused = db
+        .start_project_drain(&pid, Some(Some(15)), 1_764_892_930)
+        .expect("start drain on paused loop preserves paused");
+    assert_eq!(redrain_paused["draining"], true);
+    assert_eq!(redrain_paused["state"], "paused");
+
     let probed_paused = db
         .record_factory_idle_probe(&pid, "tick")
         .expect("idle probe preserves paused while draining");
@@ -888,6 +894,21 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
         &unattached_spec_pending
     ));
 
+    let drain_ids: std::collections::BTreeSet<String> =
+        ["drain-item-1".to_string()].into_iter().collect();
+    assert!(!af_desk_db::factory::is_item_in_flight_for_drain_with_ids(
+        &unattached_non_spec,
+        &drain_ids
+    ));
+    let unattached_in_drain = af_factory_core::ItemState {
+        id: "drain-item-1".to_string(),
+        ..unattached_non_spec.clone()
+    };
+    assert!(af_desk_db::factory::is_item_in_flight_for_drain_with_ids(
+        &unattached_in_drain,
+        &drain_ids
+    ));
+
     let queued_retry = af_factory_core::ItemState {
         id: "drain-item-1".to_string(),
         data: af_factory_core::StageData::Queued {
@@ -900,8 +921,6 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
         id: "other-item".to_string(),
         ..queued_retry.clone()
     };
-    let drain_ids: std::collections::BTreeSet<String> =
-        ["drain-item-1".to_string()].into_iter().collect();
     assert!(af_desk_db::factory::is_item_in_flight_for_drain_with_ids(
         &queued_retry,
         &drain_ids

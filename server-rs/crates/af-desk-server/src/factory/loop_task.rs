@@ -1385,14 +1385,13 @@ impl FactorySupervisor {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = None;
             } else {
-                let deadline_ts = drain_record.as_ref().and_then(|r| r.deadline_ts());
                 entry
                     .draining
                     .store(drain_record.is_some(), Ordering::Release);
                 *entry
                     .drain_deadline
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = deadline_ts;
+                    .unwrap_or_else(|p| p.into_inner()) = None;
             }
         } else if let Some(record) = drain_record {
             let deadline_ts = record.deadline_ts();
@@ -4991,6 +4990,17 @@ impl FactorySupervisor {
         if !ctx.is_drain_allowed_item(&row.id)
             || (!ctx.is_draining() && ctx.entry.draining.load(Ordering::Acquire))
         {
+            if matches!(row.state.data, StageData::Building { run: None, .. }) {
+                let _ = self
+                    .apply_row_event(
+                        ctx,
+                        row,
+                        ItemEvent::StartDeferred {
+                            code: "busy".to_string(),
+                        },
+                    )
+                    .await?;
+            }
             return Ok(StartCallResult::StopStartingMore);
         }
         {
@@ -5034,10 +5044,32 @@ impl FactorySupervisor {
             .map_err(|e| e.to_string())?;
             if !allowed_during_drain {
                 ctx.entry.draining.store(true, Ordering::Release);
+                if matches!(row.state.data, StageData::Building { run: None, .. }) {
+                    let _ = self
+                        .apply_row_event(
+                            ctx,
+                            row,
+                            ItemEvent::StartDeferred {
+                                code: "busy".to_string(),
+                            },
+                        )
+                        .await?;
+                }
                 return Ok(StartCallResult::StopStartingMore);
             }
             let Some(stop_check) = stop_check else {
                 ctx.entry.draining.store(true, Ordering::Release);
+                if matches!(row.state.data, StageData::Building { run: None, .. }) {
+                    let _ = self
+                        .apply_row_event(
+                            ctx,
+                            row,
+                            ItemEvent::StartDeferred {
+                                code: "busy".to_string(),
+                            },
+                        )
+                        .await?;
+                }
                 return Ok(StartCallResult::StopStartingMore);
             };
             let effective_autonomy = match stop_check {
@@ -14924,5 +14956,118 @@ mod tests {
                 })
                 .collect();
         assert_eq!(starts, vec!["issue:701".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn project_drain_ignores_post_drain_approved_spec_and_completes() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "drain-approved-spec-no-deadlock",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "in-flight-801",
+                801,
+                StageData::Building {
+                    request_id: "req-801".to_string(),
+                    run: Some("run-801".to_string()),
+                },
+                None,
+            ),
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "spec-802",
+                802,
+                StageData::Building {
+                    request_id: "req-802".to_string(),
+                    run: None,
+                },
+                Some(af_factory_core::SpecApprovalRecord {
+                    state: af_factory_core::SpecApprovalState::Pending,
+                    requested_at: Some("2026-12-05T00:00:00Z".to_string()),
+                    decided_at: None,
+                    by: None,
+                    feedback: None,
+                    rounds: 0,
+                    sent_at: None,
+                }),
+            ),
+        );
+
+        let started =
+            h.db.start_project_drain(&h.project_id, Some(Some(60)), base_ts)
+                .expect("start drain");
+        assert_eq!(started["draining"], true);
+        assert_eq!(started["inFlight"], 1);
+        assert_eq!(started["drain"]["total"], 1);
+
+        let spec_row =
+            h.db.get_factory_item_state(&h.project_id, "spec-802")
+                .expect("get spec")
+                .expect("spec exists");
+        h.db.apply_item_event(
+            &h.project_id,
+            "spec-802",
+            spec_row.rev,
+            &ItemEvent::SpecDecided {
+                decision: af_factory_core::SpecDecision::Approve,
+                by: "user".to_string(),
+                feedback: None,
+                decided_at: "2026-12-05T00:01:00Z".to_string(),
+            },
+            "2026-12-05T00:01:00Z",
+        )
+        .expect("approve spec during drain");
+
+        let mid_state =
+            h.db.get_factory_project_state(&h.project_id)
+                .expect("state after approve");
+        assert_eq!(mid_state["drain"]["inFlight"], 1);
+
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-801"),
+                    origin: Some("issue:801".to_string()),
+                    request_id: Some("req-801".to_string()),
+                    desired: BoardRunDesired::Aborted,
+                    waiting: WaitingKind::None,
+                    card_state: "ABORTED".to_string(),
+                    done_sha: DoneSha::Unknown,
+                    provider: Some("codex".to_string()),
+                }],
+                prs: Vec::new(),
+                requests: Vec::new(),
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+
+        let done = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("drain completes");
+        assert!(!done.draining);
+        assert_eq!(done.phase, LoopPhase::Stopped);
+        assert_eq!(done.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert!(
+            h.db.get_project(&h.project_id)
+                .expect("project")
+                .kill_switch
+        );
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
     }
 }

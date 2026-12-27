@@ -873,16 +873,19 @@ pub fn is_item_in_flight_for_drain_with_ids(
     state: &ItemState,
     drain_item_ids: &BTreeSet<String>,
 ) -> bool {
-    if is_item_in_flight_for_drain(state) {
-        return true;
-    }
-    matches!(
-        state.data,
+    match &state.data {
+        StageData::Building { run: Some(_), .. }
+        | StageData::Verifying { .. }
+        | StageData::Watching { .. } => true,
+        StageData::Building { run: None, .. } => {
+            !state.is_spec_blocking_build() && drain_item_ids.contains(&state.id)
+        }
         StageData::Queued {
             resume_required: false,
             ..
-        }
-    ) && drain_item_ids.contains(&state.id)
+        } => drain_item_ids.contains(&state.id),
+        _ => false,
+    }
 }
 
 pub fn parse_factory_drain(raw: Option<&Value>) -> Option<FactoryDrainRecord> {
@@ -1930,13 +1933,7 @@ impl crate::DeliveryDb<'_> {
                         on_project_paused,
                     );
                 }
-                let existing_loop: Option<String> = tx
-                    .query_row(
-                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
-                        [&pid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 let existing_drain = parse_factory_drain(loop_obj.get("drain"));
                 let existing_ids: Option<BTreeSet<String>> = existing_drain
@@ -1977,6 +1974,11 @@ impl crate::DeliveryDb<'_> {
                 };
                 let in_flight = in_flight_ids.len();
                 let drain_status = drain.status_json(in_flight);
+                let next_state = if existing_state.as_deref() == Some("paused") {
+                    "paused"
+                } else {
+                    "draining"
+                };
                 if let Some(map) = loop_obj.as_object_mut() {
                     map.insert("killSwitch".to_string(), Value::Bool(false));
                     map.insert("drain".to_string(), drain.to_loop_json());
@@ -1984,9 +1986,9 @@ impl crate::DeliveryDb<'_> {
                 let loop_json = serde_json::to_string(&loop_obj)?;
                 tx.execute(
                     "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, 'draining', ?2, ?3) \
+                     VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, loop_json, now],
+                    params![pid, next_state, loop_json, now],
                 )?;
                 let updated_project = get_project_on_conn(tx, &pid)?;
                 append_event_on_conn(
@@ -1995,7 +1997,7 @@ impl crate::DeliveryDb<'_> {
                     "factory.loop.updated",
                     &json!({
                         "projectId": pid,
-                        "state": "draining",
+                        "state": next_state,
                         "killSwitch": false,
                         "draining": true,
                         "inFlight": in_flight,
@@ -2010,7 +2012,7 @@ impl crate::DeliveryDb<'_> {
                     "draining": true,
                     "inFlight": in_flight,
                     "killSwitch": false,
-                    "state": "draining",
+                    "state": next_state,
                     "drain": drain_status,
                     "loop": filter_loop_limits_for_response(&loop_obj),
                     "updatedAt": now,
@@ -3327,7 +3329,21 @@ impl crate::DeliveryDb<'_> {
                         }
                     }
                 }
-                let final_state = if !matches!(chosen_state.as_str(), "stopped" | "paused")
+                let project_kill_switch = tx
+                    .query_row(
+                        "SELECT kill_switch FROM projects WHERE id = ?1 LIMIT 1",
+                        [&pid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|v| v != 0);
+                let final_state = if project_kill_switch {
+                    if let Some(map) = merged.as_object_mut() {
+                        map.insert("killSwitch".to_string(), Value::Bool(true));
+                        map.remove("drain");
+                    }
+                    "stopped".to_string()
+                } else if !matches!(chosen_state.as_str(), "stopped" | "paused")
                     && !chosen_patch.get("drain").is_some_and(Value::is_null)
                     && parse_factory_drain(merged.get("drain")).is_some()
                 {
