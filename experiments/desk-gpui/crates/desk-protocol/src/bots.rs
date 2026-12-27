@@ -917,6 +917,62 @@ pub struct UnpinBotSkillResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InstallBotSkillReleaseRequest {
+    pub id: String,
+    pub version: String,
+    pub expected_tree_sha256: String,
+}
+
+impl InstallBotSkillReleaseRequest {
+    pub fn normalized(&self) -> Self {
+        Self {
+            id: self.id.trim().to_string(),
+            version: self.version.trim().to_string(),
+            expected_tree_sha256: self.expected_tree_sha256.trim().to_ascii_lowercase(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let clean = self.normalized();
+        if clean.id.is_empty() {
+            return Err("id must not be empty");
+        }
+        if clean.version.is_empty() {
+            return Err("version must not be empty");
+        }
+        if clean.expected_tree_sha256.len() != 64
+            || !clean
+                .expected_tree_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("expectedTreeSha256 must be a 64-character hex string");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBotSkillReleaseResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub skill_id: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub tree_sha256: String,
+    #[serde(default)]
+    pub tool_policy: Option<Value>,
+    #[serde(default)]
+    pub installed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BotSkillScriptFile {
     #[serde(default, deserialize_with = "null_as_default")]
     pub rel_path: String,
@@ -1970,6 +2026,20 @@ impl DeskClient {
             .await
     }
 
+    pub async fn install_bot_skill_release(
+        &self,
+        bot_id: &str,
+        req: &InstallBotSkillReleaseRequest,
+    ) -> Result<InstallBotSkillReleaseResponse, DeskError> {
+        let normalized = req.normalized();
+        if let Err(reason) = normalized.validate() {
+            return Err(DeskError::InvalidConfig(reason.to_string()));
+        }
+        let url = self.bot_scoped_url(bot_id, Some("skills/install-release"))?;
+        self.bots_send_json(Method::POST, url, Some(&normalized))
+            .await
+    }
+
     /// Calls `PUT /api/bots/:id/tone` to upload or replace a bot tone file (`Bot G-1`).
     pub async fn upload_bot_tone(
         &self,
@@ -2296,6 +2366,23 @@ impl DeskClient {
         }
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
+    }
+
+    pub async fn list_bot_role_packs(
+        &self,
+        category: Option<&str>,
+    ) -> Result<Vec<BotRolePack>, DeskError> {
+        let mut url = self.config().http_url("api/bots/role-packs")?;
+        if let Some(cat) = category
+            .map(str::trim)
+            .filter(|cat| !cat.is_empty() && *cat != "all")
+        {
+            url.query_pairs_mut().append_pair("category", cat);
+        }
+        let resp: BotTemplatesResponse = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        Ok(resp.effective_role_packs().to_vec())
     }
 
     /// Creates a safe `InstallIntentPreview` for a curated template via `POST /api/bots/templates/:templateId/preview`.
@@ -2733,6 +2820,38 @@ pub struct BotTemplateListing {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BotRolePackSkillSummary {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skill_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(default)]
+    pub tree_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRolePack {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub pack_id: String,
+    #[serde(default)]
+    pub pack_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub category: String,
+    #[serde(default)]
+    pub autonomy_level: i32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub skills: Vec<BotRolePackSkillSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub routines: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BotTemplatesResponse {
     #[serde(default, deserialize_with = "null_as_default")]
     pub as_of: u64,
@@ -2740,6 +2859,20 @@ pub struct BotTemplatesResponse {
     pub categories: Vec<BotTemplateCategory>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub templates: Vec<BotTemplateListing>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub role_packs: Vec<BotRolePack>,
+    #[serde(default, deserialize_with = "null_as_default", skip_serializing)]
+    pub packs: Vec<BotRolePack>,
+}
+
+impl BotTemplatesResponse {
+    pub fn effective_role_packs(&self) -> &[BotRolePack] {
+        if !self.role_packs.is_empty() {
+            &self.role_packs
+        } else {
+            &self.packs
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3281,6 +3414,43 @@ mod tests {
         assert_eq!(parsed.templates.len(), 1);
         assert_eq!(parsed.templates[0].pack_id, "web-research-brief");
         assert!(parsed.templates[0].needs_setup);
+    }
+
+    #[test]
+    fn bot_role_packs_and_install_release_validation() {
+        let parsed: BotTemplatesResponse = serde_json::from_value(serde_json::json!({
+            "asOf": 1_u64,
+            "rolePacks": [{
+                "packId": "qa_engineer",
+                "packVersion": 2,
+                "title": "QA Engineer",
+                "summary": "Runs verification checklists",
+                "category": "ops_incident",
+                "autonomyLevel": 0,
+                "skills": [{ "skillId": "qa-summary", "name": "QA Summary" }],
+                "routines": [{ "name": "Daily" }]
+            }]
+        }))
+        .expect("role packs parse");
+        assert_eq!(parsed.role_packs.len(), 1);
+        assert_eq!(parsed.role_packs[0].pack_id, "qa_engineer");
+        assert_eq!(parsed.role_packs[0].skills.len(), 1);
+        assert_eq!(parsed.role_packs[0].routines.len(), 1);
+
+        let bad_sha = InstallBotSkillReleaseRequest {
+            id: "qa-summary".to_string(),
+            version: "1.0.0".to_string(),
+            expected_tree_sha256: "abc".to_string(),
+        };
+        assert!(bad_sha.validate().is_err());
+
+        let good = InstallBotSkillReleaseRequest {
+            id: " qa-summary ".to_string(),
+            version: " 1.0.0 ".to_string(),
+            expected_tree_sha256: "A".repeat(64),
+        };
+        assert!(good.validate().is_ok());
+        assert_eq!(good.normalized().expected_tree_sha256, "a".repeat(64));
     }
 
     #[test]

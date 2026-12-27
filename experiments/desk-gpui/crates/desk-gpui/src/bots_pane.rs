@@ -3219,6 +3219,9 @@ pub struct BotsPane {
     pub(crate) harness_panel: crate::parity_panels::HarnessProgressPanelState,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    pub on_install_bot_skill_release:
+        Option<Arc<dyn Fn(String, desk_protocol::InstallBotSkillReleaseRequest) + Send + Sync>>,
+    skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -3464,6 +3467,8 @@ impl BotsPane {
             harness_panel: crate::parity_panels::HarnessProgressPanelState::default(),
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
+            on_install_bot_skill_release: None,
+            skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState::default(),
             on_upload_bot_tone: None,
             on_remove_bot_tone: None,
             on_open_room_workspace: None,
@@ -6796,6 +6801,44 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn apply_skill_release_result(
+        &mut self,
+        bot_id: &str,
+        result: Result<desk_protocol::InstallBotSkillReleaseResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.skill_release_form.apply_result(bot_id, result);
+        cx.notify();
+    }
+
+    fn submit_bot_skill_release(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.skill_release_form.busy {
+            return;
+        }
+        let req = match self.skill_release_form.build_request() {
+            Ok(req) => req,
+            Err(reason) => {
+                self.skill_release_form.feedback_bot_id = Some(bot_id);
+                self.skill_release_form.feedback =
+                    Some((true, format!("입력 확인 필요: {reason}")));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(on_install) = self.on_install_bot_skill_release.clone() else {
+            self.skill_release_form.feedback_bot_id = Some(bot_id);
+            self.skill_release_form.feedback =
+                Some((true, "릴리스 설치가 연결되지 않았습니다.".to_string()));
+            cx.notify();
+            return;
+        };
+        self.skill_release_form.busy = true;
+        self.skill_release_form.feedback_bot_id = Some(bot_id.clone());
+        self.skill_release_form.feedback = Some((false, "검증된 릴리스 설치 중…".to_string()));
+        on_install(bot_id, req);
+        cx.notify();
+    }
+
     pub fn set_bot_tone_file(
         &mut self,
         bot_id: &str,
@@ -8501,7 +8544,9 @@ impl BotsPane {
     }
 
     fn active_composer(&self) -> &ComposerBuffer {
-        if self.search_open && self.search_focused {
+        if let Some(buf) = self.skill_release_form.active_buffer() {
+            buf
+        } else if self.search_open && self.search_focused {
             &self.search_composer
         } else {
             &self.composer
@@ -8509,7 +8554,9 @@ impl BotsPane {
     }
 
     fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
-        if self.search_open && self.search_focused {
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            buf
+        } else if self.search_open && self.search_focused {
             &mut self.search_composer
         } else {
             &mut self.composer
@@ -9780,6 +9827,7 @@ impl BotsPane {
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.search_focused = false;
+        self.skill_release_form.clear_focus();
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -9839,6 +9887,11 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+            buf.replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            cx.notify();
+            return;
+        }
         if self.search_open && self.search_focused {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
@@ -17046,6 +17099,202 @@ impl BotsPane {
                     card = card.child(row);
                 }
             }
+        }
+        let release_open = self.skill_release_form.open;
+        let release_busy = self.skill_release_form.busy;
+        let bot_id_release = bot.bot_id.clone();
+        card = card.child(
+            div()
+                .id("toggle-bot-skill-release-form")
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|style| style.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.skill_release_form.open = !this.skill_release_form.open;
+                    if !this.skill_release_form.open {
+                        this.skill_release_form.clear_focus();
+                    }
+                    cx.notify();
+                }))
+                .child(if release_open {
+                    "검증된 릴리스 설치 닫기"
+                } else {
+                    "검증된 릴리스 설치"
+                }),
+        );
+        if release_open {
+            let id_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Id);
+            let ver_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Version);
+            let sha_focused = self.skill_release_form.focused
+                == Some(crate::bot_skill_release::BotSkillReleaseField::Sha256);
+            let id_text = self.skill_release_form.id_input.text().to_string();
+            let ver_text = self.skill_release_form.version_input.text().to_string();
+            let sha_text = self.skill_release_form.sha_input.text().to_string();
+            let mut form = div()
+                .id("bot-skill-release-form")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .id("bot-skill-release-id-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if id_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Id);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if id_text.is_empty() {
+                            "릴리스 스킬 ID (예: qa-summary)".to_string()
+                        } else {
+                            id_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-version-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if ver_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Version);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if ver_text.is_empty() {
+                            "버전 (예: 1.0.0)".to_string()
+                        } else {
+                            ver_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-sha-input")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(if sha_focused {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_focused = false;
+                            this.skill_release_form.focused =
+                                Some(crate::bot_skill_release::BotSkillReleaseField::Sha256);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        }))
+                        .child(if sha_text.is_empty() {
+                            "expectedTreeSha256 (64자리 hex)".to_string()
+                        } else {
+                            sha_text
+                        }),
+                )
+                .child(
+                    div()
+                        .id("bot-skill-release-install-btn")
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s3))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .when(!release_busy, |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.submit_bot_skill_release(bot_id_release.clone(), cx);
+                        }))
+                        .child(if release_busy {
+                            "설치 중…"
+                        } else {
+                            "검증 후 설치"
+                        }),
+                );
+            if self.skill_release_form.feedback_bot_id.as_deref() == Some(bot.bot_id.as_str())
+                && let Some((is_err, msg)) = self.skill_release_form.feedback.as_ref()
+            {
+                form = form.child(
+                    div()
+                        .id("bot-skill-release-feedback")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(if *is_err {
+                            danger_bg
+                        } else {
+                            rgb(palette.surface_card)
+                        })
+                        .border_1()
+                        .border_color(if *is_err {
+                            danger_border
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .text_color(if *is_err {
+                            danger_fg
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .child(msg.clone()),
+                );
+            }
+            card = card.child(form);
         }
         card
     }

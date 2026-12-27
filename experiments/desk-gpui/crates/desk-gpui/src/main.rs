@@ -20,6 +20,7 @@ pub use desk_pane_ops;
 pub use desk_ui_kit::{generated_spacing, generated_tokens};
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
+pub(crate) mod bot_skill_release;
 pub(crate) mod bot_subagent_save;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
@@ -98,6 +99,7 @@ pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
 pub(crate) mod surface_state;
+pub(crate) mod swarm_revise_editor;
 #[cfg(feature = "test-support")]
 pub mod swarm_batches;
 #[cfg(not(feature = "test-support"))]
@@ -3000,6 +3002,7 @@ pub struct DeskApp {
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     swarm_batches_state: swarm_batches::SwarmBatchesState,
+    swarm_revise_editor: Entity<swarm_revise_editor::SwarmReviseEditor>,
     swarm_inbox_snapshot: Vec<desk_protocol::InboxItem>,
     resolved_inbox: Vec<desk_protocol::InboxItem>,
     last_snapshot_inbox: Vec<desk_protocol::InboxItem>,
@@ -5288,6 +5291,10 @@ impl DeskApp {
             pane.on_unpin_bot_skill = Some(Arc::new(move |bot_id, skill_id| {
                 backend_for_skill_unpin.unpin_bot_skill(bot_id, skill_id);
             }));
+            let backend_for_skill_release = backend.clone();
+            pane.on_install_bot_skill_release = Some(Arc::new(move |bot_id, req| {
+                backend_for_skill_release.install_bot_skill_release(bot_id, req);
+            }));
             let backend_for_tone_upload = backend.clone();
             pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
                 backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
@@ -5618,6 +5625,7 @@ impl DeskApp {
         let backend_for_modal_subagents = backend.clone();
         let backend_for_add_bot_refresh_models = backend.clone();
         let backend_for_load_tpl = backend.clone();
+        let backend_for_load_role_packs = backend.clone();
         let backend_for_preview_tpl = backend.clone();
         let backend_for_preview_link = backend.clone();
         let backend_for_preview_bundle = backend.clone();
@@ -5668,6 +5676,9 @@ impl DeskApp {
             modal.set_import_handlers(AddBotImportHandlers {
                 on_load_templates: Some(Arc::new(move || {
                     backend_for_load_tpl.load_bot_templates();
+                })),
+                on_load_role_packs: Some(Arc::new(move || {
+                    backend_for_load_role_packs.load_bot_role_packs();
                 })),
                 on_preview_template: Some(Arc::new(move |template_id, pack_version| {
                     backend_for_preview_tpl.preview_bot_template(template_id, pack_version);
@@ -6282,6 +6293,16 @@ impl DeskApp {
             };
         let pending_startup_target_resolution = startup_target_resolution_pending
             .unwrap_or_else(|| uses_saved_startup_target(args) && cloud_hosts_load_error.is_some());
+        let swarm_revise_backend = backend.clone();
+        let swarm_revise_editor = cx.new(|cx| {
+            swarm_revise_editor::SwarmReviseEditor::new(
+                cx,
+                Arc::new(move |project_id, batch_id, req, generation| {
+                    swarm_revise_backend.revise_swarm_batch(project_id, batch_id, req, generation);
+                }),
+                Arc::new(|| {}),
+            )
+        });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -6469,6 +6490,7 @@ impl DeskApp {
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             swarm_batches_state: swarm_batches::SwarmBatchesState::default(),
+            swarm_revise_editor,
             swarm_inbox_snapshot: Vec::new(),
             resolved_inbox: Vec::new(),
             last_snapshot_inbox: Vec::new(),
@@ -12246,6 +12268,35 @@ impl DeskApp {
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
+            BackendMsg::SwarmBatchRevised {
+                project_id,
+                batch_id,
+                generation,
+                result,
+            } => {
+                match self.swarm_batches_state.finish_revise(
+                    &project_id,
+                    &batch_id,
+                    generation,
+                    result,
+                ) {
+                    Ok(refresh) => {
+                        self.swarm_revise_editor.update(cx, |editor, cx| {
+                            editor.finish_submit(Ok(()), cx);
+                        });
+                        if let Some((pid, project_gen, epoch)) = refresh {
+                            self.backend.load_swarm_batches(pid, project_gen, epoch);
+                        }
+                    }
+                    Err(err) => {
+                        self.swarm_revise_editor.update(cx, |editor, cx| {
+                            editor.finish_submit(Err(err), cx);
+                        });
+                    }
+                }
+                self.sync_swarm_submit_guard();
+                cx.notify();
+            }
             BackendMsg::SwarmDecisionAnswered {
                 connection,
                 project_id,
@@ -13846,9 +13897,12 @@ impl DeskApp {
                     modal.state.reset();
                     modal.state.set_existing_bots(snapshot);
                     modal.state.import_state.loading_templates = true;
+                    modal.state.import_state.loading_role_packs = true;
+                    modal.state.import_state.role_packs_error = None;
                     cx.notify();
                 });
                 self.backend.load_bot_templates();
+                self.backend.load_bot_role_packs();
                 let (request_seq, connection_cycle) = self.backend.load_bot_create_options();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal
@@ -13962,6 +14016,18 @@ impl DeskApp {
                     modal.state.import_state.apply_templates_result(result);
                     cx.notify();
                 });
+            }
+            BackendMsg::BotRolePacksLoaded(result) => {
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.import_state.apply_role_packs_result(result);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotSkillReleaseInstalled { bot_id, result } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_skill_release_result(&bot_id, result, cx);
+                });
+                cx.notify();
             }
             BackendMsg::BotCreateOptionsLoaded {
                 request_seq,
@@ -24143,6 +24209,7 @@ impl DeskApp {
                         let app_swarm_refresh = cx.entity();
                         let app_swarm_select = cx.entity();
                         let app_swarm_decide = cx.entity();
+                        let app_swarm_revise = cx.entity();
                         let app_swarm_toggle = cx.entity();
                         let app_swarm_retry = cx.entity();
                         let app_swarm_inbox = cx.entity();
@@ -24204,6 +24271,25 @@ impl DeskApp {
                                         this.decide_swarm_plan(&batch_id, &plan_sha, action, cx);
                                     });
                                 }),
+                                on_revise: Some(Arc::new(move |batch_id, _, cx| {
+                                    app_swarm_revise.update(cx, |this, cx| {
+                                        if let (Some(pid), Some(batch)) = (
+                                            this.swarm_batches_state
+                                                .active_project_id()
+                                                .map(str::to_string),
+                                            this.swarm_batches_state
+                                                .batch_by_id(&batch_id)
+                                                .cloned(),
+                                        ) {
+                                            let generation =
+                                                this.swarm_batches_state.project_generation();
+                                            this.swarm_revise_editor.update(cx, |editor, cx| {
+                                                editor.open_for_batch(pid, &batch, generation, cx);
+                                            });
+                                            cx.notify();
+                                        }
+                                    });
+                                })),
                                 on_toggle_retry_ref: Arc::new(move |batch_id, slice_ref, _, cx| {
                                     app_swarm_toggle.update(cx, |this, cx| {
                                         if this
@@ -24253,6 +24339,12 @@ impl DeskApp {
                             cx,
                         ) {
                             chat_col = chat_col.child(swarm_panel);
+                            if self.swarm_revise_editor.read(cx).is_open() {
+                                let editor_panel = self
+                                    .swarm_revise_editor
+                                    .update(cx, |editor, cx| editor.render_panel(palette, cx));
+                                chat_col = chat_col.child(editor_panel);
+                            }
                         }
                     }
                 }

@@ -1,13 +1,36 @@
-use desk_protocol::Session;
+use desk_protocol::{PromoteSessionRequest, PromoteSessionTarget, Session};
 use gpui::{
     Context, FontWeight, InteractiveElement, ParentElement, Styled, div, prelude::*, px, rgb, rgba,
 };
 
 use super::{EverydaySessionMode, StudiosThinkPane};
 use crate::task_pane::normalize_session_title;
-use crate::theme::{ThemePalette, radius, space, type_scale};
+use crate::theme::{ThemePalette, danger_pill_colors, radius, space, type_scale};
 
 const RECENT_LIMIT: usize = 12;
+
+fn format_promote_error(err: &desk_protocol::DeskError) -> String {
+    match err {
+        desk_protocol::DeskError::HttpStatus { status, message } => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(message)
+                && let Some(msg) = parsed
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                let code = parsed
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("promote_failed");
+                return format!("{msg} (HTTP {status} · {code})");
+            }
+            format!("HTTP {status}: {message}")
+        }
+        other => other.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecentThinkSession {
@@ -58,6 +81,64 @@ impl StudiosThinkPane {
         (self.callbacks.on_open_session)(id.to_string());
     }
 
+    pub(crate) fn promote_recent(
+        &mut self,
+        session_id: String,
+        target: PromoteSessionTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.status_message = None;
+            cx.notify();
+            return;
+        };
+        let label = match target {
+            PromoteSessionTarget::Note => "노트",
+            PromoteSessionTarget::Prd => "PRD",
+            PromoteSessionTarget::Project => "프로젝트 PRD 초안",
+        };
+        self.busy = true;
+        self.error_message = None;
+        self.status_message = Some(format!("{label}로 저장하는 중…"));
+        cx.notify();
+        let req = PromoteSessionRequest::for_target(target);
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .promote_session(&session_id, &req)
+                .await
+                .map_err(|err| format_promote_error(&err));
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    pane.busy = false;
+                    match res {
+                        Ok(saved) => {
+                            pane.error_message = None;
+                            pane.status_message = Some(format!(
+                                "{label} 저장 완료: {} ({})",
+                                saved.saved_name(),
+                                saved.saved_path()
+                            ));
+                        }
+                        Err(err) => {
+                            pane.status_message = None;
+                            pane.error_message = Some(format!("{label} 저장 실패: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn render_recent_sessions(
         &self,
         palette: &'static ThemePalette,
@@ -77,6 +158,9 @@ impl StudiosThinkPane {
             .flex_col();
         for (ix, session) in self.recent_sessions.iter().enumerate() {
             let id = session.id.clone();
+            let note_id = session.id.clone();
+            let prd_id = session.id.clone();
+            let proj_id = session.id.clone();
             list = list.child(
                 div()
                     .id(("st-think-recent", ix))
@@ -87,8 +171,9 @@ impl StudiosThinkPane {
                         row.border_t_1().border_color(rgba(palette.line))
                     })
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(space::S2_5U))
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .hover(|row| row.bg(rgb(palette.s2)))
                     .on_click(cx.listener(move |this, _, _, _| this.open_recent(&id)))
@@ -109,24 +194,132 @@ impl StudiosThinkPane {
                             .text_color(rgb(palette.fg3))
                             .whitespace_nowrap()
                             .child(session.mode.label_ko()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .id(("st-think-promote-note", ix))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.promote_recent(
+                                            note_id.clone(),
+                                            PromoteSessionTarget::Note,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("노트"),
+                            )
+                            .child(
+                                div()
+                                    .id(("st-think-promote-prd", ix))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.promote_recent(
+                                            prd_id.clone(),
+                                            PromoteSessionTarget::Prd,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("PRD"),
+                            )
+                            .child(
+                                div()
+                                    .id(("st-think-promote-project", ix))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.promote_recent(
+                                            proj_id.clone(),
+                                            PromoteSessionTarget::Project,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("프로젝트 초안"),
+                            ),
                     ),
             );
         }
-        Some(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg3))
-                        .child("최근 생각 정리"),
-                )
-                .child(list),
-        )
+        let mut container = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg3))
+                    .child("최근 생각 정리"),
+            );
+        if let Some(status) = self.status_message.as_deref() {
+            container = container.child(
+                div()
+                    .id("st-think-promote-status")
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(status.to_string()),
+            );
+        }
+        if let Some(err) = self.error_message.as_deref() {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            container = container.child(
+                div()
+                    .id("st-think-promote-error")
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(err.to_string()),
+            );
+        }
+        Some(container.child(list))
     }
 }
 

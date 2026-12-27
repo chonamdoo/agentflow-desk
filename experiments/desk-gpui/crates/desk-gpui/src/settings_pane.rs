@@ -5523,6 +5523,129 @@ this.spawn_computer_action(cx, async move {
         ));
         col = col.child(autonomy_card);
 
+        let mut unattended_card = Self::render_section_card(
+            palette,
+            lang.text("무인 실행 권한 상한", "Unattended permission cap"),
+            Some(lang.text(
+                "스케줄·자동화·외부 봇 등 사람이 직접 시작하지 않은 실행에 적용할 최대 권한입니다.",
+                "Maximum permission level allowed for runs nobody started directly, such as schedules, automations, and external bots.",
+            )),
+        );
+        let current_unattended = self.settings.autonomy.effective_unattended_cap().to_string();
+        let mut unattended_grid = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S2U));
+        for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
+            let title = lang.text(title[0], title[1]);
+            let desc = lang.text(desc[0], desc[1]);
+            let active = current_unattended == *lvl;
+            let is_full = *lvl == "full";
+            let (glyph, badge_label, badge_tone) = autonomy_badge_spec(lvl, lang);
+            let lvl_owned = (*lvl).to_string();
+            let card_bg = if active && is_full {
+                danger_bg
+            } else if active {
+                palette.tint_bg(palette.ember)
+            } else {
+                rgb(palette.s2)
+            };
+            let card_border = if active && is_full {
+                danger_border
+            } else if active {
+                palette.tint_border(palette.ember)
+            } else {
+                rgba(palette.line)
+            };
+            let title_color = if active && is_full {
+                danger_fg
+            } else if active {
+                rgb(palette.ember)
+            } else {
+                rgb(palette.fg)
+            };
+            unattended_grid = unattended_grid.child(
+                div()
+                    .id(SharedString::from(format!("settings-unattended-cap-{lvl}")))
+                    .flex_1()
+                    .min_w(px(dim::legacy::D220))
+                    .max_w_full()
+                    .p(px(space::S3U))
+                    .rounded(px(radius::LG))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(card_border)
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings.autonomy.unattended_cap = Some(lvl_owned.clone());
+                        this.dispatch_settings_patch(json!({
+                            "autonomy": { "unattendedCap": lvl_owned }
+                        }));
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        render_wrap_row_between_tight_clamped()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(dim::legacy::D140))
+                                    .max_w_full()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(title_color)
+                                    .child(title),
+                            )
+                            .child(status_pill(palette, glyph, badge_label, badge_tone)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(desc),
+                    ),
+            );
+        }
+        unattended_card = unattended_card.child(unattended_grid);
+        let unattended_notice = if current_unattended == "full" {
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
+                .rounded(px(radius::MD))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .text_size(px(type_scale::legacy::T11_5))
+                .text_color(danger_fg)
+                .child(lang.text(
+                    "경고: 무인 실행 상한이 전체 허용(위험)으로 열려 있습니다. 소유자 상한을 낮추거나 위 상한을 제한하는 것을 권장합니다.",
+                    "Warning: The unattended cap is set to Full access (risky). Consider lowering it or lowering the owner cap.",
+                ))
+        } else {
+            well_surface(palette)
+                .w_full()
+                .min_w_0()
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
+                .text_size(px(type_scale::legacy::T11_5))
+                .text_color(rgb(palette.fg2))
+                .child(lang.text(
+                    "무인 실행은 위 상한과 소유자 상한 중 더 낮은 권한으로 자동 제한됩니다.",
+                    "Unattended runs are automatically clamped to the lower of this cap and the owner cap.",
+                ))
+        };
+        unattended_card = unattended_card.child(unattended_notice);
+        col = col.child(unattended_card);
+
         let mut proj_card = Self::render_section_card(
             palette,
             lang.text("프로젝트별 에이전트 환경 · 기본 모델", "Agent environment and default model by project"),

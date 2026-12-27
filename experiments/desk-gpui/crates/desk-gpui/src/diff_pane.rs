@@ -524,6 +524,25 @@ impl DiffPane {
         self.browser.update(cx, |browser, cx| {
             browser.set_capabilities(capabilities, cx);
         });
+        let af_gc_available = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfGcRun,
+        );
+        let af_gc_reason = (!af_gc_available).then(|| {
+            self.capabilities
+                .as_ref()
+                .and_then(|caps| caps.items.get("af.gc_run"))
+                .and_then(|entry| match entry {
+                    desk_protocol::CapabilityState::Unavailable { reason } => {
+                        Some(format!("af.gc_run unavailable ({})", reason.as_str()))
+                    }
+                    desk_protocol::CapabilityState::Available => None,
+                })
+                .unwrap_or_else(|| "이 서버에서 af gc 기능을 사용할 수 없습니다.".to_string())
+        });
+        self.workbench_git.update(cx, |wb, cx| {
+            wb.set_af_gc_capability(af_gc_available, af_gc_reason, None, cx);
+        });
     }
 
     fn is_capability_available(&self, id: desk_protocol::CapabilityId) -> bool {

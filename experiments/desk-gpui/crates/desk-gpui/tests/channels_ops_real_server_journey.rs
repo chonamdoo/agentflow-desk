@@ -236,6 +236,64 @@ fn seed_real_pairings_and_verify_501(
         let client = DeskClient::new(DeskConfig::new(base_url, token).expect("DeskConfig"))
             .expect("DeskClient");
 
+        let patched_cap = client
+            .patch_settings(&serde_json::json!({ "autonomy": { "unattendedCap": "supervised" } }))
+            .await
+            .expect("patch unattendedCap");
+        assert_eq!(patched_cap["autonomy"]["unattendedCap"], "supervised");
+        let role_packs = client
+            .list_bot_role_packs(None)
+            .await
+            .expect("list role packs");
+        assert!(!role_packs.is_empty());
+        let bot_2878 = client
+            .create_bot(&desk_protocol::CreateBotRequest {
+                slug: "channels-2878-verify".to_string(),
+                display_name: "Channels 2878 Verify".to_string(),
+                kind: "worker".to_string(),
+                role: "qa verification".to_string(),
+                autonomy_level: 0,
+                ..Default::default()
+            })
+            .await
+            .expect("create bot for 2878 check");
+        let mismatch_rel = client
+            .install_bot_skill_release(
+                &bot_2878.bot_id,
+                &desk_protocol::InstallBotSkillReleaseRequest {
+                    id: "qa-summary".to_string(),
+                    version: "1.0.0".to_string(),
+                    expected_tree_sha256: "0".repeat(64),
+                },
+            )
+            .await;
+        assert!(matches!(
+            mismatch_rel,
+            Err(desk_protocol::DeskError::HttpStatus { status: 409, .. })
+        ));
+        let promote_err = client
+            .promote_session(
+                "missing-everyday",
+                &desk_protocol::PromoteSessionRequest::for_target(
+                    desk_protocol::PromoteSessionTarget::Note,
+                ),
+            )
+            .await;
+        assert!(matches!(
+            promote_err,
+            Err(desk_protocol::DeskError::HttpStatus { .. })
+        ));
+        let gc_err = client
+            .post_af_gc("nonexistent-proj", "01900000-0000-7000-8000-000000000000")
+            .await;
+        assert!(matches!(
+            gc_err,
+            Err(desk_protocol::DeskError::HttpStatus { .. })
+        ));
+        let _ = client
+            .patch_settings(&serde_json::json!({ "autonomy": { "unattendedCap": null } }))
+            .await;
+
         let req_confirmed = client
             .request_channel_pairing(&RequestChannelPairingBody {
                 provider: "telegram".to_string(),

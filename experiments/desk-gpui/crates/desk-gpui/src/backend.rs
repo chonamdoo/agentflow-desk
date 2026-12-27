@@ -473,6 +473,12 @@ pub enum BackendMsg {
         generation: u64,
         result: Result<desk_protocol::SwarmBatchRetryResponse, desk_protocol::DeskError>,
     },
+    SwarmBatchRevised {
+        project_id: String,
+        batch_id: String,
+        generation: u64,
+        result: Result<desk_protocol::SwarmBatchReviseResponse, desk_protocol::DeskError>,
+    },
     SwarmDecisionAnswered {
         connection: u64,
         project_id: String,
@@ -737,6 +743,11 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
+    BotRolePacksLoaded(Result<Vec<desk_protocol::BotRolePack>, String>),
+    BotSkillReleaseInstalled {
+        bot_id: String,
+        result: Result<desk_protocol::InstallBotSkillReleaseResponse, String>,
+    },
     BotCreateOptionsLoaded {
         request_seq: u64,
         connection_cycle: u64,
@@ -5609,6 +5620,37 @@ impl BackendController {
         });
     }
 
+    pub fn revise_swarm_batch(
+        self: &Arc<Self>,
+        project_id: String,
+        batch_id: String,
+        req: desk_protocol::SwarmBatchReviseRequest,
+        generation: u64,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client.revise_swarm_batch(&project_id, &batch_id, &req).await,
+                None => Err(desk_protocol::DeskError::SessionRevoked),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::SwarmBatchRevised {
+                    project_id,
+                    batch_id,
+                    generation,
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub fn answer_swarm_decision(
         &self,
         connection: u64,
@@ -8099,6 +8141,23 @@ impl BackendController {
         });
     }
 
+    pub fn load_bot_role_packs(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotRolePacksLoaded(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_bot_role_packs(None)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::BotRolePacksLoaded(res)).await;
+        });
+    }
+
     pub fn current_connection_cycle(&self) -> Option<u64> {
         self.client_slot
             .lock()
@@ -9744,6 +9803,40 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn install_bot_skill_release(
+        &self,
+        bot_id: String,
+        req: desk_protocol::InstallBotSkillReleaseRequest,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotSkillReleaseInstalled {
+                bot_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = match client.install_bot_skill_release(&bot_id, &req).await {
+                Ok(installed) => {
+                    if let Ok(skills) = client.list_bot_skills(&bot_id).await {
+                        let _ = tx
+                            .send(BackendMsg::BotSkillsLoaded {
+                                bot_id: bot_id.clone(),
+                                skills,
+                            })
+                            .await;
+                    }
+                    Ok(installed)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::BotSkillReleaseInstalled { bot_id, result })
+                .await;
         });
     }
 

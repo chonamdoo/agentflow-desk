@@ -161,6 +161,7 @@ fn question_scope_key(session_id: &str, request_id: &str) -> String {
 
 type SwarmUiCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 type SwarmBatchSelectCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+type SwarmBatchReviseCallback = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 type SwarmDecisionCallback =
     Arc<dyn Fn(String, String, SwarmBatchDecisionAction, &mut Window, &mut App) + Send + Sync>;
 type SwarmToggleRetryCallback = Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
@@ -172,6 +173,7 @@ pub struct SwarmViewCallbacks {
     pub on_refresh: SwarmUiCallback,
     pub on_select_batch: SwarmBatchSelectCallback,
     pub on_decide: SwarmDecisionCallback,
+    pub on_revise: Option<SwarmBatchReviseCallback>,
     pub on_toggle_retry_ref: SwarmToggleRetryCallback,
     pub on_retry_selected: SwarmRetrySelectedCallback,
     pub on_open_inbox: SwarmUiCallback,
@@ -968,46 +970,58 @@ pub(crate) fn render_swarm_batches_panel<V: 'static>(
             let reject_batch = selected_batch.batch_id.clone();
             let reject_sha = selected_batch.plan_sha.clone();
 
-            card = card.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(render_action_button(
-                        SharedString::from("swarm-batch-approve"),
-                        "승인하고 실행".to_string(),
-                        true,
-                        selected_batch.can_approve,
-                        palette,
-                        Arc::new(move |window, cx| {
-                            approve_cb(
-                                approve_batch.clone(),
-                                approve_sha.clone(),
-                                SwarmBatchDecisionAction::Approve,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(render_action_button(
-                        SharedString::from("swarm-batch-reject"),
-                        "거절".to_string(),
-                        false,
-                        selected_batch.can_reject,
-                        palette,
-                        Arc::new(move |window, cx| {
-                            reject_cb(
-                                reject_batch.clone(),
-                                reject_sha.clone(),
-                                SwarmBatchDecisionAction::Reject,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )),
-            );
+            let mut proposed_actions = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(render_action_button(
+                    SharedString::from("swarm-batch-approve"),
+                    "승인하고 실행".to_string(),
+                    true,
+                    selected_batch.can_approve,
+                    palette,
+                    Arc::new(move |window, cx| {
+                        approve_cb(
+                            approve_batch.clone(),
+                            approve_sha.clone(),
+                            SwarmBatchDecisionAction::Approve,
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
+                .child(render_action_button(
+                    SharedString::from("swarm-batch-reject"),
+                    "거절".to_string(),
+                    false,
+                    selected_batch.can_reject,
+                    palette,
+                    Arc::new(move |window, cx| {
+                        reject_cb(
+                            reject_batch.clone(),
+                            reject_sha.clone(),
+                            SwarmBatchDecisionAction::Reject,
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+            if let Some(revise_cb) = callbacks.on_revise.as_ref().map(Arc::clone) {
+                let revise_batch = selected_batch.batch_id.clone();
+                proposed_actions = proposed_actions.child(render_action_button(
+                    SharedString::from("swarm-batch-revise"),
+                    "계획 수정".to_string(),
+                    false,
+                    props.can_mutate,
+                    palette,
+                    Arc::new(move |window, cx| {
+                        revise_cb(revise_batch.clone(), window, cx);
+                    }),
+                ));
+            }
+            card = card.child(proposed_actions);
         } else if !selected_batch.selected_retry_refs.is_empty()
             || !selected_batch.bulk_retry_refs.is_empty()
         {

@@ -1946,3 +1946,228 @@ async fn skill_script_approval_list_shape_decodes_for_unseen_provider() {
     assert!(!cards[1].is_skill_script());
     assert!(cards[1].skill_script.is_none());
 }
+
+#[tokio::test]
+async fn issue_2878_wiring_contract_covers_role_packs_release_promote_revise_and_gc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<Value>)>::new()));
+    let seen_srv = seen.clone();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let body = if content_len > 0 {
+                let mut buf = vec![0u8; content_len];
+                reader.read_exact(&mut buf).await.unwrap();
+                serde_json::from_slice(&buf).ok()
+            } else {
+                None
+            };
+            let body_for_match = body.clone();
+            seen_srv
+                .lock()
+                .await
+                .push((method.clone(), target.clone(), body));
+            let (status, payload) = match (method.as_str(), target.as_str()) {
+                ("GET", "/api/bots/role-packs") => {
+                    let pack = json!({
+                        "packId": "qa_engineer",
+                        "packVersion": 1,
+                        "title": "QA Engineer",
+                        "summary": "Runs verification",
+                        "category": "ops_incident",
+                        "autonomyLevel": 0,
+                        "skills": [{ "skillId": "qa-summary", "name": "QA Summary" }],
+                        "routines": []
+                    });
+                    (
+                        "200 OK",
+                        json!({
+                            "asOf": 1,
+                            "categories": [],
+                            "templates": [],
+                            "packs": [pack.clone()],
+                            "rolePacks": [pack]
+                        }),
+                    )
+                }
+                ("POST", "/api/bots/b1/skills/install-release")
+                    if body_for_match
+                        .as_ref()
+                        .and_then(|v| v.get("expectedTreeSha256"))
+                        .and_then(Value::as_str)
+                        == Some(&"a".repeat(64)) =>
+                {
+                    (
+                        "201 Created",
+                        json!({
+                            "ok": true,
+                            "botId": "b1",
+                            "skillId": "qa-summary",
+                            "version": "1.0.0",
+                            "treeSha256": "a".repeat(64)
+                        }),
+                    )
+                }
+                ("POST", "/api/sessions/s1/promote") => (
+                    "200 OK",
+                    json!({
+                        "target": "note",
+                        "path": "/tmp/notes/s1.md",
+                        "fileName": "s1.md",
+                        "markdown": "# S1"
+                    }),
+                ),
+                ("PATCH", "/api/projects/p1/swarm/batches/batch1") => (
+                    "200 OK",
+                    json!({
+                        "batchId": "batch1",
+                        "planSha": "newsha1234567890",
+                        "previousPlanSha": "oldsha1234567890",
+                        "state": "proposed",
+                        "slices": []
+                    }),
+                ),
+                ("POST", "/api/af/gc") => (
+                    "200 OK",
+                    json!({ "ok": true, "code": 0, "stdout": "", "stderr": "" }),
+                ),
+                _ => (
+                    "409 Conflict",
+                    json!({ "error": { "code": "tree_sha256_mismatch", "message": "mismatch" } }),
+                ),
+            };
+            let body_bytes = serde_json::to_vec(&payload).unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let mut stream = reader.into_inner();
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(&body_bytes).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+
+    let cfg = DeskConfig::new(base_url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+
+    let packs = client.list_bot_role_packs(None).await.expect("role packs");
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pack_id, "qa_engineer");
+
+    let installed = client
+        .install_bot_skill_release(
+            "b1",
+            &desk_protocol::InstallBotSkillReleaseRequest {
+                id: "qa-summary".to_string(),
+                version: "1.0.0".to_string(),
+                expected_tree_sha256: "a".repeat(64),
+            },
+        )
+        .await
+        .expect("install release");
+    assert!(installed.ok);
+    assert_eq!(installed.skill_id, "qa-summary");
+
+    let promoted = client
+        .promote_session(
+            "s1",
+            &desk_protocol::PromoteSessionRequest::for_target(
+                desk_protocol::PromoteSessionTarget::Note,
+            ),
+        )
+        .await
+        .expect("promote");
+    assert_eq!(promoted.saved_name(), "s1.md");
+
+    let revised = client
+        .revise_swarm_batch(
+            "p1",
+            "batch1",
+            &desk_protocol::SwarmBatchReviseRequest {
+                plan_sha: "oldsha1234567890".to_string(),
+                base_oid: None,
+                slices: vec![
+                    desk_protocol::SwarmBatchReviseSliceRequest {
+                        slice_ref: "s1".to_string(),
+                        task: "One".to_string(),
+                        owned_paths: vec!["a.rs".to_string()],
+                        acceptance_command: "cargo test".to_string(),
+                        provider: "provider-a".to_string(),
+                        model: "model-x".to_string(),
+                        effort: None,
+                        composition: None,
+                    },
+                    desk_protocol::SwarmBatchReviseSliceRequest {
+                        slice_ref: "s2".to_string(),
+                        task: "Two".to_string(),
+                        owned_paths: vec!["b.rs".to_string()],
+                        acceptance_command: "cargo test".to_string(),
+                        provider: "provider-a".to_string(),
+                        model: "model-x".to_string(),
+                        effort: None,
+                        composition: None,
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("revise");
+    assert_eq!(revised.plan_sha, "newsha1234567890");
+
+    let _ = client
+        .post_af_gc("p1", "01900000-0000-7000-8000-000000000000")
+        .await
+        .expect("gc");
+
+    let err = client
+        .install_bot_skill_release(
+            "b1",
+            &desk_protocol::InstallBotSkillReleaseRequest {
+                id: "other".to_string(),
+                version: "1.0.0".to_string(),
+                expected_tree_sha256: "b".repeat(64),
+            },
+        )
+        .await;
+    assert!(matches!(err, Err(DeskError::HttpStatus { status: 409, .. })));
+
+    server_task.await.unwrap();
+    let recorded = seen.lock().await;
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[3].0, "PATCH");
+    assert_eq!(recorded[3].1, "/api/projects/p1/swarm/batches/batch1");
+    assert_eq!(
+        recorded[3].2.as_ref().unwrap()["slices"][0]["ref"],
+        json!("s1")
+    );
+    assert_eq!(recorded[4].0, "POST");
+    assert_eq!(recorded[4].1, "/api/af/gc");
+}

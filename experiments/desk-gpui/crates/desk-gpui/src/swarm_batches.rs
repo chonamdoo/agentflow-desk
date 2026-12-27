@@ -1186,6 +1186,41 @@ impl SwarmBatchesState {
         self.begin_refresh_active()
     }
 
+    pub fn batch_by_id(&self, batch_id: &str) -> Option<&SwarmBatchDetail> {
+        self.batches.iter().find(|batch| batch.batch_id == batch_id)
+    }
+
+    pub fn finish_revise(
+        &mut self,
+        project_id: &str,
+        batch_id: &str,
+        generation: u64,
+        result: Result<desk_protocol::orchestration::SwarmBatchReviseResponse, DeskError>,
+    ) -> Result<Option<(String, u64, u64)>, String> {
+        if self.active_project_id.as_deref() != Some(project_id)
+            || generation != self.project_generation
+        {
+            return Ok(None);
+        }
+        self.in_flight_batches.remove(batch_id);
+        match result {
+            Ok(resp) => {
+                let short_sha: String = resp.plan_sha.chars().take(8).collect();
+                let msg = match self.display_lang {
+                    NaraDisplayLang::Ko => format!("계획을 수정했어요 (새 해시 {short_sha})."),
+                    NaraDisplayLang::En => format!("Plan revised (new sha {short_sha})."),
+                };
+                self.set_plain_action_notice(msg, false);
+                Ok(self.begin_refresh_active())
+            }
+            Err(err) => {
+                let text = format_swarm_error_ko(&err);
+                self.set_plain_action_notice(text.clone(), true);
+                Err(text)
+            }
+        }
+    }
+
     pub(crate) fn has_trusted_batch_snapshot(&self) -> bool {
         !self.unsupported_server
             && !self.loading

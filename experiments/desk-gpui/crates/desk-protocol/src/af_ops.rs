@@ -1575,6 +1575,12 @@ struct AbortRunBody<'a> {
 }
 
 #[derive(Serialize)]
+struct AfGcBody<'a> {
+    project: &'a str,
+    run: &'a str,
+}
+
+#[derive(Serialize)]
 struct AbortRequestBody<'a> {
     project: &'a str,
     request_id: &'a str,
@@ -2858,6 +2864,28 @@ impl DeskClient {
         };
         let _ = url;
         let response = request_builder
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn post_af_gc(
+        &self,
+        project: &str,
+        run: &str,
+    ) -> Result<AfOperationResult, DeskError> {
+        let project = project.trim();
+        let run = run.trim();
+        if project.is_empty() || run.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "af gc requires non-empty project and run".to_string(),
+            ));
+        }
+        let url = self.config().http_url("api/af/gc")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&AfGcBody { project, run })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
