@@ -1586,6 +1586,7 @@ fn handle_kill_switch_aborted(
                 return Err(Rejected::DuplicateRequestId);
             }
             let mut next_state = state.clone();
+            push_previous_run(&mut next_state, state.active_run());
             next_state.last_request_id = Some(req.clone());
             next_state.data = StageData::Queued {
                 request_id: req,
@@ -1601,6 +1602,7 @@ fn handle_kill_switch_aborted(
                 });
             };
             let mut next_state = state.clone();
+            push_previous_run(&mut next_state, state.active_run());
             next_state.data = StageData::Held {
                 reason: *reason,
                 previous: Box::new(HeldPreviousStage::Building {

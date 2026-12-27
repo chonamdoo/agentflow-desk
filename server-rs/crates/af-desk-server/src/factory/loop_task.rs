@@ -476,6 +476,14 @@ async fn wait_for_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+const CLOSED_PR_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedPrTerminal {
+    Merged,
+    ClosedUntil(std::time::Instant),
+}
+
 struct ProjectWorkerHandle {
     notify: Arc<Notify>,
     force_intake: Arc<AtomicBool>,
@@ -485,7 +493,7 @@ struct ProjectWorkerHandle {
     pass_lock: Arc<tokio::sync::Mutex<()>>,
     worker_status: Arc<Mutex<Option<FactoryWorkerStatus>>>,
     publish_failures: Mutex<HashMap<String, u8>>,
-    closed_prs: Mutex<HashSet<u64>>,
+    closed_prs: Mutex<HashMap<u64, CachedPrTerminal>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -501,23 +509,36 @@ impl ProjectWorkerHandle {
             pass_lock: Arc::new(tokio::sync::Mutex::new(())),
             worker_status: Arc::new(Mutex::new(None)),
             publish_failures: Mutex::new(HashMap::new()),
-            closed_prs: Mutex::new(HashSet::new()),
+            closed_prs: Mutex::new(HashMap::new()),
             task: Mutex::new(None),
         }
     }
 
     fn known_closed_prs(&self) -> HashSet<u64> {
+        let now = std::time::Instant::now();
+        let mut guard = self.closed_prs.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, state| match *state {
+            CachedPrTerminal::Merged => true,
+            CachedPrTerminal::ClosedUntil(deadline) => deadline > now,
+        });
+        guard.keys().copied().collect()
+    }
+
+    fn record_merged_pr(&self, pr_number: u64) {
         self.closed_prs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .insert(pr_number, CachedPrTerminal::Merged);
     }
 
     fn record_closed_pr(&self, pr_number: u64) {
-        self.closed_prs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(pr_number);
+        let mut guard = self.closed_prs.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(guard.get(&pr_number), Some(CachedPrTerminal::Merged)) {
+            guard.insert(
+                pr_number,
+                CachedPrTerminal::ClosedUntil(std::time::Instant::now() + CLOSED_PR_CACHE_TTL),
+            );
+        }
     }
 
     fn remove_closed_pr(&self, pr_number: u64) {
@@ -1525,7 +1546,11 @@ impl FactorySupervisor {
                     {
                         Ok(snap) => {
                             match snap.state {
-                                PrState::Closed | PrState::Merged => {
+                                PrState::Merged => {
+                                    entry.record_merged_pr(pr_number);
+                                    closed_prs.insert(pr_number);
+                                }
+                                PrState::Closed => {
                                     entry.record_closed_pr(pr_number);
                                     closed_prs.insert(pr_number);
                                 }
@@ -12724,11 +12749,18 @@ mod tests {
             retry_count: 0,
             fix_attempts: 1,
             revise_feedback: None,
-            previous_prs: vec![PrRef {
-                number: 816,
-                url: "https://github.com/acme/demo/pull/816".to_string(),
-                head_sha: c_head.clone(),
-            }],
+            previous_prs: vec![
+                PrRef {
+                    number: 816,
+                    url: "https://github.com/acme/demo/pull/816".to_string(),
+                    head_sha: c_head.clone(),
+                },
+                PrRef {
+                    number: 818,
+                    url: "https://github.com/acme/demo/pull/818".to_string(),
+                    head_sha: c_head.clone(),
+                },
+            ],
             previous_runs: vec!["run-816-0".to_string()],
             spec_approval: None,
             provider: Some(provider_id.to_string()),
@@ -12756,6 +12788,100 @@ mod tests {
                 number: 816,
                 url: "https://github.com/acme/demo/pull/816".to_string(),
                 state: PrState::Closed,
+                head_sha: c_head.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        hc.gh.upsert_pr(
+            &hc.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), "b".repeat(40))),
+                number: 818,
+                url: "https://github.com/acme/demo/pull/818".to_string(),
+                state: PrState::Merged,
+                head_sha: c_head.clone(),
+                merge_sha: Some("c".repeat(40)),
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        hc.gh.clear_calls();
+        let _ = supc
+            .run_pass(&hc.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let pass1_calls = hc.gh.calls();
+        assert_eq!(
+            pass1_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            pass1_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 818, .. }))
+                .count(),
+            1
+        );
+        hc.gh.clear_calls();
+        let _ = supc
+            .run_pass(&hc.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let pass2_calls = hc.gh.calls();
+        assert_eq!(
+            pass2_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
+                .count(),
+            0
+        );
+        assert_eq!(
+            pass2_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 818, .. }))
+                .count(),
+            0
+        );
+        let closed_cache = supc
+            .projects
+            .lock()
+            .unwrap()
+            .get(&hc.project_id)
+            .expect("worker handle")
+            .known_closed_prs();
+        assert!(closed_cache.contains(&816));
+        assert!(closed_cache.contains(&818));
+        assert_eq!(
+            count_open_prs(std::slice::from_ref(&c_item), None, Some(&closed_cache)),
+            0
+        );
+        {
+            let worker = supc
+                .projects
+                .lock()
+                .unwrap()
+                .get(&hc.project_id)
+                .expect("worker handle")
+                .clone();
+            let mut guard = worker.closed_prs.lock().unwrap();
+            assert_eq!(guard.get(&818), Some(&CachedPrTerminal::Merged));
+            guard.insert(
+                816,
+                CachedPrTerminal::ClosedUntil(std::time::Instant::now() - Duration::from_secs(1)),
+            );
+        }
+        hc.gh.upsert_pr(
+            &hc.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), "b".repeat(40))),
+                number: 816,
+                url: "https://github.com/acme/demo/pull/816".to_string(),
+                state: PrState::Open,
                 head_sha: c_head,
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
@@ -12767,36 +12893,37 @@ mod tests {
             .run_pass(&hc.project_id, PassTrigger::Tick)
             .await
             .unwrap();
-        let pass1_polls = hc
-            .gh
-            .calls()
-            .into_iter()
-            .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
-            .count();
-        assert_eq!(pass1_polls, 1);
-        hc.gh.clear_calls();
-        let _ = supc
-            .run_pass(&hc.project_id, PassTrigger::Tick)
-            .await
-            .unwrap();
-        let pass2_polls = hc
-            .gh
-            .calls()
-            .into_iter()
-            .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
-            .count();
-        assert_eq!(pass2_polls, 0);
-        let closed_cache = supc
+        let pass3_calls = hc.gh.calls();
+        assert_eq!(
+            pass3_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            pass3_calls
+                .iter()
+                .filter(|c| matches!(c, GithubCall::PrStatus { number: 818, .. }))
+                .count(),
+            0
+        );
+        let closed_after_reopen = supc
             .projects
             .lock()
             .unwrap()
             .get(&hc.project_id)
             .expect("worker handle")
             .known_closed_prs();
-        assert!(closed_cache.contains(&816));
+        assert!(!closed_after_reopen.contains(&816));
+        assert!(closed_after_reopen.contains(&818));
         assert_eq!(
-            count_open_prs(std::slice::from_ref(&c_item), None, Some(&closed_cache)),
-            0
+            count_open_prs(
+                std::slice::from_ref(&c_item),
+                None,
+                Some(&closed_after_reopen)
+            ),
+            1
         );
         let _ = fs::remove_dir_all(&hc.root);
 

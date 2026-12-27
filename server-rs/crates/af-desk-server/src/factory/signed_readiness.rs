@@ -3554,7 +3554,7 @@ mod tests {
         };
         assert!(
             crate::git_env::git_std_command()
-                .args(["init", "--bare"])
+                .args(["init", "--bare", "-b", "main"])
                 .arg(&origin)
                 .status()
                 .unwrap()

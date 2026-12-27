@@ -3187,4 +3187,15 @@ fn run_ended_preserves_failed_run_id_for_retry_cumulative_budget() {
     )
     .expect("held run ended");
     assert_eq!(held_failed.previous_runs, vec!["run-failed-1".to_string()]);
+
+    let ks_aborted = next(
+        &attached,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-ks-2".to_string(),
+        },
+    )
+    .expect("kill switch aborted");
+    assert_eq!(ks_aborted.stage(), ItemStage::Queued);
+    assert_eq!(ks_aborted.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(ks_aborted.all_run_ids(), vec!["run-failed-1".to_string()]);
 }
