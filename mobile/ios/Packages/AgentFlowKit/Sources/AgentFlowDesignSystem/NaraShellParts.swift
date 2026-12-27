@@ -266,6 +266,7 @@ public struct NaraHeadAction: Identifiable {
     public let label: String
     public let detail: String?
     public let isEnabled: Bool
+    public let choices: [NaraHeadAction]
     public let action: () -> Void
 
     public init(
@@ -274,13 +275,15 @@ public struct NaraHeadAction: Identifiable {
         label: String,
         detail: String? = nil,
         isEnabled: Bool = true,
-        action: @escaping () -> Void
+        choices: [NaraHeadAction] = [],
+        action: @escaping () -> Void = {}
     ) {
         self.id = id
         self.systemImage = systemImage
         self.label = label
         self.detail = detail
         self.isEnabled = isEnabled
+        self.choices = choices
         self.action = action
     }
 }
@@ -390,15 +393,28 @@ public struct NaraHead: View {
 
     private func menuItems(_ items: [NaraHeadAction]) -> some View {
         ForEach(items) { item in
-            Button(action: item.action) {
-                Label(item.label, systemImage: item.systemImage)
-                if let detail = item.detail {
-                    Text(detail)
+            if item.choices.isEmpty {
+                menuButton(item)
+            } else {
+                Menu {
+                    ForEach(item.choices) { menuButton($0) }
+                } label: {
+                    Label(item.label, systemImage: item.systemImage)
                 }
+                .accessibilityIdentifier(item.id)
             }
-            .disabled(!item.isEnabled)
-            .accessibilityIdentifier(item.id)
         }
+    }
+
+    private func menuButton(_ item: NaraHeadAction) -> some View {
+        Button(action: item.action) {
+            Label(item.label, systemImage: item.systemImage)
+            if let detail = item.detail {
+                Text(detail)
+            }
+        }
+        .disabled(!item.isEnabled)
+        .accessibilityIdentifier(item.id)
     }
 
     private func iconButton(_ item: NaraHeadAction, palette: AgentFlowPalette) -> some View {

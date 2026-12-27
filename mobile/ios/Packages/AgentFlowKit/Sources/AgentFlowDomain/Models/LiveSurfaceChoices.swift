@@ -16,6 +16,14 @@ public struct LiveSurfaceDevice: Decodable, Sendable, Equatable, Hashable {
     public var isRunning: Bool {
         ["device", "booted", "ready"].contains(state.lowercased())
     }
+
+    public var isVirtual: Bool {
+        Self.isVirtual(kind: platform, deviceId: deviceId)
+    }
+
+    public static func isVirtual(kind: LiveSurfaceKind, deviceId: String?) -> Bool {
+        kind != .android || deviceId?.hasPrefix("emulator-") == true
+    }
 }
 
 public enum LiveSurfaceDeviceList: Sendable, Equatable {
@@ -103,7 +111,10 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                     kind: kind, reason: capabilities.unavailableReason(kind: kind)
                 ))
             }
-            let opened = surfaces.filter { $0.kind == kind && !$0.state.isTerminal }.map { surface in
+            let watchable = surfaces.filter {
+                $0.kind == kind && !$0.state.isTerminal && devices.device(for: $0)?.isVirtual != false
+            }
+            let opened = watchable.map { surface in
                 LiveSurfaceChoice(
                     kind: kind,
                     surfaceId: surface.surfaceId,
@@ -122,7 +133,7 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                     : opened
             }
             let closed = devices.devices
-                .filter { $0.platform == kind && $0.isRunning }
+                .filter { $0.platform == kind && $0.isRunning && $0.isVirtual }
                 .filter { device in !opened.contains { $0.targetId == device.deviceId } }
                 .map {
                     LiveSurfaceChoice(kind: kind, targetId: $0.deviceId, name: $0.name, availability: .closed)

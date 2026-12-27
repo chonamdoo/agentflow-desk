@@ -83,6 +83,7 @@ public final class LiveSurfaceMirrorViewModel {
     private var hasLiveFeed = false
     private var needsResumeOnLive = false
     private var loadGeneration: UInt64 = 0
+    private var socketGeneration: UInt64 = 0
     private var socketTask: Task<Void, Never>?
     private var webSocketTask: (any LiveSurfaceWebSocketTask)?
     private var inputCounter: UInt64 = 0
@@ -205,7 +206,7 @@ public final class LiveSurfaceMirrorViewModel {
         guard let surface = activeSurface else { return false }
         guard !isReadonly, !isAuthRevoked, surface.canControl else { return false }
         guard !surface.isSensitivePaused, !surface.isDeviceLockedPaused else { return false }
-        guard surface.state == .live else { return false }
+        guard hasLiveFeed, surface.state == .live else { return false }
         return capabilities.allowsRemoteControl(kind: surface.kind, scope: sessionScope)
     }
 
@@ -308,7 +309,7 @@ public final class LiveSurfaceMirrorViewModel {
         capabilities cachedCapabilities: LiveSurfaceCapabilities? = nil,
         client: (any LiveSurfaceClientProtocol)?
     ) async {
-        let nextContextKey = "\(contextKey)|\(sessionId)"
+        let nextContextKey = "\(contextKey)|\(sessionId)|\(scope?.rawValue ?? "none")"
         if activeContextKey != nextContextKey || client == nil {
             close()
         }
@@ -406,9 +407,8 @@ public final class LiveSurfaceMirrorViewModel {
         let previousActiveId = activeSurfaceId
         let streaming = hasLiveFeed ? activeSurface : nil
         surfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
-        if let previousActiveId, incoming.contains(where: { $0.surfaceId == previousActiveId }) {
-            activeSurfaceId = previousActiveId
-        } else {
+        let keepsActive = incoming.contains { $0.surfaceId == previousActiveId }
+        if !keepsActive {
             activeSurfaceId = incoming.first?.surfaceId
             if previousActiveId != activeSurfaceId {
                 clearFrameAndPendingState()
@@ -421,14 +421,14 @@ public final class LiveSurfaceMirrorViewModel {
             }
         } else {
             latestGeometry = nil
-            if isShowingOverlay {
-                if errorMessage == nil {
-                    errorMessage = "실행 화면이 종료되었어요."
-                }
-                disconnect()
-                leaveMirror()
-            }
         }
+        guard isShowingOverlay, !keepsActive else { return }
+        disconnect()
+        guard openingChoice == nil else { return }
+        if errorMessage == nil {
+            errorMessage = "실행 화면이 종료되었어요."
+        }
+        leaveMirror()
     }
 
     public func openOverlay(client: (any LiveSurfaceClientProtocol)?) {
@@ -442,10 +442,34 @@ public final class LiveSurfaceMirrorViewModel {
         }
         if let client {
             Task { [weak self] in
+                guard await self?.refreshCapabilities(client: client) == true else { return }
                 await self?.refreshSurfaces(client: client)
                 await self?.refreshDevices(client: client)
             }
         }
+    }
+
+    private func refreshCapabilities(client: (any LiveSurfaceClientProtocol)?) async -> Bool {
+        guard let client else { return true }
+        let generation = contextGeneration
+        let latest = try? await client.fetchCapabilities()
+        guard contextGeneration == generation else { return false }
+        guard let latest else { return true }
+        capabilities = latest
+        if !latest.surface {
+            disconnect()
+            surfaces = []
+            activeSurfaceId = nil
+            clearFrameAndPendingState()
+            if isShowingOverlay {
+                errorMessage = LiveSurfaceOpenCopy.unavailable(
+                    kind: .unknown,
+                    reason: latest.unavailableReasons[LiveSurfaceContract.capLiveSurface]
+                )
+                leaveMirror()
+            }
+        }
+        return true
     }
 
     public func openDevices(client: (any LiveSurfaceClientProtocol)?) async {
@@ -454,11 +478,7 @@ public final class LiveSurfaceMirrorViewModel {
         returnsToDevices = true
         statusToast = nil
         errorMessage = nil
-        let generation = contextGeneration
-        if let client, let latest = try? await client.fetchCapabilities() {
-            guard contextGeneration == generation else { return }
-            capabilities = latest
-        }
+        guard await refreshCapabilities(client: client) else { return }
         await refreshSurfaces(client: client)
         await refreshDevices(client: client)
     }
@@ -505,8 +525,11 @@ public final class LiveSurfaceMirrorViewModel {
                 return
             }
             guard !isReadonly else {
-                openingChoice = nil
-                notify(LiveSurfaceOpenCopy.readonlyClosed)
+                failOpening(LiveSurfaceOpenCopy.readonlyClosed)
+                return
+            }
+            guard LiveSurfaceDevice.isVirtual(kind: choice.kind, deviceId: choice.targetId) else {
+                failOpening(LiveSurfaceOpenCopy.noRunningDevice(choice.kind))
                 return
             }
             let created = try await client.createSurface(
@@ -514,9 +537,15 @@ public final class LiveSurfaceMirrorViewModel {
                 request: LiveSurfaceCreateRequest(kind: choice.kind, targetId: choice.targetId)
             )
             guard contextGeneration == generation else {
-                try? await client.deleteSurface(surfaceId: created.surfaceId)
+                if !(isShowingOverlay && activeSurfaceId == created.surfaceId) {
+                    try? await client.deleteSurface(surfaceId: created.surfaceId)
+                    if activeSessionId == sessionId {
+                        await refreshSurfaces(client: client)
+                    }
+                }
                 return
             }
+            loadGeneration &+= 1
             openingChoice = nil
             surfaces.removeAll { $0.surfaceId == created.surfaceId }
             surfaces.append(created)
@@ -529,12 +558,20 @@ public final class LiveSurfaceMirrorViewModel {
                 guard contextGeneration == generation else { return }
                 capabilities = latest
             }
-            openingChoice = nil
             if case DomainError.unauthorized = error {
                 isAuthRevoked = true
             }
-            notify(LiveSurfaceOpenCopy.failure(kind: choice.kind, error: error, capabilities: capabilities))
+            failOpening(LiveSurfaceOpenCopy.failure(kind: choice.kind, error: error, capabilities: capabilities))
         }
+    }
+
+    private func failOpening(_ message: String) {
+        openingChoice = nil
+        if isShowingOverlay, activeSurface == nil || socketTask == nil {
+            disconnect()
+            leaveMirror()
+        }
+        notify(message)
     }
 
     private func show(
@@ -558,6 +595,8 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public func closeOverlay(client: (any LiveSurfaceClientProtocol)? = nil) {
+        contextGeneration &+= 1
+        openingChoice = nil
         leaveMirror()
         pausedForBackground = false
         statusToast = nil
@@ -568,8 +607,6 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func dismiss(client: (any LiveSurfaceClientProtocol)? = nil) {
         guard isPresented else { return }
-        contextGeneration &+= 1
-        openingChoice = nil
         returnsToDevices = false
         closeOverlay(client: client)
         presentation = .hidden
@@ -581,6 +618,9 @@ public final class LiveSurfaceMirrorViewModel {
         let generation = contextGeneration
         Task { [weak self] in
             await self?.refreshSurfaces(client: client)
+            if self?.presentation == .devices {
+                await self?.refreshDevices(client: client)
+            }
             await self?.reconnectSleep(Self.idleSurfaceRemovalSeconds)
             guard let self, self.contextGeneration == generation, !self.isShowingOverlay else { return }
             await self.refreshSurfaces(client: client)
@@ -606,7 +646,7 @@ public final class LiveSurfaceMirrorViewModel {
     public func handleScenePhase(_ phase: ScenePhase, client: (any LiveSurfaceClientProtocol)?) {
         switch phase {
         case .background:
-            guard isShowingOverlay, webSocketTask != nil, !pausedForBackground else { return }
+            guard isPresented, !pausedForBackground else { return }
             pausedForBackground = true
             needsResumeOnLive = true
             latestFrameData = nil
@@ -637,6 +677,7 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public func disconnect() {
+        socketGeneration &+= 1
         socketTask?.cancel()
         socketTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
@@ -676,6 +717,11 @@ public final class LiveSurfaceMirrorViewModel {
         await refreshSurfaces(client: client)
     }
 
+    private func isCurrentSocket(_ generation: UInt64) -> Bool {
+        guard !Task.isCancelled else { return false }
+        return socketGeneration == generation
+    }
+
     public func connect(surface: LiveSurfaceSummary, client: any LiveSurfaceClientProtocol) {
         disconnect()
         let surfaceId = surface.surfaceId
@@ -683,15 +729,18 @@ public final class LiveSurfaceMirrorViewModel {
         errorMessage = nil
         frameAckState = LiveSurfaceFrameAckState()
         droppedSinceLastAck = 0
+        let generation = socketGeneration
 
         socketTask = Task { [weak self] in
             guard let self else { return }
             var delaySeconds = 0.5
-            while !Task.isCancelled {
+            while self.isCurrentSocket(generation) {
                 do {
                     let ticket = try await client.issueTicket(surfaceId: surfaceId)
-                    guard !Task.isCancelled else { return }
-                    guard let url = await client.webSocketURL(surfaceId: surfaceId, ticket: ticket.ticket) else {
+                    guard self.isCurrentSocket(generation) else { return }
+                    let resolvedURL = await client.webSocketURL(surfaceId: surfaceId, ticket: ticket.ticket)
+                    guard self.isCurrentSocket(generation) else { return }
+                    guard let url = resolvedURL else {
                         self.isConnecting = false
                         self.clearFrameAndPendingState()
                         self.errorMessage = "실행 화면 연결 주소를 확인할 수 없어요."
@@ -708,16 +757,26 @@ public final class LiveSurfaceMirrorViewModel {
                     if let watch = LiveSurfaceClientMessageEncoder.watch(surfaceId: surfaceId) {
                         try await ws.send(.string(watch))
                     }
-                    var receivedReady = false
-                    while !Task.isCancelled {
+                    guard self.isCurrentSocket(generation) else { return }
+                    if self.pausedForBackground {
+                        self.needsResumeOnLive = true
+                        if let pause = LiveSurfaceClientMessageEncoder.pause(reason: .backgrounded) {
+                            try await ws.send(.string(pause))
+                        }
+                        guard self.isCurrentSocket(generation) else { return }
+                        if !self.pausedForBackground, let resume = LiveSurfaceClientMessageEncoder.resume() {
+                            try await ws.send(.string(resume))
+                        }
+                    }
+                    while self.isCurrentSocket(generation) {
                         let msg = try await ws.receive()
+                        guard self.isCurrentSocket(generation) else { return }
                         switch msg {
                         case .data(let data):
                             self.handleBinaryFrame(data)
                         case .string(let text):
                             let event = LiveSurfaceEventDecoder.decode(from: Data(text.utf8))
                             if case .ready = event {
-                                receivedReady = true
                                 self.reopenChoice = nil
                                 delaySeconds = 0.5
                             }
@@ -754,14 +813,9 @@ public final class LiveSurfaceMirrorViewModel {
                             break
                         }
                     }
-                    if !receivedReady {
-                        self.clearFrameAndPendingState()
-                        self.updateSurfaceState(surfaceId: surfaceId, state: .reconnecting)
-                    }
+                    return
                 } catch {
-                    if Task.isCancelled {
-                        return
-                    }
+                    guard self.isCurrentSocket(generation) else { return }
                     if Self.isTerminalTicketError(error) {
                         let revoked = Self.isAuthRevokedError(error)
                         if !revoked, let choice = self.reopenChoice {
@@ -790,9 +844,6 @@ public final class LiveSurfaceMirrorViewModel {
                         return
                     }
                     self.updateSurfaceState(surfaceId: surfaceId, state: .reconnecting)
-                }
-                if Task.isCancelled {
-                    return
                 }
                 await self.reconnectSleep(delaySeconds)
                 delaySeconds = min(15.0, delaySeconds * 2.0)
@@ -1115,7 +1166,7 @@ public final class LiveSurfaceMirrorViewModel {
             return
         }
         if key == .home && !surface.actions.home { return }
-        if key == .back && !surface.actions.back { return }
+        if key == .back && !(surface.kind.supportsBackButton && surface.actions.back) { return }
         if key == .enter && !surface.actions.enter { return }
         let epoch = localControlEpoch ?? surface.controlEpoch
         inputCounter &+= 1
@@ -1366,6 +1417,25 @@ public struct LiveSurfaceMirrorView: View {
                 controlFooter(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected, isReconnecting: isReconnecting)
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .padding(.bottom, AgentFlowSpace.u4)
+            } else {
+                NaraHead(
+                    title: "실행 화면",
+                    leading: NaraHeadAction(
+                        id: "live-surface-close",
+                        systemImage: "xmark",
+                        label: "닫기",
+                        action: { viewModel.closeOverlay(client: client) }
+                    )
+                )
+                Divider().overlay(palette.line)
+                NaraNote(
+                    message: viewModel.openingChoice.map { "\($0.name) 여는 중" } ?? "열린 화면이 없어요",
+                    tone: .neutral
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+                .accessibilityIdentifier("live-surface-empty-note")
+                Spacer(minLength: 0)
             }
         }
         .background(palette.bg.ignoresSafeArea())
@@ -1373,7 +1443,7 @@ public struct LiveSurfaceMirrorView: View {
         .accessibilityIdentifier("live-surface-mirror-overlay")
     }
 
-    private func headActions(
+    func headActions(
         surface: LiveSurfaceSummary,
         isReadonly: Bool,
         isDisconnected: Bool
@@ -1390,7 +1460,7 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if surface.actions.back {
+        if surface.kind.supportsBackButton && surface.actions.back {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-key-back",
@@ -1403,7 +1473,7 @@ public struct LiveSurfaceMirrorView: View {
         return list
     }
 
-    private func overflowActions(
+    func overflowActions(
         surface: LiveSurfaceSummary,
         isReadonly: Bool,
         isDisconnected: Bool
@@ -1432,6 +1502,17 @@ public struct LiveSurfaceMirrorView: View {
                     systemImage: "keyboard",
                     label: "글자 입력",
                     action: { viewModel.openTextInput() }
+                )
+            )
+        }
+        let switches = switchActions()
+        if !switches.isEmpty {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-menu-switch",
+                    systemImage: "rectangle.on.rectangle",
+                    label: "기기 바꾸기",
+                    choices: switches
                 )
             )
         }
@@ -1628,7 +1709,7 @@ public struct LiveSurfaceMirrorView: View {
                 }
             } : (showControlAction ? { viewModel.toggleControl() } : nil)
         )
-        .disabled(showControlAction && !needsReconnect && !viewModel.isControllingLocally && (viewModel.isAwaitingControlClaim || surface.state != .live))
+        .disabled(showControlAction && !needsReconnect && !viewModel.isControllingLocally && (viewModel.isAwaitingControlClaim || !viewModel.canControlActiveSurface()))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(needsReconnect ? "live-surface-disconnected-note" : "live-surface-control-footer")
     }

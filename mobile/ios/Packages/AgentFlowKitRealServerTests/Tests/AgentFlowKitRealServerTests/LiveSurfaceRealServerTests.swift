@@ -58,6 +58,7 @@ private final class CountingLiveSurfaceClient: LiveSurfaceClientProtocol, @unche
 
 private struct DeviceTools {
     static let emulatorId = "emulator-5554"
+    static let personalPhone = "R3CW123456"
     static let simulatorId = "12345678-1234-4234-8234-1234567890AB"
 
     let folder: URL
@@ -77,7 +78,7 @@ private struct DeviceTools {
             .write(to: folder.appendingPathComponent("screen.jpg"))
         try script("adb", """
         if [ "$1" = "devices" ]; then
-          printf 'List of devices attached\\n\(Self.emulatorId) device product:sdk model:Pixel_10 device:emu\\n'
+          printf 'List of devices attached\\n\(Self.emulatorId) device product:sdk model:Pixel_10 device:emu\\n\(Self.personalPhone) device usb:1-1 product:e1s model:SM_S921N device:e1s\\n'
         elif [ "$3" = "exec-out" ]; then
           cat "\(folder.path)/screen.png"
         elif [ "$4" = "dumpsys" ]; then
@@ -155,6 +156,16 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             XCTAssertEqual(model.capabilities, caps)
             let android = try choice(model, .android)
             XCTAssertEqual(android.targetId, DeviceTools.emulatorId)
+            let attached = try await client.listDevices()
+            XCTAssertTrue(attached.contains { $0.deviceId == DeviceTools.personalPhone && $0.isRunning }, "\(attached)")
+            XCTAssertFalse(model.choices.contains { $0.targetId == DeviceTools.personalPhone })
+            await model.open(
+                LiveSurfaceChoice(kind: .android, targetId: DeviceTools.personalPhone, name: "SM_S921N", availability: .closed),
+                client: client
+            )
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.noRunningDevice(.android))
+            let untouched = try await client.listSurfaces(sessionId: sessionId)
+            XCTAssertTrue(untouched.surfaces.isEmpty)
             XCTAssertEqual(try choice(model, .ios).name, "iPhone 17")
 
             await model.open(android, client: client)
