@@ -884,13 +884,18 @@ async fn refresh_install_oauth_token_with_vault(
                 failed.needs_reauth = true;
                 failed.refresh_token = None;
                 failed.last_refresh_error_code = Some("mcp_oauth_reauth_required".to_string());
-                let _ = persist_oauth_bundle_if_current(
-                    vault,
-                    &vault_key,
-                    expected_raw.as_str(),
-                    &install_id,
-                    &failed,
-                );
+                if matches!(
+                    persist_oauth_bundle_if_current(
+                        vault,
+                        &vault_key,
+                        expected_raw.as_str(),
+                        &install_id,
+                        &failed,
+                    ),
+                    Ok(PersistOAuthOutcome::SkippedKeyChangedOrDeleted)
+                ) {
+                    return Err(McpOAuthError::VaultKeyChanged);
+                }
                 return Err(McpOAuthError::ReauthRequired);
             }
             return Err(McpOAuthError::RefreshFailed);
@@ -916,13 +921,18 @@ async fn refresh_install_oauth_token_with_vault(
         failed.needs_reauth = true;
         failed.refresh_token = None;
         failed.last_refresh_error_code = Some("mcp_oauth_reauth_required".to_string());
-        let _ = persist_oauth_bundle_if_current(
-            vault,
-            &vault_key,
-            expected_raw.as_str(),
-            &install_id,
-            &failed,
-        );
+        if matches!(
+            persist_oauth_bundle_if_current(
+                vault,
+                &vault_key,
+                expected_raw.as_str(),
+                &install_id,
+                &failed,
+            ),
+            Ok(PersistOAuthOutcome::SkippedKeyChangedOrDeleted)
+        ) {
+            return Err(McpOAuthError::VaultKeyChanged);
+        }
         return Err(McpOAuthError::ReauthRequired);
     }
     Err(McpOAuthError::RefreshFailed)
@@ -7398,6 +7408,79 @@ mod tests {
         assert_eq!(saved.access_token, "at-replacement-wins");
         assert_eq!(saved.refresh_token.as_deref(), Some("rt-replacement-wins"));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_invalid_grant_returns_key_changed_when_vault_key_replaced() {
+        for status_code in [200u16, 400u16] {
+            let entered = Arc::new(tokio::sync::Semaphore::new(0));
+            let proceed = Arc::new(tokio::sync::Semaphore::new(0));
+            let entered_srv = Arc::clone(&entered);
+            let proceed_srv = Arc::clone(&proceed);
+            let (base_url, task) = spawn_mock_http_server(move |path, _, _| {
+                let entered = Arc::clone(&entered_srv);
+                let proceed = Arc::clone(&proceed_srv);
+                async move {
+                    if path == "/oauth/token" {
+                        entered.add_permits(1);
+                        let _ = proceed.acquire().await;
+                        return (status_code, json!({ "error": "invalid_grant" }).to_string());
+                    }
+                    (404, "{}".to_string())
+                }
+            })
+            .await;
+
+            let vault = Arc::new(ServerVault::new_for_runtime(None));
+            let install = make_oauth_install_fixture(
+                &format!("oauth-reauth-replaced-{status_code}"),
+                &format!("{base_url}/mcp"),
+                json!({
+                    "accessToken": "at-old",
+                    "refreshToken": "rt-old",
+                    "tokenEndpoint": format!("{base_url}/oauth/token"),
+                    "expiresAt": now_ms().saturating_sub(1000),
+                }),
+                vault.as_ref(),
+            );
+            let vault_key = resolve_oauth_vault_key(&install).expect("key");
+            let inst_bg = install.clone();
+            let vault_bg = Arc::clone(&vault);
+            let handle = tokio::spawn(async move {
+                refresh_install_oauth_token_arc(&inst_bg, Some(vault_bg), false).await
+            });
+            let _ = entered.acquire().await;
+            let replacement = serde_json::to_string(&McpOAuthTokenBundle {
+                access_token: "at-new-owner-token".to_string(),
+                refresh_token: Some("rt-new-owner-token".to_string()),
+                expires_at: Some(now_ms() + 600_000),
+                token_endpoint: Some(format!("{base_url}/oauth/token")),
+                client_id: None,
+                client_secret: None,
+                scope: None,
+                token_type: Some("Bearer".to_string()),
+                needs_reauth: false,
+                last_refresh_error_code: None,
+                last_refreshed_at: Some(now_ms()),
+            })
+            .expect("serialize replacement");
+            vault
+                .replace_in_memory(&vault_key, &replacement)
+                .expect("replace key");
+            proceed.add_permits(1);
+            let err = handle
+                .await
+                .expect("join")
+                .expect_err("replaced key during invalid_grant must return VaultKeyChanged");
+            assert_eq!(err, McpOAuthError::VaultKeyChanged);
+            assert_eq!(err.code(), "mcp_oauth_key_changed");
+            assert_eq!(err.http_status(), 409);
+            let saved = load_oauth_bundle_from_vault(vault.as_ref(), &vault_key).expect("saved");
+            assert_eq!(saved.access_token, "at-new-owner-token");
+            assert_eq!(saved.refresh_token.as_deref(), Some("rt-new-owner-token"));
+            assert!(!saved.needs_reauth);
+            task.abort();
+        }
     }
 
     #[test]
