@@ -17588,15 +17588,18 @@ impl DeskApp {
                         .collect()
                 })
                 .unwrap_or_default();
-            let starter_project_github_hosts: HashMap<String, String> = state
+            let starter_project_github_hosts: HashMap<
+                String,
+                crate::new_session_modal::ProjectGitHubHost,
+            > = state
                 .snapshot
                 .as_ref()
                 .map(|snap| {
                     snap.projects
                         .iter()
                         .filter_map(|p| {
-                            let host = crate::new_session_modal::parse_project_github_host(
-                                &p.github.as_ref()?.remote_url,
+                            let host = crate::new_session_modal::resolve_project_github_host(
+                                p.github.as_ref()?,
                             )?;
                             Some((p.id.clone(), host))
                         })

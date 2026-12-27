@@ -134,6 +134,20 @@ fn read_file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+fn read_validated_file_stamp(path: &Path) -> Option<FileStamp> {
+    if !path.is_absolute()
+        || has_forbidden_path_component(path)
+        || !is_supported_image_extension(path)
+    {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if has_forbidden_path_component(&canonical) || !is_supported_image_extension(&canonical) {
+        return None;
+    }
+    read_file_stamp(&canonical)
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     value: CacheEntryValue,
@@ -181,7 +195,7 @@ impl LocalImageCache {
         if let Some(entry) = self.entries.get_mut(path) {
             match &entry.value {
                 CacheEntryValue::Loaded(decoded) => {
-                    let current_stamp = read_file_stamp(path);
+                    let current_stamp = read_validated_file_stamp(path);
                     if current_stamp.is_some() && entry.stamp == current_stamp {
                         self.tick += 1;
                         entry.last_used_tick = self.tick;
@@ -194,7 +208,7 @@ impl LocalImageCache {
                         entry.last_used_tick = self.tick;
                         return Err(*error);
                     }
-                    let current_stamp = read_file_stamp(path);
+                    let current_stamp = read_validated_file_stamp(path);
                     if now.duration_since(*cached_at) < FAILED_ENTRY_TTL
                         && entry.stamp == current_stamp
                     {
@@ -213,6 +227,11 @@ impl LocalImageCache {
                 let result = decode_validated_local_image(&canonical);
                 (stamp, result)
             }
+            Err(
+                err @ (ImageLoadError::TooLarge
+                | ImageLoadError::NotRegularFile
+                | ImageLoadError::DecodeFailed),
+            ) => (read_validated_file_stamp(path), Err(err)),
             Err(err) => (None, Err(err)),
         };
         self.insert_result(path.to_path_buf(), &result, stamp, now);
@@ -1947,6 +1966,44 @@ http://127.0.0.1:9999/ignored
         assert_eq!(
             cache.load_or_get(Path::new("/etc/passwd.png")).unwrap_err(),
             ImageLoadError::ForbiddenPath
+        );
+        assert_eq!(cache.disk_load_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caches_symlink_image_hit_and_too_large_failure_stamp() {
+        let root = unique_temp_dir("cache-symlink-and-too-large");
+        let target = root.join("target.png");
+        let link = root.join("link.png");
+        write_tiny_png(&target, 16, 12);
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let mut cache = LocalImageCache::new(4, MAX_CACHED_DECODED_BYTES);
+        let first = cache.load_or_get(&link).expect("first symlink load");
+        assert_eq!((first.width, first.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let second = cache.load_or_get(&link).expect("cached symlink hit");
+        assert_eq!((second.width, second.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let oversize = root.join("oversize.png");
+        let file = File::create(&oversize).expect("create oversize file");
+        file.set_len(MAX_LOCAL_IMAGE_BYTES + 1)
+            .expect("set oversize len");
+        drop(file);
+
+        assert_eq!(
+            cache.load_or_get(&oversize).unwrap_err(),
+            ImageLoadError::TooLarge
+        );
+        assert_eq!(cache.disk_load_count(), 2);
+        assert_eq!(
+            cache.load_or_get(&oversize).unwrap_err(),
+            ImageLoadError::TooLarge
         );
         assert_eq!(cache.disk_load_count(), 2);
 

@@ -269,11 +269,54 @@ fn parse_issue_authority_host_key(authority: &str, default_port: Option<u16>) ->
     })
 }
 
-pub(crate) fn parse_project_github_host(remote_url: &str) -> Option<String> {
-    if remote_url
-        .chars()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectGitHubHost {
+    Verified(String),
+    Invalid,
+}
+
+fn has_disallowed_issue_ws_or_ctrl(raw: &str) -> bool {
+    raw.chars()
         .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
-    {
+}
+
+fn parse_valid_issue_web_host(raw: &str) -> Option<String> {
+    if has_disallowed_issue_ws_or_ctrl(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (default_port, rest) =
+        if let Some((def_port, after_scheme)) = strip_issue_http_scheme(trimmed) {
+            (Some(def_port), after_scheme)
+        } else if trimmed.contains("://") {
+            return None;
+        } else {
+            (None, trimmed)
+        };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    parse_issue_authority_host_key(authority, default_port)
+}
+
+fn parse_ssh_host_without_port(host_part: &str) -> Option<String> {
+    parse_issue_authority_host_key(host_part, Some(22))?;
+    let host_only = if let Some(rest) = host_part.strip_prefix('[') {
+        let (inside, _) = rest.split_once(']')?;
+        format!("[{}]", inside.to_ascii_lowercase())
+    } else {
+        host_part
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_part)
+            .to_ascii_lowercase()
+    };
+    Some(host_only)
+}
+
+pub(crate) fn parse_project_github_host(remote_url: &str) -> Option<String> {
+    if has_disallowed_issue_ws_or_ctrl(remote_url) {
         return None;
     }
     let trimmed = remote_url.trim();
@@ -287,16 +330,15 @@ pub(crate) fn parse_project_github_host(remote_url: &str) -> Option<String> {
         let authority = rest.split_once('/')?.0;
         return parse_issue_authority_host_key(authority, Some(default_port));
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("ssh://")
-        .or_else(|| trimmed.strip_prefix("SSH://"))
-    {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"ssh://") {
+        let rest = &trimmed[6..];
         let authority = rest.split_once('/')?.0;
         let host_part = authority
             .rsplit_once('@')
             .map(|(_, h)| h)
             .unwrap_or(authority);
-        return parse_issue_authority_host_key(host_part, Some(22));
+        return parse_ssh_host_without_port(host_part);
     }
     if trimmed.contains("://") {
         return None;
@@ -306,18 +348,48 @@ pub(crate) fn parse_project_github_host(remote_url: &str) -> Option<String> {
     parse_issue_authority_host_key(host_part, None)
 }
 
+pub(crate) fn resolve_project_github_host(
+    github: &desk_protocol::GitHubRepo,
+) -> Option<ProjectGitHubHost> {
+    let mut saw_explicit_web_host = false;
+    for raw in [
+        github.host.as_deref(),
+        github.url.as_deref(),
+        github.html_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !has_disallowed_issue_ws_or_ctrl(raw) && raw.trim().is_empty() {
+            continue;
+        }
+        saw_explicit_web_host = true;
+        if let Some(host) = parse_valid_issue_web_host(raw) {
+            return Some(ProjectGitHubHost::Verified(host));
+        }
+    }
+    if saw_explicit_web_host {
+        return Some(ProjectGitHubHost::Invalid);
+    }
+    let remote = github.remote_url.as_str();
+    if !has_disallowed_issue_ws_or_ctrl(remote) && remote.trim().is_empty() {
+        return None;
+    }
+    Some(match parse_project_github_host(remote) {
+        Some(host) => ProjectGitHubHost::Verified(host),
+        None => ProjectGitHubHost::Invalid,
+    })
+}
+
 fn starter_issue_url_with_host(
     repo: &str,
     number: i64,
-    default_host: Option<&str>,
+    project_host: Option<&ProjectGitHubHost>,
 ) -> Option<String> {
     if number <= 0 {
         return None;
     }
-    if repo
-        .chars()
-        .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
-    {
+    if has_disallowed_issue_ws_or_ctrl(repo) {
         return None;
     }
     let trimmed = repo.trim();
@@ -342,6 +414,11 @@ fn starter_issue_url_with_host(
     }
     if parts.len() == 3 && had_scheme {
         let host_key = parse_issue_authority_host_key(parts[0], Some(default_port))?;
+        match project_host {
+            Some(ProjectGitHubHost::Invalid) => return None,
+            Some(ProjectGitHubHost::Verified(expected)) if expected != &host_key => return None,
+            _ => {}
+        }
         let owner = parts[1];
         let repo_name = parts[2].strip_suffix(".git").unwrap_or(parts[2]);
         if !is_valid_issue_repo_segment(owner)
@@ -367,8 +444,11 @@ fn starter_issue_url_with_host(
         {
             return None;
         }
-        let host_key = match default_host {
-            Some(raw_host) => parse_issue_authority_host_key(raw_host, Some(443))?,
+        let host_key = match project_host {
+            Some(ProjectGitHubHost::Verified(raw_host)) => {
+                parse_issue_authority_host_key(raw_host, Some(443))?
+            }
+            Some(ProjectGitHubHost::Invalid) => return None,
             None => "github.com".to_string(),
         };
         Some(format!(
@@ -388,7 +468,7 @@ fn build_start_session_issue_link(
     repo: &str,
     number: i64,
     title: &str,
-    default_host: Option<&str>,
+    default_host: Option<&ProjectGitHubHost>,
 ) -> Option<(StartSessionIssueRef, String)> {
     let url = starter_issue_url_with_host(repo, number, default_host)?;
     Some((
@@ -652,7 +732,7 @@ pub struct NewSessionState {
     pub registry: ProviderRegistry,
     pub projects: Vec<ProjectOption>,
     pub project_meta: HashMap<String, StarterProjectMeta>,
-    pub project_github_hosts: HashMap<String, String>,
+    pub project_github_hosts: HashMap<String, ProjectGitHubHost>,
     pub selected_project_id: Option<String>,
     pub providers: Vec<String>,
     pub available_providers: Vec<String>,
@@ -890,14 +970,12 @@ impl NewSessionState {
         self.project_meta = meta;
     }
 
-    pub fn sync_project_github_hosts(&mut self, hosts: HashMap<String, String>) {
+    pub fn sync_project_github_hosts(&mut self, hosts: HashMap<String, ProjectGitHubHost>) {
         self.project_github_hosts = hosts;
     }
 
-    fn project_github_host(&self, project_id: &str) -> Option<&str> {
-        self.project_github_hosts
-            .get(project_id)
-            .map(String::as_str)
+    fn project_github_host(&self, project_id: &str) -> Option<&ProjectGitHubHost> {
+        self.project_github_hosts.get(project_id)
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>) {
@@ -5051,7 +5129,12 @@ mod tests {
             Some("https://git.enterprise.example/acme/desk/issues/7")
         );
         assert_eq!(
-            starter_issue_url_with_host("acme/desk", 7, Some("ghe.corp.example")).as_deref(),
+            starter_issue_url_with_host(
+                "acme/desk",
+                7,
+                Some(&ProjectGitHubHost::Verified("ghe.corp.example".to_string())),
+            )
+            .as_deref(),
             Some("https://ghe.corp.example/acme/desk/issues/7")
         );
         assert_eq!(
@@ -5059,8 +5142,110 @@ mod tests {
             Some("ghe.corp.example")
         );
         assert_eq!(
+            parse_project_github_host("ssh://git@ghe.example:2222/acme/desk.git").as_deref(),
+            Some("ghe.example")
+        );
+        assert_eq!(
+            parse_project_github_host("ssh://git@[2001:db8::1]:2222/acme/desk.git").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(
+            parse_project_github_host("ssh://git@ghe.example:0/acme/desk.git"),
+            None
+        );
+        assert_eq!(
+            parse_project_github_host("ssh://git@localhost:2222/acme/desk.git"),
+            None
+        );
+        assert_eq!(
             parse_project_github_host("https://ghe.corp.example:8443/acme/desk.git").as_deref(),
             Some("ghe.corp.example:8443")
+        );
+        let ssh_repo = desk_protocol::GitHubRepo {
+            owner: "acme".to_string(),
+            repo: "desk".to_string(),
+            remote_url: "ssh://git@ghe.example:2222/acme/desk.git".to_string(),
+            default_branch: "main".to_string(),
+            host: None,
+            url: None,
+            html_url: None,
+        };
+        let ssh_host = resolve_project_github_host(&ssh_repo);
+        assert_eq!(
+            ssh_host,
+            Some(ProjectGitHubHost::Verified("ghe.example".to_string()))
+        );
+        assert_eq!(
+            starter_issue_url_with_host("acme/desk", 42, ssh_host.as_ref()).as_deref(),
+            Some("https://ghe.example/acme/desk/issues/42")
+        );
+        let web_host_repo = desk_protocol::GitHubRepo {
+            owner: "acme".to_string(),
+            repo: "desk".to_string(),
+            remote_url: "ssh://git@git-ssh.example:2222/acme/desk.git".to_string(),
+            default_branch: "main".to_string(),
+            host: None,
+            url: None,
+            html_url: Some("https://ghe.web.example/acme/desk".to_string()),
+        };
+        let web_host = resolve_project_github_host(&web_host_repo);
+        assert_eq!(
+            web_host,
+            Some(ProjectGitHubHost::Verified("ghe.web.example".to_string()))
+        );
+        assert_eq!(
+            starter_issue_url_with_host("acme/desk", 42, web_host.as_ref()).as_deref(),
+            Some("https://ghe.web.example/acme/desk/issues/42")
+        );
+        assert_eq!(
+            starter_issue_url_with_host("https://other.example/acme/desk", 42, web_host.as_ref()),
+            None
+        );
+        let forbidden_repo = desk_protocol::GitHubRepo {
+            owner: "acme".to_string(),
+            repo: "desk".to_string(),
+            remote_url: "https://localhost/acme/desk.git".to_string(),
+            default_branch: "main".to_string(),
+            host: None,
+            url: None,
+            html_url: None,
+        };
+        let forbidden_host = resolve_project_github_host(&forbidden_repo);
+        assert_eq!(forbidden_host, Some(ProjectGitHubHost::Invalid));
+        assert_eq!(
+            starter_issue_url_with_host("acme/desk", 42, forbidden_host.as_ref()),
+            None
+        );
+        assert_eq!(
+            starter_issue_url_with_host(
+                "https://github.com/acme/desk",
+                42,
+                forbidden_host.as_ref(),
+            ),
+            None
+        );
+        let empty_remote_repo = desk_protocol::GitHubRepo {
+            owner: "acme".to_string(),
+            repo: "desk".to_string(),
+            remote_url: String::new(),
+            default_branch: "main".to_string(),
+            host: None,
+            url: None,
+            html_url: None,
+        };
+        assert_eq!(resolve_project_github_host(&empty_remote_repo), None);
+        let forbidden_explicit_host = desk_protocol::GitHubRepo {
+            owner: "acme".to_string(),
+            repo: "desk".to_string(),
+            remote_url: "https://github.com/acme/desk.git".to_string(),
+            default_branch: "main".to_string(),
+            host: Some("localhost".to_string()),
+            url: None,
+            html_url: None,
+        };
+        assert_eq!(
+            resolve_project_github_host(&forbidden_explicit_host),
+            Some(ProjectGitHubHost::Invalid)
         );
         assert_eq!(
             starter_issue_url("https://ghe.corp.example:443/acme/desk", 7).as_deref(),
