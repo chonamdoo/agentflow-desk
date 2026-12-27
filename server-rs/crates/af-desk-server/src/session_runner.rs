@@ -5373,9 +5373,10 @@ async fn load_side_chat_parent_handoff_context(
             return Ok(None);
         }
         let mut turns_raw = d.list_turns(&parent_id)?;
-        if let Some(cutoff) = cutoff_turn.as_deref()
-            && let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff)
-        {
+        if let Some(cutoff) = cutoff_turn.as_deref() {
+            let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff) else {
+                return Ok(None);
+            };
             turns_raw.truncate(idx + 1);
         }
         let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
@@ -9484,16 +9485,15 @@ pub fn spawn_session_turn_with_provenance(
             permission,
         )
         .and_then(|()| {
-            if provider == SupportedProvider::Agy
-                && crate::providers::is_agy_read_only_session_record(
-                    &data_dir,
-                    &session,
-                    &effective_autonomy,
-                )
-            {
-                Err(crate::providers::agy_read_only_capability_error(Some(
-                    &data_dir,
-                )))
+            if crate::providers::is_agy_read_only_session_record(
+                &data_dir,
+                &session,
+                &effective_autonomy,
+            ) {
+                Err(crate::providers::read_only_capability_error(
+                    provider,
+                    Some(&data_dir),
+                ))
             } else {
                 Ok(())
             }
@@ -22030,6 +22030,86 @@ sys.stdout.flush()
             .await
             .expect("context after");
         assert_eq!(after, None);
+    }
+
+    #[tokio::test]
+    async fn side_chat_parent_handoff_fails_closed_on_missing_or_cross_session_turn_id() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let make_session = || {
+            db.create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp",
+                    "autonomy": "supervised",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session")
+            .0
+        };
+        let parent = make_session();
+        let other = make_session();
+        let t1 = db
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "PARENT-TURN-ONE" }),
+                TurnOrigin::Host,
+            )
+            .expect("parent t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE turns SET status = 'completed' WHERE session_id = '{0}';
+                 UPDATE sessions SET status = 'idle' WHERE id = '{0}';",
+                parent.id
+            ))?;
+            Ok(())
+        })
+        .expect("complete t1");
+        let _t2 = db
+            .append_session_turn_message(
+                &parent.id,
+                "messages",
+                &json!({ "text": "PARENT-TURN-TWO" }),
+                TurnOrigin::Host,
+            )
+            .expect("parent t2");
+        let other_turn = db
+            .append_session_turn_message(
+                &other.id,
+                "messages",
+                &json!({ "text": "OTHER-SECRET" }),
+                TurnOrigin::Host,
+            )
+            .expect("other turn");
+        let other_turn_id = other_turn["turnId"]
+            .as_str()
+            .expect("other turn id")
+            .to_string();
+
+        assert_eq!(
+            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some("missing-turn"))
+                .await
+                .expect("missing cutoff"),
+            None
+        );
+        assert_eq!(
+            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&other_turn_id))
+                .await
+                .expect("cross-session cutoff"),
+            None
+        );
+        let valid = super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&t1_id))
+            .await
+            .expect("valid cutoff")
+            .expect("valid context");
+        assert!(valid.contains("PARENT-TURN-ONE"), "{valid}");
+        assert!(!valid.contains("PARENT-TURN-TWO"), "{valid}");
+        assert!(!valid.contains("OTHER-SECRET"), "{valid}");
     }
 
     struct BehaviorQaTestFixture {

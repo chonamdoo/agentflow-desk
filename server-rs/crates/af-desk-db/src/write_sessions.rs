@@ -6251,6 +6251,14 @@ impl DeskDb {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(tid) = turn_id
+            && !self.list_turns(&source.id)?.iter().any(|t| t.id == tid)
+        {
+            return Err(DbError::NotFound {
+                code: "turn_not_found",
+                message: format!("Turn '{tid}' not found in session '{}'", source.id),
+            });
+        }
         let id = new_uuid();
         let src_prefix: String = source.id.chars().take(8).collect();
         let id_prefix: String = id.chars().take(8).collect();
