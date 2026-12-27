@@ -28,7 +28,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -1377,7 +1376,7 @@ private fun StudioMetricBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(8.dp)
+                .height(AgentFlowSpacing.s2u)
                 .clip(shape)
                 .background(tokens.sunk, shape)
                 .border(AgentFlowBorder.hairline, tokens.line, shape),
@@ -1385,7 +1384,7 @@ private fun StudioMetricBar(
             Box(
                 modifier = Modifier
                     .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                    .height(8.dp)
+                    .height(AgentFlowSpacing.s2u)
                     .background(barColor, shape),
             )
         }

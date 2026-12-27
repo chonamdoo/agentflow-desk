@@ -35,9 +35,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -154,7 +154,7 @@ internal fun ComposerDirectorySuggestionsPanel(
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(AgentFlowSpacing.s4u),
-                        strokeWidth = 2.dp,
+                        strokeWidth = AgentFlowBorder.thick,
                         color = tokens.ring,
                     )
                     Text(
@@ -237,7 +237,7 @@ internal fun ComposerDirectorySuggestionsPanel(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 220.dp)
+                        .heightIn(max = AgentFlowComposerMetrics.directoryMaxHeight)
                         .testTag("composer-directory-list"),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {

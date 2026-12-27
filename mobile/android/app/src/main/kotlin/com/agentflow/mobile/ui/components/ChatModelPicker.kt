@@ -54,6 +54,8 @@ import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -306,7 +308,7 @@ internal fun ChatModelPicker(
                     .navigationBarsPadding(),
             ) {
                 SheetHeaderBar(title = "모델 선택", onClose = { open = false })
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 val currentResult = result
                 val choices = currentResult?.getOrNull().orEmpty()
                 if (onRefreshModels != null) {
@@ -373,7 +375,7 @@ internal fun ChatModelPicker(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 460.dp)
+                        .heightIn(max = AgentFlowModelPickerMetrics.modelListMaxHeight)
                         .sheetScrollBarrier(),
                     contentPadding = PaddingValues(
                         start = AgentFlowSpacing.s4u,
@@ -419,8 +421,8 @@ internal fun ChatModelPicker(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        strokeWidth = AgentFlowBorder.thick,
                                         color = tokens.ember,
                                     )
                                     Text(
@@ -520,11 +522,11 @@ internal fun ChatModelPicker(
                     .navigationBarsPadding(),
             ) {
                 SheetHeaderBar(title = "추론 강도", onClose = { effortSheetOpen = false })
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 380.dp)
+                        .heightIn(max = AgentFlowModelPickerMetrics.effortListMaxHeight)
                         .sheetScrollBarrier(),
                     contentPadding = PaddingValues(
                         start = AgentFlowSpacing.s4u,
@@ -584,7 +586,7 @@ internal fun SheetHeaderBar(
                 imageVector = DsIcons.Close,
                 contentDescription = "닫기",
                 tint = tokens.fg2,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
             )
         }
         Text(
@@ -661,7 +663,7 @@ private fun EffortSelectorSection(
                 }
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = AgentFlowLegacySpacing.dp44)
                         .clip(pillShape)
                         .selectable(
                             selected = isSelected,
@@ -672,7 +674,7 @@ private fun EffortSelectorSection(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 34.dp)
+                            .heightIn(min = AgentFlowComponentSize.pillSm)
                             .clip(pillShape)
                             .background(if (isSelected) tokens.action else tokens.s2, pillShape)
                             .border(
@@ -710,7 +712,7 @@ private fun ModelOptionCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 54.dp)
+            .heightIn(min = AgentFlowModelPickerMetrics.optionMinHeight)
             .clip(cardShape)
             .background(if (isSelected) tokens.s2 else tokens.s1, cardShape)
             .border(
@@ -753,7 +755,7 @@ private fun ModelOptionCard(
                 imageVector = DsIcons.Check,
                 contentDescription = "선택됨",
                 tint = tokens.ember,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
             )
         }
     }

@@ -38,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLetterSpacing
 import com.agentflow.mobile.push.approvalAlertWording
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
@@ -49,7 +50,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -539,7 +539,7 @@ private fun HostConfirmContent(payload: PairingPayload?, state: ConnectionUiStat
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = AgentFlowLegacyTypeScale.size28,
-                            letterSpacing = 4.sp,
+                            letterSpacing = AgentFlowLetterSpacing.code,
                         ),
                         color = tokens.fg,
                     )

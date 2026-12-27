@@ -47,10 +47,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -321,7 +321,7 @@ private fun AttachmentSheetOption(
             imageVector = icon,
             contentDescription = null,
             tint = tokens.fg2,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(AgentFlowLegacySpacing.dp22),
         )
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(

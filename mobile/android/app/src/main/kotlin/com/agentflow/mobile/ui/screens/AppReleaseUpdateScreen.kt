@@ -52,12 +52,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowAppUpdateMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTopBarMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseLastKnownStatus
@@ -201,7 +203,7 @@ fun AppDeviceConnectionUpdateEntryRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 68.dp)
+            .heightIn(min = AgentFlowAppUpdateMetrics.rowMinHeight)
             .testTag("app-update-device-entry")
             .clip(shape)
             .background(tokens.s1, shape)
@@ -223,7 +225,7 @@ fun AppDeviceConnectionUpdateEntryRow(
     ) {
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(AgentFlowAppUpdateMetrics.entryTile)
                 .clip(RoundedCornerShape(AgentFlowRadius.lg))
                 .background(tokens.tileBg),
             contentAlignment = Alignment.Center,
@@ -232,7 +234,7 @@ fun AppDeviceConnectionUpdateEntryRow(
                 imageVector = DsIcons.Layers,
                 contentDescription = null,
                 tint = tokens.tileFg,
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(AgentFlowAppUpdateMetrics.entryIcon),
             )
         }
         Column(
@@ -258,7 +260,7 @@ fun AppDeviceConnectionUpdateEntryRow(
             imageVector = DsIcons.Chevron,
             contentDescription = null,
             tint = tokens.fg3,
-            modifier = Modifier.size(17.dp),
+            modifier = Modifier.size(AgentFlowLegacySpacing.dp17),
         )
     }
 }
@@ -339,7 +341,7 @@ private fun AppReleaseHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 62.dp)
+            .heightIn(min = AgentFlowTopBarMetrics.compactMinHeight)
             .testTag("app-update-header")
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -347,7 +349,7 @@ private fun AppReleaseHeader(
     ) {
         Box(
             modifier = Modifier
-                .size(44.dp)
+                .size(AgentFlowLegacySpacing.dp44)
                 .testTag("app-update-back-button")
                 .clip(CircleShape)
                 .background(tokens.s2, CircleShape)
@@ -371,7 +373,7 @@ private fun AppReleaseHeader(
                 imageVector = DsIcons.Back,
                 contentDescription = "뒤로",
                 tint = tokens.fg,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp22),
             )
         }
         Text(
@@ -485,7 +487,7 @@ fun AppReleaseUpdateCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(AgentFlowAppUpdateMetrics.statusMark)
                     .testTag("app-update-status-mark")
                     .clip(RoundedCornerShape(AgentFlowRadius.lg))
                     .background(if (isError) soft else tokens.tileBg),
@@ -661,7 +663,7 @@ private fun ReleaseNotesSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 46.dp)
+                .heightIn(min = AgentFlowAppUpdateMetrics.summaryMinHeight)
                 .testTag("app-update-release-summary")
                 .then(
                     if (focused) {
@@ -800,7 +802,7 @@ fun AppReleaseAlertToggleCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 68.dp)
+            .heightIn(min = AgentFlowAppUpdateMetrics.rowMinHeight)
             .testTag("app-update-alert-toggle")
             .clip(cardShape)
             .background(tokens.s1, cardShape)
@@ -826,7 +828,7 @@ fun AppReleaseAlertToggleCard(
     ) {
         Box(
             modifier = Modifier
-                .size(30.dp)
+                .size(AgentFlowAppUpdateMetrics.alertTile)
                 .clip(RoundedCornerShape(AgentFlowRadius.lg))
                 .background(tokens.tileBg),
             contentAlignment = Alignment.Center,
@@ -835,7 +837,7 @@ fun AppReleaseAlertToggleCard(
                 imageVector = UpdateClockIcon,
                 contentDescription = null,
                 tint = tokens.tileFg,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
             )
         }
         Column(
@@ -929,7 +931,7 @@ fun GooglePlayUpdateGuideSheetContent(
             )
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(AgentFlowLegacySpacing.dp44)
                     .testTag("app-update-install-close")
                     .clip(CircleShape)
                     .background(tokens.s2, CircleShape)
@@ -953,7 +955,7 @@ fun GooglePlayUpdateGuideSheetContent(
                     imageVector = DsIcons.Close,
                     contentDescription = "닫기",
                     tint = tokens.fg,
-                    modifier = Modifier.size(22.dp),
+                    modifier = Modifier.size(AgentFlowLegacySpacing.dp22),
                 )
             }
         }

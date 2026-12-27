@@ -2,12 +2,18 @@ package com.agentflow.mobile.e2e
 
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.MobileScope
@@ -180,6 +186,14 @@ class RefreshModelsServerTest : WiringServerCase() {
                     .isNotEmpty()
         }
         assertEquals(2, loadCount.get())
+        val defaultCard = compose.onNode(isSelectable() and hasText("기본 모델")).getUnclippedBoundsInRoot()
+        val liveCard = compose.onNode(isSelectable() and hasText("Gemini 4 Neon")).getUnclippedBoundsInRoot()
+        val check = compose.onNodeWithContentDescription("선택됨", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals(defaultCard.left, liveCard.left)
+        assertEquals(defaultCard.right, liveCard.right)
+        assertTrue("live card overflows: $liveCard", liveCard.left >= 0.dp && liveCard.right <= 360.dp)
+        assertTrue("live card is too short: $liveCard", liveCard.bottom - liveCard.top >= AgentFlowModelPickerMetrics.optionMinHeight)
+        assertEquals((check.top - defaultCard.top).value, (defaultCard.bottom - check.bottom).value, 1f)
         val (status, models) = snapshotModels("agy")
         assertEquals("live", status)
         assertTrue(models.any { it.model == "gemini-4-neon" && it.label == "Gemini 4 Neon" })

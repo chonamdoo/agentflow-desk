@@ -852,7 +852,7 @@ internal fun UnifiedChatComposer(
                                 -> {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(AgentFlowSpacing.s4u),
-                                        strokeWidth = 2.dp,
+                                        strokeWidth = AgentFlowBorder.thick,
                                         color = actionFg,
                                     )
                                 }
@@ -861,7 +861,7 @@ internal fun UnifiedChatComposer(
                                         imageVector = DsIcons.Stop,
                                         contentDescription = "멈추기",
                                         tint = actionFg,
-                                        modifier = Modifier.size(18.dp),
+                                        modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
                                     )
                                 }
                                 ComposerPrimaryActionMode.SEND_ENABLED,
@@ -976,7 +976,7 @@ private fun ComposerAttachmentChip(
                 color = colors.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false).widthIn(max = 160.dp),
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = AgentFlowComposerMetrics.attachmentNameMaxWidth),
             )
             if (onRemove != null) {
                 Spacer(Modifier.width(AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u))

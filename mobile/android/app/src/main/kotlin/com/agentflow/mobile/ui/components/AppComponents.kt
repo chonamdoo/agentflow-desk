@@ -33,7 +33,6 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -180,7 +179,7 @@ fun BotAvatar(
     seed: String,
     state: BotCharacterState,
     modifier: Modifier = Modifier,
-    size: Dp = 44.dp,
+    size: Dp = AgentFlowLegacySpacing.dp44,
     ground: Color = AgentFlowTokens.colors.s1,
 ) {
     val identity = BotIdentity.of(seed)
