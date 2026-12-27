@@ -925,6 +925,10 @@ pub enum BackendMsg {
         png_bytes: Option<Vec<u8>>,
     },
     BotBrowserWall(BotBrowserWallEvent),
+    BotBrowserWallResolved {
+        bot_id: String,
+        run_id: Option<String>,
+    },
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1310,6 +1314,10 @@ impl BackendMsg {
                 | Self::BotModelPreferencesLoaded { .. }
                 | Self::BotInstructionsSnapshotsLoaded { .. }
                 | Self::BotBrowserCapabilities { .. }
+                | Self::BotBrowserStep(_)
+                | Self::BotBrowserScreenshot { .. }
+                | Self::BotBrowserWall(_)
+                | Self::BotBrowserWallResolved { .. }
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
@@ -8316,7 +8324,20 @@ impl BackendController {
                 .resolve_bot_browser_wall(&bot_id, &action, run_id.as_deref())
                 .await
             {
-                Ok(_) => {
+                Ok(resp) => {
+                    let resolved_bot_id = if resp.bot_id.trim().is_empty() {
+                        bot_id
+                    } else {
+                        resp.bot_id
+                    };
+                    let resolved_run_id =
+                        resp.run_id.filter(|rid| !rid.trim().is_empty()).or(run_id);
+                    let _ = tx
+                        .send(BackendMsg::BotBrowserWallResolved {
+                            bot_id: resolved_bot_id,
+                            run_id: resolved_run_id,
+                        })
+                        .await;
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -12753,8 +12774,14 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::BotGenUiBlock { bot_id, .. } => {
             Some(BackendMsg::BotGenUiBlockChanged(bot_id))
         }
-        RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::BotBrowserStep(ev)),
-        RealtimeNotice::BotBrowserWall(ev) => Some(BackendMsg::BotBrowserWall(ev)),
+        RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotBrowserStep(ev)),
+        }),
+        RealtimeNotice::BotBrowserWall(ev) => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotBrowserWall(ev)),
+        }),
         RealtimeNotice::BotChatDelta {
             bot_id,
             conversation_id,
@@ -12995,20 +13022,34 @@ async fn start_realtime_with_policy(
                 let notice_connection = rt_gen.clone();
                 tokio::spawn(async move {
                     loop {
-                        match notice_rx.recv().await {
+                        let notice = notice_rx.recv().await;
+                        if notice_connection.load(Ordering::Acquire) != expected_gen {
+                            break;
+                        }
+                        match notice {
                             Ok(RealtimeNotice::BotBrowserScreenshot(ev)) => {
                                 let tx_shot = tx_notices.clone();
                                 let client_shot = client_notices.clone();
+                                let active = notice_connection.clone();
                                 tokio::spawn(async move {
+                                    if active.load(Ordering::Acquire) != expected_gen {
+                                        return;
+                                    }
                                     let png_bytes = client_shot
                                         .get_bot_browser_screenshot(&ev.bot_id, &ev.artifact_id)
                                         .await
                                         .ok()
                                         .and_then(cap_screenshot_bytes);
+                                    if active.load(Ordering::Acquire) != expected_gen {
+                                        return;
+                                    }
                                     let _ = tx_shot
-                                        .send(BackendMsg::BotBrowserScreenshot {
-                                            event: ev,
-                                            png_bytes,
+                                        .send(BackendMsg::Scoped {
+                                            connection: expected_gen,
+                                            msg: Box::new(BackendMsg::BotBrowserScreenshot {
+                                                event: ev,
+                                                png_bytes,
+                                            }),
                                         })
                                         .await;
                                 });
@@ -19063,6 +19104,16 @@ Idle: 2
             BackendMsg::BotBindingsLoaded {
                 bot_id: "bot-1".to_string(),
                 bindings: Vec::new(),
+            },
+            BackendMsg::BotBrowserStep(BotBrowserStepEvent::default()),
+            BackendMsg::BotBrowserScreenshot {
+                event: BotBrowserScreenshotEvent::default(),
+                png_bytes: None,
+            },
+            BackendMsg::BotBrowserWall(BotBrowserWallEvent::default()),
+            BackendMsg::BotBrowserWallResolved {
+                bot_id: "bot-1".to_string(),
+                run_id: Some("run-1".to_string()),
             },
             BackendMsg::BotApprovalCardsLoaded(Vec::new()),
             BackendMsg::BotsActionResult(old_result()),

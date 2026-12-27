@@ -8,7 +8,7 @@ use desk_protocol::{
     McpMarketplaceCatalogResponse, McpMarketplaceHostKind, McpMarketplaceInstallsResponse, Project,
     ProviderAccountsListResponse, ProviderInfo, RawEventEnvelope, RealtimeClient, RealtimeNotice,
     RealtimeOptions, RunnerConnectionStatus, RunnerState, Session, SessionStatus, Snapshot,
-    apply_domain_event, classify_realtime_event_notices, is_capability_available,
+    WsServerMessage, apply_domain_event, classify_realtime_event_notices, is_capability_available,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -796,4 +796,223 @@ fn settings_provider_accounts_and_mcp_marketplace_wire_contracts_decode_without_
 
     let empty_installs: McpMarketplaceInstallsResponse = serde_json::from_value(json!({})).unwrap();
     assert!(empty_installs.installs.is_empty());
+}
+
+#[test]
+fn ws_events_frames_route_bot_browser_and_genui_block_with_server_shape() {
+    let ts = "2026-12-22T00:00:00.000000+00:00";
+    let frame = json!({
+        "type": "events",
+        "events": [
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.step",
+                "payload": {
+                    "botId": "bot-a",
+                    "runId": "run-1",
+                    "stepId": "step-uuid-1",
+                    "kind": "click",
+                    "url": "https://example.com/login",
+                    "origin": "https://example.com",
+                    "title": "Sign in",
+                    "status": "blocked_wall",
+                    "summary": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+                    "artifactId": "shot-1",
+                    "wallKind": "sign_in",
+                    "at": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.screenshot",
+                "payload": {
+                    "botId": "bot-a",
+                    "runId": "run-1",
+                    "artifactId": "shot-1",
+                    "url": "https://example.com/login",
+                    "origin": "https://example.com",
+                    "width": 1280,
+                    "height": 720,
+                    "redacted": true,
+                    "capturedAt": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.wall",
+                "payload": {
+                    "botId": "bot-a",
+                    "runId": "run-1",
+                    "wallKind": "sign_in",
+                    "url": "https://example.com/login",
+                    "origin": "https://example.com",
+                    "siteEtld1": "example.com",
+                    "signal": "password_field",
+                    "artifactId": "shot-1",
+                    "message": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+                    "at": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.genui_block",
+                "payload": {
+                    "blockId": "blk-tri-1",
+                    "botId": "bot-b",
+                    "runId": null,
+                    "status": "open",
+                    "content": {
+                        "kind": "choice_list",
+                        "title": "배포 방식 선택",
+                        "triangulation": {
+                            "independence": "cross_provider",
+                            "outcome": "split",
+                            "votes": [
+                                { "source": "provider:alpha" },
+                                { "source": "provider:future-provider-z" }
+                            ]
+                        }
+                    },
+                    "updatedAt": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.wall_resolved",
+                "payload": {
+                    "botId": "bot-a",
+                    "runId": "run-1",
+                    "state": "DONE",
+                    "reason": "human_wall_finish"
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.step",
+                "payload": {
+                    "botId": "   ",
+                    "stepId": "step-empty-bot",
+                    "kind": "open",
+                    "url": "https://example.com/",
+                    "origin": "https://example.com",
+                    "status": "succeeded",
+                    "at": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.step",
+                "payload": {
+                    "botId": "bot-a",
+                    "stepId": "",
+                    "kind": "open",
+                    "url": "https://example.com/",
+                    "origin": "https://example.com",
+                    "status": "succeeded",
+                    "at": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.screenshot",
+                "payload": {
+                    "botId": "bot-a",
+                    "artifactId": " ",
+                    "url": "https://example.com/",
+                    "origin": "https://example.com",
+                    "width": 1280,
+                    "height": 720,
+                    "redacted": false,
+                    "capturedAt": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.browser.wall",
+                "payload": {
+                    "botId": "",
+                    "wallKind": "sign_in",
+                    "url": "https://example.com/login",
+                    "origin": "https://example.com",
+                    "siteEtld1": "example.com",
+                    "signal": "password_field",
+                    "message": "Sign-in gate detected",
+                    "at": ts
+                },
+                "ts": ts
+            },
+            {
+                "seq": 0,
+                "sessionId": null,
+                "type": "bot.genui_block",
+                "payload": {
+                    "blockId": "blk-empty",
+                    "botId": " ",
+                    "runId": null,
+                    "status": "open",
+                    "content": { "kind": "choice_list", "title": "빈 봇" },
+                    "updatedAt": ts
+                },
+                "ts": ts
+            }
+        ]
+    });
+
+    let WsServerMessage::Events { events } = serde_json::from_value(frame).unwrap() else {
+        panic!("expected events frame");
+    };
+    let notices: Vec<Vec<RealtimeNotice>> =
+        events.iter().map(classify_realtime_event_notices).collect();
+
+    assert!(matches!(
+        notices[0].as_slice(),
+        [RealtimeNotice::BotBrowserStep(ev)]
+            if ev.bot_id == "bot-a"
+                && ev.step_id == "step-uuid-1"
+                && ev.wall_kind.as_deref() == Some("sign_in")
+                && ev.status == "blocked_wall"
+    ));
+    assert!(matches!(
+        notices[1].as_slice(),
+        [RealtimeNotice::BotBrowserScreenshot(ev)]
+            if ev.bot_id == "bot-a"
+                && ev.artifact_id == "shot-1"
+                && ev.redacted
+                && ev.width == 1280
+                && ev.height == 720
+    ));
+    assert!(matches!(
+        notices[2].as_slice(),
+        [RealtimeNotice::BotBrowserWall(ev)]
+            if ev.bot_id == "bot-a"
+                && ev.run_id.as_deref() == Some("run-1")
+                && ev.wall_kind == "sign_in"
+                && ev.site_etld1 == "example.com"
+                && ev.artifact_id.as_deref() == Some("shot-1")
+    ));
+    assert!(matches!(
+        notices[3].as_slice(),
+        [RealtimeNotice::BotGenUiBlock { bot_id, block_id }]
+            if bot_id == "bot-b" && block_id == "blk-tri-1"
+    ));
+    for empty in &notices[4..] {
+        assert!(empty.is_empty(), "unexpected notice: {empty:?}");
+    }
 }

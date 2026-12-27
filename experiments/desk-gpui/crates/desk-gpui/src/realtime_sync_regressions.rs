@@ -610,3 +610,173 @@ fn maps_session_turn_progress_and_bot_chat_progress_to_backend_msgs() {
             && !progress.phase.is_final()
     ));
 }
+
+#[test]
+fn maps_server_bot_browser_and_genui_events_to_backend_msgs() {
+    let ts = "2026-12-22T00:00:00.000000+00:00";
+    let step_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.step".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "stepId": "step-uuid-1",
+            "kind": "open",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "title": "Sign in",
+            "status": "blocked_wall",
+            "summary": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            "artifactId": "shot-1",
+            "wallKind": "sign_in",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let step_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&step_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        step_msgs.as_slice(),
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserStep(ev)
+                    if ev.bot_id == "bot-a" && ev.wall_kind.as_deref() == Some("sign_in")
+            )
+    ));
+
+    let shot_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.screenshot".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "artifactId": "shot-1",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "width": 1280,
+            "height": 720,
+            "redacted": true,
+            "capturedAt": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let shot_notices = classify_realtime_event_notices(&shot_env);
+    assert_eq!(shot_notices.len(), 1);
+    assert!(map_realtime_notice_to_backend_msg(shot_notices[0].clone(), 1).is_none());
+
+    let wall_a_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.wall".to_string(),
+        payload: json!({
+            "botId": "bot-a",
+            "runId": "run-1",
+            "wallKind": "sign_in",
+            "url": "https://example.com/login",
+            "origin": "https://example.com",
+            "siteEtld1": "example.com",
+            "signal": "password_field",
+            "artifactId": "shot-1",
+            "message": "Sign-in gate detected; run paused in WAITING_HUMAN_WALL",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let wall_b_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.browser.wall".to_string(),
+        payload: json!({
+            "botId": "bot-b",
+            "runId": "run-2",
+            "wallKind": "captcha",
+            "url": "https://other.example/check",
+            "origin": "https://other.example",
+            "siteEtld1": "other.example",
+            "signal": "turnstile",
+            "message": "Human verification challenge detected; run paused in WAITING_HUMAN_WALL",
+            "at": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let wall_a_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&wall_a_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    let wall_b_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&wall_b_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        wall_a_msgs.as_slice(),
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserWall(ev) if ev.bot_id == "bot-a" && ev.wall_kind == "sign_in"
+            )
+    ));
+    assert!(matches!(
+        wall_b_msgs.as_slice(),
+        [BackendMsg::Scoped { connection: 1, msg }]
+            if matches!(
+                msg.as_ref(),
+                BackendMsg::BotBrowserWall(ev) if ev.bot_id == "bot-b" && ev.wall_kind == "captcha"
+            )
+    ));
+
+    let genui_env = RawEventEnvelope {
+        seq: 0,
+        session_id: None,
+        event_type: "bot.genui_block".to_string(),
+        payload: json!({
+            "blockId": "blk-tri-1",
+            "botId": "bot-b",
+            "runId": null,
+            "status": "open",
+            "content": {
+                "kind": "choice_list",
+                "title": "배포 방식 선택",
+                "triangulation": {
+                    "independence": "cross_provider",
+                    "outcome": "split",
+                    "votes": [
+                        { "source": "provider:alpha" },
+                        { "source": "provider:future-provider-z" }
+                    ]
+                }
+            },
+            "updatedAt": ts
+        }),
+        ts: ts.to_string(),
+    };
+    let genui_msgs: Vec<BackendMsg> = classify_realtime_event_notices(&genui_env)
+        .into_iter()
+        .filter_map(|notice| map_realtime_notice_to_backend_msg(notice, 1))
+        .collect();
+    assert!(matches!(
+        genui_msgs.as_slice(),
+        [BackendMsg::BotGenUiBlockChanged(bot_id)] if bot_id == "bot-b"
+    ));
+}
+
+#[test]
+fn bot_browser_wall_resolved_is_scoped_to_connection_generation() {
+    let make = || BackendMsg::Scoped {
+        connection: 2,
+        msg: Box::new(BackendMsg::BotBrowserWallResolved {
+            bot_id: "bot-a".to_string(),
+            run_id: Some("run-1".to_string()),
+        }),
+    };
+    assert!(make().for_connection(1).is_none());
+    assert!(matches!(
+        make().for_connection(2),
+        Some(BackendMsg::BotBrowserWallResolved { bot_id, run_id })
+            if bot_id == "bot-a" && run_id.as_deref() == Some("run-1")
+    ));
+}
