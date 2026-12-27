@@ -512,9 +512,7 @@ impl World {
         let parent_pid = own_parent_pid();
         let app_pid = self.app.as_ref().map(Child::id);
         if let Some((proc_info, exe)) = processes().into_iter().find_map(|p| {
-            let owned_parent = app_pid.is_some_and(|app| p.ppid == app)
-                || p.ppid == self_pid
-                || (app_pid.is_none() && p.ppid == 1);
+            let owned_parent = app_pid.is_some_and(|app| p.ppid == app) || p.ppid == self_pid;
             if p.pid != pid
                 || p.pid <= 1
                 || p.pid == self_pid
