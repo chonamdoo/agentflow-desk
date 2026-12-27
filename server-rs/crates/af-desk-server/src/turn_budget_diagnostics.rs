@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use af_desk_db::{DeskDb, TurnRecord};
@@ -554,39 +553,24 @@ async fn probe_af_cli_version_exec_until(
         &mut cmd,
         isolation_active,
     );
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancelled_spawn = Arc::clone(&cancelled);
     let handle = tokio::runtime::Handle::current();
     let spawn_res = tokio::time::timeout_at(
         deadline,
         tokio::task::spawn_blocking(move || {
             let _enter = handle.enter();
-            let spawned = cmd.spawn();
-            match spawned {
-                Ok(mut child) => {
-                    if cancelled_spawn.load(Ordering::Acquire) {
-                        let pgid = child.id();
-                        let _pg_guard = af_desk_routes::process_group::ProcessGroupGuard::new(
-                            pgid,
-                            KILL_REAP_WAIT_TIMEOUT,
-                        );
-                        let _ = child.start_kill();
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "spawn cancelled",
-                        ));
-                    }
-                    Ok(child)
-                }
-                Err(err) => Err(err),
-            }
+            cmd.spawn().map(|child| {
+                let pg_guard = af_desk_routes::process_group::ProcessGroupGuard::new(
+                    child.id(),
+                    KILL_REAP_WAIT_TIMEOUT,
+                );
+                (child, pg_guard)
+            })
         }),
     )
     .await;
-    let mut child = match spawn_res {
-        Ok(Ok(Ok(child))) => child,
+    let (mut child, mut pg_guard) = match spawn_res {
+        Ok(Ok(Ok(pair))) => pair,
         Err(_) => {
-            cancelled.store(true, Ordering::Release);
             return AfCliDiagnostic {
                 available: false,
                 version: None,
@@ -606,8 +590,6 @@ async fn probe_af_cli_version_exec_until(
         }
     };
     let pgid = child.id();
-    let mut pg_guard =
-        af_desk_routes::process_group::ProcessGroupGuard::new(pgid, KILL_REAP_WAIT_TIMEOUT);
     let Some(mut stdout) = child.stdout.take() else {
         kill_and_reap_version_probe(&mut child, pgid).await;
         pg_guard.disarm();
