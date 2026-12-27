@@ -36,20 +36,22 @@ export function PrFeedbackFixButton({ item }: { item: InboxItem }) {
       toast.success(t(duplicate ? "workAssist.fix.already" : "workAssist.fix.started"));
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
     },
-    onError: (error) => {
-      sending.current = false;
+    onError: async (error) => {
       toast.error(t("workAssist.fix.failed"), { description: error.message });
-      if (!(error instanceof ApiRequestError)) return;
-      if (error.code === "estop_active") {
-        queryClient.setQueryData<BotsStatusPayload>(
-          BOTS_STATUS_KEY,
-          (status) => status && { ...status, estop: true },
-        );
+      const code = error instanceof ApiRequestError ? error.code : null;
+      if (code === "estop_active") {
+        await queryClient.cancelQueries({ queryKey: BOTS_STATUS_KEY });
+        queryClient.setQueryData<BotsStatusPayload>(BOTS_STATUS_KEY, (status) => ({
+          ...(status ?? { runDriverRunning: true, classBEnabled: true }),
+          estop: true,
+          updatedAt: undefined,
+        }));
         void queryClient.invalidateQueries({ queryKey: BOTS_STATUS_KEY });
       }
-      if (error.code === "capability_unavailable") {
+      if (code === "capability_unavailable") {
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
       }
+      sending.current = false;
     },
   });
   const switchedOff =

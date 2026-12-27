@@ -14,7 +14,8 @@ export function useTurnTiming(sessionId: string, turnId: string): TurnTiming | n
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
     refetchInterval: ({ state }) =>
-      state.data?.startedAtSource === "turn.started_at" && state.dataUpdateCount < MAX_READS
+      state.data?.startedAtSource === "turn.started_at" &&
+      state.dataUpdateCount + state.errorUpdateCount < MAX_READS
         ? RETRY_MS
         : false,
   });

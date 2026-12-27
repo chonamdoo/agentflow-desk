@@ -1,11 +1,13 @@
 import { screen, waitFor } from "@testing-library/react";
 import { act } from "react";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MobileAccountManagementRow } from "@/components/settings/mobile-account-management-row";
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { startRealtime } from "@/lib/realtime";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { liveClient } from "./support/realtime";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
@@ -91,3 +93,60 @@ it("cancels a read that started before the save so it cannot undo it", async () 
   await act(async () => answerLate(false));
   await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("true"));
 });
+
+it.each(["settings change", "reconnect"])(
+  "replaces a first read that is still running on a %s",
+  async (trigger) => {
+    const realtime = await liveClient();
+    let connection: (state: "open" | "closed") => void = () => {};
+    let first: AbortSignal | undefined;
+    let answerFirst: () => void = () => {};
+    const read = vi.fn(async (_?: AbortSignal) => true);
+    read.mockImplementationOnce(
+      (signal) =>
+        new Promise<boolean>((resolve) => {
+          first = signal;
+          answerFirst = () => resolve(false);
+        }),
+    );
+    const base = createMockClient();
+    const client = {
+      ...base,
+      ...realtime.client,
+      onConnectionChange: (listener: typeof connection) => {
+        connection = listener;
+        return () => {};
+      },
+      mobileAccess: { ...base.mobileAccess, getAccountManagement: read },
+    };
+    const view = renderWithClient(<MobileAccountManagementRow />, client);
+    const stop = startRealtime(client, view.queryClient);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(view.queryClient.getQueryData(["snapshot"])).toBeDefined());
+
+    act(() => {
+      if (trigger === "reconnect") {
+        for (const state of ["open", "closed", "open"] as const) connection(state);
+        return;
+      }
+      realtime.push({
+        type: "events",
+        events: [
+          {
+            type: "settings.updated",
+            seq: realtime.snapshot.seq + 1,
+            sessionId: null,
+            ts: realtime.snapshot.generatedAt,
+            payload: { settings: realtime.snapshot.settings },
+          },
+        ],
+      });
+    });
+    await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("true"));
+    await act(async () => answerFirst());
+
+    expect(first?.aborted).toBe(true);
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    stop();
+  },
+);

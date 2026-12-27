@@ -37,3 +37,13 @@ it.each([
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(get).toHaveBeenCalledTimes(reads);
 });
+
+it("counts failed reads toward the same limit", async () => {
+  const get = vi.fn(async (): Promise<TurnTiming> => {
+    throw new Error("unreachable");
+  });
+  get.mockImplementationOnce(async () => provisional);
+  renderWithClient(<Probe />, { ...createMockClient(), turnTiming: { get } });
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(get).toHaveBeenCalledTimes(5);
+});
