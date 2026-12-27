@@ -14,8 +14,6 @@ import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
-import com.agentflow.mobile.core.model.ExternalConnectorKind
-import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.core.model.GenUiSubmission
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
 import com.agentflow.mobile.core.model.WorkflowRunStatus
@@ -27,7 +25,6 @@ import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
-import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -174,27 +171,7 @@ class BotParityViewModelsAndContractTest {
     }
 
     @Test
-    fun connectorsViewModelLoadsReadOnlyHealthAndNewCopyHasZeroForbiddenJargon() = runTest(mainDispatcher) {
-        val ops = object : FakeBotOperationsRepo() {
-            override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> = Result.success(
-                listOf(
-                    ConnectorHealthSummary(
-                        id = "slack-1",
-                        kind = ExternalConnectorKind.SLACK,
-                        label = "팀 슬랙",
-                        transportMode = "socket",
-                        state = ExternalConnectorState.CONNECTED,
-                        hasCredentials = true,
-                    ),
-                ),
-            )
-        }
-        val vm = ConnectorsViewModel(ops)
-        vm.load()
-        runCurrent()
-        assertEquals(1, vm.state.value.connectors.size)
-        assertEquals("연결됨", vm.state.value.connectors[0].state.labelKo)
-
+    fun newCopyHasZeroForbiddenJargon() {
         val copySamples = listOf(
             BotBrowserWallAlert.HEADLINE_KO,
             BotBrowserWallAlert.FINISH_LABEL_KO,

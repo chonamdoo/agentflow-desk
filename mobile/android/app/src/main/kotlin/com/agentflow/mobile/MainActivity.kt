@@ -33,6 +33,7 @@ import com.agentflow.mobile.biometric.ActivityBiometricCoordinator
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 import com.agentflow.mobile.core.model.NotificationDeepLinkParser
+import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.AgentFlowAppShell
@@ -110,6 +111,9 @@ class MainActivity : FragmentActivity() {
         } else if (launchLink !is IncomingDeepLink.Pairing) {
             captureNotificationDeepLink(intent)
         }
+        if (deepLinkGate.state.pendingQaAnchor != null) {
+            deepLinkGate.markQaConsumed()
+        }
 
         setContent {
             val prefs by devicePrefs.state.collectAsStateWithLifecycle()
@@ -166,7 +170,13 @@ class MainActivity : FragmentActivity() {
                             },
                             incomingNotificationRoute = readyRoute,
                             onNotificationTargetConsumed = {
-                                readyRoute?.let { notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId) }
+                                readyRoute?.let {
+                                    notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId)
+                                    if (it.request.target is NotificationDeepLinkTarget.QaDetail) {
+                                        deepLinkGate.markQaConsumed()
+                                        IncomingDeepLinkParser.stripConsumedDeepLink(intent)?.let(::setIntent)
+                                    }
+                                }
                             },
                             onRequestBiometric = { title, subtitle, onResult ->
                                 biometricCoordinator.requestShellAuth(
@@ -265,6 +275,9 @@ class MainActivity : FragmentActivity() {
             return
         }
         captureNotificationDeepLink(intent)
+        if (deepLinkGate.state.pendingQaAnchor != null) {
+            deepLinkGate.markQaConsumed()
+        }
     }
 
     private fun triggerDeepLinkBiometric(

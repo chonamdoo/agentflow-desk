@@ -215,40 +215,6 @@ object NotificationDeepLinkParser {
         },
     )
 
-    fun toSessionUri(
-        sessionId: String,
-        projectName: String = "",
-        hostId: String? = null,
-        environmentId: String? = null,
-        deviceId: String? = null,
-        deliveryId: String = "session:$sessionId",
-        requiresBiometric: Boolean = true,
-        fromLockScreen: Boolean = false,
-    ): String = buildUri(
-        host = "session",
-        params = buildList {
-            add("sessionId" to sessionId)
-            projectName.takeIf { it.isNotBlank() }?.let { add("projectName" to it) }
-            appendCommonParams(this, hostId, environmentId, deviceId, deliveryId, requiresBiometric, fromLockScreen)
-        },
-    )
-
-    fun toRoomUri(
-        roomId: String,
-        hostId: String? = null,
-        environmentId: String? = null,
-        deviceId: String? = null,
-        deliveryId: String = "room:$roomId",
-        requiresBiometric: Boolean = true,
-        fromLockScreen: Boolean = false,
-    ): String = buildUri(
-        host = "room",
-        params = buildList {
-            add("roomId" to roomId)
-            appendCommonParams(this, hostId, environmentId, deviceId, deliveryId, requiresBiometric, fromLockScreen)
-        },
-    )
-
     fun parseUri(
         rawUri: String,
         receivedAtEpochMs: Long = 0L,
