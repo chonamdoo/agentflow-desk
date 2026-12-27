@@ -345,7 +345,10 @@ export function ThreadView({
       )}
       {!history &&
         (isArchivedRole(session) ? (
-          <ArchivedRoleNotice session={session} />
+          <>
+            <QueuedMessages session={session} running={running} onlyWhenHeld />
+            <ArchivedRoleNotice session={session} />
+          </>
         ) : (
           <>
             {runningSubagents.length > 0 && (

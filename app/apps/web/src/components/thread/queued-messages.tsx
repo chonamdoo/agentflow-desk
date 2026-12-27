@@ -1,4 +1,4 @@
-import type { Attachment, QueuedMessage, Session } from "@codeden/contracts";
+import type { Attachment, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, FileText, Pencil } from "lucide-react";
 import { useId, useMemo, useRef, useState } from "react";
@@ -9,6 +9,7 @@ import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { isHeld, type WaitingMessage } from "@/lib/api/queue-api";
 import { attachmentGallery } from "@/lib/attachments";
 import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import {
@@ -80,16 +81,20 @@ function QueuedRow({
   offline,
   blockedReason,
   warningId,
+  behindHeld,
+  ownerViewer,
   primary = false,
 }: {
   session: Session;
-  message: QueuedMessage;
+  message: WaitingMessage;
   index: number;
   running: boolean;
   canSendNow: boolean;
   offline: boolean;
   blockedReason: string | null;
   warningId?: string;
+  behindHeld: boolean;
+  ownerViewer: boolean;
   primary?: boolean;
 }) {
   const { t } = useI18n();
@@ -134,7 +139,7 @@ function QueuedRow({
     onSuccess: () => {
       const hasText = Boolean(message.input.text.trim());
       const hasAttachments = message.input.attachments.length > 0;
-      if (message.from === "user" && hasText) {
+      if (!isHeld(message) && message.from === "user" && hasText) {
         restoreToComposer(session.id, message.input.text);
         toast.info(
           t(
@@ -177,7 +182,23 @@ function QueuedRow({
   );
   const busy = edit.isPending || remove.isPending || sendNow.isPending;
   const locked = busy || blocked || offline;
-  const canEdit = message.editable !== false;
+  const held = isHeld(message);
+  const ownerOnly = held && !ownerViewer;
+  const sendNowShown = canSendNow && !ownerOnly && (ownerViewer || !behindHeld);
+  const cancelLocked = locked && !(held && Boolean(session.archivedAt) && !busy && !offline);
+  const canEdit = message.editable !== false && ownerViewer;
+  const holdStatus = held
+    ? [
+        message.deviceName
+          ? t("thread.queue.heldFrom", { device: message.deviceName })
+          : t("thread.queue.held"),
+        ownerOnly ? t("thread.queue.heldOwnerOnly") : null,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : behindHeld
+      ? t("thread.queue.behindHeld")
+      : null;
   const from = senderLabel(message.from);
   const save = () => {
     if (!canEdit || draft === null || locked || actionInFlightRef.current) return;
@@ -202,7 +223,7 @@ function QueuedRow({
     sendNow.mutate();
   };
   const handleRemove = () => {
-    if (locked || actionInFlightRef.current) return;
+    if (cancelLocked || actionInFlightRef.current) return;
     if (isClientDisconnected()) {
       toast.error(offlineActionErrorMessage());
       return;
@@ -216,6 +237,7 @@ function QueuedRow({
       data-part="msg"
       data-testid="queued-message"
       data-queued-primary={primary ? "true" : undefined}
+      data-held={held ? "true" : undefined}
       aria-label={t("thread.queue.rowLabel", { pos: queuePosition(index) })}
       className={cn(
         "flex flex-col gap-1.5 rounded-[var(--r-lg)] px-3 py-2.5",
@@ -307,11 +329,20 @@ function QueuedRow({
       </div>
 
       {draft === null && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]">
-          <span role="status" className="mr-auto text-[var(--fg3)]">
-            {afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting")}
+        <div className="flex flex-wrap items-center justify-end gap-1.5 text-[length:var(--t-2xs)]">
+          <span
+            role="status"
+            data-testid="queued-status"
+            className={cn(
+              "min-w-0 break-words",
+              holdStatus ? "w-full" : "mr-auto",
+              held ? "font-medium text-[var(--needs)]" : "text-[var(--fg3)]",
+            )}
+          >
+            {holdStatus ??
+              (afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting"))}
           </span>
-          {canSendNow && (
+          {sendNowShown && (
             <button
               type="button"
               data-testid="queued-send-now-btn"
@@ -326,32 +357,36 @@ function QueuedRow({
               {t("thread.queue.sendNow")}
             </button>
           )}
-          <button
-            type="button"
-            data-testid="queued-after-turn-btn"
-            aria-pressed={afterTurn}
-            title={blockedReason ?? undefined}
-            disabled={locked}
-            onClick={() => setAfterTurn((prev) => !prev)}
-            className={cn(
-              "nara-focus-inset min-h-8 rounded-[var(--r-md)] px-2.5 font-medium disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]",
-              afterTurn
-                ? "bg-[var(--sel)] text-[var(--fg)]"
-                : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-            )}
-          >
-            {t("thread.queue.afterTurn")}
-          </button>
-          <button
-            type="button"
-            data-testid="queued-cancel-btn"
-            title={blockedReason ?? undefined}
-            disabled={locked}
-            onClick={handleRemove}
-            className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
-          >
-            {t("thread.queue.cancel")}
-          </button>
+          {!held && !behindHeld && (
+            <button
+              type="button"
+              data-testid="queued-after-turn-btn"
+              aria-pressed={afterTurn}
+              title={blockedReason ?? undefined}
+              disabled={locked}
+              onClick={() => setAfterTurn((prev) => !prev)}
+              className={cn(
+                "nara-focus-inset min-h-8 rounded-[var(--r-md)] px-2.5 font-medium disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]",
+                afterTurn
+                  ? "bg-[var(--sel)] text-[var(--fg)]"
+                  : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+              )}
+            >
+              {t("thread.queue.afterTurn")}
+            </button>
+          )}
+          {!ownerOnly && (
+            <button
+              type="button"
+              data-testid="queued-cancel-btn"
+              title={blockedReason ?? undefined}
+              disabled={cancelLocked}
+              onClick={handleRemove}
+              className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
+            >
+              {t("thread.queue.cancel")}
+            </button>
+          )}
         </div>
       )}
     </li>
@@ -367,19 +402,23 @@ function QueuedMessagesTray({
   blockedReason,
 }: {
   session: Session;
-  messages: readonly QueuedMessage[];
+  messages: readonly WaitingMessage[];
   running: boolean;
   canSendNow: boolean;
   offline: boolean;
   blockedReason: string | null;
 }) {
   const { t } = useI18n();
-  const [earlierOpen, setEarlierOpen] = useState(false);
+  const [earlierToggled, setEarlierToggled] = useState<boolean | null>(null);
   const sendNowWarningId = useId();
   const warningId = running && canSendNow ? sendNowWarningId : undefined;
   const latestIndex = messages.length - 1;
   const latest = messages[latestIndex];
   const earlier = messages.slice(0, latestIndex);
+  const earlierOpen = earlierToggled ?? earlier.some(isHeld);
+  const firstHeld = messages.findIndex(isHeld);
+  const behindHeld = (index: number) => firstHeld >= 0 && index > firstHeld;
+  const ownerViewer = !messages.some((m) => isHeld(m) && m.deviceName === undefined);
 
   return (
     <section
@@ -412,7 +451,7 @@ function QueuedMessagesTray({
             type="button"
             data-testid="queued-waiting-toggle"
             aria-expanded={earlierOpen}
-            onClick={() => setEarlierOpen((prev) => !prev)}
+            onClick={() => setEarlierToggled(!earlierOpen)}
             className="nara-focus-inset flex min-h-8 w-full items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] hover:bg-[var(--sel)] hover:text-[var(--fg)] max-md:min-h-[var(--sz-control-lg)]"
           >
             <span className="tabular-nums">
@@ -439,6 +478,8 @@ function QueuedMessagesTray({
                   offline={offline}
                   blockedReason={blockedReason}
                   warningId={warningId}
+                  behindHeld={behindHeld(i)}
+                  ownerViewer={ownerViewer}
                 />
               ))}
             </ul>
@@ -457,6 +498,8 @@ function QueuedMessagesTray({
             offline={offline}
             blockedReason={blockedReason}
             warningId={warningId}
+            behindHeld={behindHeld(latestIndex)}
+            ownerViewer={ownerViewer}
             primary
           />
         </ul>
@@ -465,7 +508,15 @@ function QueuedMessagesTray({
   );
 }
 
-export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
+export function QueuedMessages({
+  session,
+  running,
+  onlyWhenHeld = false,
+}: {
+  session: Session;
+  running: boolean;
+  onlyWhenHeld?: boolean;
+}) {
   const { t } = useI18n();
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
@@ -477,7 +528,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
   const writeBlockedReason = useWriteBlockedReason();
   const blockedReason =
     writeBlockedReason ?? (readOnly ? t("composer.archivedSessionReadonly") : null);
-  if (messages.length === 0) return null;
+  if (messages.length === 0 || (onlyWhenHeld && !messages.some(isHeld))) return null;
   return (
     <QueuedMessagesTray
       session={session}

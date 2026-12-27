@@ -2858,6 +2858,10 @@ export const enPages = {
   "thread.queue.waitingGroup": "Waiting messages {count}",
   "thread.queue.statusWaiting": "Waiting",
   "thread.queue.statusAfterTurn": "Sends when done",
+  "thread.queue.held": "Held: the phone's connection changed.",
+  "thread.queue.heldFrom": "Held message from {device}.",
+  "thread.queue.heldOwnerOnly": "Only the owner can send or cancel it.",
+  "thread.queue.behindHeld": "Waits behind a held message",
   "thread.queue.restoredToComposer": "Moved the canceled message back to the composer",
   "thread.queue.restoredWithLostAttachments":
     "Moved the canceled message back to the composer. Attachments were not kept.",

@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { ModelChoice } from "@/components/composer/model-picker/logic";
@@ -31,6 +31,18 @@ function Harness({
       {...rest}
     />
   );
+}
+
+const codexCannotReadOnly = providers.map((p) =>
+  p.id === "codex" ? { ...p, capabilities: { ...p.capabilities, readOnly: false } } : p,
+);
+
+let revokeReadOnly = () => {};
+
+function Revocable(props: Parameters<typeof Harness>[0]) {
+  const [listed, setListed] = useState(providers);
+  revokeReadOnly = () => setListed(codexCannotReadOnly);
+  return <Harness {...props} providers={listed} />;
 }
 
 async function setup(props: Parameters<typeof Harness>[0], client = createMockClient()) {
@@ -67,6 +79,62 @@ describe("ModelPicker", () => {
     expect(onPick).not.toHaveBeenCalled();
     // The picker closes for the handoff dialog.
     await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
+  });
+
+  it("locks a provider that can't enforce read-only for a read-only role, and says why", async () => {
+    const { trigger, onPick } = await setup({
+      initial: { provider: "claude", model: "claude-fable-5-2", effort: null },
+      providers: codexCannotReadOnly,
+      requireReadOnly: true,
+    });
+    const picker = await openPicker(trigger);
+    const locked = within(picker).getByRole("button", {
+      name: /Codex: (can't enforce read-only|읽기 전용을 보장할 수 없어)/,
+    });
+    expect(locked.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(locked);
+    expect(within(picker).getByTestId("model-picker-blocked").textContent).toContain("Codex");
+    expect(within(picker).queryByText("gpt-6-nova")).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("changes nothing for a saved choice whose provider can't enforce read-only", async () => {
+    const account = (id: string) => ({
+      account: { id, providerKind: "claude", label: id, enabled: true, archivedAt: null },
+      status: { quotaSnapshot: { windows: [], status: "ok", worstRemainingPercent: null } },
+    });
+    const { trigger, onPick } = await setup({
+      initial: { provider: "codex", model: "gpt-6-nova", effort: "medium" },
+      providers: codexCannotReadOnly,
+      accounts: [account("first"), account("second")] as unknown as ModelPickerProps["accounts"],
+      requireReadOnly: true,
+    });
+    const picker = await openPicker(trigger);
+    expect(within(picker).queryByRole("radio")).toBeNull();
+    fireEvent.change(within(picker).getByLabelText("프로바이더 계정 선택"), {
+      target: { value: "second" },
+    });
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("drops the open tab's models when its provider stops enforcing read-only", async () => {
+    const onPick = vi.fn();
+    renderWithClient(
+      <Revocable
+        initial={{ provider: "codex", model: "gpt-6-nova", effort: null }}
+        onPick={onPick}
+        requireReadOnly
+      />,
+      createMockClient(),
+      { withRouter: true },
+    );
+    const picker = await openPicker(
+      await screen.findByRole("button", { name: /^Provider and model/ }),
+    );
+    expect(within(picker).getAllByText(/gpt-6/).length).toBeGreaterThan(0);
+    act(() => revokeReadOnly());
+    expect(within(picker).queryAllByText(/gpt-6/)).toEqual([]);
+    expect(onPick).not.toHaveBeenCalled();
   });
 });
 
