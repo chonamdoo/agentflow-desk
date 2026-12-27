@@ -69,6 +69,7 @@ pub const REASON_NOISE_FLOOR_INVALID_INPUT: &str = "noise_floor_invalid_input";
 pub const REASON_GRADER_CONSISTENT: &str = "grader_consistent";
 pub const REASON_GRADER_INCONSISTENT: &str = "grader_inconsistent";
 pub const REASON_GRADER_EMPTY: &str = "grader_empty";
+pub const REASON_REGRADE_NOT_PROVIDED: &str = "regrade_not_provided";
 
 pub const BUCKET_INFRA_NOISE: &str = "infra_noise";
 pub const BUCKET_MODEL_QUALITY: &str = "model_quality";
@@ -84,3 +85,4 @@ pub const STALL_ROOT_CAUSE_GRADER_INCONSISTENT: &str = "grader_inconsistent";
 pub const STALL_ROOT_CAUSE_INFRA_NOISE: &str = "infra_noise";
 pub const STALL_ROOT_CAUSE_SATURATION: &str = "saturation";
 pub const STALL_ROOT_CAUSE_STALE_MODEL_PRIOR: &str = "stale_model_prior";
+pub const STALL_ROOT_CAUSE_UNEXPLAINED: &str = "unexplained";

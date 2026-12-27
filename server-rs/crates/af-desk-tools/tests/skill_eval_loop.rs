@@ -3235,7 +3235,7 @@ fn cd_g5_regrade_consistency_gate_and_runner_block() {
         &baseline,
         &bench,
         &runner::HillClimbConfig::default(),
-        Some(runner::make_candidate_list_proposer(vec![passing])),
+        Some(runner::make_candidate_list_proposer(vec![passing.clone()])),
         Some(|_pass: usize, report: &Value| gates::extract_grade_outcomes_from_report(report)),
         None,
         None,
@@ -3250,6 +3250,180 @@ fn cd_g5_regrade_consistency_gate_and_runner_block() {
         consistent_res["rounds"][0]["regradeConsistency"]["consistencyRate"],
         json!(1.0)
     );
+    assert_eq!(consistent_res["rounds"][0]["accepted"], json!(true));
+    assert!(consistent_res["rounds"][0].get("failureBucket").is_none());
+
+    let no_regrade_res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig::default(),
+        Some(runner::make_candidate_list_proposer(vec![passing.clone()])),
+        None,
+        None,
+    )
+    .expect("no regrade run");
+    assert_eq!(no_regrade_res["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(
+        no_regrade_res["rounds"][0]["regradeConsistency"]["enforced"],
+        json!(false)
+    );
+    assert_eq!(
+        no_regrade_res["rounds"][0]["regradeConsistency"]["passed"],
+        json!(false)
+    );
+    assert_eq!(
+        no_regrade_res["rounds"][0]["regradeConsistency"]["reason"],
+        json!(constants::REASON_REGRADE_NOT_PROVIDED)
+    );
+    assert_eq!(
+        no_regrade_res["rounds"][0]["regradeConsistency"]["consistencyRate"],
+        json!(0.0)
+    );
+
+    let regrade_ok_dir = tmp.path.join("regrade-ok");
+    fs::create_dir_all(&regrade_ok_dir).expect("mkdir regrade ok");
+    let passing_eval = evaluator::evaluate_skill_bundle(
+        &passing,
+        Some(
+            &serde_json::from_str::<Value>(&fs::read_to_string(&bench).expect("read")).expect("j"),
+        ),
+        None,
+    )
+    .expect("eval passing");
+    let ok_grades: Vec<Value> = gates::extract_grade_outcomes_from_report(&passing_eval.report)
+        .into_iter()
+        .map(|g| json!({ "caseId": g.case_id, "passed": g.passed }))
+        .collect();
+    fs::write(
+        regrade_ok_dir.join("round-1.json"),
+        json!({ "grades": ok_grades }).to_string(),
+    )
+    .expect("write round-1 ok");
+    let cli_ok = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--candidates"),
+            passing.display().to_string(),
+            s("--regrade-traces-dir"),
+            regrade_ok_dir.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(cli_ok.status.code(), Some(constants::EXIT_OK));
+    let cli_ok_doc: Value = serde_json::from_slice(&cli_ok.stdout).expect("json");
+    assert_eq!(cli_ok_doc["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(
+        cli_ok_doc["rounds"][0]["regradeConsistency"]["enforced"],
+        json!(true)
+    );
+    assert_eq!(
+        cli_ok_doc["rounds"][0]["regradeConsistency"]["passed"],
+        json!(true)
+    );
+
+    let regrade_bad_dir = tmp.path.join("regrade-bad");
+    fs::create_dir_all(&regrade_bad_dir).expect("mkdir regrade bad");
+    let mut bad_grades = ok_grades.clone();
+    bad_grades[0]["passed"] = json!(false);
+    fs::write(
+        regrade_bad_dir.join("round-1.json"),
+        json!({ "grades": bad_grades }).to_string(),
+    )
+    .expect("write round-1 bad");
+    let cli_bad = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--candidates"),
+            passing.display().to_string(),
+            s("--regrade-traces-dir"),
+            regrade_bad_dir.display().to_string(),
+            s("--max-rounds"),
+            s("1"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        cli_bad.status.code(),
+        Some(constants::EXIT_ESCALATE_STEP_BACK)
+    );
+    let cli_bad_doc: Value = serde_json::from_slice(&cli_bad.stdout).expect("json");
+    assert_eq!(cli_bad_doc["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(
+        cli_bad_doc["rounds"][0]["reason"],
+        json!(constants::REASON_GRADER_INCONSISTENT)
+    );
+
+    let regrade_dup_dir = tmp.path.join("regrade-dup");
+    fs::create_dir_all(&regrade_dup_dir).expect("mkdir regrade dup");
+    let mut dup_grades = ok_grades;
+    let first_id = dup_grades[0]["caseId"].clone();
+    dup_grades.push(json!({ "caseId": first_id, "passed": false }));
+    fs::write(
+        regrade_dup_dir.join("round-1.json"),
+        json!({ "grades": dup_grades }).to_string(),
+    )
+    .expect("write round-1 dup");
+    let cli_dup = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--candidates"),
+            passing.display().to_string(),
+            s("--regrade-traces-dir"),
+            regrade_dup_dir.display().to_string(),
+            s("--max-rounds"),
+            s("1"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        cli_dup.status.code(),
+        Some(constants::EXIT_ESCALATE_STEP_BACK)
+    );
+    let cli_dup_doc: Value = serde_json::from_slice(&cli_dup.stdout).expect("json");
+    assert_eq!(
+        cli_dup_doc["rounds"][0]["reason"],
+        json!(constants::REASON_GRADER_INCONSISTENT)
+    );
+
+    let regrade_empty_dir = tmp.path.join("regrade-empty");
+    fs::create_dir_all(&regrade_empty_dir).expect("mkdir regrade empty");
+    let cli_empty = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            baseline.display().to_string(),
+            s("--benchmark"),
+            bench.display().to_string(),
+            s("--candidates"),
+            passing.display().to_string(),
+            s("--regrade-traces-dir"),
+            regrade_empty_dir.display().to_string(),
+            s("--max-rounds"),
+            s("1"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        cli_empty.status.code(),
+        Some(constants::EXIT_ESCALATE_STEP_BACK)
+    );
+    let cli_empty_doc: Value = serde_json::from_slice(&cli_empty.stdout).expect("json");
+    assert_eq!(
+        cli_empty_doc["rounds"][0]["reason"],
+        json!(constants::REASON_GRADER_INCONSISTENT)
+    );
 }
 
 #[test]
@@ -3261,25 +3435,48 @@ fn cd_g5_infra_noise_separation_timeout_and_truncated() {
             "c3": {"status": "failed"},
             "c4": {"timedOut": true},
             "c5": {"truncated": true},
-            "c6": {"outcome": "passed"}
+            "c6": {"outcome": "passed"},
+            "c8": {"status": "failed", "finishReason": "max_tokens"},
+            "c9": {"finish_reason": "length"}
         },
         "outcomes": [
             {"caseId": "c7", "stop_reason": "output_truncated"}
         ]
     });
     let summary = gates::classify_trace_outcomes(Some(&traces));
-    assert_eq!(summary.total_outcomes, 7);
-    assert_eq!(summary.infra_noise_count, 5);
+    assert_eq!(summary.total_outcomes, 9);
+    assert_eq!(summary.infra_noise_count, 7);
     assert_eq!(summary.model_quality_count, 2);
     assert_eq!(summary.timeout_count, 2);
-    assert_eq!(summary.truncated_count, 3);
+    assert_eq!(summary.truncated_count, 5);
     assert_eq!(
         summary.infra_noise_case_ids,
-        vec![s("c1"), s("c2"), s("c4"), s("c5"), s("c7")]
+        vec![
+            s("c1"),
+            s("c2"),
+            s("c4"),
+            s("c5"),
+            s("c7"),
+            s("c8"),
+            s("c9")
+        ]
     );
     assert!(gates::is_infra_noise_status("TIMEOUT"));
     assert!(gates::is_infra_noise_status("truncated"));
+    assert!(gates::is_infra_noise_status("length"));
     assert!(!gates::is_infra_noise_status("assertion_failed"));
+
+    let flat_trace = json!({
+        "f1": {"status": "timeout"},
+        "f2": {"finish_reason": "length"},
+        "f3": {"status": "passed"}
+    });
+    let flat_summary = gates::classify_trace_outcomes(Some(&flat_trace));
+    assert_eq!(flat_summary.total_outcomes, 3);
+    assert_eq!(flat_summary.infra_noise_count, 2);
+    assert_eq!(flat_summary.timeout_count, 1);
+    assert_eq!(flat_summary.truncated_count, 1);
+    assert_eq!(flat_summary.infra_noise_case_ids, vec![s("f1"), s("f2")]);
 
     let tmp = ScopedTmp::new("af-sel-cd-g5-infra");
     let bench = write_benchmark(
@@ -3301,11 +3498,11 @@ fn cd_g5_infra_noise_separation_timeout_and_truncated() {
         "MIT",
         &[],
     );
-    let noisy_cand = write_skill(
-        &tmp.path.join("noisy"),
+    let passing_cand = write_skill(
+        &tmp.path.join("pass"),
         "infra-noise-skill",
         "Verify timeout and truncated outcomes are isolated inside infra_noise bucket.",
-        "# Infra Noise Skill\n\n## Workflow\n\nNoisy candidate contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "# Infra Noise Skill\n\n## Workflow\n\nCandidate contains TOK_A and TOK_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
         "1.0.0",
         "MIT",
         &[],
@@ -3313,7 +3510,7 @@ fn cd_g5_infra_noise_separation_timeout_and_truncated() {
     let noisy_trace = json!({
         "cases": {
             "c1": {"status": "timeout"},
-            "c2": {"status": "truncated"}
+            "c2": {"status": "failed", "finish_reason": "length"}
         }
     });
     let res = runner::run_hill_climb(
@@ -3324,14 +3521,16 @@ fn cd_g5_infra_noise_separation_timeout_and_truncated() {
             ..Default::default()
         },
         Some(runner::make_candidate_list_proposer_with_traces(
-            vec![noisy_cand.clone(), noisy_cand],
-            vec![Some(noisy_trace.clone()), Some(noisy_trace)],
+            vec![passing_cand.clone(), passing_cand.clone()],
+            vec![Some(noisy_trace.clone()), Some(noisy_trace.clone())],
         )),
         None,
         None,
     )
     .expect("infra noise run");
     assert_eq!(res["verdict"], json!(constants::VERDICT_ESCALATE_STEP_BACK));
+    assert_eq!(res["rounds"][0]["decision"], json!("discard"));
+    assert_eq!(res["rounds"][0]["accepted"], json!(false));
     assert_eq!(
         res["rounds"][0]["failureBucket"],
         json!(constants::BUCKET_INFRA_NOISE)
@@ -3348,16 +3547,81 @@ fn cd_g5_infra_noise_separation_timeout_and_truncated() {
         res["stallDiagnosis"]["rootCauses"],
         json!([constants::STALL_ROOT_CAUSE_INFRA_NOISE])
     );
+
+    let baseline_noisy_pass =
+        runner::run_hill_climb::<fn(usize, &Value) -> Option<runner::CandidateProposal>>(
+            &passing_cand,
+            &bench,
+            &runner::HillClimbConfig::default(),
+            None,
+            None,
+            Some(&noisy_trace),
+        )
+        .expect("baseline noisy pass");
+    assert_eq!(
+        baseline_noisy_pass["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(
+        baseline_noisy_pass["nextAction"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
+
+    let clean_trace = json!({
+        "cases": {
+            "c1": {"status": "passed"},
+            "c2": {"status": "passed"}
+        }
+    });
+    let baseline_noisy_cand_blocked = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer_with_traces(
+            vec![passing_cand],
+            vec![Some(clean_trace)],
+        )),
+        None,
+        Some(&noisy_trace),
+    )
+    .expect("baseline noisy cand blocked");
+    assert_eq!(
+        baseline_noisy_cand_blocked["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(
+        baseline_noisy_cand_blocked["rounds"][0]["decision"],
+        json!("discard")
+    );
+    assert_eq!(
+        baseline_noisy_cand_blocked["rounds"][0]["reason"],
+        json!(constants::BUCKET_INFRA_NOISE)
+    );
 }
 
 #[test]
 fn cd_g5_saturation_warning_at_95_percent() {
-    let below = gates::evaluate_saturation(0.9499, None);
+    let below = gates::evaluate_saturation(0.9499999995, None);
+    assert!(below.valid);
     assert!(!below.saturated);
     assert_eq!(below.warning, None);
     assert_eq!(below.recommendation, None);
 
+    let invalid_low = gates::evaluate_saturation(-0.1, None);
+    assert!(!invalid_low.valid);
+    assert!(!invalid_low.saturated);
+    assert_eq!(invalid_low.warning, None);
+
+    let invalid_high = gates::evaluate_saturation(1.2, None);
+    assert!(!invalid_high.valid);
+    assert!(!invalid_high.saturated);
+    assert_eq!(invalid_high.warning, None);
+
     let at_threshold = gates::evaluate_saturation(0.95, None);
+    assert!(at_threshold.valid);
     assert!(at_threshold.saturated);
     assert_eq!(
         at_threshold.warning,
@@ -3368,73 +3632,132 @@ fn cd_g5_saturation_warning_at_95_percent() {
         Some(constants::RECOMMENDATION_SHIFT_TO_COST_LATENCY)
     );
 
-    let full = gates::evaluate_saturation(1.0, None);
-    assert!(full.saturated);
-    assert_eq!(
-        full.warning,
-        Some(constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY)
-    );
-
     let tmp = ScopedTmp::new("af-sel-cd-g5-sat");
-    let mut cases = Vec::new();
+    let mut ten_cases = Vec::new();
     for idx in 1..=9 {
-        cases.push(json!({
+        ten_cases.push(json!({
             "id": format!("c{idx}"),
             "kind": "content_assertion",
             "required_substrings": ["SHARED_OK"]
         }));
     }
-    cases.push(json!({
+    ten_cases.push(json!({
         "id": "c10",
         "kind": "content_assertion",
         "required_substrings": ["FINAL_TOKEN"]
     }));
-    let bench = write_benchmark(
-        &tmp.path.join("bench.json"),
-        &json!({ "cases": cases }),
+    let bench_10 = write_benchmark(
+        &tmp.path.join("bench10.json"),
+        &json!({ "cases": ten_cases }),
         true,
     );
-    let cand_95 = write_skill(
-        &tmp.path.join("c95"),
+    let cand_90 = write_skill(
+        &tmp.path.join("c90"),
         "sat-skill",
-        "Verify pass rate at or above 95 percent emits cost and latency shift warning.",
+        "Verify pass rate at or above 95 percent uses benchmark cases only.",
         "# Sat Skill\n\n## Workflow\n\nSkill body includes SHARED_OK with detailed deterministic operational guidance exceeding minimum body length bounds.",
         "1.0.0",
         "MIT",
         &[],
     );
-    let res = runner::run_hill_climb(
-        &cand_95,
-        &bench,
+    let res_90 = runner::run_hill_climb(
+        &cand_90,
+        &bench_10,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer(vec![cand_90.clone()])),
+        None,
+        None,
+    )
+    .expect("90 percent run");
+    assert_eq!(res_90["rounds"][0]["saturation"]["saturated"], json!(false));
+    assert_eq!(res_90["rounds"][0]["saturation"]["passRate"], json!(0.9));
+    assert!(res_90.get("warnings").is_none());
+
+    let mut twenty_cases = Vec::new();
+    for idx in 1..=19 {
+        twenty_cases.push(json!({
+            "id": format!("c{idx}"),
+            "kind": "content_assertion",
+            "required_substrings": ["SHARED_OK"]
+        }));
+    }
+    twenty_cases.push(json!({
+        "id": "c20",
+        "kind": "content_assertion",
+        "required_substrings": ["FINAL_TOKEN"]
+    }));
+    let bench_20 = write_benchmark(
+        &tmp.path.join("bench20.json"),
+        &json!({ "cases": twenty_cases }),
+        true,
+    );
+    let res_95 = runner::run_hill_climb(
+        &cand_90,
+        &bench_20,
         &runner::HillClimbConfig {
             max_rounds: 2,
             ..Default::default()
         },
         Some(runner::make_candidate_list_proposer(vec![
-            cand_95.clone(),
-            cand_95.clone(),
+            cand_90.clone(),
+            cand_90.clone(),
         ])),
         None,
         None,
     )
-    .expect("sat run");
-    assert_eq!(res["rounds"][0]["saturation"]["saturated"], json!(true));
+    .expect("95 percent run");
+    assert_eq!(res_95["rounds"][0]["saturation"]["saturated"], json!(true));
+    assert_eq!(res_95["rounds"][0]["saturation"]["passRate"], json!(0.95));
     assert_eq!(
-        res["rounds"][0]["saturation"]["warning"],
+        res_95["rounds"][0]["saturation"]["warning"],
         json!(constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY)
     );
-    assert_eq!(res["rounds"][0]["shouldMutateSkill"], json!(false));
+    assert_eq!(res_95["rounds"][0]["shouldMutateSkill"], json!(false));
     assert_eq!(
-        res["rounds"][0]["warnings"],
+        res_95["warnings"],
         json!([constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY])
     );
     assert_eq!(
-        res["warnings"],
-        json!([constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY])
-    );
-    assert_eq!(
-        res["stallDiagnosis"]["rootCauses"],
+        res_95["stallDiagnosis"]["rootCauses"],
         json!([constants::STALL_ROOT_CAUSE_SATURATION])
+    );
+
+    let cand_90_budget = cand_90.clone();
+    let budget_exit = runner::run_hill_climb(
+        &cand_90,
+        &bench_20,
+        &runner::HillClimbConfig {
+            max_rounds: 1,
+            layer: 1,
+            budget_usd: 1.0,
+            executor_model: s("model-alpha-1"),
+            judge_model: s("model-beta-2"),
+            ..Default::default()
+        },
+        Some(move |round_number: usize, _inc: &Value| {
+            Some(runner::CandidateProposal {
+                round_number,
+                skill_path: cand_90_budget.clone(),
+                description: s("over_budget"),
+                estimated_cost_usd: 2.0,
+                traces: None,
+            })
+        }),
+        None,
+        None,
+    )
+    .expect("budget exit");
+    assert_eq!(
+        budget_exit["verdict"],
+        json!(constants::VERDICT_BUDGET_EXCEEDED)
+    );
+    assert_eq!(budget_exit["saturation"]["saturated"], json!(true));
+    assert_eq!(
+        budget_exit["warnings"],
+        json!([constants::WARNING_SATURATED_SHIFT_TO_COST_LATENCY])
     );
 }
 
@@ -3445,26 +3768,34 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
     assert!(flat.should_revert);
     assert_eq!(flat.verdict, constants::VERDICT_REVERTED_OVERFIT);
     assert_eq!(flat.reason, constants::REASON_OVERFIT_REVERTED);
-    assert!(flat.train_delta > 0.0);
-    assert!(flat.holdout_delta <= 0.0);
 
     let drop = gates::evaluate_overfit(0.5, 1.0, 0.8, 0.4);
     assert!(drop.overfit);
     assert!(drop.should_revert);
     assert_eq!(drop.verdict, constants::VERDICT_REVERTED_OVERFIT);
 
+    let perfect_kept = gates::evaluate_overfit(0.5, 1.0, 1.0, 1.0);
+    assert!(!perfect_kept.overfit);
+    assert!(!perfect_kept.should_revert);
+    assert_eq!(perfect_kept.verdict, constants::VERDICT_PASS);
+
+    let perfect_dropped = gates::evaluate_overfit(0.5, 1.0, 1.0, 0.9);
+    assert!(perfect_dropped.overfit);
+    assert!(perfect_dropped.should_revert);
+    assert_eq!(perfect_dropped.verdict, constants::VERDICT_REVERTED_OVERFIT);
+
     let generalize = gates::evaluate_overfit(0.5, 1.0, 0.6, 0.9);
     assert!(!generalize.overfit);
     assert!(!generalize.should_revert);
     assert_eq!(generalize.verdict, constants::VERDICT_PASS);
 
-    let no_train_gain = gates::evaluate_overfit(0.8, 0.8, 0.6, 0.4);
-    assert!(!no_train_gain.overfit);
-    assert!(!no_train_gain.should_revert);
-
     let invalid = gates::evaluate_overfit(f64::NAN, 1.0, 0.5, 0.5);
     assert!(invalid.should_revert);
     assert_eq!(invalid.reason, constants::REASON_OVERFIT_INVALID_INPUT);
+
+    let out_of_range = gates::evaluate_overfit(0.5, 1.2, 0.5, 0.6);
+    assert!(out_of_range.should_revert);
+    assert_eq!(out_of_range.reason, constants::REASON_OVERFIT_INVALID_INPUT);
 
     let tmp = ScopedTmp::new("af-sel-cd-g5-overfit-train");
     let ext_tmp = ScopedTmp::new("af-sel-cd-g5-overfit-holdout");
@@ -3515,11 +3846,13 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
         "MIT",
         &[],
     );
+    let original_bytes = fs::read(&baseline).expect("read original bytes");
+    let overfit_body = "# Overfit Skill\n\n## Workflow\n\nOverfit candidate contains TRAIN_A and TRAIN_B only with detailed deterministic operational guidance exceeding minimum body length bounds.";
     let overfit_cand = write_skill(
         &tmp.path.join("overfit"),
         "overfit-skill",
         "Verify overfitted candidates auto-revert when holdout does not improve.",
-        "# Overfit Skill\n\n## Workflow\n\nOverfit candidate contains TRAIN_A and TRAIN_B only with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        overfit_body,
         "1.0.0",
         "MIT",
         &[],
@@ -3542,11 +3875,23 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
         repo_root: Some(repo_root()),
         ..Default::default()
     };
+
+    let base_overwrite = baseline.clone();
+    let overfit_bytes = fs::read(&overfit_cand).expect("read overfit bytes");
     let reverted = runner::run_hill_climb(
         &baseline,
         &bench,
         &cfg,
-        Some(runner::make_candidate_list_proposer(vec![overfit_cand])),
+        Some(move |round_number: usize, _inc: &Value| {
+            fs::write(&base_overwrite, &overfit_bytes).expect("overwrite original skill");
+            Some(runner::CandidateProposal {
+                round_number,
+                skill_path: base_overwrite.clone(),
+                description: s("in_place_overfit"),
+                estimated_cost_usd: 0.0,
+                traces: None,
+            })
+        }),
         None,
         None,
     )
@@ -3560,41 +3905,72 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
         json!(constants::EXIT_REVERTED_OVERFIT)
     );
     assert_eq!(reverted["patchAllowed"], json!(false));
+    assert_eq!(reverted["restoredOriginalSkill"], json!(true));
+    assert_eq!(reverted["skillFileOverwrittenAndRestored"], json!(true));
+    assert_eq!(fs::read(&baseline).expect("restored"), original_bytes);
+    assert_eq!(reverted["rounds"][0]["decision"], json!("reverted"));
+    assert_eq!(reverted["rounds"][0]["accepted"], json!(false));
     assert_eq!(
-        reverted["incumbentSkillPath"],
-        json!(baseline.display().to_string())
-    );
-    assert_eq!(
-        reverted["revertedToSkillPath"],
-        json!(baseline.display().to_string())
+        reverted["rounds"][0]["revertReason"],
+        json!(constants::VERDICT_REVERTED_OVERFIT)
     );
     assert_eq!(reverted["finalScore"], reverted["baselineScore"]);
     assert_eq!(reverted["revertedCandidateScore"], json!(1.0));
     assert_eq!(reverted["overfitVerdict"]["overfit"], json!(true));
-    assert!(
-        reverted["overfitVerdict"]["trainDelta"]
-            .as_f64()
-            .expect("td")
-            > 0.0
-    );
-    assert!(
-        reverted["overfitVerdict"]["holdoutDelta"]
-            .as_f64()
-            .expect("hd")
-            < 0.0
-    );
 
     let promoted = runner::run_hill_climb(
         &baseline,
         &bench,
         &cfg,
-        Some(runner::make_candidate_list_proposer(vec![good_cand])),
+        Some(runner::make_candidate_list_proposer(vec![
+            good_cand.clone(),
+        ])),
         None,
         None,
     )
     .expect("generalizing run");
     assert_eq!(promoted["verdict"], json!(constants::VERDICT_PASS));
     assert_eq!(promoted["overfitVerdict"]["overfit"], json!(false));
+
+    let perfect_holdout_dir = ext_tmp.path.join("holdout-perfect");
+    let perfect_manifest = write_sealed_holdout_dir(&perfect_holdout_dir, 10, "SHARED_HOLD");
+    let perfect_base = write_skill(
+        &tmp.path.join("pbase"),
+        "overfit-skill",
+        "Verify perfect holdout maintained across train improvement is allowed.",
+        "# Overfit Skill\n\n## Workflow\n\nBaseline contains TRAIN_A and SHARED_HOLD with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let perfect_cand = write_skill(
+        &tmp.path.join("pcand"),
+        "overfit-skill",
+        "Verify perfect holdout maintained across train improvement is allowed.",
+        "# Overfit Skill\n\n## Workflow\n\nCandidate contains TRAIN_A TRAIN_B and SHARED_HOLD with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let perfect_cfg = runner::HillClimbConfig {
+        max_rounds: 1,
+        external_holdout_dir: Some(perfect_holdout_dir),
+        holdout_manifest: Some(perfect_manifest),
+        require_sealed_holdout: true,
+        repo_root: Some(repo_root()),
+        ..Default::default()
+    };
+    let perfect_res = runner::run_hill_climb(
+        &perfect_base,
+        &bench,
+        &perfect_cfg,
+        Some(runner::make_candidate_list_proposer(vec![perfect_cand])),
+        None,
+        None,
+    )
+    .expect("perfect holdout run");
+    assert_eq!(perfect_res["verdict"], json!(constants::VERDICT_PASS));
+    assert_eq!(perfect_res["overfitVerdict"]["overfit"], json!(false));
 
     let partial_bench = write_benchmark(
         &tmp.path.join("partial-bench.json"),
@@ -3620,7 +3996,9 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
         &baseline,
         &partial_bench,
         &cfg,
-        Some(runner::make_candidate_list_proposer(vec![partial_overfit])),
+        Some(runner::make_candidate_list_proposer(vec![
+            partial_overfit.clone(),
+        ])),
         None,
         None,
     )
@@ -3630,12 +4008,72 @@ fn cd_g5_overfit_auto_rollback_verdict_reverted_overfit() {
         json!(constants::VERDICT_REVERTED_OVERFIT)
     );
     assert_eq!(
-        partial_reverted["incumbentSkillPath"],
-        json!(baseline.display().to_string())
-    );
-    assert_eq!(
         partial_reverted["overfitVerdict"]["holdoutDelta"],
         json!(0.0)
+    );
+    assert_eq!(partial_reverted["rounds"][0]["decision"], json!("reverted"));
+
+    let budget_overfit_cfg = runner::HillClimbConfig {
+        max_rounds: 2,
+        layer: 1,
+        budget_usd: 1.0,
+        executor_model: s("model-alpha-1"),
+        judge_model: s("model-beta-2"),
+        external_holdout_dir: Some(holdout_dir),
+        holdout_manifest: Some(manifest_path),
+        require_sealed_holdout: true,
+        repo_root: Some(repo_root()),
+        ..Default::default()
+    };
+    let budget_overfit = runner::run_hill_climb(
+        &baseline,
+        &partial_bench,
+        &budget_overfit_cfg,
+        Some(move |round_number: usize, _inc: &Value| {
+            Some(runner::CandidateProposal {
+                round_number,
+                skill_path: partial_overfit.clone(),
+                description: s("partial_then_over_budget"),
+                estimated_cost_usd: if round_number == 1 { 0.5 } else { 1.0 },
+                traces: None,
+            })
+        }),
+        None,
+        None,
+    )
+    .expect("budget overfit run");
+    assert_eq!(
+        budget_overfit["verdict"],
+        json!(constants::VERDICT_REVERTED_OVERFIT)
+    );
+    assert_eq!(budget_overfit["rounds"][0]["decision"], json!("reverted"));
+
+    let partial_good = write_skill(
+        &tmp.path.join("partial-good"),
+        "overfit-skill",
+        "Verify partial train improvement with holdout gain preserves holdout verdict.",
+        "# Overfit Skill\n\n## Workflow\n\nPartial good contains TRAIN_A TRAIN_B HOLDOUT_A HOLDOUT_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let partial_good_res = runner::run_hill_climb(
+        &baseline,
+        &partial_bench,
+        &cfg,
+        Some(runner::make_candidate_list_proposer(vec![partial_good])),
+        None,
+        None,
+    )
+    .expect("partial good run");
+    assert_eq!(
+        partial_good_res["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(partial_good_res["overfitVerdict"]["overfit"], json!(false));
+    assert_eq!(
+        partial_good_res["holdoutVerdict"]["reason"],
+        json!("sealed_holdout_verified")
     );
 }
 
@@ -3649,17 +4087,28 @@ fn cd_g5_stall_non_edit_root_cause_bucketing() {
     assert_eq!(not_stalled.primary_root_cause, "none");
     assert!(not_stalled.root_causes.is_empty());
 
-    let stale_only = gates::classify_stall_root_causes(&gates::StallSignals {
+    let unexplained = gates::classify_stall_root_causes(&gates::StallSignals {
         consecutive_stalls: 2,
         ..Default::default()
     });
-    assert!(stale_only.stalled);
+    assert!(unexplained.stalled);
     assert_eq!(
-        stale_only.primary_root_cause,
-        constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR
+        unexplained.primary_root_cause,
+        constants::STALL_ROOT_CAUSE_UNEXPLAINED
     );
     assert_eq!(
-        stale_only.root_causes,
+        unexplained.root_causes,
+        vec![constants::STALL_ROOT_CAUSE_UNEXPLAINED]
+    );
+
+    let stale_with_evidence = gates::classify_stall_root_causes(&gates::StallSignals {
+        consecutive_stalls: 2,
+        stale_model_prior_detected: true,
+        ..Default::default()
+    });
+    assert!(stale_with_evidence.stalled);
+    assert_eq!(
+        stale_with_evidence.root_causes,
         vec![constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR]
     );
 
@@ -3709,36 +4158,57 @@ fn cd_g5_stall_non_edit_root_cause_bucketing() {
     let baseline = write_skill(
         &tmp.path.join("base"),
         "stall-skill",
-        "Verify unexplained consecutive stalls are bucketed as stale_model_prior.",
+        "Verify unexplained consecutive stalls are distinct from stale_model_prior.",
         "# Stall Skill\n\n## Workflow\n\nBaseline contains TOK_A only with detailed deterministic operational guidance exceeding minimum body length bounds.",
         "1.0.0",
         "MIT",
         &[],
     );
-    let res = runner::run_hill_climb(
+    let unexplained_res = runner::run_hill_climb(
         &baseline,
         &bench,
         &runner::HillClimbConfig {
             max_rounds: 2,
             ..Default::default()
         },
-        Some(runner::make_candidate_list_proposer(vec![
-            baseline.clone(),
-            baseline.clone(),
-        ])),
+        None::<fn(usize, &Value) -> Option<runner::CandidateProposal>>,
         None,
         None,
     )
-    .expect("stall run");
-    assert_eq!(res["verdict"], json!(constants::VERDICT_ESCALATE_STEP_BACK));
-    assert_eq!(res["stallDiagnosis"]["stalled"], json!(true));
-    assert_eq!(res["stallDiagnosis"]["consecutiveStalls"], json!(2));
+    .expect("no_candidate stall run");
     assert_eq!(
-        res["stallDiagnosis"]["rootCauses"],
-        json!([constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR])
+        unexplained_res["verdict"],
+        json!(constants::VERDICT_ESCALATE_STEP_BACK)
+    );
+    assert_eq!(unexplained_res["stallDiagnosis"]["stalled"], json!(true));
+    assert_eq!(
+        unexplained_res["stallDiagnosis"]["consecutiveStalls"],
+        json!(2)
     );
     assert_eq!(
-        res["stallDiagnosis"]["primaryRootCause"],
-        json!(constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR)
+        unexplained_res["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_UNEXPLAINED])
+    );
+
+    let prior_trace = json!({ "staleModelPrior": true });
+    let prior_res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &runner::HillClimbConfig {
+            max_rounds: 2,
+            ..Default::default()
+        },
+        Some(runner::make_candidate_list_proposer_with_traces(
+            vec![baseline.clone(), baseline.clone()],
+            vec![Some(prior_trace.clone()), Some(prior_trace)],
+        )),
+        None,
+        None,
+    )
+    .expect("stale prior stall run");
+    assert_eq!(prior_res["stallDiagnosis"]["stalled"], json!(true));
+    assert_eq!(
+        prior_res["stallDiagnosis"]["rootCauses"],
+        json!([constants::STALL_ROOT_CAUSE_STALE_MODEL_PRIOR])
     );
 }
