@@ -6,6 +6,7 @@ use std::process::Command;
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, lex_source};
+use crate::text::parallel_flat_map;
 use serde_json::Value;
 
 pub const UNRUN_TESTS_RULE: &str = "unrun-tests-shrink-only";
@@ -492,6 +493,9 @@ fn attribute_marks_test(inner: &str) -> bool {
 }
 
 pub fn has_test_marker(src: &str) -> bool {
+    if !src.contains('#') || !src.contains("test") {
+        return false;
+    }
     let lexed = lex_source(Language::Rust, src);
     let code = lexed.code_no_strings.as_str();
     let bytes = code.as_bytes();
@@ -830,6 +834,9 @@ fn collect_transitive_mod_files(root_file: &Path, skip_cfg: bool) -> BTreeSet<Pa
         let Ok(src) = fs::read_to_string(&file) else {
             continue;
         };
+        if !src.contains("mod") {
+            continue;
+        }
         let Ok(parsed) = syn::parse_file(&src) else {
             continue;
         };
@@ -914,7 +921,7 @@ fn check_autotests_false_orphans(
     runs: &[CiRun],
     violations: &mut Vec<Violation>,
 ) {
-    for krate in crates {
+    let uncovered = parallel_flat_map(crates, 2, |krate, out| {
         let mut covered = BTreeSet::new();
         for (id, target) in targets {
             if target.manifest != krate.manifest
@@ -936,38 +943,65 @@ fn check_autotests_false_orphans(
             if targets.contains_key(&rel) {
                 continue;
             }
-            if candidate_has_test_marker(&candidate) {
-                violations.push(Violation {
-                    rule: UNRUN_TESTS_RULE,
-                    path: rel.clone(),
-                    line: 1,
-                    message: format!(
-                        "test file `{rel}` in crate `{}` (with `autotests = false`) is neither an active CI-run `[[test]]` target nor included by one via `mod`/`#[path]`; wire it into `tests/suite/all.rs` or add a CI-run `[[test]]` entry (ADR-0029 §3.1)",
-                        krate.package
-                    ),
-                });
-            }
+            out.push((krate.package.clone(), candidate, rel));
         }
-    }
+    });
+    let found = parallel_flat_map(&uncovered, 8, |(package, candidate, rel), out| {
+        if candidate_has_test_marker(candidate) {
+            out.push(Violation {
+                rule: UNRUN_TESTS_RULE,
+                path: rel.clone(),
+                line: 1,
+                message: format!(
+                    "test file `{rel}` in crate `{package}` (with `autotests = false`) is neither an active CI-run `[[test]]` target nor included by one via `mod`/`#[path]`; wire it into `tests/suite/all.rs` or add a CI-run `[[test]]` entry (ADR-0029 §3.1)"
+                ),
+            });
+        }
+    });
+    violations.extend(found);
 }
 
 fn enumerate_test_targets_with_crates(
     repo_root: &Path,
 ) -> Result<(BTreeMap<String, TestTarget>, Vec<AutotestsFalseCrate>), String> {
-    let mut targets = BTreeMap::new();
-    let mut autotests_false_crates = Vec::new();
     let manifests: [(&str, Option<&[&str]>); 2] = [
         (SERVER_MANIFEST, None),
         (GPUI_MANIFEST, Some(&GPUI_PACKAGES)),
     ];
-    for (manifest, only) in manifests {
-        if !repo_root.join(manifest).is_file() {
-            if manifest == SERVER_MANIFEST {
-                return Err(format!("{SERVER_MANIFEST} is missing"));
-            }
-            continue;
+    type LoadedManifest<'a> = (&'a str, Option<&'a [&'a str]>, Value);
+    let loaded: Vec<Result<Option<LoadedManifest<'_>>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = manifests
+            .into_iter()
+            .map(|(manifest, only)| {
+                scope.spawn(move || {
+                    if !repo_root.join(manifest).is_file() {
+                        if manifest == SERVER_MANIFEST {
+                            return Err(format!("{SERVER_MANIFEST} is missing"));
+                        }
+                        return Ok(None);
+                    }
+                    let metadata = cargo_metadata(repo_root, manifest)?;
+                    Ok(Some((manifest, only, metadata)))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+            })
+            .collect()
+    });
+    let mut packages_to_scan: Vec<(&str, &Value)> = Vec::new();
+    let mut metadata_list = Vec::new();
+    for item in loaded {
+        if let Some(entry) = item? {
+            metadata_list.push(entry);
         }
-        let metadata = cargo_metadata(repo_root, manifest)?;
+    }
+    let mut autotests_false_crates = Vec::new();
+    for (manifest, only, metadata) in &metadata_list {
         for package in metadata
             .get("packages")
             .and_then(Value::as_array)
@@ -983,14 +1017,20 @@ fn enumerate_test_targets_with_crates(
                 && let Some(dir) = Path::new(manifest_path).parent()
             {
                 autotests_false_crates.push(AutotestsFalseCrate {
-                    manifest: manifest.to_string(),
+                    manifest: (*manifest).to_string(),
                     package: name.to_string(),
                     dir: dir.to_path_buf(),
                 });
             }
-            collect_package_targets(repo_root, manifest, package, &mut targets);
+            packages_to_scan.push((*manifest, package));
         }
     }
+    let collected = parallel_flat_map(&packages_to_scan, 4, |(manifest, package), out| {
+        let mut local = BTreeMap::new();
+        collect_package_targets(repo_root, manifest, package, &mut local);
+        out.extend(local);
+    });
+    let targets = collected.into_iter().collect();
     Ok((targets, autotests_false_crates))
 }
 
@@ -1022,11 +1062,22 @@ pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>)
         )));
         return;
     }
-    let output = Command::new("bash")
-        .arg(root.join(CI_SCRIPT))
-        .arg("--print-ssot")
-        .current_dir(&root)
-        .output();
+    let (output, enum_res) = std::thread::scope(|scope| {
+        let ssot_handle = scope.spawn(|| {
+            Command::new("bash")
+                .arg(root.join(CI_SCRIPT))
+                .arg("--print-ssot")
+                .current_dir(&root)
+                .output()
+        });
+        let enum_res = enumerate_test_targets_with_crates(&root);
+        let output = ssot_handle.join().unwrap_or_else(|_| {
+            Err(std::io::Error::other(
+                "worker thread panicked while running --print-ssot",
+            ))
+        });
+        (output, enum_res)
+    });
     let ssot = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         Ok(out) => {
@@ -1056,7 +1107,7 @@ pub fn check_unrun_tests_repo(repo_root: &Path, violations: &mut Vec<Violation>)
         )));
         return;
     }
-    let (targets, autotests_false_crates) = match enumerate_test_targets_with_crates(&root) {
+    let (targets, autotests_false_crates) = match enum_res {
         Ok(result) => result,
         Err(err) => {
             violations.push(script_violation(err));

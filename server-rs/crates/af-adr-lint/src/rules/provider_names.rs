@@ -6,7 +6,7 @@ use super::doc_refs::tracked_files;
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus, HunkLine};
 use crate::lexer::{Language, LexedFile, lex_source};
-use crate::text::{is_word_end, is_word_start};
+use crate::text::{AsciiNeedleSet, is_word_end, is_word_start, parallel_flat_map};
 
 pub const PROVIDER_NAMES_RULE: &str = "provider-name-shrink-only";
 pub const PROVIDER_NAMES_LIST: &str = "tools/provider-name-branch-pending.txt";
@@ -217,16 +217,58 @@ pub struct ProviderNameUse {
     pub first_line: usize,
 }
 
-fn may_contain_provider_name(source: &str, names: &[RegisteredName]) -> bool {
-    let lower = source.to_ascii_lowercase();
-    names.iter().any(|name| {
-        lower.contains(&name.id.to_ascii_lowercase())
-            || lower.contains(&name.variant.to_ascii_lowercase())
-            || name
-                .aliases
+struct ProviderPrecheck {
+    rust_strings: Vec<String>,
+    rust_variants: Vec<String>,
+    other_needles: AsciiNeedleSet,
+}
+
+impl ProviderPrecheck {
+    fn new(names: &[RegisteredName]) -> Self {
+        let mut rust_strings = Vec::new();
+        let mut rust_variants = Vec::new();
+        let mut raw_other = Vec::new();
+        for name in names {
+            rust_strings.push(name.id.clone());
+            rust_variants.push(format!("::{}", name.variant));
+            raw_other.push(name.id.as_bytes().to_vec());
+            raw_other.push(name.variant.as_bytes().to_vec());
+            for alias in &name.aliases {
+                rust_strings.push(alias.clone());
+                raw_other.push(alias.as_bytes().to_vec());
+            }
+        }
+        Self {
+            rust_strings,
+            rust_variants,
+            other_needles: AsciiNeedleSet::new(raw_other),
+        }
+    }
+
+    fn matches(&self, language: Language, source: &str) -> bool {
+        if language == Language::Rust {
+            let has_variant = self
+                .rust_variants
                 .iter()
-                .any(|alias| lower.contains(&alias.to_ascii_lowercase()))
-    })
+                .any(|variant| source.contains(variant.as_str()));
+            if has_variant {
+                return true;
+            }
+            let has_quote = source.contains('"');
+            if !has_quote {
+                return false;
+            }
+            return source.contains("\\x")
+                || source.contains("\\u")
+                || source.contains("\\\n")
+                || source.contains("\\\r")
+                || self
+                    .rust_strings
+                    .iter()
+                    .any(|needle| source.contains(needle.as_str()));
+        }
+        self.other_needles.matches(source.as_bytes())
+    }
 }
 
 pub fn collect_provider_name_uses(
@@ -234,26 +276,27 @@ pub fn collect_provider_name_uses(
     tracked: &[String],
     names: &[RegisteredName],
 ) -> BTreeMap<String, ProviderNameUse> {
-    let mut uses = BTreeMap::new();
-    for path in tracked {
-        let Some(language) = Language::from_path(path) else {
-            continue;
-        };
-        if !is_product_code(path) || is_adapter(path, names) {
-            continue;
-        }
+    let precheck = ProviderPrecheck::new(names);
+    let candidates: Vec<(&String, Language)> = tracked
+        .iter()
+        .filter_map(|path| {
+            let language = Language::from_path(path)?;
+            (is_product_code(path) && !is_adapter(path, names)).then_some((path, language))
+        })
+        .collect();
+    let entries = parallel_flat_map(&candidates, 16, |(path, language), out| {
         let Ok(source) = fs::read_to_string(repo_root.join(path)) else {
-            continue;
+            return;
         };
-        if !may_contain_provider_name(&source, names) {
-            continue;
+        if !precheck.matches(*language, &source) {
+            return;
         }
-        let (count, first_line) = count_provider_names(language, &source, names);
+        let (count, first_line) = count_provider_names(*language, &source, names);
         if count > 0 {
-            uses.insert(path.clone(), ProviderNameUse { count, first_line });
+            out.push(((*path).clone(), ProviderNameUse { count, first_line }));
         }
-    }
-    uses
+    });
+    entries.into_iter().collect()
 }
 
 pub fn render_provider_names_pending(uses: &BTreeMap<String, ProviderNameUse>) -> String {
@@ -332,7 +375,10 @@ pub fn check_provider_names_state(
     }
 }
 
-pub fn scan_provider_names(repo_root: &Path) -> Result<BTreeMap<String, ProviderNameUse>, String> {
+pub(crate) fn scan_provider_names_with_tracked(
+    repo_root: &Path,
+    tracked: &[String],
+) -> Result<BTreeMap<String, ProviderNameUse>, String> {
     let registry = fs::read_to_string(repo_root.join(PROVIDER_REGISTRY_SOURCE))
         .map_err(|err| format!("could not read {PROVIDER_REGISTRY_SOURCE}: {err}"))?;
     let names = registered_names(&registry);
@@ -341,11 +387,29 @@ pub fn scan_provider_names(repo_root: &Path) -> Result<BTreeMap<String, Provider
             "no registered provider found in {PROVIDER_REGISTRY_SOURCE}"
         ));
     }
-    Ok(collect_provider_name_uses(
-        repo_root,
-        &tracked_files(repo_root)?,
-        &names,
-    ))
+    Ok(collect_provider_name_uses(repo_root, tracked, &names))
+}
+
+pub fn scan_provider_names(repo_root: &Path) -> Result<BTreeMap<String, ProviderNameUse>, String> {
+    scan_provider_names_with_tracked(repo_root, &tracked_files(repo_root)?)
+}
+
+pub(crate) fn check_provider_names_repo_with_tracked(
+    repo_root: &Path,
+    tracked: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    let list_path = repo_root.join(PROVIDER_NAMES_LIST);
+    if !list_path.exists() && !repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists() {
+        return;
+    }
+    match scan_provider_names_with_tracked(repo_root, tracked) {
+        Ok(uses) => {
+            let list = fs::read_to_string(&list_path).ok();
+            check_provider_names_state(&uses, list.as_deref(), violations);
+        }
+        Err(message) => violations.push(list_violation(1, message)),
+    }
 }
 
 pub fn check_provider_names_repo(repo_root: &Path, violations: &mut Vec<Violation>) {
@@ -470,18 +534,10 @@ mod tests {
         assert_eq!(names[0].variant, "AgyVariant");
         assert_eq!(names[0].id, "agy");
         assert_eq!(names[0].aliases, ["antigravity", "agy-legacy"]);
-        assert!(super::may_contain_provider_name(
-            "const s = \"antigravity\";",
-            &names
-        ));
-        assert!(super::may_contain_provider_name(
-            "fn f(p: P) -> bool { p == P::AgyVariant }",
-            &names
-        ));
-        assert!(!super::may_contain_provider_name(
-            "fn f() -> bool { true }",
-            &names
-        ));
+        let precheck = super::ProviderPrecheck::new(&names);
+        assert!(precheck.matches(Language::Rust, "const s = \"antigravity\";"));
+        assert!(precheck.matches(Language::Rust, "fn f(p: P) -> bool { p == P::AgyVariant }"));
+        assert!(!precheck.matches(Language::Rust, "fn f() -> bool { true }"));
     }
 
     #[test]

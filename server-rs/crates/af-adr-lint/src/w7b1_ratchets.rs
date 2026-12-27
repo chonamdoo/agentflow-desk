@@ -7,7 +7,7 @@ use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
 use crate::rules::{is_gpui_ui_crate_src_path, is_test_path};
-use crate::text::{is_word_end, is_word_start};
+use crate::text::{is_word_end, is_word_start, parallel_flat_map_try};
 
 pub const NOT_BUILT_ZERO_RULE: &str = "ADR-0027-NOT-BUILT-ZERO";
 pub const G1_PENDING_ZERO_RULE: &str = "ADR-0029-G1-PENDING-ZERO";
@@ -588,9 +588,16 @@ pub fn check_class_ab_and_unship_diff(
                 &synth
             }
         };
-        let lexed = lex_source(language, src);
-
         if is_class_a_core_path(path) {
+            if !src.contains("AFDESK_B_OFF")
+                && !src.contains("AF_B_OFF")
+                && !src.contains("CLASS_B_OFF_ENV")
+                && !src.contains("class_b")
+                && !CLASS_B_MODULE_IMPORTS.iter().any(|m| src.contains(m))
+            {
+                continue;
+            }
+            let lexed = lex_source(language, src);
             for &line_no in &added {
                 if lexed.is_line_in_test(line_no) {
                     continue;
@@ -613,10 +620,23 @@ pub fn check_class_ab_and_unship_diff(
             continue;
         }
 
+        let name_marks_class_b =
+            file_diff.status == FileStatus::Added && file_name_marks_class_b(path);
+        if !name_marks_class_b
+            && !src.contains("CLASS_B_OFF_ENV")
+            && !src.contains("AFDESK_B_OFF")
+            && !src.contains("AF_B_OFF")
+            && !src.contains("class_b")
+            && !src.contains("ClassB")
+        {
+            continue;
+        }
+        let lexed = lex_source(language, src);
+
         let mut first_class_b_line: Option<usize> = None;
         let mut introduces_toggle_or_mod = false;
 
-        if file_diff.status == FileStatus::Added && file_name_marks_class_b(path) {
+        if name_marks_class_b {
             first_class_b_line = added.iter().copied().next();
             introduces_toggle_or_mod = true;
         }
@@ -678,6 +698,7 @@ pub fn check_class_ab_repo_isolation(
             }
         }
     }
+    let mut targets = Vec::new();
     for prefix in &scan_dirs {
         let dir = repo_root.join(prefix);
         if !dir.is_dir() {
@@ -686,31 +707,43 @@ pub fn check_class_ab_repo_isolation(
         let mut files = Vec::new();
         walk_dir_skipping(&dir, repo_root, WALK_SKIP, &mut files)?;
         for (full, rel) in files {
-            if !rel.ends_with(".rs") || is_test_path(&rel) {
-                continue;
-            }
-            let src = match fs::read_to_string(&full) {
-                Ok(text) => text,
-                Err(err) => return Err(format!("failed to read {rel}: {err}")),
-            };
-            let lexed = lex_source(Language::Rust, &src);
-            for line_no in 1..=lexed.lines.len() {
-                if lexed.is_line_in_test(line_no) {
-                    continue;
-                }
-                if let Some(view) = lexed.line_view(line_no)
-                    && line_violates_class_a_isolation(&view.code_only)
-                {
-                    violations.push(Violation {
-                        rule: RepoGuardRule::ClassABBoundary.as_str(),
-                        path: rel.clone(),
-                        line: line_no,
-                        message: "Class A core module must never reference Class B toggles or modules (ADR-0002 §2.3)".to_string(),
-                    });
-                }
+            if rel.ends_with(".rs") && !is_test_path(&rel) {
+                targets.push((full, rel));
             }
         }
     }
+    let found = parallel_flat_map_try(&targets, 16, |(full, rel), local| {
+        let src = match fs::read_to_string(full) {
+            Ok(text) => text,
+            Err(err) => return Err(format!("failed to read {rel}: {err}")),
+        };
+        if !src.contains("AFDESK_B_OFF")
+            && !src.contains("AF_B_OFF")
+            && !src.contains("CLASS_B_OFF_ENV")
+            && !src.contains("class_b")
+            && !CLASS_B_MODULE_IMPORTS.iter().any(|m| src.contains(m))
+        {
+            return Ok(());
+        }
+        let lexed = lex_source(Language::Rust, &src);
+        for line_no in 1..=lexed.lines.len() {
+            if lexed.is_line_in_test(line_no) {
+                continue;
+            }
+            if let Some(view) = lexed.line_view(line_no)
+                && line_violates_class_a_isolation(&view.code_only)
+            {
+                local.push(Violation {
+                    rule: RepoGuardRule::ClassABBoundary.as_str(),
+                    path: rel.clone(),
+                    line: line_no,
+                    message: "Class A core module must never reference Class B toggles or modules (ADR-0002 §2.3)".to_string(),
+                });
+            }
+        }
+        Ok(())
+    })?;
+    violations.extend(found);
     Ok(())
 }
 

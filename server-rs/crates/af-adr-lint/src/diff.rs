@@ -366,7 +366,7 @@ pub fn load_source_tree_rs_files(
                     .filter(|p| p.ends_with(".rs"))
                     .map(ToString::to_string)
                     .collect();
-                load_git_batch_blobs(repo_root, "", &paths, require_test_hint, &mut out);
+                load_git_batch_blobs(repo_root, "", &paths, require_test_hint, false, &mut out);
             }
         }
         DiffSource::Base(_) => {
@@ -420,7 +420,14 @@ pub fn load_source_tree_rs_files(
                     .filter(|p| p.ends_with(".rs"))
                     .map(ToString::to_string)
                     .collect();
-                load_git_batch_blobs(repo_root, &right_ref, &paths, require_test_hint, &mut out);
+                load_git_batch_blobs(
+                    repo_root,
+                    &right_ref,
+                    &paths,
+                    require_test_hint,
+                    false,
+                    &mut out,
+                );
             }
         }
         DiffSource::DiffFile(_) => {
@@ -436,11 +443,22 @@ pub fn load_source_tree_rs_files(
     out
 }
 
+pub(crate) fn load_git_batch_blobs_map_lossy(
+    repo_root: &Path,
+    rev_prefix: &str,
+    paths: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    load_git_batch_blobs(repo_root, rev_prefix, paths, false, true, &mut out);
+    out
+}
+
 fn load_git_batch_blobs(
     repo_root: &Path,
     rev_prefix: &str,
     paths: &[String],
     require_test_hint: bool,
+    lossy_utf8: bool,
     out: &mut BTreeMap<String, String>,
 ) {
     if paths.is_empty() {
@@ -512,13 +530,18 @@ fn load_git_batch_blobs(
         if parts[1] != "blob" {
             continue;
         }
-        let Ok(content) = std::str::from_utf8(blob_bytes) else {
-            continue;
+        let content = if lossy_utf8 {
+            String::from_utf8_lossy(blob_bytes).into_owned()
+        } else {
+            let Ok(text) = std::str::from_utf8(blob_bytes) else {
+                continue;
+            };
+            text.to_string()
         };
         if require_test_hint && !content.contains("test") {
             continue;
         }
-        out.insert(path.replace('\\', "/"), content.to_string());
+        out.insert(path.replace('\\', "/"), content);
     }
 }
 

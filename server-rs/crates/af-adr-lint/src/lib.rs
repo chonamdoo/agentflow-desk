@@ -35,11 +35,15 @@ use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{
-    RuleContext, check_doc_refs_list_diff, check_doc_refs_repo, check_file_diff,
-    check_g1_pending_list, check_gallery_pending_list, check_provider_names_list_diff,
-    check_provider_names_repo, check_server_test_time_lists_diff, check_server_test_time_repo,
-    check_unrun_tests_list_diff, check_unrun_tests_repo,
+    DOC_REFS_LIST, DOC_REFS_RULE, DOC_REFS_RULE_SOURCE, PROVIDER_NAMES_LIST, PROVIDER_NAMES_RULE,
+    PROVIDER_NAMES_RULE_SOURCE, RuleContext, check_doc_refs_list_diff,
+    check_doc_refs_repo_with_tracked, check_file_diff, check_g1_pending_list,
+    check_gallery_pending_list, check_provider_names_list_diff,
+    check_provider_names_repo_with_tracked, check_server_test_time_lists_diff,
+    check_server_test_time_repo, check_unrun_tests_list_diff, check_unrun_tests_repo,
+    tracked_files,
 };
+use crate::text::parallel_flat_map;
 use crate::token_baseline::check_design_tokens;
 use crate::w7b1_ratchets::{
     G1_PENDING_PATH, G1_PENDING_ZERO_RULE, G3_PENDING_PATH, G3_PENDING_ZERO_RULE,
@@ -100,77 +104,245 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     let rule_ctx = RuleContext {
         allow_legacy_ts: config.allow_legacy_ts,
     };
-    let mut unrun_tests_checked = false;
-    let mut doc_refs_checked = false;
-    let mut provider_names_checked = false;
-    let mut server_test_time_checked = false;
+    let run_diff_repo_checks = matches!(
+        config.diff_source,
+        Some(DiffSource::Staged | DiffSource::Base(_))
+    );
+    let need_unrun_tests =
+        run_diff_repo_checks || config.check_pending_zero || config.check_repo_guards;
+    let need_doc_refs = run_diff_repo_checks || config.check_repo_guards;
+    let need_provider_names = run_diff_repo_checks || config.check_repo_guards;
+    let need_server_test_time = run_diff_repo_checks || config.check_repo_guards;
+    let (server_test_time_base, server_test_time_staged) = match &config.diff_source {
+        Some(DiffSource::Staged) => ("HEAD".to_string(), true),
+        Some(DiffSource::Base(base)) => (base.clone(), false),
+        _ if config.check_repo_guards => match &config.repo_guards_base {
+            Some(base) => (base.clone(), false),
+            None => ("main".to_string(), false),
+        },
+        _ => ("main".to_string(), false),
+    };
+    let (repo_guard_base, repo_guard_staged) = if let Some(base) = &config.repo_guards_base {
+        (base.clone(), false)
+    } else if matches!(config.diff_source, Some(DiffSource::Staged)) {
+        ("HEAD".to_string(), true)
+    } else if let Some(DiffSource::Base(base)) = &config.diff_source {
+        (base.clone(), false)
+    } else {
+        ("main".to_string(), false)
+    };
 
-    if let Some(source) = &config.diff_source {
-        let diff_text = load_diff_text(&config.repo_root, source)?;
-        let file_diffs = parse_unified_diff(&diff_text);
-        let mut contents = Vec::with_capacity(file_diffs.len());
-        for file_diff in &file_diffs {
-            let content = load_file_content(&config.repo_root, source, file_diff);
-            check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut violations);
-            contents.push(content);
-        }
-        check_gallery_pending_list(&file_diffs, &mut violations);
-        check_unrun_tests_list_diff(&file_diffs, &mut violations);
-        check_doc_refs_list_diff(&file_diffs, &mut violations);
-        check_provider_names_list_diff(&file_diffs, &mut violations);
-        check_server_test_time_lists_diff(&file_diffs, &mut violations);
-        if matches!(source, DiffSource::Staged | DiffSource::Base(_)) {
-            check_unrun_tests_repo(&config.repo_root, &mut violations);
-            unrun_tests_checked = true;
-            check_doc_refs_repo(&config.repo_root, &mut violations);
-            doc_refs_checked = true;
-            check_provider_names_repo(&config.repo_root, &mut violations);
-            provider_names_checked = true;
-            let (base_ref, staged_only) = match source {
-                DiffSource::Staged => (Some("HEAD"), true),
-                DiffSource::Base(base) => (Some(base.as_str()), false),
-                _ => (None, false),
-            };
-            check_server_test_time_repo(&config.repo_root, base_ref, staged_only, &mut violations);
-            server_test_time_checked = true;
-        }
-        check_g1_pending_list(&file_diffs, &mut violations);
-        check_g3_pending_diff(&file_diffs, &mut violations);
-        check_dead_write_baseline_shrink_only(
-            &config.repo_root,
-            &file_diffs,
-            source,
-            &mut violations,
-        )?;
-        let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
-            .iter()
-            .zip(contents.iter())
-            .map(|(diff, content)| (diff, content.as_deref()))
-            .collect();
-        check_rejection_test_pairing(
-            Some((&config.repo_root, source)),
-            &loaded_files,
-            None,
-            &mut violations,
-        );
-        check_class_ab_and_unship_diff(&loaded_files, &mut violations);
-        if config.check_vertical_slice
-            || (!config.skip_vertical_slice_dod
-                && matches!(
-                    source,
-                    DiffSource::Base(_) | DiffSource::Range(_) | DiffSource::DiffFile(_)
-                ))
-        {
-            check_vertical_slice_dod(&loaded_files, &mut violations);
-        }
-        check_pending_file_zero(
-            &config.repo_root,
-            G3_PENDING_PATH,
-            G3_PENDING_ZERO_RULE,
-            false,
-            &mut violations,
-        );
-    }
+    let (diff_res, unrun_res, doc_and_provider_res, server_test_time_res, repo_guard_res) =
+        std::thread::scope(|scope| {
+            let diff_h = config.diff_source.as_ref().map(|source| {
+                scope.spawn(move || -> Result<Vec<Violation>, String> {
+                    let mut local = Vec::new();
+                    let diff_text = load_diff_text(&config.repo_root, source)?;
+                    let file_diffs = parse_unified_diff(&diff_text);
+                    let per_file = parallel_flat_map(&file_diffs, 8, |file_diff, out| {
+                        let content = load_file_content(&config.repo_root, source, file_diff);
+                        let mut fv = Vec::new();
+                        check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut fv);
+                        out.push((content, fv));
+                    });
+                    let mut contents = Vec::with_capacity(file_diffs.len());
+                    for (content, fv) in per_file {
+                        local.extend(fv);
+                        contents.push(content);
+                    }
+                    check_gallery_pending_list(&file_diffs, &mut local);
+                    check_unrun_tests_list_diff(&file_diffs, &mut local);
+                    check_doc_refs_list_diff(&file_diffs, &mut local);
+                    check_provider_names_list_diff(&file_diffs, &mut local);
+                    check_server_test_time_lists_diff(&file_diffs, &mut local);
+                    check_g1_pending_list(&file_diffs, &mut local);
+                    check_g3_pending_diff(&file_diffs, &mut local);
+                    check_dead_write_baseline_shrink_only(
+                        &config.repo_root,
+                        &file_diffs,
+                        source,
+                        &mut local,
+                    )?;
+                    let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
+                        .iter()
+                        .zip(contents.iter())
+                        .map(|(diff, content)| (diff, content.as_deref()))
+                        .collect();
+                    check_rejection_test_pairing(
+                        Some((&config.repo_root, source)),
+                        &loaded_files,
+                        None,
+                        &mut local,
+                    );
+                    check_class_ab_and_unship_diff(&loaded_files, &mut local);
+                    if config.check_vertical_slice
+                        || (!config.skip_vertical_slice_dod
+                            && matches!(
+                                source,
+                                DiffSource::Base(_)
+                                    | DiffSource::Range(_)
+                                    | DiffSource::DiffFile(_)
+                            ))
+                    {
+                        check_vertical_slice_dod(&loaded_files, &mut local);
+                    }
+                    check_pending_file_zero(
+                        &config.repo_root,
+                        G3_PENDING_PATH,
+                        G3_PENDING_ZERO_RULE,
+                        false,
+                        &mut local,
+                    );
+                    Ok(local)
+                })
+            });
+
+            let unrun_h = need_unrun_tests.then(|| {
+                scope.spawn(|| -> Vec<Violation> {
+                    let mut local = Vec::new();
+                    check_unrun_tests_repo(&config.repo_root, &mut local);
+                    local
+                })
+            });
+
+            let tracked_needed = (need_doc_refs
+                && (config.repo_root.join(DOC_REFS_LIST).exists()
+                    || config.repo_root.join(DOC_REFS_RULE_SOURCE).exists()))
+                || (need_provider_names
+                    && (config.repo_root.join(PROVIDER_NAMES_LIST).exists()
+                        || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists()));
+            let doc_and_provider_h = tracked_needed.then(|| {
+                scope.spawn(|| -> Result<(Vec<Violation>, Vec<Violation>), String> {
+                    let tracked = match tracked_files(&config.repo_root) {
+                        Ok(t) => t,
+                        Err(message) => {
+                            let mut dv = Vec::new();
+                            let mut pv = Vec::new();
+                            if need_doc_refs
+                                && (config.repo_root.join(DOC_REFS_LIST).exists()
+                                    || config.repo_root.join(DOC_REFS_RULE_SOURCE).exists())
+                            {
+                                dv.push(Violation {
+                                    rule: DOC_REFS_RULE,
+                                    path: DOC_REFS_LIST.to_string(),
+                                    line: 1,
+                                    message: message.clone(),
+                                });
+                            }
+                            if need_provider_names
+                                && (config.repo_root.join(PROVIDER_NAMES_LIST).exists()
+                                    || config.repo_root.join(PROVIDER_NAMES_RULE_SOURCE).exists())
+                            {
+                                pv.push(Violation {
+                                    rule: PROVIDER_NAMES_RULE,
+                                    path: PROVIDER_NAMES_LIST.to_string(),
+                                    line: 1,
+                                    message,
+                                });
+                            }
+                            return Ok((dv, pv));
+                        }
+                    };
+                    std::thread::scope(|inner| {
+                        let dh = need_doc_refs.then(|| {
+                            inner.spawn(|| {
+                                let mut local = Vec::new();
+                                check_doc_refs_repo_with_tracked(
+                                    &config.repo_root,
+                                    &tracked,
+                                    &mut local,
+                                );
+                                local
+                            })
+                        });
+                        let ph = need_provider_names.then(|| {
+                            inner.spawn(|| {
+                                let mut local = Vec::new();
+                                check_provider_names_repo_with_tracked(
+                                    &config.repo_root,
+                                    &tracked,
+                                    &mut local,
+                                );
+                                local
+                            })
+                        });
+                        let dv = dh
+                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                            .transpose()?
+                            .unwrap_or_default();
+                        let pv = ph
+                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                            .transpose()?
+                            .unwrap_or_default();
+                        Ok((dv, pv))
+                    })
+                })
+            });
+
+            let server_tt_h = need_server_test_time.then(|| {
+                let base = server_test_time_base.clone();
+                scope.spawn(move || -> Vec<Violation> {
+                    let mut local = Vec::new();
+                    check_server_test_time_repo(
+                        &config.repo_root,
+                        Some(&base),
+                        server_test_time_staged,
+                        &mut local,
+                    );
+                    local
+                })
+            });
+
+            let rg_h = config.check_repo_guards.then(|| {
+                let base = repo_guard_base.clone();
+                scope.spawn(move || -> Result<Vec<Violation>, String> {
+                    let mut local = Vec::new();
+                    let guard_cfg =
+                        RepoGuardConfig::new(config.repo_root.clone(), base, repo_guard_staged);
+                    check_repo_guards(&guard_cfg, &mut local)?;
+                    Ok(local)
+                })
+            });
+
+            let diff_res = diff_h
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+                })
+                .unwrap_or_else(|| Ok(Vec::new()));
+            let unrun_res = unrun_h
+                .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                .unwrap_or_else(|| Ok(Vec::new()));
+            let doc_and_provider_res = doc_and_provider_h
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+                })
+                .unwrap_or_else(|| Ok((Vec::new(), Vec::new())));
+            let server_test_time_res = server_tt_h
+                .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))
+                .unwrap_or_else(|| Ok(Vec::new()));
+            let repo_guard_res = rg_h
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
+                })
+                .unwrap_or_else(|| Ok(Vec::new()));
+            (
+                diff_res,
+                unrun_res,
+                doc_and_provider_res,
+                server_test_time_res,
+                repo_guard_res,
+            )
+        });
+
+    violations.extend(diff_res?);
+    violations.extend(unrun_res?);
+    let (doc_ref_violations, provider_violations) = doc_and_provider_res?;
+    violations.extend(doc_ref_violations);
+    violations.extend(provider_violations);
+    violations.extend(server_test_time_res?);
 
     if config.check_manifests {
         check_all_manifests(&config.repo_root, &mut violations);
@@ -185,10 +357,6 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     }
 
     if config.check_pending_zero {
-        if !unrun_tests_checked {
-            check_unrun_tests_repo(&config.repo_root, &mut violations);
-            unrun_tests_checked = true;
-        }
         check_capability_not_built_repo(&config.repo_root, NOT_BUILT_ZERO_RULE, &mut violations)?;
         check_pending_file_zero(
             &config.repo_root,
@@ -214,36 +382,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
         )?;
     }
 
-    if config.check_repo_guards {
-        if !unrun_tests_checked {
-            check_unrun_tests_repo(&config.repo_root, &mut violations);
-        }
-        if !doc_refs_checked {
-            check_doc_refs_repo(&config.repo_root, &mut violations);
-        }
-        if !provider_names_checked {
-            check_provider_names_repo(&config.repo_root, &mut violations);
-        }
-        let (base_ref, staged_only) = if let Some(base) = &config.repo_guards_base {
-            (base.clone(), false)
-        } else if matches!(config.diff_source, Some(DiffSource::Staged)) {
-            ("HEAD".to_string(), true)
-        } else if let Some(DiffSource::Base(base)) = &config.diff_source {
-            (base.clone(), false)
-        } else {
-            ("main".to_string(), false)
-        };
-        if !server_test_time_checked {
-            check_server_test_time_repo(
-                &config.repo_root,
-                Some(&base_ref),
-                staged_only,
-                &mut violations,
-            );
-        }
-        let guard_cfg = RepoGuardConfig::new(config.repo_root.clone(), base_ref, staged_only);
-        check_repo_guards(&guard_cfg, &mut violations)?;
-    }
+    violations.extend(repo_guard_res?);
 
     if config.check_dead_writes {
         let baseline_rel = config
