@@ -40,6 +40,14 @@ const PREVIOUS_RUN_GRACE: Duration = Duration::from_secs(5);
 const FALLBACK_LOGIN_WINDOW: Duration = Duration::from_secs(300);
 const RELAY_ALREADY_RECEIVED: [&str; 2] =
     ["callback_already_relayed", "callback_relay_in_progress"];
+struct WipedUrl(String);
+
+impl Drop for WipedUrl {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
 pub(crate) const CANCELLED_NOTICE: &str = "로그인을 취소했어요";
 const PASTE_PLACEHOLDER: &str = "http://127.0.0.1:…";
 
@@ -253,12 +261,16 @@ impl LoginFlow {
             LoginUpdate::Rechecked(confirmed) => {
                 self.rechecking = false;
                 self.confirmed = confirmed;
+                if !confirmed && self.command.is_some() {
+                    self.gone = false;
+                }
             }
         }
     }
 
     pub fn begin_recheck(&mut self) {
         self.rechecking = true;
+        self.gone = self.command.is_none();
     }
 
     pub fn paste_open(&self) -> bool {
@@ -459,7 +471,7 @@ pub fn start_readiness(
     });
     if login_checks
         .clone()
-        .any(|check| check.logged_in == Some(true))
+        .any(|check| check.is_provider_ready() || check.logged_in == Some(true))
     {
         return StartReadiness::Ready;
     }
@@ -468,7 +480,7 @@ pub fn start_readiness(
             && item.account.archived_at.is_none()
             && item.status.auth_state == AccountAuthState::Unknown
     });
-    if unknown_account || login_checks.any(SetupCheck::is_neutral_unverified) {
+    if unknown_account || login_checks.any(|check| check.logged_in.is_none()) {
         StartReadiness::Unverified
     } else {
         StartReadiness::Missing
@@ -557,7 +569,7 @@ pub struct LoginRunSpec {
 
 pub struct LoginRun {
     stop: watch::Sender<bool>,
-    callbacks: mpsc::UnboundedSender<String>,
+    callbacks: mpsc::UnboundedSender<WipedUrl>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -577,10 +589,8 @@ impl LoginRun {
         }
     }
 
-    pub fn send_callback(&self, callback_url: String) {
-        if let Err(mut unsent) = self.callbacks.send(callback_url) {
-            wipe_string(&mut unsent.0);
-        }
+    fn send_callback(&self, callback_url: WipedUrl) {
+        let _ = self.callbacks.send(callback_url);
     }
 
     pub fn stop(mut self) -> Option<JoinHandle<()>> {
@@ -604,7 +614,7 @@ fn next_request_id() -> String {
 async fn run_login(
     spec: LoginRunSpec,
     updates: async_channel::Sender<LoginUpdate>,
-    mut callbacks: mpsc::UnboundedReceiver<String>,
+    mut callbacks: mpsc::UnboundedReceiver<WipedUrl>,
     mut stop: watch::Receiver<bool>,
 ) {
     let LoginRunSpec {
@@ -625,6 +635,7 @@ async fn run_login(
             Ok(created) => {
                 let id = created.account.id;
                 let _ = updates.send(LoginUpdate::Account(id.clone())).await;
+                let _ = client.probe_provider_account_manual(&id).await;
                 id
             }
             Err(_) => {
@@ -647,15 +658,13 @@ async fn run_login(
         }
     };
     let attempt_id = session.attempt_id.clone();
-    let stopped = tokio::select! {
+    let settled = tokio::select! {
         biased;
-        () = cancelled(&mut stop) => true,
-        () = follow_attempt(&client, &account_id, session, is_remote, &updates, &mut callbacks) => false,
+        () = cancelled(&mut stop) => false,
+        settled = follow_attempt(&client, &account_id, session, is_remote, &updates, &mut callbacks) => settled,
     };
-    while let Ok(mut unread) = callbacks.try_recv() {
-        wipe_string(&mut unread);
-    }
-    if stopped {
+    drop(callbacks);
+    if !settled || *stop.borrow() {
         let _ = client
             .cancel_provider_login_session(&account_id, &attempt_id)
             .await;
@@ -665,7 +674,7 @@ async fn run_login(
 async fn relay_callback(
     client: &DeskClient,
     attempt_id: &str,
-    mut callback_url: String,
+    callback_url: WipedUrl,
     updates: &async_channel::Sender<LoginUpdate>,
 ) -> LoginUpdate {
     let _ = updates.send(LoginUpdate::Relay(RelayStatus::Sending)).await;
@@ -676,14 +685,14 @@ async fn relay_callback(
         }
         outcome = relay_update(
             client
-                .relay_provider_login_callback(attempt_id, &callback_url)
+                .relay_provider_login_callback(attempt_id, &callback_url.0)
                 .await,
         );
         if outcome != LoginUpdate::Relay(RelayStatus::Failed) {
             break;
         }
     }
-    wipe_string(&mut callback_url);
+    drop(callback_url);
     let _ = updates.send(outcome.clone()).await;
     outcome
 }
@@ -694,8 +703,8 @@ async fn follow_attempt(
     mut session: ProviderLoginSessionResponse,
     is_remote: bool,
     updates: &async_channel::Sender<LoginUpdate>,
-    callbacks: &mut mpsc::UnboundedReceiver<String>,
-) {
+    callbacks: &mut mpsc::UnboundedReceiver<WipedUrl>,
+) -> bool {
     let attempt_id = session.attempt_id.clone();
     let mut listener: Option<CallbackWait> = None;
     let mut listener_tried = false;
@@ -721,9 +730,11 @@ async fn follow_attempt(
             .send(LoginUpdate::Session(Box::new(session.clone())))
             .await
             .is_err()
-            || session.state.is_terminal()
         {
-            return;
+            return false;
+        }
+        if session.state.is_terminal() {
+            return true;
         }
         let needs_command = session.state == ProviderLoginAttemptState::AwaitingUser
             && !has_code
@@ -753,15 +764,16 @@ async fn follow_attempt(
                         let _ = updates.send(LoginUpdate::Listener(ListenerStatus::PasteNeeded)).await;
                         continue;
                     };
-                    if relay_callback(client, &attempt_id, captured.into_callback_url(), updates).await
+                    let captured = WipedUrl(captured.into_callback_url());
+                    if relay_callback(client, &attempt_id, captured, updates).await
                         == LoginUpdate::Gone
                     {
-                        return;
+                        return true;
                     }
                 }
                 Some(pasted) = callbacks.recv() => {
                     match relay_callback(client, &attempt_id, pasted, updates).await {
-                        LoginUpdate::Gone => return,
+                        LoginUpdate::Gone => return true,
                         LoginUpdate::Relay(RelayStatus::Received) => listener = None,
                         _ => {}
                     }
@@ -777,7 +789,7 @@ async fn follow_attempt(
                             failures += 1;
                             if is_attempt_gone(&err) || failures >= MAX_POLL_FAILURES {
                                 let _ = updates.send(LoginUpdate::Gone).await;
-                                return;
+                                return true;
                             }
                         }
                     }
@@ -806,7 +818,7 @@ pub struct RemoteLoginRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteLoginEvent {
     TermsAccepted,
-    Connected,
+    Connected(String),
     Closed {
         origin: LoginOrigin,
         cancelled: bool,
@@ -819,7 +831,6 @@ struct OpenLogin {
     terms_pending: bool,
     flow: LoginFlow,
     run: Option<LoginRun>,
-    previous: Option<JoinHandle<()>>,
     announced: bool,
 }
 
@@ -828,8 +839,10 @@ pub struct RemoteLoginModal {
     paste: Entity<BrowserField>,
     theme: ThemeMode,
     open: Option<OpenLogin>,
+    previous: Option<JoinHandle<()>>,
     accepted_terms: HashSet<String>,
     updates: Option<Task<()>>,
+    recheck: Option<Task<()>>,
     clock: Option<Task<()>>,
     copied: Option<&'static str>,
 }
@@ -848,8 +861,10 @@ impl RemoteLoginModal {
             paste,
             theme: ThemeMode::Dark,
             open: None,
+            previous: None,
             accepted_terms: HashSet::new(),
             updates: None,
+            recheck: None,
             clock: None,
             copied: None,
         }
@@ -890,7 +905,6 @@ impl RemoteLoginModal {
             terms_pending: false,
             flow: LoginFlow::default(),
             run: None,
-            previous: None,
             announced: false,
         });
         if let Some(choice) = only {
@@ -909,9 +923,22 @@ impl RemoteLoginModal {
         }
     }
 
+    fn stop_run(&mut self) {
+        let stopped = self
+            .open
+            .as_mut()
+            .and_then(|open| open.run.take())
+            .and_then(LoginRun::stop);
+        if stopped.is_some() {
+            self.previous = stopped;
+        }
+    }
+
     pub fn discard(&mut self, cx: &mut Context<Self>) {
+        self.stop_run();
         self.open = None;
         self.updates = None;
+        self.recheck = None;
         self.clock = None;
         self.copied = None;
         self.clear_paste(cx);
@@ -919,7 +946,7 @@ impl RemoteLoginModal {
     }
 
     fn clear_paste(&self, cx: &mut Context<Self>) {
-        self.paste.update(cx, |field, cx| field.set_text("", cx));
+        self.paste.update(cx, |field, cx| field.clear_and_wipe(cx));
     }
 
     fn pick(&mut self, choice: LoginChoice, cx: &mut Context<Self>) {
@@ -960,17 +987,14 @@ impl RemoteLoginModal {
     fn start(&mut self, cx: &mut Context<Self>) {
         self.clear_paste(cx);
         self.copied = None;
+        self.recheck = None;
+        self.stop_run();
         let Some(open) = &mut self.open else {
             return;
         };
         let Some(choice) = &open.selected else {
             return;
         };
-        let previous = open
-            .run
-            .take()
-            .and_then(LoginRun::stop)
-            .or_else(|| open.previous.take());
         open.flow = LoginFlow::default();
         open.announced = false;
         let (tx, rx) = async_channel::unbounded();
@@ -980,7 +1004,7 @@ impl RemoteLoginModal {
                 client: open.request.client.clone(),
                 account: choice.account.clone(),
                 is_remote: open.request.host.is_remote(),
-                previous,
+                previous: self.previous.take(),
             },
             tx,
         ));
@@ -1030,7 +1054,13 @@ impl RemoteLoginModal {
         match open.flow.view() {
             LoginView::Connected if !open.announced => {
                 open.announced = true;
-                cx.emit(RemoteLoginEvent::Connected);
+                if let Some(LoginChoice {
+                    account: LoginAccount::Existing(account_id),
+                    ..
+                }) = &open.selected
+                {
+                    cx.emit(RemoteLoginEvent::Connected(account_id.clone()));
+                }
             }
             LoginView::Cancelled => {
                 self.finish(true, cx);
@@ -1070,10 +1100,12 @@ impl RemoteLoginModal {
             open.request.client.clone(),
             account_id.clone(),
         ));
-        open.previous = open.run.take().and_then(LoginRun::stop);
         open.flow.begin_recheck();
-        open.flow.gone = true;
-        self.updates = Some(cx.spawn(async move |this, cx| {
+        if open.flow.command.is_none() {
+            self.stop_run();
+            self.updates = None;
+        }
+        self.recheck = Some(cx.spawn(async move |this, cx| {
             let confirmed = probe.await.unwrap_or(false);
             let _ = this.update(cx, |this, cx| {
                 this.apply(LoginUpdate::Rechecked(confirmed), cx);
@@ -1130,12 +1162,12 @@ impl RemoteLoginModal {
         if self.view() != Some(LoginView::Authorize) {
             return;
         }
-        let pasted = self.paste.read(cx).text().trim().to_string();
+        let pasted = WipedUrl(self.paste.read(cx).text().trim().to_string());
         self.clear_paste(cx);
         let Some(open) = &mut self.open else {
             return;
         };
-        if pasted.is_empty() {
+        if pasted.0.is_empty() {
             open.flow.apply(LoginUpdate::Relay(RelayStatus::Invalid));
         } else if let Some(run) = &open.run {
             open.flow.apply(LoginUpdate::Relay(RelayStatus::Sending));
@@ -1728,6 +1760,12 @@ mod tests {
         assert_eq!(flow.view(), LoginView::Verifying);
         flow.apply(LoginUpdate::Rechecked(false));
         assert_eq!(flow.view(), LoginView::Stale);
+        flow.apply(LoginUpdate::Command("login".to_string()));
+        assert_eq!(flow.view(), LoginView::Stale);
+        flow.begin_recheck();
+        assert_eq!(flow.view(), LoginView::Verifying);
+        flow.apply(LoginUpdate::Rechecked(false));
+        assert_eq!(flow.view(), LoginView::Command);
         flow.apply(LoginUpdate::Rechecked(true));
         assert_eq!(flow.view(), LoginView::Connected);
     }
@@ -1739,14 +1777,16 @@ mod tests {
         let same = |raw: &str| raw.to_string();
         for provider in ["claude", "codex", "agy", "fourth_cli"] {
             let capabilities = BTreeMap::from([(provider.to_string(), capable)]);
-            let checks = |logged_in: Value| -> Vec<SetupCheck> {
+            let check = |state: &str, installed: bool, logged_in: Value| -> Vec<SetupCheck> {
                 serde_json::from_value(json!([{
                     "id": provider,
-                    "installed": true,
+                    "state": state,
+                    "installed": installed,
                     "loggedIn": logged_in,
                 }]))
                 .expect("checks")
             };
+            let checks = |logged_in: Value| check("warning", true, logged_in);
             let read = |accounts: &[ProviderAccountWithStatus], checks: Option<&[SetupCheck]>| {
                 start_readiness(
                     &HostAccounts {
@@ -1775,6 +1815,18 @@ mod tests {
                 );
             }
             assert_eq!(read(&[], Some(&checks(json!(true)))), StartReadiness::Ready);
+            for (state, installed, expected) in [
+                ("ok", true, StartReadiness::Ready),
+                ("warning", true, StartReadiness::Unverified),
+                ("error", true, StartReadiness::Unverified),
+                ("missing", false, StartReadiness::Missing),
+            ] {
+                assert_eq!(
+                    read(&[], Some(&check(state, installed, Value::Null))),
+                    expected,
+                    "{state}"
+                );
+            }
             assert!(matches!(
                 login_account_for(provider, capable, &[], same),
                 LoginAccount::Create(request) if request.provider_kind == provider

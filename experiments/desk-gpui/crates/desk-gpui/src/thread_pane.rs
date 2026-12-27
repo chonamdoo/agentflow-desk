@@ -5950,6 +5950,12 @@ impl ThreadPane {
         }
     }
 
+    pub(crate) fn shows_login_banner(&self) -> bool {
+        self.start
+            .as_ref()
+            .is_some_and(crate::remote_access::ComposerStart::shows_banner)
+    }
+
     pub(crate) fn chosen_provider_id(&self) -> Option<String> {
         use crate::model_picker::ModelSelectionSource as Source;
         let resolved = self.model_picker.resolved_model.as_ref()?;
@@ -12443,6 +12449,12 @@ impl Render for ThreadPane {
                     .flex_shrink_0()
                     .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
+                    .when_some(self.layout_probe.as_ref(), |el, probe| {
+                        el.on_children_prepainted(crate::project_home_starters::record_children(
+                            probe,
+                            &["composer-login-banner"],
+                        ))
+                    })
                     .child(centered_reading_row(banner)),
             );
         }

@@ -19,6 +19,8 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(HostOnboardingModal, SOURC
     "unknown-host", Typical, unknown_host, || sv(&["이 컴퓨터가 맞나요?", "맞아요", "취소"]), None;
     "fingerprint-changed", Blocked, fingerprint_changed, || sv(&["전에 연결한 컴퓨터와 달라요", "닫기"]), None;
     "key-rejected", LongText, key_rejected, || sv(&["공개 키 복사", "다시 시도", "닫기"]), None;
+    "key-missing", Blocked, key_missing, || sv(&["이 Mac에서 공개 키 파일을 찾지 못했어요.", "다시 시도", "닫기"]), None;
+    "not-found", Blocked, not_found, || sv(&["컴퓨터를 찾지 못했어요", "다시 시도", "주소 고치기", "닫기"]), None;
     "verified", Typical, verified, || sv(&["저장하고 바꾸기", "저장만"]), None;
     "new-cloud", Dense, new_cloud, || sv(&["PM에게 맡기기", "안내 보기", "취소"]), None;
 );
@@ -66,12 +68,28 @@ fn fingerprint_changed(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn key_rejected(fx: &mut FixtureCx) -> GalleryView {
+    rejected(fx, LONG_KEY)
+}
+
+fn key_missing(fx: &mut FixtureCx) -> GalleryView {
+    rejected(fx, "")
+}
+
+fn rejected(fx: &mut FixtureCx, public_key_line: &str) -> GalleryView {
     done(
         fx,
         HostOnboardingProbeOutcome::KeyRejected {
             public_key_path: PathBuf::from("/demo/.ssh/id_ed25519.pub"),
-            public_key_line: LONG_KEY.to_string(),
+            public_key_line: public_key_line.to_string(),
         },
+    )
+}
+
+fn not_found(fx: &mut FixtureCx) -> GalleryView {
+    let reason = "ssh: connect to host 100.64.0.12 port 22: Operation timed out";
+    done(
+        fx,
+        HostOnboardingProbeOutcome::Unreachable(reason.to_string()),
     )
 }
 

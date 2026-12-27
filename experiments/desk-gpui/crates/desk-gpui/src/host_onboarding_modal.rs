@@ -11,8 +11,8 @@ use tokio::task::AbortHandle;
 
 use crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
 use crate::cloud_targets::{
-    CloudHostProfile, CloudHostsRegistry, ParsedSshAddress, parse_ssh_address_input,
-    upsert_cloud_host_profile,
+    CloudHostProfile, CloudHostsRegistry, DEFAULT_SSH_PORT, ParsedSshAddress,
+    parse_ssh_address_input, upsert_cloud_host_profile,
 };
 use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
 use crate::icons::{IconName, icon_svg};
@@ -27,7 +27,6 @@ use crate::remote_login_modal::{
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
 use crate::ui_components::render_sunk_section;
 
-const DEFAULT_SSH_PORT: u16 = 22;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 const GUIDE_BASE: &str = "https://github.com/chonamdoo/agentflow-desk/blob/main/deploy/vm";
 const COST_NOTE: &str = "만들기 전에 비용을 알려 드리고 한 번 더 물어요.";
@@ -100,7 +99,7 @@ pub enum OnboardingView {
     Testing,
     UnknownHost,
     FingerprintChanged,
-    KeyRejected,
+    KeyRejected { has_public_key: bool },
     NotFound,
     Verified,
     NewCloud(CloudKind),
@@ -111,6 +110,7 @@ pub enum OnboardingAction {
     Test,
     TrustHost,
     CopyPublicKey,
+    EditAddress,
     SaveAndSwitch,
     SaveOnly,
     AskPm,
@@ -139,13 +139,22 @@ pub fn onboarding_buttons(view: OnboardingView) -> Vec<DialogButton<OnboardingAc
                 "닫기",
             )]
         }
-        OnboardingView::KeyRejected => vec![
+        OnboardingView::KeyRejected {
+            has_public_key: false,
+        } => vec![
+            retry,
+            DialogButton::plain(A::Close, "host-onboarding-close", "닫기"),
+        ],
+        OnboardingView::KeyRejected {
+            has_public_key: true,
+        } => vec![
             DialogButton::primary(A::CopyPublicKey, "host-onboarding-copy-key", "공개 키 복사"),
             DialogButton::plain(A::Test, "host-onboarding-retry", "다시 시도"),
             DialogButton::plain(A::Close, "host-onboarding-close", "닫기"),
         ],
         OnboardingView::NotFound => vec![
             retry,
+            DialogButton::plain(A::EditAddress, "host-onboarding-edit", "주소 고치기"),
             DialogButton::plain(A::Close, "host-onboarding-close", "닫기"),
         ],
         OnboardingView::Verified => vec![
@@ -178,7 +187,11 @@ pub fn probe_view(phase: &ProbePhase) -> OnboardingView {
             HostOnboardingProbeOutcome::FingerprintMismatch { .. } => {
                 OnboardingView::FingerprintChanged
             }
-            HostOnboardingProbeOutcome::KeyRejected { .. } => OnboardingView::KeyRejected,
+            HostOnboardingProbeOutcome::KeyRejected {
+                public_key_line, ..
+            } => OnboardingView::KeyRejected {
+                has_public_key: !public_key_line.trim().is_empty(),
+            },
             HostOnboardingProbeOutcome::Unreachable(_) => OnboardingView::NotFound,
         },
     }
@@ -217,17 +230,8 @@ impl HostDraft {
         })
     }
 
-    fn explicit_ssh_port(&self) -> Option<u16> {
-        (self.address.port != DEFAULT_SSH_PORT).then_some(self.address.port)
-    }
-
     fn matches(&self, host: &CloudHostProfile) -> bool {
-        host.destination.trim() == self.address.destination()
-            && host
-                .ssh_port
-                .filter(|port| *port > 0)
-                .unwrap_or(DEFAULT_SSH_PORT)
-                == self.address.port
+        host.is_host(&self.address.destination(), Some(self.address.port))
     }
 
     pub fn profile(&self, registry: &CloudHostsRegistry) -> CloudHostProfile {
@@ -237,7 +241,7 @@ impl HostDraft {
             label: self.label.clone(),
             destination: self.address.destination(),
             ssh_key: self.ssh_key.clone(),
-            ssh_port: self.explicit_ssh_port(),
+            ssh_port: Some(self.address.port),
             attach_port: self.attach_port,
             provider: known.and_then(|host| host.provider.clone()),
             region: known.and_then(|host| host.region.clone()),
@@ -583,6 +587,12 @@ impl HostOnboardingModal {
                     self.key_copied = true;
                     cx.notify();
                 }
+            }
+            OnboardingAction::EditAddress => {
+                self.probe = None;
+                self.updates = None;
+                self.phase = ProbePhase::Idle;
+                cx.notify();
             }
             OnboardingAction::SaveAndSwitch => self.save(true, cx),
             OnboardingAction::SaveOnly => self.save(false, cx),
@@ -941,7 +951,13 @@ mod tests {
         });
         assert_eq!(labels(rejected), ["공개 키 복사", "다시 시도", "닫기"]);
         let missing = view_after(HostOnboardingProbeOutcome::Unreachable("timeout".into()));
-        assert_eq!(labels(missing), ["다시 시도", "닫기"]);
+        assert_eq!(labels(missing), ["다시 시도", "주소 고치기", "닫기"]);
+        let keyless = view_after(HostOnboardingProbeOutcome::KeyRejected {
+            public_key_path: PathBuf::from("/keys/id.pub"),
+            public_key_line: " ".to_string(),
+        });
+        assert_eq!(labels(keyless), ["다시 시도", "닫기"]);
+        assert!(onboarding_buttons(keyless)[0].primary);
         let verified = view_after(HostOnboardingProbeOutcome::Verified {
             host_mode: None,
             server_version: "0.1.0".to_string(),
@@ -974,5 +990,8 @@ mod tests {
         assert_eq!((again.id, again.attach_port), (saved.id, 4400));
         assert_eq!(again.label, "작업용");
         assert!(HostDraft::parse("afdesk@100.64.0.12", "", "", "0").is_err());
+        let default_port = HostDraft::parse("afdesk@100.64.0.12", "", "", "").expect("draft");
+        let added = default_port.profile(&registry);
+        assert_eq!((added.id.as_str(), added.ssh_port), ("", Some(22)));
     }
 }

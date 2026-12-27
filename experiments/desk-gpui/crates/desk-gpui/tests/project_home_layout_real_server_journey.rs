@@ -2554,6 +2554,337 @@ fn set_thread_draft(
         .expect("set thread draft");
 }
 
+struct FirstLoginCtx<'a> {
+    root: &'a Path,
+    runtime: &'a tokio::runtime::Runtime,
+    client: &'a DeskClient,
+}
+
+fn write_login_cli(root: &Path, finished: &Path) {
+    let cli = root.join("isolated-bin").join("claude");
+    let turnless = write_turnless_claude_stub(root);
+    let answers = root.join("turnless-claude");
+    std::fs::rename(&turnless, &answers).expect("keep turnless stub");
+    std::fs::write(
+        &cli,
+        format!(
+            r#"#!/bin/sh
+profile="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+case "$*" in
+  *"auth login"*)
+    echo 'https://claude.ai/oauth/authorize?client_id=test&state=flow-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A54545%2Fcallback'
+    tries=0
+    while [ "$tries" -lt 300 ]; do
+      if [ -f "{finished}" ]; then
+        /bin/mkdir -p "$profile"
+        echo 1 > "$profile/authenticated"
+        exit 0
+      fi
+      /bin/sleep 0.1
+      tries=$((tries + 1))
+    done
+    exit 1
+    ;;
+  *"auth status"*)
+    if [ -f "$profile/authenticated" ]; then
+      echo '{{"loggedIn":true,"email":"flow@example.com"}}'
+      exit 0
+    fi
+    echo '{{"loggedIn":false}}'
+    exit 1
+    ;;
+  *--version*) echo '2.1.300 (Claude Code)' ;;
+  *) exec "{answers}" ;;
+esac
+"#,
+            finished = finished.display(),
+            answers = answers.display()
+        ),
+    )
+    .expect("write login CLI");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod login CLI");
+    std::fs::copy(&cli, &turnless).expect("probe the same login CLI");
+}
+
+async fn wait_for_drawn_app(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    label: &str,
+    mut ready: impl FnMut(&DeskApp, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        settle_and_draw(cx, window).await;
+        if app.read_with(cx, |app, cx| ready(app, cx)).expect(label) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let seen = app
+                .read_with(cx, |app, cx| {
+                    let pane = app.thread_pane.read(cx);
+                    format!(
+                        "start={:?} can_send={} login={:?} notice={:?} loaded={:?} accounts={:?} live={:?}",
+                        pane.start,
+                        pane.can_send(),
+                        app.remote_access.login.read(cx).view(),
+                        app.action_notice,
+                        app.provider_accounts_state.account_list_loaded,
+                        app.provider_accounts_state.accounts,
+                        app.enabled_picker_providers()
+                            .iter()
+                            .map(|provider| (&provider.id, &provider.discovery_status))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .expect("read timed out app");
+            panic!("timed out waiting for {label}: {seen}");
+        }
+    }
+}
+
+async fn assert_home_fits_the_login_banner(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    app.update(cx, |app, cx| {
+        assert!(app.begin_new_project_task(None, None, cx));
+        let _ = app.backend.ui_tx.try_send(BackendMsg::NavigateHome);
+    })
+    .expect("go Home");
+    wait_for_drawn_app(cx, app, window, "Home login banner", |app, cx| {
+        app.center_mode == CenterMode::Home
+            && app.active_session_id == app.orchestrator_session_id
+            && app.thread_pane.read(cx).shows_login_banner()
+    })
+    .await;
+    for (width, height) in [(1280.0, 800.0), (900.0, 640.0), (640.0, 640.0)] {
+        window
+            .update(cx, |_, w, _| w.resize(size(px(width), px(height))))
+            .expect("resize Home");
+        for _ in 0..4 {
+            settle_and_draw(cx, window).await;
+        }
+        let (bounds, overflow) = app
+            .read_with(cx, |app, _| {
+                let scroll = &app.home_starter_scroll;
+                (scroll.bounds(), scroll.max_offset().height)
+            })
+            .expect("read Home viewport");
+        println!("LOGIN_BANNER_HOME {width}x{height} viewport={bounds:?} overflow={overflow:?}");
+        assert!(
+            overflow <= px(0.),
+            "{width}x{height}: Home starters clipped by {overflow:?}"
+        );
+    }
+}
+
+async fn assert_starters_clear_the_login_banner(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    project: &str,
+) {
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("watch new conversation layout");
+    for (width, height) in [(1280.0, 800.0), (900.0, 640.0), (640.0, 640.0)] {
+        let target = size(px(width), px(height));
+        window
+            .update(cx, |_, w, _| w.resize(target))
+            .expect("resize new conversation");
+        wait_for_ui(cx, app, "new conversation resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == target)
+                .expect("read viewport")
+        })
+        .await;
+        for _ in 0..3 {
+            probe.lock().expect("clear geometry").clear();
+            settle_and_draw(cx, window).await;
+        }
+        let scroll = app
+            .read_with(cx, |app, _| app.project_starter_scroll.clone())
+            .expect("read starter viewport");
+        let viewport = scroll.bounds();
+        let geometry = probe.lock().expect("read geometry");
+        let banner = geometry["composer-login-banner"];
+        let first = geometry["project-starter-card"];
+        let last = geometry["project-starter-last"];
+        println!(
+            "LOGIN_BANNER_LAYOUT {project} {width}x{height} viewport={viewport:?} first={first:?} last={last:?} banner={banner:?} overflow={:?}",
+            scroll.max_offset().height
+        );
+        assert!(banner.size.height > px(0.) && viewport.bottom() <= banner.top());
+        assert!(
+            first.top() >= viewport.top() && first.bottom() <= viewport.bottom(),
+            "{project} {width}x{height}: first card clipped by the login banner: {first:?} vs {viewport:?}"
+        );
+        assert!(
+            last.bottom() <= viewport.bottom() && last.right() <= viewport.right(),
+            "{project} {width}x{height}: last card clipped: {last:?} vs {viewport:?}"
+        );
+    }
+    app.update(cx, |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, _| pane.layout_probe = None);
+    })
+    .expect("stop watching layout");
+}
+
+fn open_only_claude_login(app: &mut DeskApp, cx: &mut gpui::Context<DeskApp>) {
+    app.provider_accounts_state
+        .account_capabilities_by_provider
+        .retain(|provider, _| provider == "claude");
+    app.open_composer_login(cx);
+}
+
+async fn assert_first_login_unlocks_new_conversation(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    ctx: FirstLoginCtx<'_>,
+    projects: [&str; 2],
+) {
+    use crate::remote_login_modal::{LoginAction, LoginView};
+    const DRAFT: &str = "로그인 전에 쓰던 글";
+
+    let finished = ctx.root.join("login-finished");
+    write_login_cli(ctx.root, &finished);
+    let accounts = ctx
+        .runtime
+        .block_on(ctx.client.list_provider_accounts())
+        .expect("accounts before the first login")
+        .accounts;
+    for item in accounts {
+        ctx.runtime
+            .block_on(ctx.client.delete_provider_account(&item.account.id))
+            .expect("delete account");
+    }
+    let sent = || {
+        let snapshot = ctx
+            .runtime
+            .block_on(ctx.client.get_snapshot())
+            .expect("GET /api/snapshot around login");
+        let turns: usize = snapshot
+            .sessions
+            .iter()
+            .map(|session| {
+                ctx.runtime
+                    .block_on(ctx.client.get_session_snapshot(&session.id, None))
+                    .expect("session around login")
+                    .turns
+                    .len()
+            })
+            .sum();
+        (snapshot.sessions.len(), turns)
+    };
+    let before = sent();
+    app.update(cx, |app, _| app.refresh_login_state())
+        .expect("read zero accounts");
+
+    for project in projects {
+        app.update(cx, |app, cx| {
+            assert!(app.begin_new_project_task(Some(project.to_string()), None, cx));
+        })
+        .expect("begin new conversation");
+        wait_for_drawn_app(cx, app, window, "login banner", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            app.active_session_id.is_none()
+                && pane
+                    .start
+                    .as_ref()
+                    .is_some_and(|start| start.shows_banner() && start.locks_send())
+        })
+        .await;
+        assert_starters_clear_the_login_banner(cx, app, window, project).await;
+    }
+
+    assert_home_fits_the_login_banner(cx, app, window).await;
+
+    set_thread_draft(cx, app, DRAFT, None);
+    settle_and_draw(cx, window).await;
+    app.update(cx, |app, cx| {
+        assert!(!app.thread_pane.read(cx).can_send());
+        app.thread_pane.update(cx, |pane, cx| pane.trigger_send(cx));
+        open_only_claude_login(app, cx);
+    })
+    .expect("send without an account, then open login");
+    wait_for_drawn_app(cx, app, window, "login page", |app, cx| {
+        app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
+    })
+    .await;
+    assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+    let login = app
+        .read_with(cx, |app, _| app.remote_access.login.clone())
+        .expect("login modal");
+    login
+        .update(cx, |modal, cx| modal.run_action(LoginAction::Cancel, cx))
+        .expect("cancel login");
+    let account_id = ctx
+        .runtime
+        .block_on(ctx.client.list_provider_accounts())
+        .expect("accounts after cancel")
+        .accounts
+        .first()
+        .expect("account made by the first attempt")
+        .account
+        .id
+        .clone();
+    wait_for_drawn_app(cx, app, window, "still locked after cancel", |app, cx| {
+        let pane = app.thread_pane.read(cx);
+        app.provider_accounts_state
+            .accounts
+            .iter()
+            .any(|item| item.account.id == account_id)
+            && app.remote_access.login.read(cx).view().is_none()
+            && pane.start.as_ref().is_some_and(|start| start.locks_send())
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.provider_accounts_state
+            .mark_account_auth_expired(&account_id);
+        open_only_claude_login(app, cx);
+    })
+    .expect("open login again");
+    wait_for_drawn_app(cx, app, window, "second login page", |app, cx| {
+        app.remote_access.login.read(cx).view() == Some(LoginView::Authorize)
+    })
+    .await;
+    std::fs::write(&finished, "1").expect("finish login in the browser");
+    wait_for_drawn_app(cx, app, window, "unlocked after login", |app, cx| {
+        let pane = app.thread_pane.read(cx);
+        app.remote_access.login.read(cx).view() == Some(LoginView::Connected)
+            && pane
+                .start
+                .as_ref()
+                .is_some_and(|start| !start.shows_banner() && !start.locks_send())
+            && pane.can_send()
+            && app.pending_account_reauth_recheck.is_none()
+            && !app
+                .provider_accounts_state
+                .is_account_auth_expired(&account_id)
+    })
+    .await;
+    login
+        .update(cx, |modal, cx| modal.run_action(LoginAction::Close, cx))
+        .expect("return to the conversation");
+    settle_and_draw(cx, window).await;
+    assert_eq!(read_thread_draft(cx, app).0, DRAFT);
+    assert_eq!(sent(), before, "login must not send the draft");
+    println!(
+        "FIRST_LOGIN_UNLOCKS_DRAFT sessions={} turns={}",
+        before.0, before.1
+    );
+}
+
 pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3559,6 +3890,18 @@ pub fn run() {
                         .read_with(cx, |app, _| !app.show_add_project_modal)
                         .expect("read modal closed after duplicate")
                 })
+                .await;
+                assert_first_login_unlocks_new_conversation(
+                    cx,
+                    &app_entity,
+                    any_win,
+                    FirstLoginCtx {
+                        root: &root_flow,
+                        runtime: &runtime_flow,
+                        client: &client_flow,
+                    },
+                    [&empty_id, &project_id_flow],
+                )
                 .await;
 
                 backend_flow.shutdown();

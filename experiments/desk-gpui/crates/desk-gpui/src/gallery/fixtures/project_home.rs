@@ -9,8 +9,8 @@ use crate::project_home_confirm::{
 };
 use crate::project_home_starters::{
     DraftProtectionCallbacks, DraftTargetKey, PendingStarterPrompt, ResumeSessionHint,
-    StarterSurfaceCallbacks, render_draft_protection_modal, render_home_starter_surface,
-    render_project_starter_surface,
+    StarterSpace, StarterSurfaceCallbacks, render_draft_protection_modal,
+    render_home_starter_surface, render_project_starter_surface,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -81,8 +81,11 @@ fn home_view(
             .flex_col()
             .gap(px(space::S3U))
             .child(render_home_starter_surface(
-                width,
-                f32::from(scroll.bounds().size.height),
+                StarterSpace {
+                    width,
+                    height: f32::from(scroll.bounds().size.height),
+                    login_banner: false,
+                },
                 resume.as_ref(),
                 None,
                 &DraftTargetKey::Home,
@@ -126,7 +129,11 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             &target,
             "결제 서비스",
             None,
-            900.0,
+            StarterSpace {
+                width: 900.0,
+                height: 0.0,
+                login_banner: false,
+            },
             (Some(&resume), None),
             palette,
             callbacks(),

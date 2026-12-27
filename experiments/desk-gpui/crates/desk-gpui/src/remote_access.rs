@@ -5,7 +5,7 @@ use gpui::prelude::*;
 use gpui::{Context, Div, Entity, Hsla, Stateful, Window, div, px, rgb, rgba};
 
 use crate::backend::BackendMsg;
-use crate::cloud_targets::CloudHostProfile;
+use crate::cloud_targets::{CloudHostProfile, normalized_ssh_port};
 use crate::host_onboarding_modal::{
     HostOnboardingEvent, HostOnboardingModal, HostOnboardingRequest,
 };
@@ -24,6 +24,7 @@ pub(crate) const DRAFT_CARRIED_NOTICE: &str =
 const LOGIN_INTERRUPTED_NOTICE: &str = "연결이 바뀌어 로그인을 멈췄어요. 다시 시작해 주세요.";
 const NO_LOGIN_PROVIDER_NOTICE: &str =
     "이 컴퓨터에는 로그인할 수 있는 AI가 없어요. 설정에서 계정을 확인해 주세요.";
+const LOGIN_UNSUPPORTED_NOTICE: &str = "이 컴퓨터의 Nara 버전에서는 여기서 로그인할 수 없어요. 그 컴퓨터에서 직접 로그인하거나 Nara를 업데이트해 주세요.";
 const LOCAL_HOST_LABEL: &str = "이 Mac";
 
 pub(crate) struct RemoteAccess {
@@ -59,6 +60,10 @@ impl ComposerStart {
 
     pub(crate) fn locks_send(&self) -> bool {
         self.readiness.locks_send()
+    }
+
+    pub(crate) fn shows_banner(&self) -> bool {
+        self.readiness.shows_banner(self.is_remote)
     }
 
     pub(crate) fn chip(
@@ -111,7 +116,7 @@ impl ComposerStart {
         palette: &'static ThemePalette,
         tx: async_channel::Sender<BackendMsg>,
     ) -> Option<Div> {
-        self.readiness.shows_banner(self.is_remote).then(|| {
+        self.shows_banner().then(|| {
             div()
                 .w_full()
                 .flex()
@@ -286,23 +291,23 @@ impl DeskApp {
         }
     }
 
-    fn active_host_profile(&self) -> Option<&CloudHostProfile> {
-        let destination = self
-            .connection_mode
+    pub(crate) fn active_host_destination(&self) -> Option<&str> {
+        self.connection_mode
             .remote_destination()
-            .or(self.args.remote_ssh.as_deref())?;
-        self.cloud_hosts_registry
-            .hosts
-            .iter()
-            .find(|host| {
-                host.destination.trim() == destination.trim()
-                    && host.ssh_port.filter(|port| *port > 0)
-                        == self.args.ssh_port.filter(|port| *port > 0)
-            })
-            .or_else(|| {
-                self.cloud_hosts_registry
-                    .profile_for_destination(destination)
-            })
+            .or(self.args.remote_ssh.as_deref())
+            .map(str::trim)
+            .filter(|destination| !destination.is_empty())
+    }
+
+    pub(crate) fn active_host_profile(&self) -> Option<&CloudHostProfile> {
+        if !self.is_cloud_target_selected() {
+            return None;
+        }
+        let registry = &self.cloud_hosts_registry;
+        match self.active_host_destination() {
+            Some(destination) => registry.profile_for_host(destination, self.args.ssh_port),
+            None => registry.active_cloud_profile(),
+        }
     }
 
     fn login_host(&self) -> LoginHost {
@@ -313,11 +318,8 @@ impl DeskApp {
             };
         }
         let destination = self
-            .connection_mode
-            .remote_destination()
-            .or(self.args.remote_ssh.as_deref())
+            .active_host_destination()
             .unwrap_or_default()
-            .trim()
             .to_string();
         match self.active_host_profile() {
             Some(profile) => LoginHost {
@@ -325,8 +327,11 @@ impl DeskApp {
                 terms_id: Some(profile.id.clone()),
             },
             None => LoginHost {
-                label: destination.clone(),
-                terms_id: Some(destination),
+                terms_id: Some(format!(
+                    "{destination}:{}",
+                    normalized_ssh_port(self.args.ssh_port)
+                )),
+                label: destination,
             },
         }
     }
@@ -422,8 +427,13 @@ impl DeskApp {
         let opened =
             self.login_sessions_available() && self.open_login(LoginOrigin::Composer, choices, cx);
         if !opened {
+            let notice = if self.connection_mode.is_remote() && !self.login_sessions_available() {
+                LOGIN_UNSUPPORTED_NOTICE
+            } else {
+                NO_LOGIN_PROVIDER_NOTICE
+            };
             self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
-            self.action_notice = Some((NO_LOGIN_PROVIDER_NOTICE.to_string(), false));
+            self.action_notice = Some((notice.to_string(), false));
             cx.notify();
         }
     }
@@ -432,7 +442,14 @@ impl DeskApp {
         self.note_remote_access_modals(cx);
         match event {
             RemoteLoginEvent::TermsAccepted => self.reload_cloud_hosts_registry(),
-            RemoteLoginEvent::Connected => self.refresh_login_state(),
+            RemoteLoginEvent::Connected(account_id) => {
+                self.provider_accounts_state
+                    .clear_account_auth_expired(account_id);
+                self.pending_account_reauth_recheck = Some(account_id.clone());
+                if self.refresh_login_state() {
+                    self.setup_state.loading = true;
+                }
+            }
             RemoteLoginEvent::Closed { origin, cancelled } => {
                 self.refresh_login_state();
                 if *cancelled {
@@ -446,10 +463,10 @@ impl DeskApp {
         cx.notify();
     }
 
-    fn refresh_login_state(&mut self) {
+    pub(crate) fn refresh_login_state(&mut self) -> bool {
         self.backend.refresh_provider_accounts();
         let connection = self.quota_connection_generation.load(Ordering::Acquire);
-        self.backend.fetch_setup_status(connection, true);
+        self.backend.fetch_setup_status(connection, true)
     }
 
     pub(crate) fn open_host_onboarding(&mut self, cx: &mut Context<Self>) {
@@ -519,7 +536,10 @@ impl DeskApp {
             CenterMode::Project => self.project_tab == ProjectTab::Chat,
             _ => false,
         };
+        let started_session = self.active_session_id.is_some()
+            && self.active_session_id != self.orchestrator_session_id;
         chat_shown
+            && !started_session
             && (self.starter_surface_visible(cx)
                 || (self.new_task_draft_mode && self.active_session_id.is_none()))
     }
@@ -532,13 +552,17 @@ impl DeskApp {
     }
 
     pub(crate) fn leave_host_from_composer(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.remote_access.picking_from_composer) {
-            return;
-        }
-        self.remote_access.carried = Some(CarriedDraft {
-            text: self.thread_pane.read(cx).composer.text().to_string(),
-            left_connection: self.backend.connection_generation(),
-        });
+        let from_composer = std::mem::take(&mut self.remote_access.picking_from_composer);
+        let text = self.thread_pane.read(cx).composer.text();
+        self.remote_access.carried =
+            (from_composer && !text.trim().is_empty()).then(|| CarriedDraft {
+                text: text.to_string(),
+                left_connection: self.backend.connection_generation(),
+            });
+    }
+
+    pub(crate) fn forget_carried_draft(&mut self) {
+        self.remote_access.carried = None;
     }
 
     pub(crate) fn keep_carried_draft_current(&mut self, cx: &gpui::App) {

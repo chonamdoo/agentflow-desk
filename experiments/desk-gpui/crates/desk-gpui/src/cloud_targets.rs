@@ -117,7 +117,18 @@ pub struct CloudHostProfile {
     pub instance_name: Option<String>,
 }
 
+pub const DEFAULT_SSH_PORT: u16 = 22;
+
+pub fn normalized_ssh_port(port: Option<u16>) -> u16 {
+    port.filter(|port| *port > 0).unwrap_or(DEFAULT_SSH_PORT)
+}
+
 impl CloudHostProfile {
+    pub fn is_host(&self, destination: &str, ssh_port: Option<u16>) -> bool {
+        self.destination.trim() == destination.trim()
+            && normalized_ssh_port(self.ssh_port) == normalized_ssh_port(ssh_port)
+    }
+
     pub fn resolved_account_or_project(&self) -> Option<&str> {
         non_empty_trimmed(self.account_or_project.as_deref())
             .or_else(|| non_empty_trimmed(self.gcp_project.as_deref()))
@@ -223,12 +234,37 @@ impl CloudHostsRegistry {
         self.hosts.iter().find(|h| h.id.trim() == target)
     }
 
-    pub fn profile_for_destination(&self, destination: &str) -> Option<&CloudHostProfile> {
-        let trimmed = destination.trim();
-        if trimmed.is_empty() {
+    pub fn profile_for_host(
+        &self,
+        destination: &str,
+        ssh_port: Option<u16>,
+    ) -> Option<&CloudHostProfile> {
+        if destination.trim().is_empty() {
             return None;
         }
-        self.hosts.iter().find(|h| h.destination.trim() == trimmed)
+        self.active_cloud_profile()
+            .into_iter()
+            .chain(&self.hosts)
+            .find(|host| host.is_host(destination, ssh_port))
+    }
+
+    pub fn unused_host_id(&self, seed: &str) -> String {
+        let mut base = slugify_host_id(seed);
+        if base.eq_ignore_ascii_case(LOCAL_TARGET_ID) {
+            base = format!("{base}-2");
+        }
+        let mut candidate = base.clone();
+        let mut suffix = 2u32;
+        while candidate.eq_ignore_ascii_case(LOCAL_TARGET_ID)
+            || self
+                .hosts
+                .iter()
+                .any(|existing| existing.id.trim().eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{base}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        candidate
     }
 
     pub fn set_active_local(&mut self) {
@@ -242,8 +278,7 @@ impl CloudHostsRegistry {
     pub fn upsert_profile(&mut self, profile: CloudHostProfile) {
         let target = profile.id.trim();
         if let Some(existing) = self.hosts.iter_mut().find(|h| h.id.trim() == target) {
-            if existing.destination != profile.destination || existing.ssh_port != profile.ssh_port
-            {
+            if !existing.is_host(&profile.destination, profile.ssh_port) {
                 self.subscription_terms_acknowledged_hosts.remove(target);
             }
             *existing = profile;
@@ -598,22 +633,7 @@ pub fn upsert_cloud_host_profile(
         } else {
             &profile.label
         };
-        let mut base = slugify_host_id(seed);
-        if base.eq_ignore_ascii_case(LOCAL_TARGET_ID) {
-            base = format!("{base}-2");
-        }
-        let mut candidate = base.clone();
-        let mut suffix = 2u32;
-        while candidate.eq_ignore_ascii_case(LOCAL_TARGET_ID)
-            || registry
-                .hosts
-                .iter()
-                .any(|existing| existing.id.trim().eq_ignore_ascii_case(&candidate))
-        {
-            candidate = format!("{base}-{suffix}");
-            suffix = suffix.saturating_add(1);
-        }
-        profile.id = candidate;
+        profile.id = registry.unused_host_id(seed);
     } else {
         profile.id = explicit_id;
     }
@@ -723,7 +743,7 @@ mod tests {
         assert!(loaded.profile_by_id("gcp-seoul").is_some());
         assert!(
             loaded
-                .profile_for_destination("afdesk@100.88.12.34")
+                .profile_for_host("afdesk@100.88.12.34", Some(22))
                 .is_some()
         );
 
@@ -1122,6 +1142,38 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn hosts_that_share_an_address_stay_apart_by_ssh_port() {
+        let host = |id: &str, ssh_port| CloudHostProfile {
+            id: id.to_string(),
+            ssh_port,
+            ..sample_profile()
+        };
+        let mut registry = CloudHostsRegistry {
+            hosts: vec![host("plain", None), host("other", Some(2222))],
+            ..CloudHostsRegistry::default()
+        };
+        let address = sample_profile().destination;
+        let found = |registry: &CloudHostsRegistry, port| {
+            registry
+                .profile_for_host(&address, port)
+                .map(|host| host.id.clone())
+        };
+        for default_port in [None, Some(0), Some(22)] {
+            assert_eq!(found(&registry, default_port).as_deref(), Some("plain"));
+        }
+        assert_eq!(found(&registry, Some(2222)).as_deref(), Some("other"));
+        assert_eq!(found(&registry, Some(2200)), None);
+        registry
+            .subscription_terms_acknowledged_hosts
+            .insert("plain".to_string());
+        registry.upsert_profile(host("plain", Some(22)));
+        assert!(!registry.subscription_terms_acknowledged_hosts.is_empty());
+        registry.upsert_profile(host("plain", Some(2200)));
+        assert!(registry.subscription_terms_acknowledged_hosts.is_empty());
+        assert_eq!(registry.unused_host_id("plain"), "plain-2");
     }
 
     #[test]

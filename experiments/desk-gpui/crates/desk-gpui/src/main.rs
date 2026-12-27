@@ -3360,23 +3360,13 @@ impl DeskApp {
         if !self.is_cloud_target_selected() {
             return "로컬".to_string();
         }
-        let dest = self
-            .connection_mode
-            .remote_destination()
-            .or(self.args.remote_ssh.as_deref())
-            .unwrap_or_default()
-            .trim();
-        if let Some(profile) = self.cloud_hosts_registry.profile_for_destination(dest) {
+        if let Some(profile) = self.active_host_profile() {
             return format!("클라우드 · {}", profile.label);
         }
-        if let Some(profile) = self.cloud_hosts_registry.active_cloud_profile() {
-            return format!("클라우드 · {}", profile.label);
-        }
-        if dest.is_empty() {
-            "클라우드".to_string()
-        } else {
-            format!("클라우드 · {dest}")
-        }
+        self.active_host_destination().map_or_else(
+            || "클라우드".to_string(),
+            |dest| format!("클라우드 · {dest}"),
+        )
     }
 
     pub fn switch_to_local_target(&mut self, cx: &mut Context<Self>) {
@@ -3392,6 +3382,7 @@ impl DeskApp {
                 candidate_args.apply_worktree_decision(&decision);
             }
             Err(err) => {
+                self.forget_carried_draft();
                 self.action_notice = Some((format!("로컬 모드 전환 거부: {err}"), true));
                 cx.notify();
                 return;
@@ -3401,6 +3392,7 @@ impl DeskApp {
         self.cloud_hosts_registry.set_active_local();
         if let Err(err) = self.persist_cloud_hosts_registry() {
             self.cloud_hosts_registry.active_target = prev_active_target;
+            self.forget_carried_draft();
             self.action_notice = Some((err.to_string(), true));
             cx.notify();
             return;
@@ -3433,6 +3425,7 @@ impl DeskApp {
         self.stop_remote_login(cx);
         let dest = profile.destination.trim().to_string();
         if dest.is_empty() {
+            self.forget_carried_draft();
             self.action_notice =
                 Some(("클라우드 호스트 목적지가 비어 있습니다.".to_string(), true));
             cx.notify();
@@ -3448,6 +3441,7 @@ impl DeskApp {
             profile.attach_port
         };
         if let Err(err) = candidate_args.validate_mode() {
+            self.forget_carried_draft();
             self.action_notice = Some((format!("클라우드 모드 전환 거부: {err}"), true));
             cx.notify();
             return;
@@ -3456,6 +3450,7 @@ impl DeskApp {
         self.cloud_hosts_registry.set_active_cloud(&profile.id);
         if let Err(err) = self.persist_cloud_hosts_registry() {
             self.cloud_hosts_registry.active_target = prev_active_target;
+            self.forget_carried_draft();
             self.action_notice = Some((err.to_string(), true));
             cx.notify();
             return;
@@ -3477,18 +3472,10 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let is_cloud = self.is_cloud_target_selected();
-        let active_dest = self
-            .connection_mode
-            .remote_destination()
-            .or(self.args.remote_ssh.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let unregistered_active_dest = active_dest.as_deref().filter(|dest| {
-            self.cloud_hosts_registry
-                .profile_for_destination(dest)
-                .is_none()
-        });
+        let active_profile_id = self.active_host_profile().map(|profile| profile.id.clone());
+        let unregistered_active_dest = self
+            .active_host_destination()
+            .filter(|_| active_profile_id.is_none());
 
         let mut menu = div()
             .id("header-target-switcher-menu")
@@ -3584,14 +3571,7 @@ impl DeskApp {
         );
 
         for profile in self.cloud_hosts_registry.hosts.clone() {
-            let selected = is_cloud
-                && (active_dest
-                    .as_deref()
-                    .is_some_and(|d| d == profile.destination.trim())
-                    || self
-                        .cloud_hosts_registry
-                        .active_cloud_profile()
-                        .is_some_and(|p| p.id == profile.id));
+            let selected = active_profile_id.as_deref() == Some(profile.id.as_str());
             let subtitle = profile.subtitle();
             let row_id =
                 gpui::SharedString::from(format!("header-target-option-cloud-{}", profile.id));
@@ -3688,8 +3668,9 @@ impl DeskApp {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = this.cloud_hosts_registry.unused_host_id("cloud-default");
                         let profile = CloudHostProfile {
-                            id: "cloud-default".to_string(),
+                            id: id.clone(),
                             label: "클라우드 호스트".to_string(),
                             destination: unreg_dest.clone(),
                             ssh_key: key_clone.clone(),
@@ -3703,7 +3684,7 @@ impl DeskApp {
                         };
                         let prev_registry = this.cloud_hosts_registry.clone();
                         this.cloud_hosts_registry.upsert_profile(profile);
-                        this.cloud_hosts_registry.set_active_cloud("cloud-default");
+                        this.cloud_hosts_registry.set_active_cloud(&id);
                         if let Err(err) = this.persist_cloud_hosts_registry() {
                             this.cloud_hosts_registry = prev_registry;
                             this.action_notice = Some((err.to_string(), true));
@@ -11178,6 +11159,7 @@ impl DeskApp {
                         .disconnect_pool_host(&host_id, Some(reason.clone()));
                 }
                 self.previous_problems.reset_connection();
+                self.forget_carried_draft();
                 self.stop_remote_login(cx);
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
@@ -23286,8 +23268,11 @@ impl DeskApp {
                 upper_scroll = upper_scroll.child(status_wrap);
             }
             upper_scroll = upper_scroll.child(project_home_starters::render_home_starter_surface(
-                workspace_width,
-                f32::from(available_height),
+                project_home_starters::StarterSpace {
+                    width: workspace_width,
+                    height: f32::from(available_height),
+                    login_banner: self.thread_pane.read(cx).shows_login_banner(),
+                },
                 resume_hint.as_ref(),
                 active_undo,
                 &active_target,
@@ -24342,8 +24327,15 @@ impl DeskApp {
                             .map(|problem| problem.key.clone());
                         let hide_problem_busy = self.previous_problems.is_hiding();
                         let app_undo = cx.entity();
+                        let starter_viewport = self.project_starter_scroll.clone();
+                        let available_height = starter_viewport.bounds().size.height;
                         chat_col = chat_col.child(
                             div()
+                                .on_children_prepainted(move |_, window, _| {
+                                    if starter_viewport.bounds().size.height != available_height {
+                                        window.request_animation_frame();
+                                    }
+                                })
                                 .id("project-starter-scroll-viewport")
                                 .flex()
                                 .flex_col()
@@ -24356,7 +24348,14 @@ impl DeskApp {
                                     &active_target,
                                     &current_project.name,
                                     layout_probe.as_ref(),
-                                    workspace_width,
+                                    project_home_starters::StarterSpace {
+                                        width: workspace_width,
+                                        height: f32::from(available_height),
+                                        login_banner: self
+                                            .thread_pane
+                                            .read(cx)
+                                            .shows_login_banner(),
+                                    },
                                     (problem.as_ref().map(|problem| &problem.hint), active_undo),
                                     palette,
                                     project_home_starters::StarterSurfaceCallbacks {

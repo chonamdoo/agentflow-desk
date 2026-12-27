@@ -869,7 +869,38 @@ async fn remote_login_unlocks_a_new_conversation_without_pasting() {
 
     let accounts = client.list_provider_accounts().await.expect("accounts");
     let account = login_account_for("claude", capabilities, &accounts.accounts, str::to_string);
-    assert!(matches!(account, LoginAccount::Existing(_)));
+    let LoginAccount::Existing(account_id) = &account else {
+        panic!("the first attempt must leave one account to reuse");
+    };
+    let (abandoned, updates) = begin(account.clone());
+    let attempt_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let LoginUpdate::Session(session) = updates.recv().await.expect("login update") {
+                break session.attempt_id;
+            }
+        }
+    })
+    .await
+    .expect("login attempt");
+    drop(updates);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = client
+                .get_provider_login_session_status(account_id, &attempt_id)
+                .await
+                .expect("attempt status")
+                .state;
+            if state == desk_protocol::ProviderLoginAttemptState::Cancelled {
+                break;
+            }
+            assert!(!state.is_terminal(), "attempt ended as {state:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a login nobody watches must be cancelled on the server");
+    drop(abandoned);
+    assert_eq!(composer_readiness(&client).await, StartReadiness::Missing);
     let (run, updates) = begin(account);
     let mut flow = LoginFlow::default();
     next_view(&mut flow, &updates, LoginView::Authorize).await;
