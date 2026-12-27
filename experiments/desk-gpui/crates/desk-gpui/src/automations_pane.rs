@@ -9,9 +9,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AutomationRecord, AutomationRunRecord, Capabilities, CapabilityId, CreateAutomationRequest,
-    DeskClient, ProjectAutomationSettings, RunAutomationOutcome, UpdateAutomationRequest,
-    is_capability_available,
+    AUTOMATION_EVENT_KINDS, AUTOMATION_OVERLAP_POLICIES, AutomationEventFilter,
+    AutomationGuardsConfig, AutomationQuietHours, AutomationRecord, AutomationRunRecord,
+    AutomationTriagePolicy, Capabilities, CapabilityId, CreateAutomationRequest,
+    DEFAULT_AUTOMATION_EVENT, DeskClient, ProjectAutomationSettings, RunAutomationOutcome,
+    UpdateAutomationRequest, canonical_automation_event_name, event_filter_fields,
+    format_comma_filter_list, is_capability_available, is_valid_hhmm, parse_comma_filter_list,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -140,13 +143,64 @@ impl RunStatusFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionKind {
+    Prompt,
+    StartSession,
+    MessagePm,
+    Triage,
+}
+
+impl ActionKind {
+    pub const ALL: [Self; 4] = [
+        Self::Prompt,
+        Self::StartSession,
+        Self::MessagePm,
+        Self::Triage,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Prompt => "프롬프트",
+            Self::StartSession => "세션 시작",
+            Self::MessagePm => "PM 메시지",
+            Self::Triage => "이슈 분류",
+        }
+    }
+
+    pub fn from_action(action: &Value) -> Option<Self> {
+        match action.get("type").and_then(Value::as_str) {
+            None | Some("prompt") => Some(Self::Prompt),
+            Some("start_session") => Some(Self::StartSession),
+            Some("message_pm") => Some(Self::MessagePm),
+            Some("triage") => Some(Self::Triage),
+            _ => None,
+        }
+    }
+
+    pub fn takes_prompt(self) -> bool {
+        matches!(self, Self::Prompt | Self::StartSession)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoField {
     Name,
     Description,
     Cron,
     Prompt,
+    Message,
+    Instructions,
+    FilterLabels,
+    FilterAuthors,
+    FilterBranches,
+    GuardMaxConcurrent,
+    GuardMaxPerDay,
+    GuardQuietStart,
+    GuardQuietEnd,
     ImportJson,
 }
+
+const AUTO_FIELD_COUNT: usize = 14;
 
 fn parse_run_automation_value(val: Value) -> Result<RunAutomationOutcome, String> {
     if let Ok(outcome) = serde_json::from_value::<RunAutomationOutcome>(val.clone()) {
@@ -189,11 +243,61 @@ fn format_upcoming_entry_label(item: &Value) -> (String, String, bool) {
 }
 
 const DEFAULT_CRON: &str = "0 9 * * 1-5";
+const DEFAULT_QUIET_START: &str = "22:00";
+const DEFAULT_QUIET_END: &str = "07:00";
 const CRON_KEYS: [&str; 2] = ["cron", "expression"];
 const PROMPT_KEYS: [&str; 4] = ["prompt", "text", "message", "command"];
 
 fn upcoming_allowed(caps: Option<&Capabilities>) -> bool {
     is_capability_available(caps, CapabilityId::AutomationsUpcoming)
+}
+
+fn extended_guards_allowed(caps: Option<&Capabilities>) -> bool {
+    is_capability_available(caps, CapabilityId::AutomationsExtendedGuards)
+}
+
+fn event_label_ko(event: &str) -> &'static str {
+    match canonical_automation_event_name(event) {
+        "session.finished" => "세션이 작업을 마쳤을 때",
+        "session.failed" => "세션이 실패했을 때",
+        "session.needs_input" => "세션이 내 답을 기다릴 때",
+        "session.pr_feedback" => "세션의 PR에 수정이 필요할 때",
+        "pr.opened" => "PR이 열렸을 때",
+        "pr.merged" => "PR이 병합됐을 때",
+        "pr.checks_failed" => "PR 검사가 실패했을 때",
+        "pr.review_requested" => "PR 리뷰를 요청받았을 때",
+        "issue.opened" => "이슈가 열렸을 때",
+        "issue.labeled" => "이슈에 라벨이 붙었을 때",
+        "issue.commented" => "이슈에 댓글이 달렸을 때",
+        _ => "기타 이벤트",
+    }
+}
+
+fn overlap_policy_label_ko(policy: &str) -> &'static str {
+    match policy {
+        "skip-if-running" => "실행 중이면 건너뜀",
+        "queue" => "대기열에 추가",
+        "run-anyway" => "함께 실행",
+        _ => "실행 중이면 건너뜀",
+    }
+}
+
+fn filter_field_label_ko(key: &str) -> &'static str {
+    match key {
+        "labels" => "라벨 필터 (쉼표 구분, 예: bug, ready)",
+        "authors" => "작성자 필터 (쉼표 구분, 예: alice, bob)",
+        "branches" => "브랜치 필터 (쉼표 구분, 예: main, release)",
+        _ => "필터",
+    }
+}
+
+fn filter_field_for_key(key: &str) -> Option<AutoField> {
+    match key {
+        "labels" => Some(AutoField::FilterLabels),
+        "authors" => Some(AutoField::FilterAuthors),
+        "branches" => Some(AutoField::FilterBranches),
+        _ => None,
+    }
 }
 
 fn set_composer(buf: &mut ComposerBuffer, value: &str) {
@@ -285,8 +389,14 @@ pub fn format_trigger_summary(trigger: &Value) -> String {
             let ev = trigger
                 .get("event")
                 .and_then(Value::as_str)
+                .map(canonical_automation_event_name)
                 .unwrap_or("event");
-            format!("이벤트 · {ev}")
+            let filter_count = AutomationEventFilter::from_trigger_value(trigger).active_count(ev);
+            if filter_count > 0 {
+                format!("이벤트 · {ev} (필터 {filter_count}개)")
+            } else {
+                format!("이벤트 · {ev}")
+            }
         }
         _ => "수동 실행".to_string(),
     }
@@ -307,7 +417,7 @@ fn trigger_kind(trigger: &Value) -> Option<TriggerKindFilter> {
     .map(|(_, kind)| kind)
 }
 
-fn new_trigger(kind: TriggerKindFilter, cron: &str) -> Value {
+fn new_trigger(kind: TriggerKindFilter, cron: &str, event: &str) -> Value {
     match kind {
         TriggerKindFilter::Cron => json!({
             "type": "cron",
@@ -315,7 +425,7 @@ fn new_trigger(kind: TriggerKindFilter, cron: &str) -> Value {
         }),
         TriggerKindFilter::Event => json!({
             "type": "event",
-            "event": "github.issue.opened",
+            "event": canonical_automation_event_name(event),
         }),
         _ => json!({ "type": "manual" }),
     }
@@ -336,10 +446,38 @@ fn cron_text(trigger: &Value) -> Option<&str> {
 }
 
 fn takes_prompt(action: &Value) -> bool {
-    matches!(
-        action.get("type").and_then(Value::as_str),
-        None | Some("prompt" | "start_session")
-    )
+    ActionKind::from_action(action).is_some_and(ActionKind::takes_prompt)
+}
+
+fn message_text(action: &Value) -> Option<&str> {
+    action.get("message").and_then(Value::as_str)
+}
+
+fn instructions_text(action: &Value) -> Option<&str> {
+    action.get("instructions").and_then(Value::as_str)
+}
+
+fn with_message(action: &Value, message: &str) -> Value {
+    let mut next = if action.is_object() {
+        action.clone()
+    } else {
+        json!({ "type": "message_pm" })
+    };
+    next["type"] = json!("message_pm");
+    next["message"] = json!(message);
+    next
+}
+
+fn with_triage(action: &Value, instructions: &str, policy: &AutomationTriagePolicy) -> Value {
+    let mut obj = action.as_object().cloned().unwrap_or_default();
+    obj.insert("type".to_string(), json!("triage"));
+    if instructions.is_empty() {
+        obj.remove("instructions");
+    } else {
+        obj.insert("instructions".to_string(), json!(instructions));
+    }
+    policy.apply_to_policy_object(&mut obj);
+    Value::Object(obj)
 }
 
 fn prompt_key(action: &Value) -> &'static str {
@@ -425,32 +563,304 @@ struct AutomationDraft {
     enabled: bool,
     kind: Option<TriggerKindFilter>,
     cron: String,
+    event: String,
+    filter_labels: String,
+    filter_authors: String,
+    filter_branches: String,
+    action_kind: Option<ActionKind>,
     prompt: String,
+    message: String,
+    instructions: String,
+    triage_comment: bool,
+    triage_close_rejected: bool,
+    triage_auto_start: bool,
+    overlap_policy: String,
+    guard_max_concurrent: String,
+    guard_max_per_day: String,
+    guard_quiet_enabled: bool,
+    guard_quiet_start: String,
+    guard_quiet_end: String,
+    guard_catch_up_missed: bool,
 }
 
 impl AutomationDraft {
     fn of(auto: &AutomationRecord) -> Self {
+        let raw_event = auto
+            .trigger
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_AUTOMATION_EVENT);
+        let event = canonical_automation_event_name(raw_event).to_string();
+        let filter = AutomationEventFilter::from_trigger_value(&auto.trigger);
+        let action_kind = ActionKind::from_action(&auto.action);
+        let triage = AutomationTriagePolicy::from_action_value(&auto.action);
+        let guards = AutomationGuardsConfig::from_value(&auto.guards);
+        let (guard_quiet_enabled, guard_quiet_start, guard_quiet_end) = match guards.quiet_hours {
+            Some(q) => (true, q.start, q.end),
+            None => (
+                false,
+                DEFAULT_QUIET_START.to_string(),
+                DEFAULT_QUIET_END.to_string(),
+            ),
+        };
         Self {
             name: auto.name.clone(),
             description: auto.description.clone().unwrap_or_default(),
             enabled: auto.enabled,
             kind: trigger_kind(&auto.trigger),
             cron: cron_text(&auto.trigger).unwrap_or(DEFAULT_CRON).to_string(),
-            prompt: if takes_prompt(&auto.action) {
+            event,
+            filter_labels: format_comma_filter_list(&filter.labels),
+            filter_authors: format_comma_filter_list(&filter.authors),
+            filter_branches: format_comma_filter_list(&filter.branches),
+            action_kind,
+            prompt: if action_kind.is_some_and(ActionKind::takes_prompt) {
                 prompt_text(&auto.action).unwrap_or_default().to_string()
             } else {
                 String::new()
             },
+            message: if action_kind == Some(ActionKind::MessagePm) {
+                message_text(&auto.action).unwrap_or_default().to_string()
+            } else {
+                String::new()
+            },
+            instructions: if action_kind == Some(ActionKind::Triage) {
+                instructions_text(&auto.action)
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                String::new()
+            },
+            triage_comment: triage.comment,
+            triage_close_rejected: triage.close_rejected,
+            triage_auto_start: triage.auto_start,
+            overlap_policy: guards.overlap_policy,
+            guard_max_concurrent: guards
+                .max_concurrent
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            guard_max_per_day: guards
+                .max_per_day
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            guard_quiet_enabled,
+            guard_quiet_start,
+            guard_quiet_end,
+            guard_catch_up_missed: guards.catch_up_missed,
         }
     }
 
-    fn edits(&self, base: &AutomationRecord) -> UpdateAutomationRequest {
+    fn event_filter(&self) -> AutomationEventFilter {
+        AutomationEventFilter {
+            labels: parse_comma_filter_list(&self.filter_labels),
+            authors: parse_comma_filter_list(&self.filter_authors),
+            branches: parse_comma_filter_list(&self.filter_branches),
+        }
+    }
+
+    fn triage_policy(&self) -> AutomationTriagePolicy {
+        AutomationTriagePolicy {
+            comment: self.triage_comment,
+            close_rejected: self.triage_close_rejected,
+            auto_start: self.triage_auto_start,
+        }
+    }
+
+    fn parse_guards_config(
+        &self,
+        base_guards: &Value,
+        extended_guards: bool,
+    ) -> Result<AutomationGuardsConfig, String> {
+        let mut cfg = AutomationGuardsConfig::from_value(base_guards);
+        cfg.overlap_policy = self.overlap_policy.clone();
+        if extended_guards {
+            let max_conc = self.guard_max_concurrent.trim();
+            cfg.max_concurrent = if max_conc.is_empty() {
+                None
+            } else {
+                let n = max_conc
+                    .parse::<u64>()
+                    .map_err(|_| "동시 실행 상한은 1 이상의 정수여야 합니다.".to_string())?;
+                if n < 1 {
+                    return Err("동시 실행 상한은 1 이상의 정수여야 합니다.".to_string());
+                }
+                Some(n)
+            };
+            let max_day = self.guard_max_per_day.trim();
+            cfg.max_per_day = if max_day.is_empty() {
+                None
+            } else {
+                Some(
+                    max_day
+                        .parse::<u64>()
+                        .map_err(|_| "하루 최대 실행 수는 0 이상의 정수여야 합니다.".to_string())?,
+                )
+            };
+            cfg.quiet_hours = if self.guard_quiet_enabled {
+                let start = self.guard_quiet_start.trim();
+                let end = self.guard_quiet_end.trim();
+                if !is_valid_hhmm(start) || !is_valid_hhmm(end) {
+                    return Err("조용한 시간은 HH:MM 형식(00:00~23:59)이어야 합니다.".to_string());
+                }
+                let tz = cfg.quiet_hours.and_then(|q| q.timezone);
+                Some(AutomationQuietHours {
+                    start: start.to_string(),
+                    end: end.to_string(),
+                    timezone: tz,
+                })
+            } else {
+                None
+            };
+            cfg.catch_up_missed = self.guard_catch_up_missed;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn guards_touched(&self, before: &Self, extended_guards: bool) -> bool {
+        if self.overlap_policy != before.overlap_policy {
+            return true;
+        }
+        if !extended_guards {
+            return false;
+        }
+        was_typed(&self.guard_max_concurrent, &before.guard_max_concurrent)
+            || was_typed(&self.guard_max_per_day, &before.guard_max_per_day)
+            || self.guard_quiet_enabled != before.guard_quiet_enabled
+            || (self.guard_quiet_enabled
+                && (was_typed(&self.guard_quiet_start, &before.guard_quiet_start)
+                    || was_typed(&self.guard_quiet_end, &before.guard_quiet_end)))
+            || self.guard_catch_up_missed != before.guard_catch_up_missed
+    }
+
+    fn guards_touched_for_create(&self, extended_guards: bool) -> bool {
+        self.overlap_policy != "skip-if-running"
+            || (extended_guards
+                && (!self.guard_max_concurrent.trim().is_empty()
+                    || !self.guard_max_per_day.trim().is_empty()
+                    || self.guard_quiet_enabled
+                    || self.guard_catch_up_missed))
+    }
+
+    fn event_filters_touched(&self, before: &Self) -> bool {
+        was_typed(&self.filter_labels, &before.filter_labels)
+            || was_typed(&self.filter_authors, &before.filter_authors)
+            || was_typed(&self.filter_branches, &before.filter_branches)
+    }
+
+    fn build_event_trigger(&self, base_trigger: &Value) -> Value {
+        self.event_filter()
+            .apply_to_trigger(base_trigger, &self.event)
+    }
+
+    fn build_action_from_kind(&self, kind: ActionKind) -> Value {
+        match kind {
+            ActionKind::Prompt => json!({
+                "type": "prompt",
+                "prompt": self.prompt.trim(),
+            }),
+            ActionKind::StartSession => json!({
+                "type": "start_session",
+                "prompt": self.prompt.trim(),
+            }),
+            ActionKind::MessagePm => json!({
+                "type": "message_pm",
+                "message": self.message.trim(),
+            }),
+            ActionKind::Triage => with_triage(
+                &json!({ "type": "triage" }),
+                self.instructions.trim(),
+                &self.triage_policy(),
+            ),
+        }
+    }
+
+    fn validate_for_save(
+        &self,
+        base: Option<&AutomationRecord>,
+        extended_guards: bool,
+    ) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("자동화 이름을 입력해 주세요.".to_string());
+        }
+        let before = base.map(Self::of);
+        let trigger_or_action_changed = before
+            .as_ref()
+            .is_none_or(|b| self.kind != b.kind || self.action_kind != b.action_kind);
+        if trigger_or_action_changed
+            && self.action_kind == Some(ActionKind::Triage)
+            && self.kind == Some(TriggerKindFilter::Cron)
+        {
+            return Err(
+                "분류(triage) 동작은 이벤트 또는 수동 조건에서만 사용할 수 있습니다.".to_string(),
+            );
+        }
+        let msg_changed = before.as_ref().is_none_or(|b| {
+            self.action_kind != b.action_kind || was_typed(&self.message, &b.message)
+        });
+        if msg_changed
+            && self.action_kind == Some(ActionKind::MessagePm)
+            && self.message.trim().is_empty()
+        {
+            return Err("PM에게 보낼 메시지를 입력해 주세요.".to_string());
+        }
+        let check_guards = match (&before, base) {
+            (Some(b), Some(rec)) if self.guards_touched(b, extended_guards) => Some(&rec.guards),
+            (None, None) if self.guards_touched_for_create(extended_guards) => None,
+            _ => return Ok(()),
+        };
+        let empty = json!({});
+        let _ = self.parse_guards_config(check_guards.unwrap_or(&empty), extended_guards)?;
+        Ok(())
+    }
+
+    fn edits(&self, base: &AutomationRecord, extended_guards: bool) -> UpdateAutomationRequest {
         let before = Self::of(base);
         let trigger = if self.kind != before.kind {
-            self.kind.map(|kind| new_trigger(kind, self.cron.trim()))
+            self.kind.map(|kind| match kind {
+                TriggerKindFilter::Event => self.build_event_trigger(&json!({})),
+                _ => new_trigger(kind, self.cron.trim(), &self.event),
+            })
         } else if self.kind == Some(TriggerKindFilter::Cron) && was_typed(&self.cron, &before.cron)
         {
             Some(with_cron(&base.trigger, self.cron.trim()))
+        } else if self.kind == Some(TriggerKindFilter::Event)
+            && (self.event != before.event || self.event_filters_touched(&before))
+        {
+            Some(self.build_event_trigger(&base.trigger))
+        } else {
+            None
+        };
+        let action = if self.action_kind != before.action_kind {
+            self.action_kind
+                .map(|kind| self.build_action_from_kind(kind))
+        } else {
+            match self.action_kind {
+                Some(kind) if kind.takes_prompt() && was_typed(&self.prompt, &before.prompt) => {
+                    Some(with_prompt(&base.action, self.prompt.trim()))
+                }
+                Some(ActionKind::MessagePm) if was_typed(&self.message, &before.message) => {
+                    Some(with_message(&base.action, self.message.trim()))
+                }
+                Some(ActionKind::Triage)
+                    if was_typed(&self.instructions, &before.instructions)
+                        || self.triage_comment != before.triage_comment
+                        || self.triage_close_rejected != before.triage_close_rejected
+                        || self.triage_auto_start != before.triage_auto_start =>
+                {
+                    Some(with_triage(
+                        &base.action,
+                        self.instructions.trim(),
+                        &self.triage_policy(),
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let guards = if self.guards_touched(&before, extended_guards) {
+            self.parse_guards_config(&base.guards, extended_guards)
+                .ok()
+                .map(|cfg| cfg.apply_to_value(&base.guards, extended_guards))
         } else {
             None
         };
@@ -460,28 +870,34 @@ impl AutomationDraft {
                 .then(|| self.description.trim().to_string()),
             enabled: (self.enabled != before.enabled).then_some(self.enabled),
             trigger,
-            action: (takes_prompt(&base.action) && was_typed(&self.prompt, &before.prompt))
-                .then(|| with_prompt(&base.action, self.prompt.trim())),
+            action,
             target: None,
-            guards: None,
+            guards,
         }
     }
 
-    fn creation(&self, target: Value) -> CreateAutomationRequest {
+    fn creation(&self, target: Value, extended_guards: bool) -> CreateAutomationRequest {
+        let kind = self.kind.unwrap_or(TriggerKindFilter::Manual);
+        let trigger = match kind {
+            TriggerKindFilter::Event => self.build_event_trigger(&json!({})),
+            _ => new_trigger(kind, self.cron.trim(), &self.event),
+        };
+        let action = self.build_action_from_kind(self.action_kind.unwrap_or(ActionKind::Prompt));
+        let guards = if self.guards_touched_for_create(extended_guards) {
+            self.parse_guards_config(&json!({}), extended_guards)
+                .map(|cfg| cfg.apply_to_value(&json!({}), extended_guards))
+                .unwrap_or_else(|_| json!({}))
+        } else {
+            json!({})
+        };
         CreateAutomationRequest {
             name: self.name.trim().to_string(),
             description: Some(self.description.trim().to_string()).filter(|d| !d.is_empty()),
             enabled: self.enabled,
-            trigger: new_trigger(
-                self.kind.unwrap_or(TriggerKindFilter::Manual),
-                self.cron.trim(),
-            ),
-            action: json!({
-                "type": "prompt",
-                "prompt": self.prompt.trim(),
-            }),
+            trigger,
+            action,
             target,
-            guards: json!({}),
+            guards,
             work_key: None,
         }
     }
@@ -490,6 +906,7 @@ impl AutomationDraft {
         &self,
         base: &AutomationRecord,
         latest: &AutomationRecord,
+        extended_guards: bool,
     ) -> (Self, Vec<&'static str>) {
         fn pick<T: Clone + PartialEq>(
             mine: &T,
@@ -537,40 +954,244 @@ impl AutomationDraft {
             ),
             kind: self.kind,
             cron: self.cron.clone(),
+            event: self.event.clone(),
+            filter_labels: self.filter_labels.clone(),
+            filter_authors: self.filter_authors.clone(),
+            filter_branches: self.filter_branches.clone(),
+            action_kind: self.action_kind,
             prompt: self.prompt.clone(),
+            message: self.message.clone(),
+            instructions: self.instructions.clone(),
+            triage_comment: self.triage_comment,
+            triage_close_rejected: self.triage_close_rejected,
+            triage_auto_start: self.triage_auto_start,
+            overlap_policy: self.overlap_policy.clone(),
+            guard_max_concurrent: self.guard_max_concurrent.clone(),
+            guard_max_per_day: self.guard_max_per_day.clone(),
+            guard_quiet_enabled: self.guard_quiet_enabled,
+            guard_quiet_start: self.guard_quiet_start.clone(),
+            guard_quiet_end: self.guard_quiet_end.clone(),
+            guard_catch_up_missed: self.guard_catch_up_missed,
         };
         let trigger_touched = self.kind != before.kind
-            || (self.kind == Some(TriggerKindFilter::Cron) && was_typed(&self.cron, &before.cron));
+            || (self.kind == Some(TriggerKindFilter::Cron) && was_typed(&self.cron, &before.cron))
+            || (self.kind == Some(TriggerKindFilter::Event)
+                && (self.event != before.event || self.event_filters_touched(&before)));
         if !trigger_touched {
             next.kind = now.kind;
             next.cron = now.cron;
+            next.event = now.event;
+            next.filter_labels = now.filter_labels;
+            next.filter_authors = now.filter_authors;
+            next.filter_branches = now.filter_branches;
         } else if self.kind == before.kind && now.kind == before.kind {
-            next.cron = pick(
-                &self.cron,
-                &before.cron,
-                &now.cron,
-                was_typed(&self.cron, &before.cron),
-                "조건",
-                &mut clashes,
-            );
+            if self.kind == Some(TriggerKindFilter::Cron) {
+                next.cron = pick(
+                    &self.cron,
+                    &before.cron,
+                    &now.cron,
+                    was_typed(&self.cron, &before.cron),
+                    "조건",
+                    &mut clashes,
+                );
+            } else if self.kind == Some(TriggerKindFilter::Event) {
+                let mut trig_clash = false;
+                let mut pick_trig = |mine: &String, bef: &String, cur: &String, edited: bool| {
+                    if !edited {
+                        return cur.clone();
+                    }
+                    if cur != bef && cur != mine {
+                        trig_clash = true;
+                    }
+                    mine.clone()
+                };
+                next.event = pick_trig(
+                    &self.event,
+                    &before.event,
+                    &now.event,
+                    self.event != before.event,
+                );
+                next.filter_labels = pick_trig(
+                    &self.filter_labels,
+                    &before.filter_labels,
+                    &now.filter_labels,
+                    was_typed(&self.filter_labels, &before.filter_labels),
+                );
+                next.filter_authors = pick_trig(
+                    &self.filter_authors,
+                    &before.filter_authors,
+                    &now.filter_authors,
+                    was_typed(&self.filter_authors, &before.filter_authors),
+                );
+                next.filter_branches = pick_trig(
+                    &self.filter_branches,
+                    &before.filter_branches,
+                    &now.filter_branches,
+                    was_typed(&self.filter_branches, &before.filter_branches),
+                );
+                if trig_clash {
+                    clashes.push("조건");
+                }
+            }
         } else if latest.trigger != base.trigger {
             clashes.push("조건");
         }
-        if !was_typed(&self.prompt, &before.prompt) {
+        let action_kind_edited = self.action_kind != before.action_kind;
+        let prompt_edited = was_typed(&self.prompt, &before.prompt);
+        let msg_edited = was_typed(&self.message, &before.message);
+        let instr_edited = was_typed(&self.instructions, &before.instructions);
+        let policy_edited = self.triage_comment != before.triage_comment
+            || self.triage_close_rejected != before.triage_close_rejected
+            || self.triage_auto_start != before.triage_auto_start;
+        if action_kind_edited {
+            if latest.action != base.action {
+                clashes.push(ACTION_KIND);
+            }
+        } else if !prompt_edited && !msg_edited && !instr_edited && !policy_edited {
+            next.action_kind = now.action_kind;
             next.prompt = now.prompt;
-        } else if !takes_prompt(&latest.action) {
+            next.message = now.message;
+            next.instructions = now.instructions;
+            next.triage_comment = now.triage_comment;
+            next.triage_close_rejected = now.triage_close_rejected;
+            next.triage_auto_start = now.triage_auto_start;
+        } else if prompt_edited && !takes_prompt(&latest.action) {
             if takes_prompt(&base.action) {
                 clashes.push(ACTION_KIND);
             }
+        } else if (msg_edited && now.action_kind != Some(ActionKind::MessagePm))
+            || ((instr_edited || policy_edited) && now.action_kind != Some(ActionKind::Triage))
+        {
+            clashes.push(ACTION_KIND);
         } else {
-            next.prompt = pick(
-                &self.prompt,
-                &before.prompt,
-                &now.prompt,
-                true,
-                "요청",
-                &mut clashes,
-            );
+            if prompt_edited {
+                next.prompt = pick(
+                    &self.prompt,
+                    &before.prompt,
+                    &now.prompt,
+                    true,
+                    "요청",
+                    &mut clashes,
+                );
+            } else {
+                next.prompt = now.prompt;
+            }
+            if msg_edited {
+                next.message = pick(
+                    &self.message,
+                    &before.message,
+                    &now.message,
+                    true,
+                    "메시지",
+                    &mut clashes,
+                );
+            } else {
+                next.message = now.message;
+            }
+            if instr_edited || policy_edited {
+                let mut triage_clash = false;
+                if instr_edited
+                    && now.instructions != before.instructions
+                    && now.instructions != self.instructions
+                {
+                    triage_clash = true;
+                }
+                if self.triage_comment != before.triage_comment
+                    && now.triage_comment != before.triage_comment
+                    && now.triage_comment != self.triage_comment
+                {
+                    triage_clash = true;
+                }
+                if self.triage_close_rejected != before.triage_close_rejected
+                    && now.triage_close_rejected != before.triage_close_rejected
+                    && now.triage_close_rejected != self.triage_close_rejected
+                {
+                    triage_clash = true;
+                }
+                if self.triage_auto_start != before.triage_auto_start
+                    && now.triage_auto_start != before.triage_auto_start
+                    && now.triage_auto_start != self.triage_auto_start
+                {
+                    triage_clash = true;
+                }
+                if triage_clash {
+                    clashes.push("동작");
+                }
+            } else {
+                next.instructions = now.instructions;
+                next.triage_comment = now.triage_comment;
+                next.triage_close_rejected = now.triage_close_rejected;
+                next.triage_auto_start = now.triage_auto_start;
+            }
+        }
+        if !self.guards_touched(&before, extended_guards) {
+            next.overlap_policy = now.overlap_policy;
+            next.guard_max_concurrent = now.guard_max_concurrent;
+            next.guard_max_per_day = now.guard_max_per_day;
+            next.guard_quiet_enabled = now.guard_quiet_enabled;
+            next.guard_quiet_start = now.guard_quiet_start;
+            next.guard_quiet_end = now.guard_quiet_end;
+            next.guard_catch_up_missed = now.guard_catch_up_missed;
+        } else {
+            let mut guard_clash = false;
+            if self.overlap_policy != before.overlap_policy
+                && now.overlap_policy != before.overlap_policy
+                && now.overlap_policy != self.overlap_policy
+            {
+                guard_clash = true;
+            }
+            if extended_guards {
+                if self.guard_quiet_enabled != before.guard_quiet_enabled
+                    && now.guard_quiet_enabled != before.guard_quiet_enabled
+                    && now.guard_quiet_enabled != self.guard_quiet_enabled
+                {
+                    guard_clash = true;
+                }
+                if self.guard_catch_up_missed != before.guard_catch_up_missed
+                    && now.guard_catch_up_missed != before.guard_catch_up_missed
+                    && now.guard_catch_up_missed != self.guard_catch_up_missed
+                {
+                    guard_clash = true;
+                }
+                let mut check = |mine: &String, bef: &String, cur: &String, edited: bool| {
+                    if !edited {
+                        return cur.clone();
+                    }
+                    if cur != bef && cur != mine {
+                        guard_clash = true;
+                    }
+                    mine.clone()
+                };
+                next.guard_max_concurrent = check(
+                    &self.guard_max_concurrent,
+                    &before.guard_max_concurrent,
+                    &now.guard_max_concurrent,
+                    was_typed(&self.guard_max_concurrent, &before.guard_max_concurrent),
+                );
+                next.guard_max_per_day = check(
+                    &self.guard_max_per_day,
+                    &before.guard_max_per_day,
+                    &now.guard_max_per_day,
+                    was_typed(&self.guard_max_per_day, &before.guard_max_per_day),
+                );
+                if self.guard_quiet_enabled {
+                    next.guard_quiet_start = check(
+                        &self.guard_quiet_start,
+                        &before.guard_quiet_start,
+                        &now.guard_quiet_start,
+                        was_typed(&self.guard_quiet_start, &before.guard_quiet_start),
+                    );
+                    next.guard_quiet_end = check(
+                        &self.guard_quiet_end,
+                        &before.guard_quiet_end,
+                        &now.guard_quiet_end,
+                        was_typed(&self.guard_quiet_end, &before.guard_quiet_end),
+                    );
+                }
+            }
+            if guard_clash {
+                clashes.push("보호 설정");
+            }
         }
         (next, clashes)
     }
@@ -583,6 +1204,7 @@ fn with_edits(base: &AutomationRecord, edits: UpdateAutomationRequest) -> Automa
     next.enabled = edits.enabled.unwrap_or(next.enabled);
     next.trigger = edits.trigger.unwrap_or(next.trigger);
     next.action = edits.action.unwrap_or(next.action);
+    next.guards = edits.guards.unwrap_or(next.guards);
     next
 }
 
@@ -599,20 +1221,21 @@ async fn send_edits(
     client: &DeskClient,
     base: &AutomationRecord,
     draft: &AutomationDraft,
+    extended_guards: bool,
 ) -> Result<EditOutcome, desk_protocol::DeskError> {
     let nothing = UpdateAutomationRequest::default();
-    if draft.edits(base) == nothing {
+    if draft.edits(base, extended_guards) == nothing {
         return Ok(EditOutcome::Unchanged);
     }
     let latest = client.get_automation(&base.id).await?;
-    let (merged, labels) = draft.rebase(base, &latest);
+    let (merged, labels) = draft.rebase(base, &latest, extended_guards);
     if !labels.is_empty() {
         return Ok(EditOutcome::Clash {
             latest: Box::new(latest),
             labels,
         });
     }
-    let edits = merged.edits(&latest);
+    let edits = merged.edits(&latest, extended_guards);
     let saved = if edits == nothing {
         latest
     } else {
@@ -710,15 +1333,32 @@ pub struct AutomationsPane {
     editing: Option<AutomationRecord>,
     draft_enabled: bool,
     draft_trigger_type: Option<TriggerKindFilter>,
+    draft_event: String,
+    draft_action_kind: Option<ActionKind>,
+    draft_triage_comment: bool,
+    draft_triage_close_rejected: bool,
+    draft_triage_auto_start: bool,
+    draft_overlap_policy: String,
+    draft_guard_quiet_enabled: bool,
+    draft_guard_catch_up_missed: bool,
     name_composer: ComposerBuffer,
     desc_composer: ComposerBuffer,
     cron_composer: ComposerBuffer,
     prompt_composer: ComposerBuffer,
+    message_composer: ComposerBuffer,
+    instructions_composer: ComposerBuffer,
+    filter_labels_composer: ComposerBuffer,
+    filter_authors_composer: ComposerBuffer,
+    filter_branches_composer: ComposerBuffer,
+    guard_max_concurrent_composer: ComposerBuffer,
+    guard_max_per_day_composer: ComposerBuffer,
+    guard_quiet_start_composer: ComposerBuffer,
+    guard_quiet_end_composer: ComposerBuffer,
     import_composer: ComposerBuffer,
     active_field: Option<AutoField>,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 5],
-    field_caret_x: [Option<Pixels>; 5],
+    field_bounds: [Option<Bounds<Pixels>>; AUTO_FIELD_COUNT],
+    field_caret_x: [Option<Pixels>; AUTO_FIELD_COUNT],
     main_scroll: ScrollHandle,
     callbacks: AutomationsPaneCallbacks,
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
@@ -733,6 +1373,10 @@ impl AutomationsPane {
     ) -> Self {
         let mut cron_composer = ComposerBuffer::new();
         cron_composer.replace_text_in_range(None, DEFAULT_CRON);
+        let mut guard_quiet_start_composer = ComposerBuffer::new();
+        guard_quiet_start_composer.replace_text_in_range(None, DEFAULT_QUIET_START);
+        let mut guard_quiet_end_composer = ComposerBuffer::new();
+        guard_quiet_end_composer.replace_text_in_range(None, DEFAULT_QUIET_END);
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -768,15 +1412,32 @@ impl AutomationsPane {
             editing: None,
             draft_enabled: true,
             draft_trigger_type: Some(TriggerKindFilter::Manual),
+            draft_event: DEFAULT_AUTOMATION_EVENT.to_string(),
+            draft_action_kind: Some(ActionKind::Prompt),
+            draft_triage_comment: true,
+            draft_triage_close_rejected: false,
+            draft_triage_auto_start: false,
+            draft_overlap_policy: "skip-if-running".to_string(),
+            draft_guard_quiet_enabled: false,
+            draft_guard_catch_up_missed: false,
             name_composer: ComposerBuffer::new(),
             desc_composer: ComposerBuffer::new(),
             cron_composer,
             prompt_composer: ComposerBuffer::new(),
+            message_composer: ComposerBuffer::new(),
+            instructions_composer: ComposerBuffer::new(),
+            filter_labels_composer: ComposerBuffer::new(),
+            filter_authors_composer: ComposerBuffer::new(),
+            filter_branches_composer: ComposerBuffer::new(),
+            guard_max_concurrent_composer: ComposerBuffer::new(),
+            guard_max_per_day_composer: ComposerBuffer::new(),
+            guard_quiet_start_composer,
+            guard_quiet_end_composer,
             import_composer: ComposerBuffer::new(),
             active_field: None,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None, None, None, None, None],
-            field_caret_x: [None, None, None, None, None],
+            field_bounds: [None; AUTO_FIELD_COUNT],
+            field_caret_x: [None; AUTO_FIELD_COUNT],
             main_scroll: ScrollHandle::new(),
             callbacks,
             layout_probe: None,
@@ -797,6 +1458,8 @@ impl AutomationsPane {
     pub fn set_capabilities(&mut self, caps: Option<Capabilities>, cx: &mut Context<Self>) {
         let was_allowed = upcoming_allowed(self.capabilities.as_ref());
         let next_allowed = upcoming_allowed(caps.as_ref());
+        let was_ext_guards = extended_guards_allowed(self.capabilities.as_ref());
+        let next_ext_guards = extended_guards_allowed(caps.as_ref());
         self.capabilities = caps;
         if !next_allowed {
             self.upcoming.clear();
@@ -808,6 +1471,8 @@ impl AutomationsPane {
             } else {
                 cx.notify();
             }
+        } else if was_ext_guards != next_ext_guards {
+            cx.notify();
         }
     }
 
@@ -1021,7 +1686,16 @@ impl AutomationsPane {
             AutoField::Description => 1,
             AutoField::Cron => 2,
             AutoField::Prompt => 3,
-            AutoField::ImportJson => 4,
+            AutoField::Message => 4,
+            AutoField::Instructions => 5,
+            AutoField::FilterLabels => 6,
+            AutoField::FilterAuthors => 7,
+            AutoField::FilterBranches => 8,
+            AutoField::GuardMaxConcurrent => 9,
+            AutoField::GuardMaxPerDay => 10,
+            AutoField::GuardQuietStart => 11,
+            AutoField::GuardQuietEnd => 12,
+            AutoField::ImportJson => 13,
         }
     }
 
@@ -1031,6 +1705,15 @@ impl AutomationsPane {
             AutoField::Description => &self.desc_composer,
             AutoField::Cron => &self.cron_composer,
             AutoField::Prompt => &self.prompt_composer,
+            AutoField::Message => &self.message_composer,
+            AutoField::Instructions => &self.instructions_composer,
+            AutoField::FilterLabels => &self.filter_labels_composer,
+            AutoField::FilterAuthors => &self.filter_authors_composer,
+            AutoField::FilterBranches => &self.filter_branches_composer,
+            AutoField::GuardMaxConcurrent => &self.guard_max_concurrent_composer,
+            AutoField::GuardMaxPerDay => &self.guard_max_per_day_composer,
+            AutoField::GuardQuietStart => &self.guard_quiet_start_composer,
+            AutoField::GuardQuietEnd => &self.guard_quiet_end_composer,
             AutoField::ImportJson => &self.import_composer,
         }
     }
@@ -1041,20 +1724,53 @@ impl AutomationsPane {
             AutoField::Description => &mut self.desc_composer,
             AutoField::Cron => &mut self.cron_composer,
             AutoField::Prompt => &mut self.prompt_composer,
+            AutoField::Message => &mut self.message_composer,
+            AutoField::Instructions => &mut self.instructions_composer,
+            AutoField::FilterLabels => &mut self.filter_labels_composer,
+            AutoField::FilterAuthors => &mut self.filter_authors_composer,
+            AutoField::FilterBranches => &mut self.filter_branches_composer,
+            AutoField::GuardMaxConcurrent => &mut self.guard_max_concurrent_composer,
+            AutoField::GuardMaxPerDay => &mut self.guard_max_per_day_composer,
+            AutoField::GuardQuietStart => &mut self.guard_quiet_start_composer,
+            AutoField::GuardQuietEnd => &mut self.guard_quiet_end_composer,
             AutoField::ImportJson => &mut self.import_composer,
         }
     }
 
     fn shows_prompt(&self) -> bool {
-        self.editing
-            .as_ref()
-            .is_none_or(|auto| takes_prompt(&auto.action))
+        self.draft_action_kind.is_some_and(ActionKind::takes_prompt)
             || !self.prompt_composer.text().is_empty()
     }
 
     fn typing_field(&self) -> Option<AutoField> {
-        self.active_field
-            .filter(|field| *field != AutoField::Prompt || self.shows_prompt())
+        let field = self.active_field?;
+        let allowed = match field {
+            AutoField::Prompt => self.shows_prompt(),
+            AutoField::Message => self.draft_action_kind == Some(ActionKind::MessagePm),
+            AutoField::Instructions => self.draft_action_kind == Some(ActionKind::Triage),
+            AutoField::Cron => self.draft_trigger_type == Some(TriggerKindFilter::Cron),
+            AutoField::FilterLabels => {
+                self.draft_trigger_type == Some(TriggerKindFilter::Event)
+                    && event_filter_fields(&self.draft_event).contains(&"labels")
+            }
+            AutoField::FilterAuthors => {
+                self.draft_trigger_type == Some(TriggerKindFilter::Event)
+                    && event_filter_fields(&self.draft_event).contains(&"authors")
+            }
+            AutoField::FilterBranches => {
+                self.draft_trigger_type == Some(TriggerKindFilter::Event)
+                    && event_filter_fields(&self.draft_event).contains(&"branches")
+            }
+            AutoField::GuardMaxConcurrent | AutoField::GuardMaxPerDay => {
+                extended_guards_allowed(self.capabilities.as_ref())
+            }
+            AutoField::GuardQuietStart | AutoField::GuardQuietEnd => {
+                extended_guards_allowed(self.capabilities.as_ref())
+                    && self.draft_guard_quiet_enabled
+            }
+            AutoField::Name | AutoField::Description | AutoField::ImportJson => true,
+        };
+        allowed.then_some(field)
     }
 
     pub(crate) fn focus_field(
@@ -1074,16 +1790,111 @@ impl AutomationsPane {
         self.editor_open = true;
         self.draft_enabled = true;
         self.draft_trigger_type = Some(TriggerKindFilter::Manual);
+        self.draft_event = DEFAULT_AUTOMATION_EVENT.to_string();
+        self.draft_action_kind = Some(ActionKind::Prompt);
+        self.draft_triage_comment = true;
+        self.draft_triage_close_rejected = false;
+        self.draft_triage_auto_start = false;
+        self.draft_overlap_policy = "skip-if-running".to_string();
+        self.draft_guard_quiet_enabled = false;
+        self.draft_guard_catch_up_missed = false;
         set_composer(&mut self.name_composer, "");
         set_composer(&mut self.desc_composer, "");
         set_composer(&mut self.cron_composer, DEFAULT_CRON);
         set_composer(&mut self.prompt_composer, "");
+        set_composer(&mut self.message_composer, "");
+        set_composer(&mut self.instructions_composer, "");
+        set_composer(&mut self.filter_labels_composer, "");
+        set_composer(&mut self.filter_authors_composer, "");
+        set_composer(&mut self.filter_branches_composer, "");
+        set_composer(&mut self.guard_max_concurrent_composer, "");
+        set_composer(&mut self.guard_max_per_day_composer, "");
+        set_composer(&mut self.guard_quiet_start_composer, DEFAULT_QUIET_START);
+        set_composer(&mut self.guard_quiet_end_composer, DEFAULT_QUIET_END);
         self.error_message = None;
         cx.notify();
     }
 
     pub(crate) fn pick_trigger(&mut self, kind: TriggerKindFilter, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving {
+            return;
+        }
         self.draft_trigger_type = Some(kind);
+        cx.notify();
+    }
+
+    pub(crate) fn pick_event(&mut self, event: &str, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving {
+            return;
+        }
+        self.draft_event = canonical_automation_event_name(event).to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn pick_action(&mut self, kind: ActionKind, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving || self.draft_action_kind == Some(kind) {
+            return;
+        }
+        let carried = match self.draft_action_kind {
+            Some(ActionKind::Prompt | ActionKind::StartSession) => {
+                self.prompt_composer.text().to_string()
+            }
+            Some(ActionKind::MessagePm) => self.message_composer.text().to_string(),
+            Some(ActionKind::Triage) => self.instructions_composer.text().to_string(),
+            None => String::new(),
+        };
+        set_composer(&mut self.prompt_composer, "");
+        set_composer(&mut self.message_composer, "");
+        set_composer(&mut self.instructions_composer, "");
+        match kind {
+            ActionKind::Prompt | ActionKind::StartSession => {
+                set_composer(&mut self.prompt_composer, &carried);
+            }
+            ActionKind::MessagePm => {
+                set_composer(&mut self.message_composer, &carried);
+            }
+            ActionKind::Triage => {
+                set_composer(&mut self.instructions_composer, &carried);
+            }
+        }
+        self.draft_action_kind = Some(kind);
+        cx.notify();
+    }
+
+    pub(crate) fn pick_overlap_policy(&mut self, policy: &str, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving || !AUTOMATION_OVERLAP_POLICIES.contains(&policy) {
+            return;
+        }
+        self.draft_overlap_policy = policy.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn flip_triage_flag(&mut self, flag: &str, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving {
+            return;
+        }
+        match flag {
+            "comment" => self.draft_triage_comment = !self.draft_triage_comment,
+            "closeRejected" => self.draft_triage_close_rejected = !self.draft_triage_close_rejected,
+            "autoStart" => self.draft_triage_auto_start = !self.draft_triage_auto_start,
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn flip_quiet_hours(&mut self, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving {
+            return;
+        }
+        self.draft_guard_quiet_enabled = !self.draft_guard_quiet_enabled;
+        cx.notify();
+    }
+
+    pub(crate) fn flip_catch_up(&mut self, cx: &mut Context<Self>) {
+        if self.edit_loading || self.saving {
+            return;
+        }
+        self.draft_guard_catch_up_missed = !self.draft_guard_catch_up_missed;
         cx.notify();
     }
 
@@ -1099,18 +1910,55 @@ impl AutomationsPane {
             enabled: self.draft_enabled,
             kind: self.draft_trigger_type,
             cron: self.cron_composer.text().to_string(),
+            event: self.draft_event.clone(),
+            filter_labels: self.filter_labels_composer.text().to_string(),
+            filter_authors: self.filter_authors_composer.text().to_string(),
+            filter_branches: self.filter_branches_composer.text().to_string(),
+            action_kind: self.draft_action_kind,
             prompt: self.prompt_composer.text().to_string(),
+            message: self.message_composer.text().to_string(),
+            instructions: self.instructions_composer.text().to_string(),
+            triage_comment: self.draft_triage_comment,
+            triage_close_rejected: self.draft_triage_close_rejected,
+            triage_auto_start: self.draft_triage_auto_start,
+            overlap_policy: self.draft_overlap_policy.clone(),
+            guard_max_concurrent: self.guard_max_concurrent_composer.text().to_string(),
+            guard_max_per_day: self.guard_max_per_day_composer.text().to_string(),
+            guard_quiet_enabled: self.draft_guard_quiet_enabled,
+            guard_quiet_start: self.guard_quiet_start_composer.text().to_string(),
+            guard_quiet_end: self.guard_quiet_end_composer.text().to_string(),
+            guard_catch_up_missed: self.draft_guard_catch_up_missed,
         }
     }
 
     fn show_draft(&mut self, next: AutomationDraft) {
         self.draft_enabled = next.enabled;
         self.draft_trigger_type = next.kind;
+        self.draft_event = next.event;
+        self.draft_action_kind = next.action_kind;
+        self.draft_triage_comment = next.triage_comment;
+        self.draft_triage_close_rejected = next.triage_close_rejected;
+        self.draft_triage_auto_start = next.triage_auto_start;
+        self.draft_overlap_policy = next.overlap_policy;
+        self.draft_guard_quiet_enabled = next.guard_quiet_enabled;
+        self.draft_guard_catch_up_missed = next.guard_catch_up_missed;
         for (buf, text) in [
             (&mut self.name_composer, next.name),
             (&mut self.desc_composer, next.description),
             (&mut self.cron_composer, next.cron),
             (&mut self.prompt_composer, next.prompt),
+            (&mut self.message_composer, next.message),
+            (&mut self.instructions_composer, next.instructions),
+            (&mut self.filter_labels_composer, next.filter_labels),
+            (&mut self.filter_authors_composer, next.filter_authors),
+            (&mut self.filter_branches_composer, next.filter_branches),
+            (
+                &mut self.guard_max_concurrent_composer,
+                next.guard_max_concurrent,
+            ),
+            (&mut self.guard_max_per_day_composer, next.guard_max_per_day),
+            (&mut self.guard_quiet_start_composer, next.guard_quiet_start),
+            (&mut self.guard_quiet_end_composer, next.guard_quiet_end),
         ] {
             if buf.text() != text {
                 set_composer(buf, &text);
@@ -1123,7 +1971,8 @@ impl AutomationsPane {
         base: &AutomationRecord,
         latest: AutomationRecord,
     ) -> Vec<&'static str> {
-        let (next, labels) = self.draft().rebase(base, &latest);
+        let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
+        let (next, labels) = self.draft().rebase(base, &latest, ext_guards);
         self.show_draft(next);
         self.editing = Some(latest);
         labels
@@ -1208,12 +2057,13 @@ impl AutomationsPane {
             return;
         };
         let draft = self.draft();
-        if draft.name.trim().is_empty() {
-            self.editor_notice = Some("자동화 이름을 입력해 주세요.".to_string());
+        let base = self.editing.clone();
+        let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
+        if let Err(msg) = draft.validate_for_save(base.as_ref(), ext_guards) {
+            self.editor_notice = Some(msg);
             cx.notify();
             return;
         }
-        let base = self.editing.clone();
         let target = match self.active_project_id.as_deref() {
             Some(pid) => json!({ "projectId": pid }),
             None => json!({}),
@@ -1227,9 +2077,9 @@ impl AutomationsPane {
         let (sent, sent_base) = (draft.clone(), base.clone());
         self.runtime.spawn(async move {
             let res = match &base {
-                Some(base) => send_edits(&client, base, &draft).await,
+                Some(base) => send_edits(&client, base, &draft, ext_guards).await,
                 None => client
-                    .create_automation(&draft.creation(target))
+                    .create_automation(&draft.creation(target, ext_guards))
                     .await
                     .map(|created| EditOutcome::Saved(Box::new(created))),
             };
@@ -1282,8 +2132,9 @@ impl AutomationsPane {
         };
         match saved {
             Some(saved) if self.draft() != sent => {
+                let ext_guards = extended_guards_allowed(self.capabilities.as_ref());
                 let written = match &base {
-                    Some(base) => with_edits(base, sent.edits(base)),
+                    Some(base) => with_edits(base, sent.edits(base, ext_guards)),
                     None => saved.clone(),
                 };
                 let labels = self.adopt_latest(&written, saved);
@@ -2241,21 +3092,49 @@ impl AutomationsPane {
         let kind = trigger_kind(&auto.trigger);
         let trigger = if self.draft_trigger_type != kind {
             String::new()
-        } else if kind.is_some() {
-            kept_values(&auto.trigger, &["type", CRON_KEYS[0], CRON_KEYS[1]])
         } else {
-            kept_values(&auto.trigger, &[])
+            match kind {
+                Some(TriggerKindFilter::Event) => {
+                    kept_values(&auto.trigger, &["type", "event", "filter"])
+                }
+                Some(_) => kept_values(&auto.trigger, &["type", CRON_KEYS[0], CRON_KEYS[1]]),
+                None => kept_values(&auto.trigger, &[]),
+            }
         };
-        let action = if takes_prompt(&auto.action) {
-            kept_values(&auto.action, &["type", prompt_key(&auto.action)])
+        let action_kind = ActionKind::from_action(&auto.action);
+        let action = if self.draft_action_kind != action_kind {
+            String::new()
         } else {
-            kept_values(&auto.action, &[])
+            match action_kind {
+                Some(ActionKind::Prompt | ActionKind::StartSession) => {
+                    kept_values(&auto.action, &["type", prompt_key(&auto.action)])
+                }
+                Some(ActionKind::MessagePm) => kept_values(&auto.action, &["type", "message"]),
+                Some(ActionKind::Triage) => {
+                    kept_values(&auto.action, &["type", "instructions", "policy"])
+                }
+                None => kept_values(&auto.action, &[]),
+            }
+        };
+        let guards = if extended_guards_allowed(self.capabilities.as_ref()) {
+            kept_values(
+                &auto.guards,
+                &[
+                    "overlapPolicy",
+                    "maxConcurrent",
+                    "maxPerDay",
+                    "quietHours",
+                    "catchUpMissed",
+                ],
+            )
+        } else {
+            kept_values(&auto.guards, &["overlapPolicy"])
         };
         let rows = [
             ("조건", trigger),
             ("동작", action),
             ("대상", kept_values(&auto.target, &[])),
-            ("보호 설정", kept_values(&auto.guards, &[])),
+            ("보호 설정", guards),
         ];
         rows.iter().any(|(_, value)| !value.is_empty()).then(|| {
             div()
@@ -2399,6 +3278,7 @@ impl AutomationsPane {
             ))
             .child(trig_row);
 
+        let locked = self.edit_loading || self.saving;
         if self.draft_trigger_type == Some(TriggerKindFilter::Cron) {
             card = card.child(self.render_input_box(
                 "auto-field-cron",
@@ -2410,6 +3290,126 @@ impl AutomationsPane {
             ));
         }
 
+        if self.draft_trigger_type == Some(TriggerKindFilter::Event) {
+            let mut event_row = div().flex().flex_wrap().items_center().gap(px(space::S1U));
+            for (ix, ev) in AUTOMATION_EVENT_KINDS.iter().copied().enumerate() {
+                let selected = canonical_automation_event_name(&self.draft_event) == ev;
+                event_row = event_row.child(
+                    div()
+                        .id(("auto-draft-event", ix))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if selected {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
+                        .whitespace_nowrap()
+                        .when(!locked, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_event(ev, cx);
+                                }))
+                        })
+                        .child(format!("{} ({ev})", event_label_ko(ev))),
+                );
+            }
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("실행 이벤트"),
+                    )
+                    .child(event_row),
+            );
+            for key in event_filter_fields(&self.draft_event) {
+                if let Some(field) = filter_field_for_key(key) {
+                    let id = match field {
+                        AutoField::FilterLabels => "auto-field-filter-labels",
+                        AutoField::FilterAuthors => "auto-field-filter-authors",
+                        AutoField::FilterBranches => "auto-field-filter-branches",
+                        _ => continue,
+                    };
+                    card = card.child(self.render_input_box(
+                        id,
+                        field,
+                        filter_field_label_ko(key),
+                        window,
+                        palette,
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        let mut action_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for (ix, kind) in ActionKind::ALL.into_iter().enumerate() {
+            let selected = self.draft_action_kind == Some(kind);
+            action_row = action_row.child(
+                div()
+                    .id(("auto-draft-action", ix))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .when(!locked, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_action(kind, cx);
+                            }))
+                    })
+                    .child(kind.label_ko()),
+            );
+        }
+        card = card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("동작 종류"),
+                )
+                .child(action_row),
+        );
+
         if self.shows_prompt() {
             card = card.child(self.render_input_box(
                 "auto-field-prompt",
@@ -2420,6 +3420,252 @@ impl AutomationsPane {
                 cx,
             ));
         }
+
+        if self.draft_action_kind == Some(ActionKind::MessagePm) {
+            card = card.child(self.render_input_box(
+                "auto-field-message",
+                AutoField::Message,
+                "PM에게 보낼 메시지",
+                window,
+                palette,
+                cx,
+            ));
+        }
+
+        if self.draft_action_kind == Some(ActionKind::Triage) {
+            let mut policy_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U));
+            for (ix, (flag, label, on)) in [
+                ("comment", "이슈에 댓글 달기", self.draft_triage_comment),
+                (
+                    "closeRejected",
+                    "거절된 이슈 닫기",
+                    self.draft_triage_close_rejected,
+                ),
+                (
+                    "autoStart",
+                    "준비된 이슈 자동 시작",
+                    self.draft_triage_auto_start,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                policy_row = policy_row.child(
+                    div()
+                        .id(("auto-draft-triage-policy", ix))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if on {
+                            palette.tint_bg(palette.done)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if on {
+                            palette.tint_border(palette.done)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(if on { palette.done } else { palette.fg3 }))
+                        .whitespace_nowrap()
+                        .when(!locked, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flip_triage_flag(flag, cx);
+                                }))
+                        })
+                        .child(if on {
+                            format!("● {label}")
+                        } else {
+                            format!("○ {label}")
+                        }),
+                );
+            }
+            card = card.child(policy_row).child(self.render_input_box(
+                "auto-field-instructions",
+                AutoField::Instructions,
+                "분류 지침 (선택)",
+                window,
+                palette,
+                cx,
+            ));
+        }
+
+        let mut overlap_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for (ix, policy) in AUTOMATION_OVERLAP_POLICIES.iter().copied().enumerate() {
+            let selected = self.draft_overlap_policy == policy;
+            overlap_row = overlap_row.child(
+                div()
+                    .id(("auto-draft-overlap", ix))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(if selected { palette.fg } else { palette.fg3 }))
+                    .whitespace_nowrap()
+                    .when(!locked, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_overlap_policy(policy, cx);
+                            }))
+                    })
+                    .child(overlap_policy_label_ko(policy)),
+            );
+        }
+
+        let mut guards_box = div()
+            .w_full()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg2))
+                    .child("보호 설정 (중복 실행 방지)"),
+            )
+            .child(overlap_row);
+
+        if extended_guards_allowed(self.capabilities.as_ref()) {
+            let quiet_on = self.draft_guard_quiet_enabled;
+            let catch_up_on = self.draft_guard_catch_up_missed;
+            guards_box = guards_box
+                .child(self.render_input_box(
+                    "auto-field-guard-max-concurrent",
+                    AutoField::GuardMaxConcurrent,
+                    "동시 실행 상한 (정수 ≥ 1, 비우면 기본값)",
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(self.render_input_box(
+                    "auto-field-guard-max-per-day",
+                    AutoField::GuardMaxPerDay,
+                    "하루 최대 실행 수 (정수 ≥ 0, 비우면 무제한)",
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .id("auto-draft-guard-quiet")
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::PILL))
+                                .bg(if quiet_on {
+                                    palette.tint_bg(palette.done)
+                                } else {
+                                    rgb(palette.surface_card)
+                                })
+                                .border_1()
+                                .border_color(if quiet_on {
+                                    palette.tint_border(palette.done)
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(if quiet_on { palette.done } else { palette.fg3 }))
+                                .whitespace_nowrap()
+                                .when(!locked, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                        this.flip_quiet_hours(cx);
+                                    }))
+                                })
+                                .child(if quiet_on {
+                                    "● 조용한 시간 켜짐"
+                                } else {
+                                    "○ 조용한 시간 꺼짐"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("auto-draft-guard-catch-up")
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::PILL))
+                                .bg(if catch_up_on {
+                                    palette.tint_bg(palette.done)
+                                } else {
+                                    rgb(palette.surface_card)
+                                })
+                                .border_1()
+                                .border_color(if catch_up_on {
+                                    palette.tint_border(palette.done)
+                                } else {
+                                    rgba(palette.line)
+                                })
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(if catch_up_on {
+                                    palette.done
+                                } else {
+                                    palette.fg3
+                                }))
+                                .whitespace_nowrap()
+                                .when(!locked, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                        this.flip_catch_up(cx);
+                                    }))
+                                })
+                                .child(if catch_up_on {
+                                    "● 놓친 실행 보충"
+                                } else {
+                                    "○ 놓친 실행 건너뜀"
+                                }),
+                        ),
+                );
+            if quiet_on {
+                guards_box = guards_box
+                    .child(self.render_input_box(
+                        "auto-field-guard-quiet-start",
+                        AutoField::GuardQuietStart,
+                        "조용한 시간 시작 (HH:MM, 예: 22:00)",
+                        window,
+                        palette,
+                        cx,
+                    ))
+                    .child(self.render_input_box(
+                        "auto-field-guard-quiet-end",
+                        AutoField::GuardQuietEnd,
+                        "조용한 시간 종료 (HH:MM, 예: 07:00)",
+                        window,
+                        palette,
+                        cx,
+                    ));
+            }
+        }
+        card = card.child(guards_box);
+
         if let Some(auto) = &self.editing {
             if let Some(kind) = self.draft_trigger_type
                 && trigger_kind(&auto.trigger) != Some(kind)
@@ -2430,7 +3676,8 @@ impl AutomationsPane {
                         kept_values(&auto.trigger, &[]),
                         format_trigger_summary(&new_trigger(
                             kind,
-                            self.cron_composer.text().trim()
+                            self.cron_composer.text().trim(),
+                            &self.draft_event
                         ))
                     ))
                     .text_color(rgb(palette.needs)),
@@ -3726,5 +4973,191 @@ mod tests {
         assert_eq!(name, "Morning Sync");
         assert_eq!(at, "2026-12-22T09:00:00Z");
         assert!(skipped);
+    }
+
+    #[test]
+    fn event_trigger_defaults_to_canonical_and_summarizes_filters() {
+        let created = new_trigger(
+            TriggerKindFilter::Event,
+            DEFAULT_CRON,
+            DEFAULT_AUTOMATION_EVENT,
+        );
+        assert_eq!(
+            created,
+            json!({ "type": "event", "event": "pr.checks_failed" })
+        );
+        assert_eq!(
+            format_trigger_summary(&json!({ "type": "event", "event": "github.issue.opened" })),
+            "이벤트 · issue.opened"
+        );
+        assert_eq!(
+            format_trigger_summary(&json!({
+                "type": "event",
+                "event": "pr.checks_failed",
+                "filter": { "branches": ["main"], "labels": ["ci"] }
+            })),
+            "이벤트 · pr.checks_failed (필터 2개)"
+        );
+    }
+
+    #[test]
+    fn draft_round_trips_event_filters_actions_and_guards_preserving_unknown_keys() {
+        let base = AutomationRecord {
+            id: "a-1".to_string(),
+            name: "PR Watch".to_string(),
+            description: Some("desc".to_string()),
+            enabled: true,
+            trigger: json!({
+                "type": "event",
+                "event": "pr.checks_failed",
+                "futureTrigger": 1,
+                "filter": { "branches": ["main"], "labels": ["ci"], "custom": ["x"] }
+            }),
+            action: json!({
+                "type": "triage",
+                "instructions": "check logs",
+                "policy": { "comment": false, "autoStart": true, "labels": { "ready": ["r"] } }
+            }),
+            target: json!({ "projectId": "p-1" }),
+            guards: json!({
+                "overlapPolicy": "queue",
+                "maxConcurrent": 2,
+                "maxPerDay": 5,
+                "quietHours": { "start": "22:00", "end": "07:00", "timezone": "UTC" },
+                "catchUpMissed": true,
+                "futureGuard": true
+            }),
+            ..Default::default()
+        };
+        let mut draft = AutomationDraft::of(&base);
+        assert_eq!(draft.event, "pr.checks_failed");
+        assert_eq!(draft.filter_branches, "main");
+        assert_eq!(draft.filter_labels, "ci");
+        assert_eq!(draft.action_kind, Some(ActionKind::Triage));
+        assert_eq!(draft.instructions, "check logs");
+        assert!(!draft.triage_comment);
+        assert!(draft.triage_auto_start);
+        assert_eq!(draft.overlap_policy, "queue");
+        assert_eq!(draft.guard_max_concurrent, "2");
+        assert_eq!(draft.guard_max_per_day, "5");
+        assert!(draft.guard_quiet_enabled);
+        assert!(draft.guard_catch_up_missed);
+
+        assert_eq!(draft.edits(&base, true), UpdateAutomationRequest::default());
+
+        draft.filter_authors = "alice, bob".to_string();
+        draft.triage_close_rejected = true;
+        draft.guard_max_per_day = "8".to_string();
+        let patch = draft.edits(&base, true);
+        let trig = patch.trigger.unwrap();
+        assert_eq!(trig["futureTrigger"], json!(1));
+        assert_eq!(trig["filter"]["custom"], json!(["x"]));
+        assert_eq!(trig["filter"]["authors"], json!(["alice", "bob"]));
+        let act = patch.action.unwrap();
+        assert_eq!(act["policy"]["labels"]["ready"], json!(["r"]));
+        assert_eq!(act["policy"]["closeRejected"], json!(true));
+        let guards = patch.guards.unwrap();
+        assert_eq!(guards["futureGuard"], json!(true));
+        assert_eq!(guards["maxPerDay"], json!(8));
+        assert_eq!(guards["quietHours"]["timezone"], json!("UTC"));
+    }
+
+    #[test]
+    fn draft_validation_blocks_invalid_triage_message_pm_and_guards() {
+        let base_create = AutomationDraft {
+            name: "Rule".to_string(),
+            description: String::new(),
+            enabled: true,
+            kind: Some(TriggerKindFilter::Cron),
+            cron: DEFAULT_CRON.to_string(),
+            event: DEFAULT_AUTOMATION_EVENT.to_string(),
+            filter_labels: String::new(),
+            filter_authors: String::new(),
+            filter_branches: String::new(),
+            action_kind: Some(ActionKind::Triage),
+            prompt: String::new(),
+            message: String::new(),
+            instructions: String::new(),
+            triage_comment: true,
+            triage_close_rejected: false,
+            triage_auto_start: false,
+            overlap_policy: "skip-if-running".to_string(),
+            guard_max_concurrent: String::new(),
+            guard_max_per_day: String::new(),
+            guard_quiet_enabled: false,
+            guard_quiet_start: DEFAULT_QUIET_START.to_string(),
+            guard_quiet_end: DEFAULT_QUIET_END.to_string(),
+            guard_catch_up_missed: false,
+        };
+        assert!(base_create.validate_for_save(None, true).is_err());
+
+        let mut msg_draft = base_create.clone();
+        msg_draft.kind = Some(TriggerKindFilter::Event);
+        msg_draft.action_kind = Some(ActionKind::MessagePm);
+        assert!(msg_draft.validate_for_save(None, true).is_err());
+        msg_draft.message = "ping pm".to_string();
+        assert!(msg_draft.validate_for_save(None, true).is_ok());
+
+        let req = msg_draft.creation(json!({ "projectId": "p-1" }), true);
+        assert_eq!(
+            req.trigger,
+            json!({ "type": "event", "event": "pr.checks_failed" })
+        );
+        assert_eq!(
+            req.action,
+            json!({ "type": "message_pm", "message": "ping pm" })
+        );
+        assert_eq!(req.guards, json!({}));
+
+        msg_draft.guard_max_concurrent = "0".to_string();
+        assert!(msg_draft.validate_for_save(None, true).is_err());
+        msg_draft.guard_max_concurrent = "2".to_string();
+        msg_draft.guard_quiet_enabled = true;
+        msg_draft.guard_quiet_start = "bad".to_string();
+        assert!(msg_draft.validate_for_save(None, true).is_err());
+        msg_draft.guard_quiet_start = "23:00".to_string();
+        assert!(msg_draft.validate_for_save(None, true).is_ok());
+    }
+
+    #[test]
+    fn extended_guards_capability_gate_fails_closed() {
+        let mut caps = Capabilities {
+            schema: 1,
+            items: std::collections::BTreeMap::new(),
+            ..Default::default()
+        };
+        assert!(!extended_guards_allowed(None));
+        assert!(!extended_guards_allowed(Some(&caps)));
+        caps.items.insert(
+            CapabilityId::AutomationsExtendedGuards.id().to_string(),
+            desk_protocol::CapabilityState::Available,
+        );
+        assert!(extended_guards_allowed(Some(&caps)));
+    }
+
+    #[test]
+    fn draft_rebase_detects_conflicts_in_filters_and_guards() {
+        let base = AutomationRecord {
+            id: "a-2".to_string(),
+            name: "Rebase".to_string(),
+            trigger: json!({
+                "type": "event",
+                "event": "pr.opened",
+                "filter": { "branches": ["main"] }
+            }),
+            action: json!({ "type": "message_pm", "message": "hi" }),
+            guards: json!({ "overlapPolicy": "skip-if-running", "maxConcurrent": 1 }),
+            ..Default::default()
+        };
+        let mut latest = base.clone();
+        latest.trigger["filter"]["branches"] = json!(["develop"]);
+        latest.guards["maxConcurrent"] = json!(4);
+
+        let mut mine = AutomationDraft::of(&base);
+        mine.filter_branches = "release".to_string();
+        mine.guard_max_concurrent = "2".to_string();
+        let (_, clashes) = mine.rebase(&base, &latest, true);
+        assert!(clashes.contains(&"조건"));
+        assert!(clashes.contains(&"보호 설정"));
     }
 }

@@ -465,14 +465,13 @@ async fn trigger_changes_only_when_its_kind_is_picked(screen: &Screen<'_>, cx: &
     );
     screen.open(cx, &seeded.id).await;
     assert!(
-        screen.shows("이벤트: pr.merged")
-            && screen.shows("종류: triage")
-            && screen.shows("kept instructions")
-            && screen.shows("프로젝트: another-project")
-            && screen.shows("이 화면에서 고칠 수 없습니다"),
+        screen.shows("프로젝트: another-project") && screen.shows("이 화면에서 고칠 수 없습니다"),
         "{:?}",
         screen.probe.borrow()
     );
+    screen.check(cx, "instructions were not loaded", |pane| {
+        pane.composer_for(AutoField::Instructions).text() == "kept instructions"
+    });
     assert!(
         !screen.shows("auto-field:Prompt"),
         "an action that takes no prompt must not offer a prompt field"
