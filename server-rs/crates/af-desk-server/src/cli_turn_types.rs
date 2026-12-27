@@ -197,6 +197,7 @@ pub struct ProviderCliOutput {
     pub machine_fallback: bool,
     pub usage: Option<CliUsageSnapshot>,
     pub routing_call: Option<Box<crate::agy_routing::RoutingCall>>,
+    pub observed_account_identity: Option<crate::agy_account::AgyAccountIdentity>,
 }
 
 /// Signal emitted during provider CLI streaming to distinguish phase starts, stdout activity, and alive heartbeats.

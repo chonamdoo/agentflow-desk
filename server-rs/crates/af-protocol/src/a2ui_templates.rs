@@ -798,7 +798,7 @@ pub fn compile_toggle_group_a2ui_express(
         data_entry_count,
         max_literal_bytes,
     };
-    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let options = A2UiCompileOptions::for_host_template(surface_id, "legacy_toggle_group")?;
     compile_or_validate_full_surface(&generated, &options, &HashMap::new(), false)
 }
 

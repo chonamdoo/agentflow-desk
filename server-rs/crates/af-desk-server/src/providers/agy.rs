@@ -17,9 +17,10 @@ use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
 pub use crate::cli_output::extract_claude_or_agy_tool_events;
 use crate::cli_turn_types::{
-    CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
-    UsageSnapshotSink, pgid_reap_grace_duration,
+    CliRateLimitWindow, ToolProfile, TurnPermissionPolicy, pgid_reap_grace_duration,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::cli_turn_types::{CliUsageSnapshot, ParsedCliOutput, UsageSnapshotSink};
 use crate::model_discovery::{
     ChildDiscoveryEnv, apply_child_discovery_env, resolve_discovery_binary,
 };
@@ -40,10 +41,13 @@ use crate::providers::agy_usage_probe::{
     meets_min_usage_probe_version, outcome_from_usage_report, parse_agy_usage_probe_output,
     parse_agy_usage_probe_report,
 };
+#[cfg(any(test, feature = "test-support"))]
 use crate::providers::drivers::{
-    JsonStreamIngestor, ProcessGroupGuard, StreamingUsageTracker, build_enriched_path,
-    frame_prompt, json_f64, json_i64, non_empty_trimmed, parse_json_values_fwd,
-    parse_single_json_payload, reap_child_process_group,
+    JsonStreamIngestor, StreamingUsageTracker, json_f64, json_i64, non_empty_trimmed,
+    parse_json_values_fwd, parse_single_json_payload,
+};
+use crate::providers::drivers::{
+    ProcessGroupGuard, build_enriched_path, frame_prompt, reap_child_process_group,
 };
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
@@ -77,11 +81,6 @@ static GLOBAL_AGY_QUOTA_CACHE: LazyLock<AgyQuotaProbeCache> =
 
 pub(crate) fn process_agy_auth_records() -> &'static AgyProvenanceUsageCache {
     GLOBAL_AGY_QUOTA_CACHE.provenance()
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn global_agy_acp_session_tracker() -> &'static crate::agy_account::AgyAcpSessionTracker {
-    process_agy_auth_records().acp_sessions()
 }
 
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
@@ -196,6 +195,7 @@ impl ProviderAdapter for AgyAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: AGY_ACP_MODEL_DISCOVERY_ENABLED,
+            strict_live_effort_validation: true,
             visual_decision: VisualDecisionSupport::ListedModels,
         },
         quota_refresh: QuotaRefreshPolicy::ManualOnly,
@@ -242,7 +242,7 @@ impl ProviderAdapter for AgyAdapter {
             auto_fallback_priority: None,
             af_coding_delegation: false,
             text_only_one_shot: false,
-            supports_isolated_bot_resume: true,
+            supports_isolated_bot_resume: REGISTRATION.supports_isolated_bot_resume,
             supports_session_continuation: true,
             read_only: crate::providers::ReadOnlySupport::Locked(
                 crate::providers::ReadOnlyLockSpec {
@@ -256,6 +256,10 @@ impl ProviderAdapter for AgyAdapter {
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
             live_tool_approval: true,
             interactive_question: false,
+            subagents: false,
+            fork_handoff: true,
+            images: true,
+            plan_mode: true,
             subagent_stop: false,
             history_hide: false,
             hooks: false,
@@ -1248,6 +1252,7 @@ async fn run_agy_probe_command(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
     let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
     let raw_input_opt = prompt_tokens.or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]));
@@ -1315,6 +1320,7 @@ pub(crate) fn apply_agy_usage_object(meta: &Value, snapshot: &mut CliUsageSnapsh
     snapshot.reasoning_tokens = thoughts;
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn ingest_agy_json_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
     if let Some(m) = non_empty_trimmed(val.get("model"))
         .or_else(|| non_empty_trimmed(val.get("modelVersion")))
@@ -1394,8 +1400,10 @@ pub(crate) fn ingest_agy_json_value(val: &Value, snapshot: &mut CliUsageSnapshot
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct AgyStreamIngestor;
 
+#[cfg(any(test, feature = "test-support"))]
 impl JsonStreamIngestor for AgyStreamIngestor {
     fn observe_file_record(&mut self, files: &mut FileEvidence, val: &Value) {
         files.cli_message(val);
@@ -1406,10 +1414,12 @@ impl JsonStreamIngestor for AgyStreamIngestor {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn new_agy_usage_tracker(sink: Option<UsageSnapshotSink>) -> StreamingUsageTracker {
     StreamingUsageTracker::with_ingestor(Box::new(AgyStreamIngestor), sink)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
     if stdout.trim().is_empty() {
         return None;
@@ -1419,6 +1429,7 @@ pub fn extract_agy_usage_snapshot(stdout: &str) -> Option<CliUsageSnapshot> {
     tracker.finish()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_agy_captured_output(
     stdout: &str,
     truncated: bool,

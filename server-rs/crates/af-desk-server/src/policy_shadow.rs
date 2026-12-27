@@ -750,22 +750,6 @@ fn session_stored_elevation_grant_with(
     }
 }
 
-pub fn session_stored_elevation_grant(session: &SessionRecord) -> ElevationGrant {
-    if let Some(raw_val) = session
-        .start_meta
-        .as_ref()
-        .and_then(|meta| meta.get("elevationGrant"))
-        .filter(|v| !v.is_null())
-    {
-        return elevation_grant_from_str(raw_val.as_str()).unwrap_or(ElevationGrant::Absent);
-    }
-    if crate::session_runner::is_unattended_session(session) {
-        ElevationGrant::Absent
-    } else {
-        ElevationGrant::Owner
-    }
-}
-
 fn parent_session_id_of(session: &SessionRecord) -> Option<&str> {
     session
         .parent_session_id
@@ -1960,6 +1944,7 @@ impl WriteTargetsInput {
         Self::Targets(Vec::new())
     }
 
+    #[cfg(test)]
     pub fn from_paths(paths: Vec<PathBuf>) -> Self {
         Self::Targets(paths)
     }
@@ -2456,14 +2441,140 @@ pub struct AfStartShadowParams<'a> {
     pub explicit_provider: Option<&'a str>,
     pub explicit_model: Option<&'a str>,
     pub write_target: Option<&'a Path>,
+    pub autonomy: AfStartAutonomy,
     pub actual: ActualExecution,
+}
+
+pub(crate) fn read_af_start_settings_and_caps(
+    data_dir: &Path,
+) -> (Value, bool, AutonomyLevel, AutonomyLevel, bool) {
+    match af_desk_db::settings::try_read_settings_json(data_dir) {
+        Ok(settings) => {
+            let owner_cap = read_owner_cap_level(&settings);
+            let unattended_cap = read_unattended_cap_level(&settings);
+            (
+                settings,
+                true,
+                owner_cap,
+                unattended_cap,
+                owner_cap == AutonomyLevel::ReadOnly,
+            )
+        }
+        Err(_) => (
+            af_desk_db::settings::default_settings_json(),
+            false,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::Supervised,
+            false,
+        ),
+    }
+}
+
+pub fn compute_af_start_interactive_cause(
+    settings_readable: bool,
+    requested: AutonomyLevel,
+    owner_cap: AutonomyLevel,
+    unattended_cap: AutonomyLevel,
+    attended: bool,
+) -> &'static str {
+    if !settings_readable {
+        return "settings_unreadable";
+    }
+    if owner_cap < requested
+        && matches!(
+            owner_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
+        return "owner_cap";
+    }
+    if !attended
+        && unattended_cap < requested
+        && matches!(
+            unattended_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
+        return "unattended_cap";
+    }
+    "project_supervised"
+}
+
+const AF_START_ACTOR_PREFIX: &str = "af_start_actor:";
+const AF_START_CAUSE_PREFIX: &str = "af_start_cause:";
+
+pub fn record_af_start_actor_db(db: &DeskDb, request_id: &str, actor: &str) {
+    let trimmed_req = request_id.trim();
+    let trimmed_actor = actor.trim();
+    if trimmed_req.is_empty() || trimmed_actor.is_empty() {
+        return;
+    }
+    let key = format!("{AF_START_ACTOR_PREFIX}{trimmed_req}");
+    if let Err(err) = db.set_policy_flag(&key, trimmed_actor) {
+        eprintln!("policy_shadow: failed to record af start actor '{key}': {err}");
+    }
+}
+
+pub fn record_af_start_cause_db(db: &DeskDb, request_id: &str, cause: &str) {
+    let trimmed_req = request_id.trim();
+    let trimmed_cause = cause.trim();
+    if trimmed_req.is_empty() || trimmed_cause.is_empty() {
+        return;
+    }
+    let key = format!("{AF_START_CAUSE_PREFIX}{trimmed_req}");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let res = db.with_write_tx(|tx| {
+        tx.execute(
+            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            af_desk_db::rusqlite::params![&key, trimmed_cause, now_ms],
+        )?;
+        Ok(())
+    });
+    if let Err(err) = res {
+        eprintln!("policy_shadow: failed to record af start cause '{key}': {err}");
+    }
+}
+
+pub fn list_af_start_flags_db(
+    db: &DeskDb,
+    request_ids: &[String],
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let mut actors = std::collections::BTreeMap::new();
+    let mut causes = std::collections::BTreeMap::new();
+    if request_ids.is_empty() {
+        return (actors, causes);
+    }
+    let mut keys = Vec::with_capacity(request_ids.len() * 2);
+    for rid in request_ids {
+        let trimmed = rid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        keys.push(format!("{AF_START_ACTOR_PREFIX}{trimmed}"));
+        keys.push(format!("{AF_START_CAUSE_PREFIX}{trimmed}"));
+    }
+    let Ok(rows) = db.list_policy_flags_by_keys(&keys) else {
+        return (actors, causes);
+    };
+    for (key, value) in rows {
+        if let Some(rid) = key.strip_prefix(AF_START_ACTOR_PREFIX) {
+            actors.insert(rid.to_string(), value);
+        } else if let Some(rid) = key.strip_prefix(AF_START_CAUSE_PREFIX) {
+            causes.insert(rid.to_string(), value);
+        }
+    }
+    (actors, causes)
 }
 
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        let settings = seed_provider_policy_logged(params.db, params.data_dir, site)
-            .unwrap_or_else(|| read_settings_json(params.data_dir));
+        let _ = seed_provider_policy_logged(params.db, params.data_dir, site);
+        let (settings, _, owner_cap, unattended_cap, _) =
+            read_af_start_settings_and_caps(params.data_dir);
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let explicit_provider =
@@ -2500,13 +2611,13 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             },
             protected_paths,
             autonomy: AutonomyInput {
-                requested: AutonomyLevel::WorkspaceAuto,
-                owner_cap: AutonomyLevel::Full,
-                unattended_cap: AutonomyLevel::Full,
+                requested: params.autonomy.requested,
+                owner_cap,
+                unattended_cap,
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
-                attended: true,
+                attended: params.autonomy.attended,
                 is_blackbox: false,
             },
             provider_contract: Default::default(),
@@ -3104,6 +3215,21 @@ pub fn enforce_provider_policy_for_parent(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfStartAutonomy {
+    pub requested: AutonomyLevel,
+    pub attended: bool,
+}
+
+impl Default for AfStartAutonomy {
+    fn default() -> Self {
+        Self {
+            requested: AutonomyLevel::WorkspaceAuto,
+            attended: true,
+        }
+    }
+}
+
 pub struct AfStartPolicyParams<'a> {
     pub db: &'a DeskDb,
     pub data_dir: &'a Path,
@@ -3113,16 +3239,26 @@ pub struct AfStartPolicyParams<'a> {
     pub explicit_provider: Option<&'a str>,
     pub explicit_model: Option<&'a str>,
     pub write_target: Option<&'a Path>,
+    pub autonomy: AfStartAutonomy,
 }
 
-pub fn enforce_af_start_policy_with_stop(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfStartPolicyOutcome {
+    pub resolved_model: Option<ResolvedModel>,
+    pub effective_autonomy: AutonomyLevel,
+    pub interactive_cause: &'static str,
+}
+
+pub fn enforce_af_start_policy_with_autonomy(
     stop: StopInput,
     data_dir: &Path,
     explicit_provider: Option<&str>,
     explicit_model: Option<&str>,
     write_target: Option<&Path>,
-) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
-    let settings = read_settings_json(data_dir);
+    autonomy: AfStartAutonomy,
+) -> Result<AfStartPolicyOutcome, PolicyDenyReason> {
+    let (settings, settings_readable, owner_cap, unattended_cap, persisted_read_only) =
+        read_af_start_settings_and_caps(data_dir);
     let disabled = read_disabled_providers(data_dir);
     let norm_provider = non_empty_trimmed(explicit_provider)
         .map(normalize_provider_key)
@@ -3150,28 +3286,49 @@ pub fn enforce_af_start_policy_with_stop(
         },
         protected_paths,
         autonomy: AutonomyInput {
-            requested: AutonomyLevel::WorkspaceAuto,
-            owner_cap: AutonomyLevel::Full,
-            unattended_cap: AutonomyLevel::Full,
+            requested: autonomy.requested,
+            owner_cap,
+            unattended_cap,
             shape_cap: AutonomyLevel::Full,
             parent_cap: AutonomyLevel::Full,
             grant: ElevationGrant::Owner,
-            attended: true,
+            attended: autonomy.attended,
             is_blackbox: false,
         },
         provider_contract: Default::default(),
     };
     match effective_policy(&input) {
-        PolicyDecision::Allow { resolved_model, .. } => Ok(resolved_model),
+        PolicyDecision::Allow {
+            resolved_model,
+            autonomy,
+            ..
+        } => {
+            if persisted_read_only {
+                Err(PolicyDenyReason::OwnerAutonomyCapReadOnly)
+            } else {
+                let interactive_cause = compute_af_start_interactive_cause(
+                    settings_readable,
+                    input.autonomy.requested,
+                    owner_cap,
+                    unattended_cap,
+                    input.autonomy.attended,
+                );
+                Ok(AfStartPolicyOutcome {
+                    resolved_model,
+                    effective_autonomy: autonomy,
+                    interactive_cause,
+                })
+            }
+        }
         PolicyDecision::Deny(reason) => Err(reason),
     }
 }
 
 pub fn enforce_af_start_policy(
     params: AfStartPolicyParams<'_>,
-) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
+) -> Result<AfStartPolicyOutcome, PolicyDenyReason> {
     seed_provider_policy_logged(params.db, params.data_dir, "af_start_policy");
-    enforce_af_start_policy_with_stop(
+    enforce_af_start_policy_with_autonomy(
         StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
@@ -3182,6 +3339,7 @@ pub fn enforce_af_start_policy(
         params.explicit_provider,
         params.explicit_model,
         params.write_target,
+        params.autonomy,
     )
 }
 
@@ -4004,11 +4162,13 @@ mod tests {
             explicit_provider: None,
             explicit_model: None,
             write_target: Some(&repo.join("a/../.git")),
+            autonomy: AfStartAutonomy::default(),
         })
         .expect_err("af start into a/../.git must be denied");
         assert_eq!(af_err, PolicyDenyReason::ProtectedPath);
         assert_eq!(af_err.http_status(), Some(403));
 
+        let settings = read_settings_json(&dir.path);
         let prov_err = enforce_provider_policy(ProviderPolicyParams {
             db: &db,
             data_dir: &dir.path,
@@ -4023,8 +4183,8 @@ mod tests {
             write_targets: WriteTargetsInput::from_paths(vec![repo.join(".GIT")]),
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
-                owner_cap: AutonomyLevel::Full,
-                unattended_cap: AutonomyLevel::Full,
+                owner_cap: read_owner_cap_level(&settings),
+                unattended_cap: read_unattended_cap_level(&settings),
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
@@ -4076,9 +4236,111 @@ mod tests {
             explicit_provider: None,
             explicit_model: None,
             write_target: Some(&dir_link),
+            autonomy: AfStartAutonomy::default(),
         })
         .expect_err("af start into symlinked .git must be denied");
         assert_eq!(err, PolicyDenyReason::ProtectedPath);
+    }
+
+    #[test]
+    fn af_start_policy_returns_clamped_autonomy_and_handles_corrupt_settings() {
+        let (dir, db) = temp_db();
+        let repo = dir.path.join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let stop = StopInput {
+            host_mode: HostMode::Normal,
+            estop: false,
+            scope_paused: false,
+            project_paused: false,
+        };
+        std::fs::write(
+            dir.path.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "supervised", "unattendedCap": "full" } })
+                .to_string(),
+        )
+        .expect("write supervised settings");
+        let out = enforce_af_start_policy_with_autonomy(
+            stop,
+            &dir.path,
+            None,
+            None,
+            Some(&repo),
+            AfStartAutonomy {
+                requested: AutonomyLevel::Full,
+                attended: true,
+            },
+        )
+        .expect("supervised ownerCap allows start");
+        assert_eq!(out.effective_autonomy, AutonomyLevel::Supervised);
+
+        std::fs::write(
+            dir.path.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "full", "unattendedCap": "auto" } }).to_string(),
+        )
+        .expect("write unattended auto settings");
+        let out = enforce_af_start_policy_with_autonomy(
+            stop,
+            &dir.path,
+            None,
+            None,
+            Some(&repo),
+            AfStartAutonomy {
+                requested: AutonomyLevel::Full,
+                attended: false,
+            },
+        )
+        .expect("unattended auto allows start");
+        assert_eq!(out.effective_autonomy, AutonomyLevel::WorkspaceAuto);
+
+        std::fs::write(
+            dir.path.join("settings.json"),
+            json!({ "autonomy": { "ownerCap": "read_only", "unattendedCap": "full" } }).to_string(),
+        )
+        .expect("write read_only settings");
+        let err = enforce_af_start_policy(AfStartPolicyParams {
+            db: &db,
+            data_dir: &dir.path,
+            host_mode: HostMode::Normal,
+            scope_paused: false,
+            project_paused: false,
+            explicit_provider: None,
+            explicit_model: None,
+            write_target: Some(&repo),
+            autonomy: AfStartAutonomy {
+                requested: AutonomyLevel::Full,
+                attended: true,
+            },
+        })
+        .expect_err("read_only ownerCap denies coding af start");
+        assert_eq!(err, PolicyDenyReason::OwnerAutonomyCapReadOnly);
+        assert_eq!(err.http_status(), Some(403));
+
+        std::fs::write(dir.path.join("settings.json"), "{").expect("write corrupt settings");
+        let corrupt = enforce_af_start_policy_with_autonomy(
+            stop,
+            &dir.path,
+            None,
+            None,
+            Some(&repo),
+            AfStartAutonomy {
+                requested: AutonomyLevel::Full,
+                attended: true,
+            },
+        )
+        .expect("corrupt settings fails closed to supervised without denying");
+        assert_eq!(corrupt.effective_autonomy, AutonomyLevel::Supervised);
+    }
+
+    #[test]
+    fn record_af_start_cause_preserves_first_recorded_cause() {
+        let (_, db) = temp_db();
+        record_af_start_cause_db(&db, "req-retry", "owner_cap");
+        record_af_start_cause_db(&db, "req-retry", "project_supervised");
+        let (_, causes) = list_af_start_flags_db(&db, &["req-retry".to_string()]);
+        assert_eq!(
+            causes.get("req-retry").map(String::as_str),
+            Some("owner_cap")
+        );
     }
 
     #[test]

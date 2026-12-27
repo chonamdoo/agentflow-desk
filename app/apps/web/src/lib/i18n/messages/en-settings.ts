@@ -83,6 +83,8 @@ export const enSettings = {
   "models.none": "No models loaded. Refresh to ask again.",
   "models.show": "Show {name} in the picker",
   "models.refresh": "Refresh",
+  "models.needsReadOnly":
+    "{name}: can't enforce read-only, so it can't run the orchestrator or a PM.",
   "models.refreshNamed": "Refresh {name}'s models",
   "models.refreshAll": "Refresh every provider's models",
   "models.refreshing": "Refreshing models…",

@@ -262,3 +262,166 @@ fn pm_swarm_pinned_provider_accepts_valid_slugs_and_rejects_malformed_ids() {
         assert!(sql_err.is_err(), "SQLite CHECK must reject {bad:?}");
     }
 }
+
+#[test]
+fn pm_swarm_provider_registry_migration_preserves_rows_and_accepts_synthetic_provider() {
+    let conn = rusqlite::Connection::open_in_memory().expect("open raw sqlite");
+    let initial = include_str!("../../migrations/20261208123000_pm_swarm_board/migration.sql");
+    let work_tasks = include_str!("../../migrations/20261223010000_pm_work_tasks/migration.sql");
+    let upgrade =
+        include_str!("../../migrations/20261226190000_pm_swarm_provider_registry/migration.sql");
+    conn.execute_batch(initial).expect("apply initial schema");
+    conn.execute_batch(work_tasks)
+        .expect("apply work tasks schema");
+
+    for (id, req, provider, model) in [
+        ("s-claude", "req-claude", "claude", "claude-sonnet-4-5"),
+        ("s-codex", "req-codex", "codex", "gpt-5-codex"),
+    ] {
+        conn.execute(
+            "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+             declared_owned_paths_json, authorized_estop_epoch, start_attempted, request_id, \
+             pinned_provider, pinned_model, created_at, updated_at, executor, completion_kind, \
+             depends_on_json) \
+             VALUES (?1, 'proj-a', 'plan', 'scoped', 'user', '[\"src/a.rs\"]', 0, 0, ?2, \
+             ?3, ?4, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', 'af_run', 'checks', '[]')",
+            rusqlite::params![id, req, provider, model],
+        )
+        .expect("seed old row");
+    }
+
+    let old_insert = conn.execute(
+        "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+         declared_owned_paths_json, authorized_estop_epoch, start_attempted, request_id, \
+         pinned_provider, pinned_model, created_at, updated_at, executor, completion_kind, \
+         depends_on_json) \
+         VALUES ('s-synth', 'proj-a', 'plan', 'scoped', 'user', '[\"src/b.rs\"]', 0, 0, \
+         'req-synth', 'synthetic-coder', 'model-s', '2026-12-26T00:00:00Z', \
+         '2026-12-26T00:00:00Z', 'af_run', 'checks', '[]')",
+        [],
+    );
+    assert!(
+        old_insert.is_err(),
+        "old schema must reject synthetic-coder"
+    );
+
+    conn.execute_batch(upgrade)
+        .expect("apply provider registry migration");
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT slice_id, project_id, mode, state, provenance, declared_owned_paths_json, \
+             request_id, pinned_provider, pinned_model, executor, completion_kind, depends_on_json \
+             FROM pm_swarm_slices ORDER BY slice_id",
+        )
+        .expect("prepare select");
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+                row.get(11)?,
+            ))
+        })
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        (
+            "s-claude".to_string(),
+            "proj-a".to_string(),
+            "plan".to_string(),
+            "scoped".to_string(),
+            "user".to_string(),
+            "[\"src/a.rs\"]".to_string(),
+            "req-claude".to_string(),
+            "claude".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "af_run".to_string(),
+            "checks".to_string(),
+            "[]".to_string(),
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            "s-codex".to_string(),
+            "proj-a".to_string(),
+            "plan".to_string(),
+            "scoped".to_string(),
+            "user".to_string(),
+            "[\"src/a.rs\"]".to_string(),
+            "req-codex".to_string(),
+            "codex".to_string(),
+            "gpt-5-codex".to_string(),
+            "af_run".to_string(),
+            "checks".to_string(),
+            "[]".to_string(),
+        )
+    );
+
+    let indexes: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'pm_swarm_slices' \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .expect("index query")
+        .query_map([], |row| row.get(0))
+        .expect("map indexes")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect indexes");
+    assert_eq!(
+        indexes,
+        vec![
+            "idx_pm_swarm_slices_parent_session",
+            "idx_pm_swarm_slices_project_state",
+            "uq_pm_swarm_slices_request_id",
+            "uq_pm_swarm_slices_session_id",
+        ]
+    );
+
+    conn.execute(
+        "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+         declared_owned_paths_json, authorized_estop_epoch, start_attempted, request_id, \
+         pinned_provider, pinned_model, created_at, updated_at, executor, completion_kind, \
+         depends_on_json) \
+         VALUES ('s-synth', 'proj-a', 'plan', 'scoped', 'user', '[\"src/b.rs\"]', 0, 0, \
+         'req-synth', 'synthetic-coder', 'model-s', '2026-12-26T00:00:00Z', \
+         '2026-12-26T00:00:00Z', 'af_run', 'checks', '[]')",
+        [],
+    )
+    .expect("upgraded schema must accept synthetic-coder");
+
+    let persisted: String = conn
+        .query_row(
+            "SELECT pinned_provider FROM pm_swarm_slices WHERE slice_id = 's-synth'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("select synthetic row");
+    assert_eq!(persisted, "synthetic-coder");
+}

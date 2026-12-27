@@ -351,3 +351,255 @@ fn factory_schema_upgrades_previous_schema_with_existing_factory_rows() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn factory_review_lessons_roundtrip_dedup_redact_cap_and_respect_forget() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let created = db
+        .create_project(&serde_json::json!({
+            "name": "Lessons",
+            "path": "/tmp/lessons-project"
+        }))
+        .expect("create project");
+    let pid = created.0.id;
+
+    let saved = db
+        .set_project_factory_mode_with_tuning_at(
+            &pid,
+            "software_factory",
+            Some(&serde_json::json!({ "dailyBudgetUsd": 10.0 })),
+            af_desk_db::factory::FactoryTuningPatch {
+                spot_check_percent: Some(Some(15)),
+                learn_from_reviews: Some(Some(false)),
+            },
+            100,
+            af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+        )
+        .expect("save tuning");
+    assert_eq!(saved["loop"]["tuning"]["spotCheckPercent"], 15);
+    assert_eq!(saved["loop"]["tuning"]["learnFromReviews"], false);
+
+    let updated = db
+        .set_project_factory_mode_with_tuning_at(
+            &pid,
+            "software_factory",
+            None,
+            af_desk_db::factory::FactoryTuningPatch {
+                spot_check_percent: None,
+                learn_from_reviews: Some(Some(true)),
+            },
+            100,
+            af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+        )
+        .expect("update learnFromReviews");
+    assert_eq!(updated["loop"]["tuning"]["spotCheckPercent"], 15);
+    assert_eq!(updated["loop"]["tuning"]["learnFromReviews"], true);
+
+    let long_lesson = "x".repeat(af_desk_db::factory::MAX_FACTORY_LESSON_CHARS + 40);
+    let count = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-1",
+            Some(42),
+            &[
+                "Use bearer token sk-1234567890abcdef1234567890 safely.".to_string(),
+                "  use   bearer token sk-1234567890abcdef1234567890 safely! ".to_string(),
+                long_lesson,
+                "Third distinct rule".to_string(),
+                "Fourth rule exceeds per-verdict cap".to_string(),
+            ],
+        )
+        .expect("record lessons");
+    assert_eq!(count, 3);
+
+    let brief = db
+        .list_factory_lessons_for_brief(&pid, 20)
+        .expect("list brief lessons");
+    assert_eq!(brief.len(), 3);
+    assert!(
+        brief
+            .iter()
+            .all(|l| !l.contains("sk-1234567890abcdef1234567890"))
+    );
+    assert!(
+        brief
+            .iter()
+            .all(|l| !l.contains("Fourth rule exceeds per-verdict cap"))
+    );
+    assert!(
+        brief
+            .iter()
+            .any(|l| l.chars().count() == af_desk_db::factory::MAX_FACTORY_LESSON_CHARS)
+    );
+
+    let dup_count = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-2",
+            Some(43),
+            &["Third distinct rule.".to_string()],
+        )
+        .expect("record dup");
+    assert_eq!(dup_count, 1);
+    let state = db.get_factory_project_state(&pid).expect("factory state");
+    let third = state["lessons"]
+        .as_array()
+        .expect("lessons array")
+        .iter()
+        .find(|row| row["lesson"]["text"] == "Third distinct rule")
+        .expect("third lesson");
+    assert_eq!(third["lesson"]["times"], 2);
+    let third_id = third["id"].as_str().expect("id").to_string();
+
+    assert!(
+        db.remove_factory_lesson(&pid, &third_id)
+            .expect("forget lesson")
+    );
+    let relearn = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-3",
+            Some(44),
+            &["THIRD DISTINCT RULE!".to_string()],
+        )
+        .expect("relearn forgotten");
+    assert_eq!(relearn, 0);
+    let brief_after = db
+        .list_factory_lessons_for_brief(&pid, 20)
+        .expect("brief after forget");
+    assert!(
+        brief_after
+            .iter()
+            .all(|l| !l.contains("Third distinct rule"))
+    );
+
+    let ranked = db
+        .record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-ranked",
+            Some(45),
+            Some("v:item-ranked:45:aaa:1"),
+            &[
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "minor".to_string(),
+                    message: "Minor skipped because cap fills first".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "blocking".to_string(),
+                    message: "THIRD DISTINCT RULE!".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "blocking".to_string(),
+                    message: "Blocking rule A".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "major".to_string(),
+                    message: "Major rule B".to_string(),
+                },
+                af_desk_db::factory::FactoryLessonInput {
+                    severity: "major".to_string(),
+                    message: "Major rule C".to_string(),
+                },
+            ],
+        )
+        .expect("ranked record");
+    assert_eq!(ranked, 3);
+    let brief_ranked = db
+        .list_factory_lessons_for_brief_if_enabled(&pid, 20)
+        .expect("ranked brief");
+    assert!(brief_ranked.iter().any(|l| l == "Blocking rule A"));
+    assert!(brief_ranked.iter().any(|l| l == "Major rule B"));
+    assert!(brief_ranked.iter().any(|l| l == "Major rule C"));
+    assert!(
+        brief_ranked
+            .iter()
+            .all(|l| !l.contains("Minor skipped because cap fills first"))
+    );
+
+    let replay = db
+        .record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-ranked",
+            Some(45),
+            Some("v:item-ranked:45:aaa:1"),
+            &[af_desk_db::factory::FactoryLessonInput {
+                severity: "blocking".to_string(),
+                message: "Blocking rule A".to_string(),
+            }],
+        )
+        .expect("replay same verdict");
+    assert_eq!(replay, 0);
+    let state_after = db.get_factory_project_state(&pid).expect("state");
+    assert!(
+        state_after["loop"]["loop"]
+            .get("lessonVerdictKeys")
+            .is_none()
+    );
+    let rule_a = state_after["lessons"]
+        .as_array()
+        .expect("lessons")
+        .iter()
+        .find(|row| row["lesson"]["text"] == "Blocking rule A")
+        .expect("rule A");
+    assert_eq!(rule_a["lesson"]["times"], 1);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO factory_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+             VALUES ('legacy-1', ?1, 'keep legacy note', '\"Keep legacy note\"', '2026-12-01T00:00:00Z', NULL)",
+            [&pid],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy string lesson");
+    let bumped_legacy = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-leg",
+            Some(46),
+            &["keep legacy note!".to_string()],
+        )
+        .expect("bump legacy");
+    assert_eq!(bumped_legacy, 1);
+    let state_legacy = db.get_factory_project_state(&pid).expect("state legacy");
+    let legacy_row = state_legacy["lessons"]
+        .as_array()
+        .expect("lessons")
+        .iter()
+        .find(|row| row["id"] == "legacy-1")
+        .expect("legacy row");
+    assert_eq!(legacy_row["lesson"]["text"], "Keep legacy note");
+    assert_eq!(legacy_row["lesson"]["times"], 2);
+
+    db.set_project_factory_mode_with_tuning_at(
+        &pid,
+        "software_factory",
+        None,
+        af_desk_db::factory::FactoryTuningPatch {
+            spot_check_percent: None,
+            learn_from_reviews: Some(Some(false)),
+        },
+        100,
+        af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+    )
+    .expect("disable learnFromReviews");
+    assert_eq!(
+        db.record_factory_review_lessons_for_verdict(
+            &pid,
+            "item-off",
+            Some(47),
+            Some("v:item-off:47:bbb:1"),
+            &[af_desk_db::factory::FactoryLessonInput {
+                severity: "blocking".to_string(),
+                message: "Must not save while disabled".to_string(),
+            }],
+        )
+        .expect("record while off"),
+        0
+    );
+    assert!(
+        db.list_factory_lessons_for_brief_if_enabled(&pid, 20)
+            .expect("brief while off")
+            .is_empty()
+    );
+}

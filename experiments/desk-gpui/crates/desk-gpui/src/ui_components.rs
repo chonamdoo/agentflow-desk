@@ -758,6 +758,73 @@ pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) 
     Some(local.format("%-m/%-d %H:%M").to_string())
 }
 
+pub(crate) fn quota_reset_countdown_ko(raw: &str, now_secs: i64) -> Option<String> {
+    let reset_secs = chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|t| t.timestamp())
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+                .map(|t| t.and_utc().timestamp())
+        })?;
+    let delta = reset_secs - now_secs;
+    if delta <= 0 {
+        return None;
+    }
+    let total_mins = delta / 60;
+    if total_mins < 1 {
+        return Some("초기화까지 1분 미만".to_string());
+    }
+    if total_mins < 60 {
+        return Some(format!("초기화까지 {total_mins}분"));
+    }
+    let total_hours = total_mins / 60;
+    let rem_mins = total_mins % 60;
+    if total_hours < 24 {
+        return Some(if rem_mins > 0 {
+            format!("초기화까지 {total_hours}시간 {rem_mins}분")
+        } else {
+            format!("초기화까지 {total_hours}시간")
+        });
+    }
+    let days = total_hours / 24;
+    let rem_hours = total_hours % 24;
+    Some(if rem_hours > 0 {
+        format!("초기화까지 {days}일 {rem_hours}시간")
+    } else {
+        format!("초기화까지 {days}일")
+    })
+}
+
+pub(crate) fn quota_measured_at_label_ko(
+    raw: &str,
+    offset: Option<chrono::FixedOffset>,
+) -> Option<String> {
+    let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let local = match offset {
+        Some(offset) => instant.with_timezone(&offset),
+        None => instant.with_timezone(&chrono::Local).fixed_offset(),
+    };
+    Some(format!("잰 시각 {}", local.format("%H:%M")))
+}
+
+pub(crate) fn quota_is_exhausted(remaining_percent: Option<u8>, is_limited: bool) -> bool {
+    remaining_percent == Some(0) || (is_limited && remaining_percent.is_none())
+}
+
+pub(crate) fn quota_meter_color_hex(
+    remaining_percent: Option<u8>,
+    is_limited: bool,
+    palette: &ThemePalette,
+) -> u32 {
+    if quota_is_exhausted(remaining_percent, is_limited) {
+        palette.failed
+    } else {
+        palette.fg3
+    }
+}
+
 pub(crate) fn quota_reading(
     status: &str,
     used: Option<f64>,
@@ -877,7 +944,7 @@ pub(crate) fn render_shell_quota_window(
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
-                    .child(format!("{pct}%")),
+                    .child(format!("{pct}% 남음")),
             )
         })
         .when_some(status, |row, text| {
@@ -3444,5 +3511,48 @@ mod tests {
                 Some(gpui::AbsoluteLength::Pixels(px(radius::PILL)))
             );
         }
+    }
+
+    #[test]
+    fn quota_helpers_format_countdown_measured_at_and_limit_only_red() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T10:00:00Z")
+            .expect("now")
+            .timestamp();
+        assert_eq!(
+            quota_reset_countdown_ko("2026-12-27T10:00:30Z", now).as_deref(),
+            Some("초기화까지 1분 미만")
+        );
+        assert_eq!(
+            quota_reset_countdown_ko("2026-12-27T10:42:00Z", now).as_deref(),
+            Some("초기화까지 42분")
+        );
+        assert_eq!(
+            quota_reset_countdown_ko("2026-12-27T13:15:00Z", now).as_deref(),
+            Some("초기화까지 3시간 15분")
+        );
+        assert_eq!(
+            quota_reset_countdown_ko("2026-12-29T12:00:00Z", now).as_deref(),
+            Some("초기화까지 2일 2시간")
+        );
+        assert_eq!(quota_reset_countdown_ko("2026-12-27T09:59:00Z", now), None);
+
+        let kst = chrono::FixedOffset::east_opt(9 * 3600);
+        assert_eq!(
+            quota_measured_at_label_ko("2026-12-27T05:23:00Z", kst).as_deref(),
+            Some("잰 시각 14:23")
+        );
+
+        assert!(quota_is_exhausted(Some(0), false));
+        assert!(quota_is_exhausted(Some(0), true));
+        assert!(quota_is_exhausted(None, true));
+        assert!(!quota_is_exhausted(Some(1), true));
+        assert!(!quota_is_exhausted(Some(15), false));
+        assert!(!quota_is_exhausted(None, false));
+
+        let dark = ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+        assert_eq!(quota_meter_color_hex(Some(0), true, dark), dark.failed);
+        assert_eq!(quota_meter_color_hex(Some(15), false, dark), dark.fg3);
+        assert_eq!(quota_meter_color_hex(Some(15), true, dark), dark.fg3);
+        assert_eq!(quota_meter_color_hex(Some(80), false, dark), dark.fg3);
     }
 }

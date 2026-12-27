@@ -33,7 +33,8 @@ use super::role_wake::{HomeWakePort, RoleTarget, WakeGrant};
 use crate::http_primitives::run_db;
 use crate::mcp_caller::redact_mcp_output;
 use crate::mcp_contract::{
-    ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
+    ToolAnnotations, envelope_output_schema, err_tool_call_result,
+    err_tool_call_result_with_missing, ok_tool_call_result,
 };
 use crate::readonly_brief_mcp::{
     BoxBackendFuture, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, LATEST_PROTOCOL_VERSION,
@@ -95,6 +96,7 @@ fn with_budget_meta(mut result: Value, meta: Value) -> Value {
 pub struct PmToolError {
     pub code: String,
     pub message: String,
+    pub missing: Option<String>,
 }
 
 impl PmToolError {
@@ -102,6 +104,7 @@ impl PmToolError {
         Self {
             code: code.into(),
             message: message.into(),
+            missing: None,
         }
     }
 
@@ -308,6 +311,10 @@ pub trait PmMcpBackend: Send + Sync {
 
     fn work_tasks_enabled(&self) -> bool {
         false
+    }
+
+    fn settings_json(&self) -> Value {
+        Value::Null
     }
 }
 
@@ -576,7 +583,7 @@ fn coding_provider_schema() -> Value {
         "type": "string",
         "description": format!("Worker provider: {label}."),
         "minLength": 1,
-        "maxLength": 32,
+        "maxLength": 63,
         "enum": ids,
     })
 }
@@ -1009,19 +1016,24 @@ fn require_args<'a>(
     }
 }
 
-fn require_supported_provider(provider: &str) -> Result<String, PmToolError> {
-    match crate::providers::SupportedProvider::from_id(provider.trim()) {
-        Ok(official) if official.descriptor().capabilities.af_coding_delegation => {
-            Ok(official.id().to_string())
-        }
-        _ => Err(PmToolError::new(
-            "unsupported_af_coding_provider",
-            format!(
-                "af coding workers support only {}; the pinned provider is never substituted",
-                coding_providers_label()
-            ),
-        )),
+pub(crate) fn require_supported_provider(
+    provider: &str,
+    settings: &Value,
+) -> Result<String, PmToolError> {
+    let trimmed = provider.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Err(PmToolError::new(
+            "provider_not_selected",
+            "코딩 작업자를 골라 주세요.",
+        ));
     }
+    crate::features::af_cli::coding_worker::select_coding_worker(Some(trimmed), None, settings)
+        .map(|official| official.id().to_string())
+        .map_err(|refusal| PmToolError {
+            code: refusal.code,
+            message: refusal.message,
+            missing: refusal.missing,
+        })
 }
 
 impl PmShared {
@@ -1099,10 +1111,11 @@ impl PmShared {
         Ok(match outcome {
             Ok(data) => with_budget_meta(ok_tool_call_result(schema_id, data), meta),
             Err(err) => with_budget_meta(
-                err_tool_call_result(
+                err_tool_call_result_with_missing(
                     schema_id,
                     &err.code,
                     truncate_utf8(&redact_text(&err.message), MAX_ERROR_MESSAGE_LEN),
+                    err.missing.as_deref(),
                 ),
                 meta,
             ),
@@ -1253,7 +1266,7 @@ impl PmShared {
             ],
         )?;
         let request_id = req_str(args, "requestId", MAX_ID_LEN)?;
-        let provider = req_str(args, "provider", 32)?;
+        let provider = req_str(args, "provider", 63)?;
         let model = req_str(args, "model", MAX_ID_LEN)?;
         let effort = opt_str(args, "effort", 32)?;
         let composition = opt_str(args, "composition", MAX_ID_LEN)?;
@@ -1264,7 +1277,8 @@ impl PmShared {
             ));
         }
         let prompt = req_str(args, "prompt", MAX_PROMPT_LEN)?;
-        let provider = require_supported_provider(&provider)?;
+        let settings = self.turn.backend.settings_json();
+        let provider = require_supported_provider(&provider, &settings)?;
         let grant = &self.turn.grant;
         let provenance = SliceProvenance::parse(grant.provenance().as_str())
             .ok_or_else(|| PmToolError::new("provenance_unmapped", "wake provenance is unknown"))?;
@@ -1662,6 +1676,7 @@ impl PmShared {
         }
         let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
         let mut chosen_workflows = Vec::with_capacity(raw_slices.len());
+        let settings = self.turn.backend.settings_json();
         for raw in raw_slices {
             let Some(slice) = raw.as_object() else {
                 return Err(PmToolError::invalid("each slice must be an object"));
@@ -1710,7 +1725,7 @@ impl PmShared {
                 task,
                 owned_paths,
                 acceptance_command,
-                provider: require_supported_provider(&req_str(slice, "provider", 32)?)?,
+                provider: require_supported_provider(&req_str(slice, "provider", 63)?, &settings)?,
                 model: req_str(slice, "model", MAX_ID_LEN)?,
                 effort: opt_str(slice, "effort", 32)?,
                 composition: None,
@@ -2094,6 +2109,7 @@ mod tests {
         admit_barrier: Mutex<Option<Arc<Barrier>>>,
         start_gate: Mutex<Option<Arc<Notify>>>,
         start_entered: Notify,
+        settings: Mutex<Value>,
     }
 
     impl FakeBackend {
@@ -2223,6 +2239,10 @@ mod tests {
                     normalized_owned_paths: verdict.normalized_owned_paths,
                 })
             })
+        }
+
+        fn settings_json(&self) -> Value {
+            self.settings.lock().unwrap().clone()
         }
     }
 
@@ -2471,6 +2491,66 @@ mod tests {
         args["provider"] = json!("agy");
         let result = call(&f.server, PM_TOOL_START_SESSION, args).await;
         assert_eq!(error_code(&result), "unsupported_af_coding_provider");
+        assert_eq!(
+            result["structuredContent"]["error"]["missing"],
+            json!("attached")
+        );
+        assert_valid(&result, PM_TOOL_START_SESSION);
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+
+        let plan_result = call(
+            &f.server,
+            PM_TOOL_PLAN_SLICES,
+            json!({
+                "baseOid": "abc1234",
+                "slices": [{
+                    "ref": "a",
+                    "ownedPaths": ["src/a.rs"],
+                    "task": "Try unsupported provider",
+                    "acceptanceCommand": "cargo test",
+                    "provider": "agy",
+                    "model": "model-x"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(error_code(&plan_result), "unsupported_af_coding_provider");
+        assert_eq!(
+            plan_result["structuredContent"]["error"]["missing"],
+            json!("attached")
+        );
+        assert_valid(&plan_result, PM_TOOL_PLAN_SLICES);
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+
+        let mut unknown = start_args("req-unknown");
+        unknown["provider"] = json!("synthetic-coder");
+        let result = call(&f.server, PM_TOOL_START_SESSION, unknown).await;
+        assert_eq!(error_code(&result), "unknown_provider");
+        assert!(
+            result["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{result}"
+        );
+        assert_valid(&result, PM_TOOL_START_SESSION);
+        assert_eq!(f.backend.start_count(), 0);
+        assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
+
+        let disabled_provider = coding_provider_ids()[0];
+        *f.backend.settings.lock().unwrap() =
+            json!({ "providers": { "disabled": [disabled_provider] } });
+        let mut disabled = start_args("req-disabled");
+        disabled["provider"] = json!(disabled_provider);
+        let result = call(&f.server, PM_TOOL_START_SESSION, disabled).await;
+        assert_eq!(error_code(&result), "provider_disabled");
+        assert!(
+            result["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{result}"
+        );
         assert_valid(&result, PM_TOOL_START_SESSION);
         assert_eq!(f.backend.start_count(), 0);
         assert!(f.db.list_pm_swarm_slices(PROJECT).unwrap().is_empty());
@@ -3122,19 +3202,35 @@ mod tests {
             plan["inputSchema"]["properties"]["slices"]["items"]["properties"]["provider"]["enum"],
             Value::Array(expected)
         );
+        let enabled = Value::Null;
         for provider in crate::providers::SupportedProvider::ALL {
-            let res = require_supported_provider(provider.id());
+            let res = require_supported_provider(provider.id(), &enabled);
             if provider.descriptor().capabilities.af_coding_delegation {
                 assert_eq!(res.as_deref(), Ok(provider.id()));
+                let disabled = json!({ "providers": { "disabled": [provider.id()] } });
+                let err = require_supported_provider(provider.id(), &disabled)
+                    .expect_err("disabled provider must fail");
+                assert_eq!(err.code, "provider_disabled");
+                assert_eq!(err.missing, None);
+                assert!(err.message.contains(provider.descriptor().display_name));
             } else {
                 let err = res.expect_err("non-delegating provider must fail");
                 assert_eq!(err.code, "unsupported_af_coding_provider");
-                assert!(err.message.contains(&coding_providers_label()));
+                assert_eq!(err.missing.as_deref(), Some("attached"));
+                assert!(err.message.contains(provider.descriptor().display_name));
             }
         }
-        for bad in ["", " ", "../evil", "never-registered"] {
-            let err = require_supported_provider(bad).expect_err("invalid provider must fail");
-            assert_eq!(err.code, "unsupported_af_coding_provider");
+        let with_default = json!({ "providers": { "default": coding_provider_ids()[0] } });
+        for empty in ["", " ", "auto", "AUTO"] {
+            let err = require_supported_provider(empty, &with_default)
+                .expect_err("empty or auto provider must fail");
+            assert_eq!(err.code, "provider_not_selected", "{empty:?}");
+        }
+        for bad in ["../evil", "never-registered"] {
+            let err =
+                require_supported_provider(bad, &enabled).expect_err("unknown provider must fail");
+            assert_eq!(err.code, "unknown_provider");
+            assert!(err.message.contains(bad));
         }
     }
 

@@ -54,6 +54,7 @@ import kotlin.math.roundToInt
     val accounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
     val allowConversationAccountSwitch: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
+    val allowAccountManagement: Boolean = false,
 )
 
 @Immutable data class ProviderFailoverSlice(
@@ -77,6 +78,7 @@ import kotlin.math.roundToInt
     val slices: ImmutableList<ProviderFailoverSlice> = persistentListOf(),
     val allowConversationAccountSwitch: Boolean = false,
     val selectedNewChatAccounts: ImmutableMap<ProviderId, String> = persistentMapOf(),
+    val allowAccountManagement: Boolean = false,
 )
 
 @Immutable data class AccountRecoveryBanner(
@@ -173,7 +175,7 @@ object AccountFailoverProjection {
     fun buildSlices(snapshot: AccountFailoverSnapshot, savingProviders: Set<ProviderId> = emptySet(), providerErrors: Map<ProviderId, String?> = emptyMap()): ImmutableList<ProviderFailoverSlice> =
         providersOf(snapshot).map { provider ->
             val providerAccounts = snapshot.accounts.filter { it.provider == provider }.sortedWith(
-                compareBy<ProviderAccountItem>({ it.defaultDisplayNumber ?: (it.priority + 1) }, { it.id }),
+                compareBy<ProviderAccountItem>({ it.priority }, { it.defaultDisplayNumber ?: 0 }, { it.id }),
             )
             ProviderFailoverSlice(
                 provider = provider,

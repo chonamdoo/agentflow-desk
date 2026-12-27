@@ -75,7 +75,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import retrofit2.Response
 
-private class ParityRequestGuard(
+internal class ParityRequestGuard(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
     private val sessionExpiry: SessionExpiry,
@@ -176,7 +176,7 @@ private fun serverLifetimeMs(expiresAt: Long?, response: Response<*>): Long? {
     return endsAt - servedAt - HTTP_DATE_PRECISION_MS
 }
 
-private fun requireCleanId(raw: String, label: String): String {
+internal fun requireCleanId(raw: String, label: String): String {
     val clean = raw.trim()
     if (clean.isEmpty() || clean == "." || clean == ".." || clean.contains('/') || clean.contains('\\')) {
         throw ParityFailureException("invalid_id", "올바르지 않은 $label 식별자입니다.")
@@ -665,10 +665,15 @@ class SessionParityRepositoryImpl @Inject constructor(
     override suspend fun compactSession(
         host: HostProfile,
         sessionId: String,
+        focus: String?,
     ): Result<SessionCompactReceipt> = guard.execute(host, write = true) { binding ->
         val cleanSession = requireCleanId(sessionId, "세션")
         val body = guard.unwrap(
-            api.compactSession(binding, cleanSession, EmptyJsonBodyDto()),
+            api.compactSession(
+                binding,
+                cleanSession,
+                buildJsonObject { focus?.takeIf { it.isNotBlank() }?.let { put("focus", it) } },
+            ),
             "세션을 압축하지 못했습니다",
         )
         AndroidParityMappers.mapCompactReceipt(body, cleanSession)

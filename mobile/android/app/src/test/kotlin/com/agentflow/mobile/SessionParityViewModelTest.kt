@@ -76,7 +76,7 @@ class SessionParityViewModelTest {
         val gateFirst = CompletableDeferred<Result<List<SessionToolApproval>>>()
         var call = 0
         val repo = object : SessionParityRepository {
-            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+            override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> =
                 Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
             override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> {
                 call++
@@ -102,7 +102,7 @@ class SessionParityViewModelTest {
     fun decideToolApprovalUpdatesListAndCompactStoresReceipt() = runTest {
         var pending = listOf(approval("a1"))
         val repo = object : SessionParityRepository {
-            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+            override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> =
                 Result.success(SessionCompactReceipt(true, 9L, sessionId, "t1", null, null, "idle"))
             override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
                 Result.success(pending)
@@ -132,7 +132,7 @@ class SessionParityViewModelTest {
         val copyGate = CompletableDeferred<Unit>()
         var queueCalls = 0
         val repo = object : SessionParityRepository {
-            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+            override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> =
                 Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
             override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
                 Result.success(emptyList())
@@ -193,7 +193,7 @@ class SessionParityViewModelTest {
     @Test
     fun exportSessionJsonRethrowsCancellationExceptionWithoutSettingError() = runTest {
         val repo = object : SessionParityRepository {
-            override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+            override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> =
                 Result.success(SessionCompactReceipt(true, 1L, sessionId, "t1", null, null, "idle"))
             override suspend fun listToolApprovals(host: HostProfile, sessionId: String, status: String?): Result<List<SessionToolApproval>> =
                 Result.success(emptyList())

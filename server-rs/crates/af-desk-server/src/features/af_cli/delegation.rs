@@ -29,7 +29,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
-use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::features::af_cli::worker_autonomy::{
+    preset_to_autonomy_level, worker_preset_for_autonomy,
+};
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 
@@ -999,6 +1001,9 @@ fn stop_block_cause(
         StopEnforceError::Denied(PolicyDenyReason::ReadOnlyUnavailable) => {
             "프로바이더가 읽기 전용 실행을 지원하지 않아"
         }
+        StopEnforceError::Denied(PolicyDenyReason::OwnerAutonomyCapReadOnly) => {
+            "소유자 권한 상한(settings.autonomy.ownerCap)이 read_only로 설정되어 있어"
+        }
         StopEnforceError::Denied(PolicyDenyReason::ProtectedPath) => {
             "대상 폴더가 보호하는 폴더이거나 실제 위치를 확인할 수 없어"
         }
@@ -1621,7 +1626,7 @@ async fn submit_persisted_delegation(
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
-        Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
+        Ok(crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
@@ -1632,6 +1637,10 @@ async fn submit_persisted_delegation(
             deleg_explicit_provider.as_deref(),
             deleg_explicit_model.as_deref(),
             Some(&deleg_project_path),
+            crate::policy_shadow::AfStartAutonomy {
+                requested: af_protocol::policy::AutonomyLevel::Supervised,
+                attended: false,
+            },
         )
         .map(|_| ()))
     })
@@ -1653,10 +1662,7 @@ async fn submit_persisted_delegation(
         return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
     };
     let provider = start_provider_from_argv(&argv);
-    let preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
-    let preset = capped_worker_preset(data_dir, preset, false).await;
-    let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
-
+    let requested_preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
     let deleg_project_path = project_path.clone();
@@ -1666,12 +1672,18 @@ async fn submit_persisted_delegation(
     let deleg_explicit_model = crate::policy_shadow::extract_explicit_worker_model(&argv);
     let deleg_bot_id = origin_bot_id.clone();
     let recorded_epoch = attempt.estop_epoch;
+    let deleg_autonomy = crate::policy_shadow::AfStartAutonomy {
+        requested: preset_to_autonomy_level(requested_preset),
+        attended: false,
+    };
+    let deleg_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+        .map(ToString::to_string);
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
-        Ok(crate::policy_shadow::enforce_af_start_policy_with_stop(
+        let res = crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
@@ -1682,19 +1694,41 @@ async fn submit_persisted_delegation(
             deleg_explicit_provider.as_deref(),
             deleg_explicit_model.as_deref(),
             Some(&deleg_project_path),
-        )
-        .map(|_| ()))
+            deleg_autonomy,
+        );
+        if let Ok(ref outcome) = res
+            && let Some(ref req_id) = deleg_req_id
+        {
+            crate::policy_shadow::record_af_start_cause_db(d, req_id, outcome.interactive_cause);
+        }
+        Ok(res.map(|outcome| outcome.effective_autonomy))
     })
     .await;
-    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
-        let code = not_called(stop_err.code("estop_state_unavailable"));
-        let reason_text = not_called_reason(
-            code,
-            stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
-        );
-        let upd = fail_pending(code, reason_text.clone());
-        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
-    }
+    let effective_autonomy = match deleg_stop_check {
+        Ok(Ok(level)) => level,
+        Ok(Err(reason)) => {
+            let stop_err = crate::policy_shadow::StopEnforceError::Denied(reason);
+            let code = not_called(stop_err.code("estop_state_unavailable"));
+            let reason_text = not_called_reason(
+                code,
+                stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+            );
+            let upd = fail_pending(code, reason_text.clone());
+            return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+        }
+        Err(err) => {
+            let stop_err = crate::policy_shadow::StopEnforceError::StateUnavailable(err);
+            let code = not_called(stop_err.code("estop_state_unavailable"));
+            let reason_text = not_called_reason(
+                code,
+                stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+            );
+            let upd = fail_pending(code, reason_text.clone());
+            return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+        }
+    };
+    let preset = worker_preset_for_autonomy(effective_autonomy);
+    let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let shadow_db = Arc::clone(db);
     let shadow_data_dir = data_dir.to_path_buf();
@@ -1722,13 +1756,14 @@ async fn submit_persisted_delegation(
                 explicit_provider: shadow_explicit_provider.as_deref(),
                 explicit_model: shadow_explicit_model.as_deref(),
                 write_target: Some(&shadow_cwd),
+                autonomy: deleg_autonomy,
                 actual: crate::policy_shadow::ActualExecution {
                     will_start: true,
                     deny_reason: None,
                     provider: shadow_explicit_provider.clone(),
                     model: shadow_explicit_model.clone(),
                     account: None,
-                    autonomy: None,
+                    autonomy: Some(effective_autonomy),
                     ask: None,
                 },
             },

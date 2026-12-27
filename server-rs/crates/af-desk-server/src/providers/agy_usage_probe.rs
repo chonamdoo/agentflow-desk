@@ -1417,7 +1417,8 @@ impl AgyProvenanceUsageCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
         drop(locks_guard);
-        self.acp_sessions.invalidate_account(account_id);
+        self.acp_sessions
+            .invalidate_account_at_generation(account_id, next);
         next
     }
 

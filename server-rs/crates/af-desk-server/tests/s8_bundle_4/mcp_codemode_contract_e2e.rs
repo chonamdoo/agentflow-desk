@@ -767,10 +767,28 @@ fn class_a_six_disable_to_fail_mutation_proofs() {
         "scope_denied",
         "project is outside bot scope",
     );
+    assert!(
+        baseline_err["structuredContent"]["error"]
+            .as_object()
+            .is_some_and(|err| !err.contains_key("missing")),
+        "{baseline_err}"
+    );
     validate_tool_call_result_envelope(&baseline_ok, &envelope_schema, "m4_baseline_ok")
         .expect("baseline ok envelope must pass");
     validate_tool_call_result_envelope(&baseline_err, &envelope_schema, "m4_baseline_err")
         .expect("baseline error envelope must pass");
+    let err_with_missing = af_desk_server::mcp_contract::err_tool_call_result_with_missing(
+        "afdesk.cm1-proof/1",
+        "unsupported_af_coding_provider",
+        "missing attached",
+        Some("attached"),
+    );
+    assert_eq!(
+        err_with_missing["structuredContent"]["error"]["missing"],
+        "attached"
+    );
+    validate_tool_call_result_envelope(&err_with_missing, &envelope_schema, "m4_err_missing")
+        .expect("error envelope with optional missing must pass");
 
     let mut m4_missing_structured = baseline_err.clone();
     m4_missing_structured

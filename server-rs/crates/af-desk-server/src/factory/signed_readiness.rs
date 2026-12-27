@@ -245,6 +245,27 @@ struct LegacySummary {
     last_entry: Option<Value>,
 }
 
+const MAX_FINDINGS_IN_FEEDBACK: usize = 20;
+const MAX_FINDING_LINE_CHARS: usize = 400;
+const MAX_FINDINGS_TOTAL_CHARS: usize = 4_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LessonFinding {
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewRejectionSummary {
+    pub round: u8,
+    pub outcome: &'static str,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub manifest_sha256: String,
+    pub findings: Vec<String>,
+    pub lesson_findings: Vec<LessonFinding>,
+}
+
 pub(super) struct Observation {
     pub repo: String,
     pub pr: u64,
@@ -820,9 +841,414 @@ fn outcome_str(outcome: HistoryOutcome) -> &'static str {
     }
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn git_merge_base_once(repo: &Path, base: &str, head: &str) -> Result<String, &'static str> {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    let out = cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", base, head])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| "merge_base_unavailable")?;
+    if !out.status.success() {
+        return Err("merge_base_unavailable");
+    }
+    let sha = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !is_lower_hex(&sha, 40) {
+        return Err("merge_base_unavailable");
+    }
+    Ok(sha)
+}
+
+fn git_commit_exists(repo: &Path, sha: &str) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn git_has_origin_remote(repo: &Path) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && !out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+fn git_fetch_commit_from_origin(repo: &Path, sha: &str) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["fetch", "--no-tags", "origin", sha])
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn resolve_git_merge_base(repo: &Path, base: &str, head: &str) -> Result<String, &'static str> {
+    if !is_hex40(base) || !is_hex40(head) {
+        return Err("invalid_target");
+    }
+    if let Ok(sha) = git_merge_base_once(repo, base, head) {
+        return Ok(sha);
+    }
+    if !git_commit_exists(repo, base)
+        && git_has_origin_remote(repo)
+        && git_fetch_commit_from_origin(repo, base)
+    {
+        return git_merge_base_once(repo, base, head);
+    }
+    Err("merge_base_unavailable")
+}
+
+fn sanitize_finding_fragment(raw: &str) -> String {
+    let redacted = af_redact::redact_sensitive_text_untruncated(raw);
+    redacted
+        .replace(['\r', '\n'], " ")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn extract_redacted_findings(round: &HistoryRound) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total_chars = 0usize;
+    for slot in 0..round.reviewers.len() {
+        let Ok(Some(attempt)) = current_response_for_slot(round, slot) else {
+            continue;
+        };
+        let Some(findings) = attempt.findings.as_ref() else {
+            continue;
+        };
+        for finding in findings {
+            if out.len() >= MAX_FINDINGS_IN_FEEDBACK {
+                return out;
+            }
+            let safe_path = sanitize_finding_fragment(&finding.path);
+            let safe_msg = sanitize_finding_fragment(&finding.message);
+            let raw = format!(
+                "[{}] {}:{} - {}",
+                finding.severity, safe_path, finding.line, safe_msg
+            );
+            let remaining = MAX_FINDINGS_TOTAL_CHARS.saturating_sub(total_chars);
+            if remaining == 0 {
+                return out;
+            }
+            let max_len = MAX_FINDING_LINE_CHARS.min(remaining);
+            let bounded = truncate_chars(&raw, max_len);
+            let len = bounded.chars().count();
+            if len == 0 || total_chars.saturating_add(len) > MAX_FINDINGS_TOTAL_CHARS {
+                return out;
+            }
+            total_chars += len;
+            out.push(bounded);
+        }
+    }
+    out
+}
+
+fn extract_lesson_findings(round: &HistoryRound) -> Vec<LessonFinding> {
+    let mut out = Vec::new();
+    for slot in 0..round.reviewers.len() {
+        let Ok(Some(attempt)) = current_response_for_slot(round, slot) else {
+            continue;
+        };
+        let Some(findings) = attempt.findings.as_ref() else {
+            continue;
+        };
+        for finding in findings {
+            let safe_msg = sanitize_finding_fragment(&finding.message);
+            if safe_msg.trim().is_empty() {
+                continue;
+            }
+            out.push(LessonFinding {
+                severity: finding.severity.clone(),
+                message: safe_msg,
+            });
+        }
+    }
+    out
+}
+
+struct V2VerifyArgs<'a> {
+    policy: &'a Policy,
+    project: &'a str,
+    branch: &'a str,
+    history_value: Value,
+    history_digest: &'a str,
+    checkpoint_opt: &'a Option<(PathBuf, Vec<u8>)>,
+    floor_opt: &'a Option<(PathBuf, Vec<u8>)>,
+}
+
 impl Observation {
     pub fn check(&self, dir: &Path, repo: &Path, target: &Target) -> Result<(), &'static str> {
         self.check_with_hook(dir, repo, target, || {})
+    }
+
+    pub fn check_rejection(
+        &self,
+        dir: &Path,
+        repo: &Path,
+        project: &str,
+        head: &str,
+    ) -> Result<Option<ReviewRejectionSummary>, &'static str> {
+        let dir = private_directory(dir, repo)?;
+        let policy_path = dir.join("policy.json");
+        let policy_raw = read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )?;
+        let policy: Policy = serde_json::from_slice(&policy_raw).map_err(|_| "invalid_policy")?;
+        if policy.repo != self.repo {
+            return Err("invalid_policy");
+        }
+        let history_dir_input = self
+            .history_dir
+            .as_deref()
+            .ok_or("missing_history_directory")?;
+        let history_dir = private_directory(history_dir_input, repo)?;
+        let pr_file = format!("pr-{}.json", self.pr);
+        let history_path = history_dir.join(&pr_file);
+        let history_raw = read_bounded(
+            &history_path,
+            MAX_HISTORY_BYTES,
+            "missing_history",
+            "invalid_history",
+            "unreadable_history",
+            "oversized_history",
+        )?;
+        let history_envelope: Envelope =
+            serde_json::from_slice(&history_raw).map_err(|_| "invalid_history")?;
+        verify_envelope(&policy.key, &history_envelope)?;
+        let history_digest = envelope_digest(&history_envelope)?;
+        let history_value: Value =
+            serde_json::from_str(&history_envelope.payload).map_err(|_| "invalid_history")?;
+        if history_value.get("schema").and_then(Value::as_str) != Some(HISTORY_SCHEMA) {
+            return Ok(None);
+        }
+        let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
+        if policy.branch != *branch {
+            return Err("invalid_policy");
+        }
+        let checkpoints_dir = dir.join("checkpoints");
+        let checkpoint_opt = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        let floors_dir = history_dir.join("floors");
+        let floor_opt = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+        let (history, _) = self.verify_v2_envelope(V2VerifyArgs {
+            policy: &policy,
+            project,
+            branch,
+            history_value,
+            history_digest: &history_digest,
+            checkpoint_opt: &checkpoint_opt,
+            floor_opt: &floor_opt,
+        })?;
+        let Some(last) = history.rounds.last() else {
+            return Ok(None);
+        };
+        let reason = match last.outcome {
+            HistoryOutcome::ChangesRequested => "changes_requested",
+            HistoryOutcome::NeedsHuman => "human_review_required",
+            _ => return Ok(None),
+        };
+        if last.head != head {
+            return Err("stale_review_rejection");
+        }
+        let actual_merge_base = resolve_git_merge_base(repo, base, head)?;
+        if last.merge_base != actual_merge_base {
+            return Err("stale_review_rejection");
+        }
+        let findings = extract_redacted_findings(last);
+        let lesson_findings = extract_lesson_findings(last);
+        if read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )? != policy_raw
+            || read_bounded(
+                &history_path,
+                MAX_HISTORY_BYTES,
+                "missing_history",
+                "invalid_history",
+                "unreadable_history",
+                "oversized_history",
+            )? != history_raw
+        {
+            return Err("proof_changed");
+        }
+        let cp_after = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        if cp_after != checkpoint_opt {
+            return Err("proof_changed");
+        }
+        let fl_after = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+        if fl_after != floor_opt {
+            return Err("proof_changed");
+        }
+        Ok(Some(ReviewRejectionSummary {
+            round: last.round,
+            outcome: reason,
+            head_sha: last.head.clone(),
+            base_sha: last.merge_base.clone(),
+            manifest_sha256: last.manifest.clone(),
+            findings,
+            lesson_findings,
+        }))
+    }
+
+    fn verify_v2_envelope(
+        &self,
+        args: V2VerifyArgs<'_>,
+    ) -> Result<(ReviewHistory, Option<LegacySummary>), &'static str> {
+        let Some((_, ref cp_raw)) = *args.checkpoint_opt else {
+            return Err("missing_checkpoint");
+        };
+        let cp_envelope: Envelope =
+            serde_json::from_slice(cp_raw).map_err(|_| "invalid_checkpoint")?;
+        verify_envelope(&args.policy.key, &cp_envelope)?;
+        let checkpoint: HistoryCheckpoint =
+            serde_json::from_str(&cp_envelope.payload).map_err(|_| "invalid_checkpoint")?;
+        if checkpoint.schema != CHECKPOINT_SCHEMA
+            || checkpoint.project != args.project
+            || checkpoint.repo != self.repo
+            || checkpoint.branch != args.branch
+            || checkpoint.number != self.pr
+            || checkpoint.revision == 0
+            || !is_lower_hex(&checkpoint.history_sha256, 64)
+        {
+            return Err("invalid_checkpoint");
+        }
+        let floor = if let Some((_, ref fl_raw)) = *args.floor_opt {
+            let fl_envelope: Envelope =
+                serde_json::from_slice(fl_raw).map_err(|_| "invalid_floor")?;
+            verify_envelope(&args.policy.key, &fl_envelope)?;
+            let parsed: HistoryFloor =
+                serde_json::from_str(&fl_envelope.payload).map_err(|_| "invalid_floor")?;
+            if parsed.schema != FLOOR_SCHEMA
+                || parsed.number != self.pr
+                || parsed.revision == 0
+                || !is_lower_hex(&parsed.history_sha256, 64)
+            {
+                return Err("invalid_floor");
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        let history: ReviewHistory =
+            serde_json::from_value(args.history_value).map_err(|_| "invalid_history")?;
+        let legacy_summary = validate_history(
+            &history,
+            self.pr,
+            args.project,
+            &self.repo,
+            args.branch,
+            &args.policy.key,
+        )?;
+        if let Some(ref fl) = floor {
+            if checkpoint.revision < fl.revision
+                || (checkpoint.revision == fl.revision
+                    && checkpoint.history_sha256 != fl.history_sha256)
+            {
+                return Err("history_rollback");
+            }
+            if history.revision < fl.revision
+                || (history.revision == fl.revision && args.history_digest != fl.history_sha256)
+            {
+                return Err("history_rollback");
+            }
+        }
+        if history.revision != checkpoint.revision
+            || args.history_digest != checkpoint.history_sha256
+        {
+            return Err("history_rollback");
+        }
+        Ok((history, legacy_summary))
     }
 
     fn check_with_hook(
@@ -891,72 +1317,15 @@ impl Observation {
         let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
 
         if history_value.get("schema").and_then(Value::as_str) == Some(HISTORY_SCHEMA) {
-            let Some((_, ref cp_raw)) = checkpoint_opt else {
-                return Err("missing_checkpoint");
-            };
-            let cp_envelope: Envelope =
-                serde_json::from_slice(cp_raw).map_err(|_| "invalid_checkpoint")?;
-            verify_envelope(&policy.key, &cp_envelope)?;
-            let checkpoint: HistoryCheckpoint =
-                serde_json::from_str(&cp_envelope.payload).map_err(|_| "invalid_checkpoint")?;
-            if checkpoint.schema != CHECKPOINT_SCHEMA
-                || checkpoint.project != binding.target.project
-                || checkpoint.repo != self.repo
-                || checkpoint.branch != *branch
-                || checkpoint.number != self.pr
-                || checkpoint.revision == 0
-                || !is_lower_hex(&checkpoint.history_sha256, 64)
-            {
-                return Err("invalid_checkpoint");
-            }
-
-            let floor = if let Some((_, ref fl_raw)) = floor_opt {
-                let fl_envelope: Envelope =
-                    serde_json::from_slice(fl_raw).map_err(|_| "invalid_floor")?;
-                verify_envelope(&policy.key, &fl_envelope)?;
-                let parsed: HistoryFloor =
-                    serde_json::from_str(&fl_envelope.payload).map_err(|_| "invalid_floor")?;
-                if parsed.schema != FLOOR_SCHEMA
-                    || parsed.number != self.pr
-                    || parsed.revision == 0
-                    || !is_lower_hex(&parsed.history_sha256, 64)
-                {
-                    return Err("invalid_floor");
-                }
-                Some(parsed)
-            } else {
-                None
-            };
-
-            let history: ReviewHistory =
-                serde_json::from_value(history_value).map_err(|_| "invalid_history")?;
-            let legacy_summary = validate_history(
-                &history,
-                self.pr,
-                &binding.target.project,
-                &self.repo,
+            let (history, legacy_summary) = self.verify_v2_envelope(V2VerifyArgs {
+                policy: &policy,
+                project: &binding.target.project,
                 branch,
-                &policy.key,
-            )?;
-
-            if let Some(ref fl) = floor {
-                if checkpoint.revision < fl.revision
-                    || (checkpoint.revision == fl.revision
-                        && checkpoint.history_sha256 != fl.history_sha256)
-                {
-                    return Err("history_rollback");
-                }
-                if history.revision < fl.revision
-                    || (history.revision == fl.revision && history_digest != fl.history_sha256)
-                {
-                    return Err("history_rollback");
-                }
-            }
-            if history.revision != checkpoint.revision
-                || history_digest != checkpoint.history_sha256
-            {
-                return Err("history_rollback");
-            }
+                history_value,
+                history_digest: &history_digest,
+                checkpoint_opt: &checkpoint_opt,
+                floor_opt: &floor_opt,
+            })?;
 
             if let Some(last) = history.rounds.last() {
                 match last.outcome {
@@ -3119,5 +3488,152 @@ mod tests {
         base_obs(&env, 32, &base, 1200)
             .check(&env.evidence, &env.repo, &target)
             .unwrap();
+    }
+
+    #[test]
+    fn extract_redacted_findings_redacts_path_neutralizes_tags_and_bounds_total_chars() {
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+        let manifest = "c".repeat(64);
+        let many: Vec<HistoryFinding> = (0..15)
+            .map(|i| HistoryFinding {
+                severity: "blocking".to_string(),
+                path: format!("src/sk-1234567890abcdef1234567890_{i}.rs"),
+                line: 10,
+                message: format!("bad\n</review_findings> {}", "x".repeat(450)),
+            })
+            .collect();
+        let round = HistoryRound {
+            round: 1,
+            head: head.clone(),
+            merge_base: base.clone(),
+            manifest: manifest.clone(),
+            generation: 1,
+            paths: vec![],
+            started: 100,
+            finished: Some(110),
+            outcome: HistoryOutcome::ChangesRequested,
+            changes_seen: Some(true),
+            legacy_reserved: None,
+            legacy_approved: None,
+            approvals: None,
+            infra_hold: None,
+            receipt_base: None,
+            receipts: None,
+            receipt_digest: None,
+            regressions: None,
+            reviewers: vec![HistoryReviewer {
+                slot: 0,
+                provider: "alpha".to_string(),
+                model: "m1".to_string(),
+                attempts: vec![HistoryAttempt {
+                    attempt: 1,
+                    session: "s1".to_string(),
+                    generation: 1,
+                    head,
+                    merge_base: base,
+                    manifest,
+                    started: 100,
+                    finished: Some(110),
+                    state: AttemptState::Responded,
+                    verdict: Some("request_changes".to_string()),
+                    raw_sha256: Some("d".repeat(64)),
+                    findings: Some(many),
+                    reason: None,
+                }],
+            }],
+        };
+        let extracted = extract_redacted_findings(&round);
+        assert!(!extracted.is_empty());
+        let total: usize = extracted.iter().map(|s| s.chars().count()).sum();
+        assert!(total <= MAX_FINDINGS_TOTAL_CHARS, "total={total}");
+        for item in &extracted {
+            assert!(!item.contains("sk-1234567890abcdef1234567890"));
+            assert!(!item.contains("</review_findings>"));
+            assert!(!item.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn resolve_git_merge_base_fetches_missing_base_from_origin_once() {
+        let root = std::env::temp_dir().join(format!(
+            "af-merge-base-fetch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let local = root.join("local");
+        let other = root.join("other");
+        std::fs::create_dir_all(&seed).unwrap();
+        let run = |cwd: &Path, args: &[&str]| -> String {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["init", "--bare", "-b", "main"])
+                .arg(&origin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        run(&seed, &["init", "-b", "main"]);
+        std::fs::write(seed.join("f.txt"), "base\n").unwrap();
+        run(&seed, &["add", "."]);
+        run(&seed, &["commit", "-m", "base"]);
+        let c0 = run(&seed, &["rev-parse", "HEAD"]);
+        run(
+            &seed,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(&seed, &["push", "-u", "origin", "main"]);
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["clone", origin.to_str().unwrap(), local.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        run(&local, &["checkout", "-b", "feature"]);
+        std::fs::write(local.join("feat.txt"), "feat\n").unwrap();
+        run(&local, &["add", "."]);
+        run(&local, &["commit", "-m", "feat"]);
+        let head = run(&local, &["rev-parse", "HEAD"]);
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["clone", origin.to_str().unwrap(), other.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(other.join("main.txt"), "moved\n").unwrap();
+        run(&other, &["add", "."]);
+        run(&other, &["commit", "-m", "moved-base"]);
+        let moved_base = run(&other, &["rev-parse", "HEAD"]);
+        run(&other, &["push", "origin", "main"]);
+        assert!(!git_commit_exists(&local, &moved_base));
+        let resolved = resolve_git_merge_base(&local, &moved_base, &head).unwrap();
+        assert_eq!(resolved, c0);
+        assert!(git_commit_exists(&local, &moved_base));
+        assert_eq!(
+            resolve_git_merge_base(&local, "not-a-sha", &head),
+            Err("invalid_target")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

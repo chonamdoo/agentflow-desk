@@ -33,7 +33,7 @@
 | Desk | `server-rs/crates/af-desk-server/src/features/af_cli/attach.rs:342`, `server-rs/crates/af-desk-server/src/features/af_cli/attach.rs:383` | 붙이기의 준비를 이름별 `match`로 한다 |
 | Desk | `server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs:478` | 권한 인자를 이름으로 가른다 |
 | Desk | `server-rs/crates/af-desk-server/src/features/af_cli/start_model.rs:83` | 관리형 codex만 이름으로 골라 거절한다(`managed_cost_unobserved`) |
-| Desk | `server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs:1177`, `server-rs/crates/af-desk-server/src/orchestration/pm_mcp.rs:1019` | "support only claude or codex" |
+| Desk | `server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs`, `server-rs/crates/af-desk-server/src/orchestration/pm_mcp.rs` | 해결(`#3750`, `#2630`): `pm_swarm_slices_provider_chk` 마이그레이션(`20261226190000_pm_swarm_provider_registry`)과 `validate_pinned_provider`로 이름 목록을 없앴고, PM `start_session`·`plan_slices`·`revise`·`approve`·`retry`·`dispatch`가 `select_coding_worker`로 판정한다 |
 | Desk | `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs:1101` | 위임을 일반 코딩 세션으로 바꾸고 이유를 알린다 |
 | Web | `app/apps/web/src/components/af/af-provider-policy.ts:30`, `app/apps/web/src/components/af/af-provider-policy.ts:108`, `app/apps/web/src/components/af/af-provider-policy.ts:233` | 타입이 둘이고, 정책과 agy 문구가 이름으로 박혀 있다 |
 | Mac | `experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_start_modal.rs:711` | 프로바이더를 모르면 `"claude"`의 모델 목록을 쓴다 |

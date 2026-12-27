@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -629,6 +630,17 @@ fun BriefingScreen(
                         title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),
                         body = "",
                         tone = NoticeTone.DANGER,
+                    )
+                }
+            } else if (state.resultMessage == CompactCommand.PENDING_NOTICE ||
+                state.resultMessage == CompactCommand.REQUESTED_NOTICE
+            ) {
+                {
+                    NoticeBox(
+                        title = state.resultMessage.orEmpty(),
+                        body = "",
+                        tone = NoticeTone.INFO,
+                        modifier = Modifier.testTag("compact_notice"),
                     )
                 }
             } else {

@@ -998,6 +998,1262 @@ async fn when_busy_queue_runs_followup_after_first_turn_end_to_end() {
 }
 
 #[tokio::test]
+async fn post_queue_message_auto_drains_after_first_turn_end_to_end() {
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let db = af_desk_db::DeskDb::open(&fx.root.join("data/agentflow.db"), None).expect("open db");
+
+    let (st, q_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "input": { "text": "queue-first-slow" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{q_sess}");
+    let q_sid = q_sess["sessionId"].as_str().expect("q sid").to_string();
+    let seq_before_queue = db.head_seq().expect("head seq");
+
+    let (st, queued) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{q_sid}/queue"),
+            Some(json!({
+                "input": {
+                    "text": "queue-second-followup",
+                    "clientMessageId": "auto-drain-cmid-1"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{queued}");
+    assert!(queued["message"]["id"].is_string(), "{queued}");
+
+    let q_snap = fx.wait_session_idle(&q_sid, 2).await;
+    assert_eq!(q_snap["turns"][0]["status"], "completed", "{q_snap}");
+    assert_eq!(q_snap["turns"][1]["status"], "completed", "{q_snap}");
+    let texts: Vec<&str> = q_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .filter_map(|rec| rec["item"]["text"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["first queued reply", "second queued reply"]);
+
+    let events = db
+        .list_events_in_range(seq_before_queue, i64::MAX, 200)
+        .expect("list events");
+    let dequeued = events.iter().find(|e| {
+        e.event_type == "message.dequeued"
+            && e.session_id.as_deref() == Some(q_sid.as_str())
+            && e.payload["reason"] == "sent"
+            && e.payload["messageId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("turn-"))
+    });
+    assert!(dequeued.is_some(), "missing message.dequeued: {events:?}");
+    let item_completed = events.iter().find(|e| {
+        e.event_type == "agent.item.completed"
+            && e.session_id.as_deref() == Some(q_sid.as_str())
+            && e.payload["item"]["kind"] == "user_message"
+            && e.payload["item"]["input"]["origin"] == "owner"
+            && e.payload["item"]["clientMessageId"] == "auto-drain-cmid-1"
+    });
+    assert!(
+        item_completed.is_some(),
+        "missing agent.item.completed for promoted owner turn: {events:?}"
+    );
+
+    let (st, remaining) = fx
+        .request(Method::GET, &format!("/api/sessions/{q_sid}/queue"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{remaining}");
+    assert_eq!(remaining["messages"].as_array().map(Vec::len), Some(0));
+
+    let (st, dup_queued) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{q_sid}/queue"),
+            Some(json!({
+                "input": {
+                    "text": "queue-second-followup",
+                    "clientMessageId": "auto-drain-cmid-1"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{dup_queued}");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        fx.server.state().db.as_ref().expect("db"),
+        &fx.server.state().batch3_state.session,
+        &fx.server.state().batch4_state,
+        &fx.root.join("data"),
+        &q_sid,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_dup = fx.wait_session_idle(&q_sid, 2).await;
+    assert_eq!(
+        after_dup["turns"].as_array().map(Vec::len),
+        Some(2),
+        "duplicate clientMessageId must not run a third turn: {after_dup}"
+    );
+    assert!(
+        db.list_queued_messages(&q_sid)
+            .expect("list queue")
+            .is_empty(),
+        "duplicate clientMessageId row must be cleared"
+    );
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_effort() {
+    use std::collections::HashSet;
+
+    use af_desk_db::held_queue::VerifiedSenderDevice;
+    use af_desk_db::write_sessions::{
+        PeekQueuedMessageOutcome, PromoteQueuedMessageParams, PromoteQueuedOutcome, TurnEffortPatch,
+    };
+
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let data_dir = fx.root.join("data");
+    let repo_dir = fx.root.join("repo-drain-r1");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let server_state = fx.server.state();
+    let db = server_state.db.as_ref().expect("db");
+    let session_state = &server_state.batch3_state.session;
+    let realtime = &server_state.batch4_state;
+
+    let (project, _) = db
+        .create_project(&json!({ "name": "DrainGuard", "path": repo_dir }))
+        .expect("create project");
+    let cwd = repo_dir.display().to_string();
+
+    let (s_hold, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_hold");
+    let (qm_owner, _) = db
+        .enqueue_session_message_with_sender(
+            &s_hold.id,
+            &json!({ "text": "hold-me-after-promote", "effort": "high" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue owner");
+    let snap_owner = match db
+        .peek_next_queued_message_for_drain(&s_hold.id)
+        .expect("peek owner")
+    {
+        PeekQueuedMessageOutcome::Ready(snap) => snap,
+        _ => panic!("expected ready owner snapshot"),
+    };
+    let promoted_turn_id = match db
+        .promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_hold.id,
+            snapshot: &snap_owner,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_hold.id),
+            queued_prov_value: "owner:1",
+            mark_owner_origin: true,
+            effort_patch: &TurnEffortPatch::Set("high".to_string()),
+        })
+        .expect("promote owner")
+    {
+        PromoteQueuedOutcome::Promoted((_, tid, _, _)) => tid,
+        _ => panic!("expected promoted owner turn"),
+    };
+    db.with_conn(|conn| {
+        let patch: String = conn.query_row(
+            "SELECT json_extract(data, '$.turnEffortPatch.value') FROM items WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'",
+            af_desk_db::rusqlite::params![&s_hold.id, &promoted_turn_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(patch, "high");
+        conn.execute(
+            "UPDATE turns SET held_state = 'held', held_reason = 'phone_access_changed' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&s_hold.id, &promoted_turn_id],
+        )?;
+        Ok(())
+    })
+    .expect("mark held");
+    let (st, q_vis) = fx
+        .request(
+            Method::GET,
+            &format!("/api/sessions/{}/queue", s_hold.id),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{q_vis}");
+    let expected_mid = format!("turn-{promoted_turn_id}");
+    assert_eq!(q_vis["messages"][0]["id"], expected_mid, "{q_vis}");
+    assert_eq!(q_vis["messages"][0]["state"], "held", "{q_vis}");
+    let (st, del_held) = fx
+        .request(
+            Method::DELETE,
+            &format!("/api/sessions/{}/queue/{expected_mid}", s_hold.id),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_held}");
+    assert_eq!(qm_owner.session_id, s_hold.id);
+
+    let (s_empty, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_empty");
+    let (qm_blank, _) = db
+        .enqueue_session_message_with_sender(
+            &s_empty.id,
+            &json!({ "text": "   " }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue blank");
+    let snap_blank = match db
+        .peek_next_queued_message_for_drain(&s_empty.id)
+        .expect("peek blank")
+    {
+        PeekQueuedMessageOutcome::Ready(snap) => snap,
+        _ => panic!("expected ready blank"),
+    };
+    let seq_blank = db.head_seq().expect("seq before blank");
+    assert!(matches!(
+        db.promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_empty.id,
+            snapshot: &snap_blank,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_empty.id),
+            queued_prov_value: "owner:1",
+            mark_owner_origin: true,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("skip blank"),
+        PromoteQueuedOutcome::SkippedAdvance
+    ));
+    let blank_events = db
+        .list_events_in_range(seq_blank, i64::MAX, 20)
+        .expect("blank events");
+    assert!(blank_events.iter().any(|e| {
+        e.event_type == "session.queue.deleted"
+            && e.payload["messageId"] == qm_blank.id
+            && e.payload["reason"] == "empty_message"
+    }));
+
+    let (s_toctou, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_toctou");
+    let (qm_toc, _) = db
+        .enqueue_session_message_with_sender(
+            &s_toctou.id,
+            &json!({ "text": "before-patch" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue toctou");
+    let snap_stale = match db
+        .peek_next_queued_message_for_drain(&s_toctou.id)
+        .expect("peek stale")
+    {
+        PeekQueuedMessageOutcome::Ready(snap) => snap,
+        _ => panic!("expected ready stale"),
+    };
+    db.update_queued_message_with_publish(
+        &s_toctou.id,
+        &qm_toc.id,
+        &json!({ "text": "after-patch" }),
+        &[],
+        true,
+        None,
+    )
+    .expect("patch queued");
+    assert!(matches!(
+        db.promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_toctou.id,
+            snapshot: &snap_stale,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_toctou.id),
+            queued_prov_value: "owner:1",
+            mark_owner_origin: true,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("stale promote"),
+        PromoteQueuedOutcome::Stale
+    ));
+    assert_eq!(
+        db.list_queued_messages(&s_toctou.id).expect("keep patched")[0].input["text"],
+        "after-patch"
+    );
+
+    let (s_mob, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_mob");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO mobile_device_state (device_id, state, revoked_at) VALUES ('dev-offline-r1', 'active', NULL) ON CONFLICT(device_id) DO NOTHING",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("pair device");
+    let (qm_mob, _) = db
+        .enqueue_session_message_with_sender(
+            &s_mob.id,
+            &json!({ "text": "from-mobile" }),
+            Some("user"),
+            &[],
+            Some(&VerifiedSenderDevice {
+                device_id: "dev-offline-r1".to_string(),
+                device_name: Some("Offline Phone".to_string()),
+            }),
+            None,
+        )
+        .expect("enqueue mobile");
+    let snap_mob = match db
+        .peek_next_queued_message_for_drain(&s_mob.id)
+        .expect("peek mobile")
+    {
+        PeekQueuedMessageOutcome::Ready(snap) => snap,
+        _ => panic!("expected ready mobile"),
+    };
+    assert!(matches!(
+        db.promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_mob.id,
+            snapshot: &snap_mob,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_mob.id),
+            queued_prov_value: "mobile_standard:1",
+            mark_owner_origin: true,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("hold disconnected mobile"),
+        PromoteQueuedOutcome::Held
+    ));
+    assert_eq!(
+        db.list_queued_messages(&s_mob.id).expect("held list")[0]
+            .state
+            .as_deref(),
+        Some("held")
+    );
+    assert_eq!(qm_mob.session_id, s_mob.id);
+
+    let (s_fifo, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_fifo");
+    let (qm_bad_head, _) = db
+        .enqueue_session_message_with_sender(
+            &s_fifo.id,
+            &json!({ "text": "blocked-head", "effort": "not-a-valid-effort!" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue bad head");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let later_turn_id = uuid::Uuid::new_v4().to_string();
+    let later_item_id = uuid::Uuid::new_v4().to_string();
+    let later_ts = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages')",
+            af_desk_db::rusqlite::params![&s_fifo.id, &later_turn_id, &s_fifo.id, &later_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_fifo.id,
+                &later_item_id,
+                &s_fifo.id,
+                &later_turn_id,
+                json!({ "id": &later_item_id, "kind": "user_message", "status": "completed", "input": { "text": "later-normal-turn", "attachments": [], "origin": "owner" } }).to_string(),
+                &later_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed later queued turn");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_fifo.id,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db.list_queued_messages(&s_fifo.id).expect("head kept")[0].id,
+        qm_bad_head.id
+    );
+    assert!(
+        db.list_turns(&s_fifo.id)
+            .expect("turns")
+            .iter()
+            .all(|t| t.status == "queued"),
+        "later queued turn must not jump ahead of blocked head"
+    );
+
+    let (s_pause, _) = db
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "cwd": cwd,
+                "startedBy": { "kind": "automation", "automationId": "auto-r1-pause" }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_pause");
+    let auto = db
+        .create_automation(&json!({
+            "name": "PauseAuto",
+            "enabled": true,
+            "trigger": { "type": "manual" },
+            "action": { "type": "run_session", "provider": "codex", "prompt": "hi" },
+            "target": { "type": "project", "projectId": project.id }
+        }))
+        .expect("create auto");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET started_by = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![
+                &s_pause.id,
+                json!({ "kind": "automation", "automationId": auto.id }).to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("link auto");
+    let (st_gp, gp_resp) = fx
+        .request(
+            Method::POST,
+            &format!("/api/automations/{}/pause", auto.id),
+            Some(json!({ "projectId": project.id })),
+        )
+        .await;
+    assert_eq!(st_gp, StatusCode::OK, "{gp_resp}");
+    let (qm_paused, _) = db
+        .enqueue_session_message_with_sender(
+            &s_pause.id,
+            &json!({ "text": "wait-while-paused" }),
+            Some("automation"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue paused");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_pause.id,
+    )
+    .await;
+    assert_eq!(
+        db.list_queued_messages(&s_pause.id).expect("paused kept")[0].id,
+        qm_paused.id
+    );
+    assert!(
+        db.list_turns(&s_pause.id)
+            .expect("no paused turn")
+            .is_empty()
+    );
+
+    db.set_estop(true).expect("enable estop");
+    let (s_estop, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_estop");
+    let (qm_estop, _) = db
+        .enqueue_session_message_with_sender(
+            &s_estop.id,
+            &json!({ "text": "keep-on-estop" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue estop");
+    let snap_estop = match db
+        .peek_next_queued_message_for_drain(&s_estop.id)
+        .expect("peek estop")
+    {
+        PeekQueuedMessageOutcome::Ready(snap) => snap,
+        _ => panic!("expected ready estop"),
+    };
+    assert!(matches!(
+        db.promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_estop.id,
+            snapshot: &snap_estop,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_estop.id),
+            queued_prov_value: "owner:1",
+            mark_owner_origin: true,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("estop promote"),
+        PromoteQueuedOutcome::Blocked
+    ));
+    assert_eq!(
+        db.list_queued_messages(&s_estop.id).expect("estop kept")[0].id,
+        qm_estop.id
+    );
+    db.set_estop(false).expect("disable estop");
+
+    let (s_arch, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_arch");
+    let (qm_arch, _) = db
+        .enqueue_session_message_with_sender(
+            &s_arch.id,
+            &json!({ "text": "keep-on-archived-project" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue archived proj");
+    let arch_turn_id = uuid::Uuid::new_v4().to_string();
+    let arch_item_id = uuid::Uuid::new_v4().to_string();
+    let arch_ts = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages')",
+            af_desk_db::rusqlite::params![&s_arch.id, &arch_turn_id, &s_arch.id, &arch_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_arch.id,
+                &arch_item_id,
+                &s_arch.id,
+                &arch_turn_id,
+                json!({ "id": &arch_item_id, "kind": "user_message", "status": "completed", "input": { "text": "turn-on-archived-project", "attachments": [], "origin": "owner" } }).to_string(),
+                &arch_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed archived project queued turn");
+    db.archive_project(&project.id).expect("archive project");
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&s_arch.id)
+            .expect("peek archived proj"),
+        PeekQueuedMessageOutcome::Blocked
+    ));
+    assert!(
+        db.next_queued_session_turn_with_attachments(&s_arch.id)
+            .expect("next turn archived proj")
+            .is_none()
+    );
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_arch.id,
+    )
+    .await;
+    assert_eq!(
+        db.list_queued_messages(&s_arch.id).expect("arch qm kept")[0].id,
+        qm_arch.id
+    );
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn queued_message_drain_r3_fifo_archive_effort_cmid_and_events() {
+    use std::collections::HashSet;
+
+    use af_desk_db::held_queue::PreStartTurnOutcome;
+    use af_desk_db::write_sessions::{
+        PeekQueuedMessageOutcome, PromoteQueuedMessageParams, PromoteQueuedOutcome, TurnEffortPatch,
+    };
+
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let data_dir = fx.root.join("data");
+    let repo_dir = fx.root.join("repo-drain-r3");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let server_state = fx.server.state();
+    let db = server_state.db.as_ref().expect("db");
+    let session_state = &server_state.batch3_state.session;
+    let realtime = &server_state.batch4_state;
+    let (project, _) = db
+        .create_project(&json!({ "name": "DrainR3", "path": repo_dir }))
+        .expect("create project");
+    let cwd = repo_dir.display().to_string();
+
+    let (s_order, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_order");
+    let t1_ts = "2026-12-01T10:00:00Z";
+    let q1_ts = "2026-12-01T10:01:00Z";
+    let t1_id = uuid::Uuid::new_v4().to_string();
+    let t1_item_id = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages')",
+            af_desk_db::rusqlite::params![&s_order.id, &t1_id, &s_order.id, t1_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_order.id,
+                &t1_item_id,
+                &s_order.id,
+                &t1_id,
+                json!({ "id": &t1_item_id, "kind": "user_message", "status": "completed", "input": { "text": "queue-second-followup", "attachments": [], "origin": "owner" } }).to_string(),
+                t1_ts
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO queued_messages (id, session_id, input, sender, created_at, held_state, held_reason) VALUES ('q-later-held', ?1, ?2, 'user', ?3, 'held', 'phone_access_changed')",
+            af_desk_db::rusqlite::params![&s_order.id, json!({ "text": "later-held" }).to_string(), q1_ts],
+        )?;
+        Ok(())
+    })
+    .expect("seed t1 before held q1");
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&s_order.id)
+            .expect("peek order"),
+        PeekQueuedMessageOutcome::Empty
+    ));
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_order.id,
+    )
+    .await;
+    let order_snap = fx.wait_session_idle(&s_order.id, 1).await;
+    assert_eq!(order_snap["turns"][0]["id"], t1_id, "{order_snap}");
+    assert_eq!(
+        order_snap["turns"][0]["status"], "completed",
+        "{order_snap}"
+    );
+    assert_eq!(
+        db.list_queued_messages(&s_order.id).expect("q1 kept")[0].id,
+        "q-later-held"
+    );
+
+    let (s_cap, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_cap");
+    for i in 0..9 {
+        let ts = format!("2026-12-01T10:00:{i:02}Z");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO queued_messages (id, session_id, input, sender, created_at) VALUES (?1, ?2, ?3, 'user', ?4)",
+                af_desk_db::rusqlite::params![
+                    format!("blank-{i}"),
+                    &s_cap.id,
+                    json!({ "text": "   " }).to_string(),
+                    ts
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed blank");
+    }
+    let late_turn_id = uuid::Uuid::new_v4().to_string();
+    let late_item_id = uuid::Uuid::new_v4().to_string();
+    let late_ts = "2026-12-01T10:05:00Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages')",
+            af_desk_db::rusqlite::params![&s_cap.id, &late_turn_id, &s_cap.id, late_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_cap.id,
+                &late_item_id,
+                &s_cap.id,
+                &late_turn_id,
+                json!({ "id": &late_item_id, "kind": "user_message", "status": "completed", "input": { "text": "queue-second-followup", "attachments": [], "origin": "owner" } }).to_string(),
+                late_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed late turn");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_cap.id,
+    )
+    .await;
+    assert_eq!(
+        db.list_turns(&s_cap.id).expect("late turn not jumped")[0].status,
+        "queued"
+    );
+    let cap_snap = fx.wait_session_idle(&s_cap.id, 1).await;
+    assert_eq!(cap_snap["turns"][0]["id"], late_turn_id, "{cap_snap}");
+    assert!(
+        db.list_queued_messages(&s_cap.id)
+            .expect("all blanks drained")
+            .is_empty()
+    );
+
+    let (s_cmid, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_cmid");
+    db.enqueue_session_message_with_sender(
+        &s_cmid.id,
+        &json!({ "input": { "text": "nested-first", "clientMessageId": "nested-cmid-1" } }),
+        Some("automation"),
+        &[],
+        None,
+        None,
+    )
+    .expect("enqueue nested");
+    let seq_unatt = db.head_seq().expect("seq before unatt");
+    let snap_nested = match db
+        .peek_next_queued_message_for_drain(&s_cmid.id)
+        .expect("peek nested")
+    {
+        PeekQueuedMessageOutcome::Ready(s) => s,
+        _ => panic!("expected ready nested"),
+    };
+    let promoted_unatt_id = match db
+        .promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_cmid.id,
+            snapshot: &snap_nested,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_cmid.id),
+            queued_prov_value: "absent:0",
+            mark_owner_origin: false,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("promote nested")
+    {
+        PromoteQueuedOutcome::Promoted((_, tid, _, _)) => tid,
+        _ => panic!("expected promoted nested"),
+    };
+    let unatt_events = db
+        .list_events_in_range(seq_unatt, i64::MAX, 20)
+        .expect("unatt events");
+    assert!(unatt_events.iter().any(|e| {
+        e.event_type == "agent.item.completed"
+            && e.payload["turnId"] == promoted_unatt_id
+            && e.payload["item"]["clientMessageId"] == "nested-cmid-1"
+            && e.payload["item"]["input"].get("origin").is_none()
+    }));
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&s_cmid.id, &promoted_unatt_id],
+        )?;
+        Ok(())
+    })
+    .expect("complete first nested turn");
+    let (qm_conflict, _) = db
+        .enqueue_session_message_with_sender(
+            &s_cmid.id,
+            &json!({ "input": { "text": "conflicting-text", "clientMessageId": "nested-cmid-1" } }),
+            Some("automation"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue conflict");
+    let seq_conflict = db.head_seq().expect("seq before conflict");
+    let snap_conflict = match db
+        .peek_next_queued_message_for_drain(&s_cmid.id)
+        .expect("peek conflict")
+    {
+        PeekQueuedMessageOutcome::Ready(s) => s,
+        _ => panic!("expected ready conflict"),
+    };
+    assert!(matches!(
+        db.promote_queued_message_to_turn_for_drain(PromoteQueuedMessageParams {
+            session_id: &s_cmid.id,
+            snapshot: &snap_conflict,
+            connected_standard_device_ids: &HashSet::new(),
+            queued_prov_key_prefix: &format!("queued_turn_prov:{}:", s_cmid.id),
+            queued_prov_value: "absent:0",
+            mark_owner_origin: false,
+            effort_patch: &TurnEffortPatch::Unchanged,
+        })
+        .expect("skip conflict"),
+        PromoteQueuedOutcome::SkippedAdvance
+    ));
+    let conflict_events = db
+        .list_events_in_range(seq_conflict, i64::MAX, 20)
+        .expect("conflict events");
+    assert!(conflict_events.iter().any(|e| {
+        e.event_type == "session.queue.deleted"
+            && e.payload["messageId"] == qm_conflict.id
+            && e.payload["reason"] == "idempotency_key_conflict"
+    }));
+
+    let (s_start_arch, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_start_arch");
+    let promoted_arch_tid = uuid::Uuid::new_v4().to_string();
+    let promoted_arch_iid = uuid::Uuid::new_v4().to_string();
+    let arch_ts = "2026-12-01T10:10:00Z";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages')",
+            af_desk_db::rusqlite::params![&s_start_arch.id, &promoted_arch_tid, &s_start_arch.id, arch_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_start_arch.id,
+                &promoted_arch_iid,
+                &s_start_arch.id,
+                &promoted_arch_tid,
+                json!({ "id": &promoted_arch_iid, "kind": "user_message", "status": "completed", "input": { "text": "archived-before-start", "attachments": [], "origin": "owner" } }).to_string(),
+                arch_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed turn before archive");
+    db.archive_project(&project.id).expect("archive project");
+    let (outcome, _) = db
+        .start_queued_session_turn_checked(
+            (&s_start_arch.id, &s_start_arch.id, &promoted_arch_tid),
+            false,
+            &HashSet::new(),
+            false,
+            None,
+        )
+        .expect("checked start on archived project");
+    assert_eq!(outcome, PreStartTurnOutcome::BlockedByHeld);
+    assert_eq!(
+        db.list_turns(&s_start_arch.id).expect("turn kept queued")[0].status,
+        "queued"
+    );
+
+    let (s_send_arch, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_send_arch");
+    let (qm_send_arch, _) = db
+        .enqueue_session_message_with_sender(
+            &s_send_arch.id,
+            &json!({ "text": "send-now-on-archived-project" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue send arch");
+    let held_arch_tid = uuid::Uuid::new_v4().to_string();
+    let held_arch_iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, held_state, held_reason) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages', 'held', 'phone_access_changed')",
+            af_desk_db::rusqlite::params![&s_send_arch.id, &held_arch_tid, &s_send_arch.id, arch_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_send_arch.id,
+                &held_arch_iid,
+                &s_send_arch.id,
+                &held_arch_tid,
+                json!({ "id": &held_arch_iid, "kind": "user_message", "status": "completed", "input": { "text": "held-arch", "attachments": [], "origin": "owner" } }).to_string(),
+                arch_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed held owner turn on archived project");
+    let (st_sn_qm, sn_qm_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/{}/send-now",
+                s_send_arch.id, qm_send_arch.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_qm, StatusCode::CONFLICT, "{sn_qm_body}");
+    assert_eq!(sn_qm_body["error"]["code"], "project_archived");
+    let (st_sn_turn, sn_turn_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/turn-{held_arch_tid}/send-now",
+                s_send_arch.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_turn, StatusCode::CONFLICT, "{sn_turn_body}");
+    assert_eq!(sn_turn_body["error"]["code"], "project_archived");
+    assert_eq!(
+        db.with_conn(|conn| {
+            let hs: Option<String> = conn.query_row(
+                "SELECT held_state FROM turns WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![&s_send_arch.id, &held_arch_tid],
+                |r| r.get(0),
+            )?;
+            Ok(hs)
+        })
+        .expect("check held state untouched")
+        .as_deref(),
+        Some("held")
+    );
+
+    let (s_stopped_send, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_stopped_send");
+    let stopped_tid = uuid::Uuid::new_v4().to_string();
+    let stopped_iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'stopped' WHERE id = ?1",
+            [&s_stopped_send.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, held_state, held_reason) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages', 'held', 'phone_access_changed')",
+            af_desk_db::rusqlite::params![&s_stopped_send.id, &stopped_tid, &s_stopped_send.id, "2026-12-01T10:15:00Z"],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_stopped_send.id,
+                &stopped_iid,
+                &s_stopped_send.id,
+                &stopped_tid,
+                json!({ "id": &stopped_iid, "kind": "user_message", "status": "completed", "input": { "text": "queue-second-followup", "attachments": [], "origin": "owner" } }).to_string(),
+                "2026-12-01T10:15:00Z"
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed stopped held turn");
+    let (st_sn_stop, sn_stop_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/turn-{stopped_tid}/send-now",
+                s_stopped_send.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_stop, StatusCode::OK, "{sn_stop_body}");
+    let stopped_snap = fx.wait_session_idle(&s_stopped_send.id, 1).await;
+    assert_eq!(
+        stopped_snap["turns"][0]["id"], stopped_tid,
+        "{stopped_snap}"
+    );
+    assert_eq!(
+        stopped_snap["turns"][0]["status"], "completed",
+        "{stopped_snap}"
+    );
+
+    let (s_quotes, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_quotes");
+    let too_many_quotes: Vec<Value> = (0..9)
+        .map(|i| json!({ "sessionId": s_quotes.id, "itemId": format!("it-{i}"), "contentRevision": 1 }))
+        .collect();
+    let (st_bad_q, bad_q_body) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{}/queue", s_quotes.id),
+            Some(json!({ "input": { "text": "bad quotes", "quoteRefs": too_many_quotes } })),
+        )
+        .await;
+    assert!(
+        st_bad_q.is_client_error() || st_bad_q == StatusCode::SERVICE_UNAVAILABLE,
+        "expected rejection for 9 quoteRefs, got {st_bad_q}: {bad_q_body}"
+    );
+    assert!(
+        db.enqueue_session_message_with_sender(
+            &s_quotes.id,
+            &json!({ "text": "bad quotes", "quoteRefs": too_many_quotes }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .is_err(),
+        "DB enqueue must reject 9 quoteRefs"
+    );
+    assert!(
+        db.list_queued_messages(&s_quotes.id)
+            .expect("no invalid quote row saved")
+            .is_empty()
+    );
+    let seq_bad_legacy = db.head_seq().expect("seq before legacy bad quote");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO queued_messages (id, session_id, input, sender, created_at) VALUES ('legacy-bad-quotes', ?1, ?2, 'user', '2026-12-01T10:00:00Z')",
+            af_desk_db::rusqlite::params![
+                &s_quotes.id,
+                json!({ "text": "legacy-bad", "quoteRefs": too_many_quotes }).to_string()
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO queued_messages (id, session_id, input, sender, created_at) VALUES ('valid-after-bad-quote', ?1, ?2, 'user', '2026-12-01T10:00:05Z')",
+            af_desk_db::rusqlite::params![
+                &s_quotes.id,
+                json!({ "text": "queue-second-followup" }).to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy bad quote row");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_quotes.id,
+    )
+    .await;
+    let quotes_snap = fx.wait_session_idle(&s_quotes.id, 1).await;
+    assert_eq!(
+        quotes_snap["turns"][0]["status"], "completed",
+        "{quotes_snap}"
+    );
+    let legacy_events = db
+        .list_events_in_range(seq_bad_legacy, i64::MAX, 20)
+        .expect("legacy bad quote events");
+    assert!(legacy_events.iter().any(|e| {
+        e.event_type == "session.queue.deleted"
+            && e.payload["messageId"] == "legacy-bad-quotes"
+            && e.payload["reason"] == "invalid_quote_or_recall_metadata"
+    }));
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn queued_message_drain_r4_stopped_auto_drain_string_input_and_stale_cap() {
+    use std::collections::HashSet;
+
+    use af_desk_db::held_queue::PreStartTurnOutcome;
+
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let data_dir = fx.root.join("data");
+    let repo_dir = fx.root.join("repo-drain-r4");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let server_state = fx.server.state();
+    let db = server_state.db.as_ref().expect("db");
+    let session_state = &server_state.batch3_state.session;
+    let realtime = &server_state.batch4_state;
+    let cwd = repo_dir.display().to_string();
+
+    let (s_stopped, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_stopped");
+    let tid = uuid::Uuid::new_v4().to_string();
+    let iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'stopped' WHERE id = ?1",
+            [&s_stopped.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', '2026-12-01T10:00:00Z', 'messages')",
+            af_desk_db::rusqlite::params![&s_stopped.id, &tid, &s_stopped.id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')",
+            af_desk_db::rusqlite::params![
+                &s_stopped.id,
+                &iid,
+                &s_stopped.id,
+                &tid,
+                json!({ "id": &iid, "kind": "user_message", "status": "completed", "input": { "text": "stopped-auto", "attachments": [], "origin": "owner" } }).to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed stopped auto turn");
+    let (auto_outcome, _) = db
+        .start_queued_session_turn_checked(
+            (&s_stopped.id, &s_stopped.id, &tid),
+            false,
+            &HashSet::new(),
+            false,
+            None,
+        )
+        .expect("auto drain on stopped session");
+    assert_eq!(auto_outcome, PreStartTurnOutcome::BlockedByHeld);
+    assert_eq!(
+        db.list_turns(&s_stopped.id).expect("turns")[0].status,
+        "queued"
+    );
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_stopped.id,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db.list_turns(&s_stopped.id).expect("turns")[0].status,
+        "queued"
+    );
+
+    let (s_str, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_str");
+    for bad_body in [
+        json!({ "input": "hello", "excludeMemoryIds": 123 }),
+        json!({ "input": "hello", "quoteRefs": 123 }),
+    ] {
+        let (st, resp) = fx
+            .request(
+                Method::POST,
+                &format!("/api/sessions/{}/queue", s_str.id),
+                Some(bad_body),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    }
+    assert!(
+        db.list_queued_messages(&s_str.id)
+            .expect("empty")
+            .is_empty()
+    );
+    let (st_ok, created_ok) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{}/queue", s_str.id),
+            Some(json!({ "input": "hello" })),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "{created_ok}");
+    let qid = created_ok["message"]["id"]
+        .as_str()
+        .expect("qid")
+        .to_string();
+    for bad_patch in [
+        json!({ "input": "hello edited", "excludeMemoryIds": 123 }),
+        json!({ "input": "hello edited", "quoteRefs": 123 }),
+    ] {
+        let (st, resp) = fx
+            .request(
+                Method::PATCH,
+                &format!("/api/sessions/{}/queue/{qid}", s_str.id),
+                Some(bad_patch),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    }
+    assert_eq!(
+        db.list_queued_messages(&s_str.id).expect("kept")[0].input,
+        json!("hello")
+    );
+
+    let mut stale_count = 0usize;
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(!af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert_eq!(stale_count, 4);
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        true,
+        &mut stale_count
+    ));
+    assert_eq!(stale_count, 0);
+    assert!(!af_desk_server::session_runner::next_redrain_allowed(
+        false,
+        true,
+        &mut stale_count
+    ));
+
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn codex_interrupt_then_resume_records_usage_deltas_end_to_end() {
     let fx = Fixture::start("2026-12-01T00:00:00Z").await;
     let repo_dir = fx.root.join("repo");

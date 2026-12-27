@@ -232,8 +232,14 @@ impl WorkTasks {
             Registry::aliases(db)?.public_id(&mut project_id);
             let tasks = db.list_pm_work_tasks(&parent)?;
             let mut notes = HashMap::new();
-            for session_id in tasks.iter().filter_map(|task| task.session_id.as_ref()) {
-                notes.insert(session_id.clone(), db.pm_work_session_notes(session_id)?);
+            let mut session_providers = HashMap::new();
+            for task in &tasks {
+                if let Some(session_id) = task.session_id.as_ref() {
+                    notes.insert(session_id.clone(), db.pm_work_session_notes(session_id)?);
+                    if let Some(provider) = db.pm_work_session_provider(&task.slice.slice_id)? {
+                        session_providers.insert(task.slice.slice_id.clone(), provider);
+                    }
+                }
             }
             let (estop, _, estop_epoch) = db.get_estop_state()?;
             Ok(Some(WorkSnapshot {
@@ -241,6 +247,8 @@ impl WorkTasks {
                 project_id,
                 tasks,
                 notes,
+                session_providers,
+                provider_refusals: HashMap::new(),
                 runs: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 estop,
@@ -252,6 +260,25 @@ impl WorkTasks {
         let Some(mut snapshot) = loaded else {
             return Ok(None);
         };
+        let settings = af_desk_db::read_settings_json(data_dir);
+        for task in &snapshot.tasks {
+            if task.slice.state == SliceState::Approved
+                && let Err(err) = super::pm_mcp::require_supported_provider(
+                    &task.slice.pinned_provider,
+                    &settings,
+                )
+            {
+                snapshot.provider_refusals.insert(
+                    task.slice.slice_id.clone(),
+                    af_protocol::FactoryWorkerRefusal {
+                        provider: Some(task.slice.pinned_provider.clone()),
+                        code: err.code,
+                        missing: err.missing,
+                        message: err.message,
+                    },
+                );
+            }
+        }
         snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
         Ok(Some(snapshot))
     }
@@ -531,6 +558,12 @@ impl WorkSupervisor {
             return false;
         };
         if !task.runs_in_session() {
+            if snapshot
+                .provider_refusals
+                .contains_key(&task.slice.slice_id)
+            {
+                return false;
+            }
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
@@ -543,11 +576,27 @@ impl WorkSupervisor {
                     .await
                     .is_ok();
             }
+            if is_provider_refusal(started.as_ref().err()) {
+                return false;
+            }
             return started.is_ok() || !is_deferred(started.err().as_ref());
+        }
+        if snapshot
+            .provider_refusals
+            .contains_key(&task.slice.slice_id)
+        {
+            return false;
         }
         let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
         };
+        let settings = af_desk_db::read_settings_json(&self.data_dir);
+        if super::pm_mcp::require_supported_provider(&task.slice.pinned_provider, &settings)
+            .is_err()
+        {
+            slot.release().await;
+            return false;
+        }
         let first_message = first_message(task, &work, &snapshot.tasks);
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
@@ -686,6 +735,18 @@ pub fn updated_frame(
 
 fn is_deferred(error: Option<&PmToolError>) -> bool {
     error.is_some_and(|error| error.code == "admission_deferred")
+}
+
+fn is_provider_refusal(error: Option<&PmToolError>) -> bool {
+    error.is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "provider_not_selected"
+                | "unknown_provider"
+                | "provider_disabled"
+                | "unsupported_af_coding_provider"
+        )
+    })
 }
 
 fn chosen_content(result: &Value) -> Option<&str> {

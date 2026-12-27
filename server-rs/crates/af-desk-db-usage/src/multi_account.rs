@@ -566,7 +566,7 @@ pub fn assert_provider_account_idle_on_tx(
         if table_exists_on_conn(tx, "bot_runs")? {
             for (bot_id, _) in &bound_bots {
                 let count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
+                    "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('PRECHECK', 'RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
                     [bot_id],
                     |r| r.get(0),
                 )?;
@@ -960,7 +960,7 @@ pub fn get_provider_account_impact_on_handle(
             if table_exists_on_conn(conn, "bot_runs")? {
                 for bot_id in &bound_bot_ids {
                     let count: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
+                        "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('PRECHECK', 'RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
                         [bot_id],
                         |r| r.get(0),
                     )?;

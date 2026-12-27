@@ -255,14 +255,14 @@ fn verify_mac_app_update_real_server_journey(
     {
         let a = app.read(cx);
         let sp = a.settings_pane.read(cx);
-        if !matches!(sp.app_update.phase(), MacAppUpdatePhase::Error { .. }) {
+        if !matches!(sp.app_update.phase(), MacAppUpdatePhase::Unconfigured) {
             return Err(format!(
-                "real server without desktop feed must fail closed, got {:?}",
+                "real server without AFDESK_UPDATE_CHECK_URL must report Unconfigured, got {:?}",
                 sp.app_update.phase()
             ));
         }
         if a.task_pane.read(cx).update_notice_version.is_some() {
-            return Err("sidebar notice must stay hidden for non-desktop source".to_string());
+            return Err("sidebar notice must stay hidden for unconfigured feed".to_string());
         }
     }
 
@@ -304,6 +304,43 @@ fn verify_mac_app_update_real_server_journey(
     pump_until(cx, Duration::from_secs(10), &|a, cx| {
         !a.settings_pane.read(cx).app_update.checking
     })?;
+    {
+        let a = app.read(cx);
+        let sp = a.settings_pane.read(cx);
+        if !matches!(sp.app_update.phase(), MacAppUpdatePhase::Unconfigured) {
+            return Err(format!(
+                "real server refresh without AFDESK_UPDATE_CHECK_URL must report Unconfigured, got {:?}",
+                sp.app_update.phase()
+            ));
+        }
+    }
+
+    let seq_net_err = app.update(cx, |a, cx| {
+        a.settings_pane.update(cx, |p, _| {
+            p.app_update.begin_check(gen0).expect("seq_net_err")
+        })
+    });
+    app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::UpdatesStatusLoadedWithSeq {
+                connection: gen0,
+                seq: seq_net_err,
+                result: Err("network unreachable".to_string()),
+            },
+            &session_slot,
+            cx,
+        );
+    });
+    {
+        let a = app.read(cx);
+        let sp = a.settings_pane.read(cx);
+        if !matches!(sp.app_update.phase(), MacAppUpdatePhase::Error { .. }) {
+            return Err(format!(
+                "real network error must remain Error phase, got {:?}",
+                sp.app_update.phase()
+            ));
+        }
+    }
 
     let desktop_status = UpdateStatusResponse {
         current: Some("1.0.0".to_string()),

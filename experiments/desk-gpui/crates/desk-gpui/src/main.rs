@@ -41,6 +41,7 @@ mod gallery;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;
+pub mod host_pool;
 pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
@@ -752,27 +753,46 @@ fn status_bar_meter_windows(
         }))
 }
 
-fn format_status_bar_window_label(
-    win: &StatusBarQuotaWindow,
-    index: usize,
-    tier: StatusBarWidthTier,
-) -> String {
-    if tier == StatusBarWidthTier::Wide && index == 0 && win.remaining_percent.is_some() {
-        win.window_label_ko.clone()
+fn format_status_bar_window_label(win: &StatusBarQuotaWindow) -> String {
+    win.window_label_ko.trim_end_matches(" 남음").to_string()
+}
+
+fn status_bar_window_tooltip(win_label: &str, win: &StatusBarQuotaWindow) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(countdown) = win.resets_countdown_ko.as_deref() {
+        parts.push(countdown.to_string());
+    } else if let Some(reset) = win.resets_at_short.as_deref() {
+        parts.push(format!("{reset} 초기화"));
+    }
+    if let Some(measured) = win.measured_at_ko.as_deref() {
+        parts.push(measured.to_string());
+    }
+    if parts.is_empty() {
+        None
     } else {
-        win.window_label_ko.trim_end_matches(" 남음").to_string()
+        Some(format!("{win_label} · {}", parts.join(" · ")))
+    }
+}
+
+fn status_bar_no_window_tone_color(meter: &StatusBarQuotaMeter, palette: &ThemePalette) -> u32 {
+    if meter.is_warning && !meter.is_limited {
+        palette.needs
+    } else if meter.remaining_percent.is_none() && !meter.is_limited {
+        palette.text_tertiary
+    } else {
+        crate::ui_components::quota_meter_color_hex(
+            meter.remaining_percent,
+            meter.is_limited,
+            palette,
+        )
     }
 }
 
 fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalette) -> u32 {
-    if win.is_limited {
-        palette.failed
-    } else if win.is_warning {
-        palette.needs
-    } else if win.remaining_percent.is_none() {
+    if win.remaining_percent.is_none() && !win.is_limited {
         palette.text_tertiary
     } else {
-        palette.done
+        crate::ui_components::quota_meter_color_hex(win.remaining_percent, win.is_limited, palette)
     }
 }
 
@@ -2729,6 +2749,7 @@ pub struct DeskApp {
     remote_attach_revision_guard: MonotonicRevisionGuard,
     state_revision_guard: MonotonicRevisionGuard,
     host_status_revision_guard: MonotonicRevisionGuard,
+    host_alert_expiry_task: Option<gpui::Task<()>>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
     af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
@@ -2771,6 +2792,7 @@ pub struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     provider_registry: desk_protocol::ProviderRegistry,
+    live_todo_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     live_subagent_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>>,
     refreshing_usage: bool,
@@ -2966,6 +2988,10 @@ pub struct DeskApp {
 pub(crate) struct QaPaneObservation {
     pub(crate) selected_request_id: Option<String>,
     pub(crate) selected_commit_sha: Option<String>,
+    pub(crate) selected_request_node_online: Option<bool>,
+    pub(crate) node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) effective_node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) has_qa_verifier_bot: bool,
     pub(crate) rendered_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
     pub(crate) artifact_preview_summary: Option<String>,
     pub(crate) error_message: Option<String>,
@@ -3185,6 +3211,13 @@ impl DeskApp {
             is_standalone: false,
             identity: None,
         };
+        let device_id = self.host_alert_device_id();
+        self.surface_state.set_host_resources(
+            &device_id,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        self.host_alert_expiry_task = None;
         self.surface_state.host_mode.headless_host = false;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
@@ -3659,18 +3692,16 @@ impl DeskApp {
                         return;
                     }
                     let tunnel = attached.tunnel;
-                    let backend_for_tunnel = backend.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend_for_tunnel.set_remote_tunnel(Some(tunnel));
-                    })
-                    .await;
-                    backend.connect_client_with_mode(
+                    let remote_mode = ConnectionMode::Remote {
+                        destination: attached.destination.clone(),
+                        instance_id: attached.instance_id.clone(),
+                        local_port: attached.local_port,
+                    };
+                    backend.connect_client_with_host_state(
                         attached.client,
-                        ConnectionMode::Remote {
-                            destination: attached.destination.clone(),
-                            instance_id: attached.instance_id.clone(),
-                            local_port: attached.local_port,
-                        },
+                        remote_mode,
+                        attached.host_mode,
+                        Some(tunnel),
                     );
                     let generation = backend.connection_generation();
                     let _ = ev_tx
@@ -3755,6 +3786,7 @@ impl DeskApp {
                             app.previous_problems.reset_connection();
                             app.surface_state
                                 .on_transport_closed(failure.reason.clone());
+                            app.clear_approvals_and_queue_on_disconnect(cx);
                             app.factory_stop
                                 .update(cx, |control, cx| control.bind(None, cx));
                             app.settings_pane
@@ -3764,6 +3796,12 @@ impl DeskApp {
                                 pane.connected = false;
                                 cx.notify();
                             });
+                            app.thread_pane.update(cx, |pane, cx| {
+                                pane.on_work_items_connection_reset();
+                                cx.notify();
+                            });
+                            app.sync_thread_work_items_writable(cx);
+                            app.sync_swarm_submit_guard();
                             cx.notify();
                             false
                         }
@@ -3789,6 +3827,13 @@ impl DeskApp {
         QaPaneObservation {
             selected_request_id: pane.selected_request_id.clone(),
             selected_commit_sha: selected_req.map(|req| req.commit_sha.clone()),
+            selected_request_node_online: selected_req.map(|req| req.node_online),
+            node_status: pane.node_status,
+            effective_node_status: crate::features::qa::state::effective_qa_node_status(
+                pane.node_status,
+                pane.active_request(),
+            ),
+            has_qa_verifier_bot: pane.has_qa_verifier_bot,
             rendered_bounds: pane.rendered_bounds_snapshot(),
             artifact_preview_summary: pane.artifact_preview_summary(),
             error_message: pane.error_message.clone(),
@@ -6064,6 +6109,7 @@ impl DeskApp {
             host_status_revision_guard: MonotonicRevisionGuard::with_connection_epoch(
                 initial_generation,
             ),
+            host_alert_expiry_task: None,
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
             af_attach_blocked_by_task: HashMap::new(),
@@ -6145,6 +6191,7 @@ impl DeskApp {
             picker_catalog_loaded: false,
             settings_providers: serde_json::Value::Null,
             provider_registry: Default::default(),
+            live_todo_support: HashMap::new(),
             live_subagent_support: HashMap::new(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
@@ -6459,6 +6506,7 @@ impl DeskApp {
                             app.backend.load_usage_server_limits();
                         }
                         app.sync_status_bar_usage(false);
+                        app.backend.fetch_host_status();
                     }
                 });
                 if alive.is_err() {
@@ -7741,6 +7789,41 @@ impl DeskApp {
         }
     }
 
+    fn host_alert_device_id(&self) -> String {
+        self.connection_mode
+            .remote_destination()
+            .unwrap_or("local")
+            .to_string()
+    }
+
+    fn schedule_host_alert_expiry(&mut self, cx: &mut Context<Self>) {
+        let device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(delay_ms) = self
+            .surface_state
+            .host_alert_expiry_delay_ms(&device_id, now_ms)
+        else {
+            self.host_alert_expiry_task = None;
+            return;
+        };
+        let wait_ms = delay_ms.saturating_add(1_000);
+        self.host_alert_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let id = app.host_alert_device_id();
+                app.surface_state
+                    .observe_host_resources(&id, chrono::Utc::now().timestamp_millis());
+                if app.surface_state.connection.connected {
+                    app.backend.fetch_host_status();
+                }
+                app.schedule_host_alert_expiry(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
         self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
@@ -7751,7 +7834,9 @@ impl DeskApp {
             pane.clear_tool_approvals_on_disconnect();
             cx.notify();
         });
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            pane.connected = connected;
             pane.clear_tool_approvals_and_queue_on_disconnect();
             cx.notify();
         });
@@ -9354,6 +9439,13 @@ impl DeskApp {
         });
         self.bots_pane
             .update(cx, |pane, cx| pane.set_english(english, cx));
+        if self.swarm_batches_state.set_display_lang(if english {
+            crate::ui_components::nara::NaraDisplayLang::En
+        } else {
+            crate::ui_components::nara::NaraDisplayLang::Ko
+        }) {
+            cx.notify();
+        }
     }
 
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
@@ -9939,9 +10031,19 @@ impl DeskApp {
             self.status_bar_last_session_usage_fetch = None;
             self.active_session_usage_sync.clear();
             self.bots_last_usage_fetch = None;
+            self.live_todo_support.clear();
             self.live_subagent_support.clear();
+            self.hydration.qa_dirty = true;
+            self.qa_pane.update(cx, |pane, cx| {
+                pane.set_nodes_error(cx);
+                pane.set_has_qa_verifier_bot(false, cx);
+            });
             self.thread_pane.update(cx, |pane, cx| {
                 pane.reset_subagents();
+                pane.set_live_stream_support(
+                    desk_protocol::LiveStreamSupport::Unknown,
+                    desk_protocol::LiveStreamSupport::Unknown,
+                );
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -10187,6 +10289,13 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                let device_id = self.host_alert_device_id();
+                self.surface_state.set_host_resources(
+                    &device_id,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                self.host_alert_expiry_task = None;
                 self.connect_wizard_modal
                     .update(cx, |modal, cx| modal.reset_for_reconnect(is_remote, cx));
                 self.bots_pane.update(cx, |pane, cx| {
@@ -10245,7 +10354,6 @@ impl DeskApp {
                 }
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
-                self.backend.fetch_host_status();
                 self.setup_state.reset_for_new_connection();
                 self.setup_state.loading = true;
                 self.backend.fetch_setup_status(generation, false);
@@ -10358,7 +10466,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RemoteTunnelExited { reason } => {
-                if self.backend.has_live_remote_tunnel() {
+                self.backend
+                    .reap_revoked_remote_tunnels(Some(reason.clone()));
+                if !self.connection_mode.is_remote() || self.backend.has_live_remote_tunnel() {
                     return;
                 }
                 self.previous_problems.reset_connection();
@@ -10406,6 +10516,10 @@ impl DeskApp {
                 destination,
                 reason,
             } => {
+                if let Some(host_id) = crate::host_pool::HostId::remote(&destination) {
+                    self.backend
+                        .disconnect_pool_host(&host_id, Some(reason.clone()));
+                }
                 self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
@@ -10640,13 +10754,29 @@ impl DeskApp {
                 if let Ok(st) = result
                     && self.host_status_revision_guard.accept_strict(stamp)
                 {
-                    self.surface_state
-                        .set_host_mode(st.mode, st.headless_host, st.reason);
-                    self.sync_safety_gates(cx);
+                    let device_id = self.host_alert_device_id();
+                    let converted = st
+                        .host_resources
+                        .map(crate::surface_state::convert_protocol_host_resources);
+                    self.surface_state.set_host_resources(
+                        &device_id,
+                        converted,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    self.schedule_host_alert_expiry(cx);
+                    if !(self.surface_state.host_mode.restarting && st.mode == HostMode::BootHold) {
+                        self.backend
+                            .update_active_host_mode_if_current(connection, st.mode);
+                        self.surface_state
+                            .set_host_mode(st.mode, st.headless_host, st.reason);
+                        self.sync_safety_gates(cx);
+                    }
                     cx.notify();
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
+                self.backend
+                    .update_active_host_mode_if_current(generation, mode);
                 let host_epoch = self.backend.bump_host_status_epoch();
                 self.host_status_revision_guard
                     .advance_resync_epoch(generation, host_epoch);
@@ -10659,6 +10789,8 @@ impl DeskApp {
             BackendMsg::HostResumeResult(res) => {
                 match res {
                     Ok(resp) => {
+                        self.backend
+                            .update_active_host_mode_if_current(generation, resp.mode);
                         let host_epoch = self.backend.bump_host_status_epoch();
                         self.host_status_revision_guard
                             .advance_resync_epoch(generation, host_epoch);
@@ -10756,11 +10888,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::QaNodesLoaded(res) => {
-                if let Ok(resp) = res {
-                    self.qa_pane.update(cx, |pane, cx| {
-                        pane.set_nodes(resp, cx);
-                    });
-                }
+                self.qa_pane.update(cx, |pane, cx| match res {
+                    Ok(resp) => pane.set_nodes(resp, cx),
+                    Err(_) => pane.set_nodes_error(cx),
+                });
             }
             BackendMsg::ResumableSessionsLoaded(sessions) => {
                 self.resumable_sessions = sessions;
@@ -12604,6 +12735,7 @@ impl DeskApp {
                             &self.project_autonomies,
                             self.default_autonomy,
                         );
+                        let todo_support = self.live_todo_support_for(&payload_provider);
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
@@ -12636,6 +12768,7 @@ impl DeskApp {
                                 }
                                 pane.session_id = Some(session_id.clone());
                                 pane.set_session_provider(Some(payload_provider.clone()));
+                                pane.set_live_stream_support(todo_support, subagent_support);
                                 pane.set_session_autonomy(resolved_autonomy);
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
@@ -13374,6 +13507,7 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::HostSessionStarted { .. } => {}
             BackendMsg::SessionStarted(result) => match result {
                 Ok(StartSessionOutcome::Started { session_id, .. })
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
@@ -14464,6 +14598,14 @@ impl DeskApp {
                     .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
                     .collect();
                 let mention_candidates: Vec<_> = views.iter().map(bot_mention_candidate).collect();
+                let has_qa_verifier_bot = views.iter().any(|bot| {
+                    bot.slug
+                        .trim()
+                        .eq_ignore_ascii_case(add_bot_modal::QA_VERIFIER_SLUG)
+                });
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.set_has_qa_verifier_bot(has_qa_verifier_bot, cx);
+                });
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
@@ -14923,7 +15065,7 @@ impl DeskApp {
                 patch_gen,
                 message,
             } => {
-                let matched = {
+                let (matched, restored_provider) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
                         .lock()
@@ -14932,18 +15074,37 @@ impl DeskApp {
                         .session_providers_slot
                         .lock()
                         .expect("session_providers");
-                    apply_session_model_patch_failed(
+                    let matched = apply_session_model_patch_failed(
                         &self.provider_registry,
                         &mut pending_guard,
                         &self.sessions_meta,
                         &mut providers_guard,
                         &session_id,
                         patch_gen,
-                    )
+                    );
+                    let restored_provider = matched
+                        .then(|| providers_guard.get(&session_id).cloned())
+                        .flatten();
+                    (matched, restored_provider)
                 };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let (todo_support, subagent_support) = match restored_provider.as_deref() {
+                        Some(provider) => (
+                            self.live_todo_support_for(provider),
+                            self.live_subagent_support_for(provider),
+                        ),
+                        None => (
+                            desk_protocol::LiveStreamSupport::Unknown,
+                            desk_protocol::LiveStreamSupport::Unknown,
+                        ),
+                    };
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_live_stream_support(todo_support, subagent_support);
+                        pane.refresh_subagent_support(&session_id, subagent_support);
+                        cx.notify();
+                    });
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
@@ -17762,6 +17923,16 @@ impl DeskApp {
         }
     }
 
+    fn live_todo_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
+        let key = provider.trim();
+        let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
+        self.live_todo_support
+            .get(&canonical.to_ascii_lowercase())
+            .or_else(|| self.live_todo_support.get(&key.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(desk_protocol::LiveStreamSupport::Unknown)
+    }
+
     fn live_subagent_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
         let key = provider.trim();
         let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
@@ -17815,6 +17986,12 @@ impl DeskApp {
         if let Some(snap) = &state.snapshot {
             let registry = snap.provider_registry();
             self.provider_registry = registry.clone();
+            self.live_todo_support = snap
+                .runner
+                .providers
+                .iter()
+                .map(|p| (p.id.to_ascii_lowercase(), p.live_todo_support()))
+                .collect();
             self.live_subagent_support = snap
                 .runner
                 .providers
@@ -17837,7 +18014,10 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let snap_caps = snap.capabilities.clone();
+            self.backend
+                .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
                 p.sync_from_snapshot(
@@ -17911,6 +18091,8 @@ impl DeskApp {
                 self.backend.load_provider_cli_updates(gen_id, cli_ids);
             }
             if let Some(mode) = snap.host_mode {
+                self.backend
+                    .update_active_host_mode_if_current(gen_id, mode);
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_snapshot_host_mode(mode, headless);
@@ -18961,9 +19143,23 @@ impl DeskApp {
                 self.sessions_meta.contains_key(sid) || pending_override_sids.contains(sid)
             });
         }
+        let current_thread_sid = self.thread_pane.read(cx).session_id.clone();
+        if let Some(sid) = current_thread_sid.as_deref()
+            && let Some(provider) = session_providers.get(sid)
+        {
+            let todo_support = self.live_todo_support_for(provider);
+            let subagent_support = self.live_subagent_support_for(provider);
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.set_live_stream_support(todo_support, subagent_support);
+                pane.refresh_subagent_support(sid, subagent_support);
+                cx.notify();
+            });
+        }
         if let Some(coord) = self.thread_pane.read(cx).subagent_coordinator() {
             let sid = coord.projection().session_id.clone();
-            if let Some(provider) = session_providers.get(&sid) {
+            if current_thread_sid.as_deref() != Some(sid.as_str())
+                && let Some(provider) = session_providers.get(&sid)
+            {
                 let support = self.live_subagent_support_for(provider);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.refresh_subagent_support(&sid, support);
@@ -19757,9 +19953,18 @@ impl DeskApp {
 
     fn sync_thread_work_items_writable(&self, cx: &mut Context<Self>) {
         let writable = self.surface_state.can_mutate();
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            let mut changed = false;
             if pane.work_items_connection_writable != writable {
                 pane.work_items_connection_writable = writable;
+                changed = true;
+            }
+            if pane.connected != connected {
+                pane.connected = connected;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -22168,9 +22373,8 @@ impl DeskApp {
     }
 
     fn host_came_back(&mut self) {
-        if self.surface_state.host_reconnected() {
-            self.backend.fetch_host_status();
-        }
+        let _ = self.surface_state.host_reconnected();
+        self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
                 .map(host_resume_notice)
@@ -25464,6 +25668,7 @@ fn build_status_bar_element(
                         .child(note.clone()),
                 );
             }
+            let mut tip_parts = Vec::new();
             for (win_idx, win) in windows.enumerate() {
                 if win_idx > 0 {
                     item = item.child(
@@ -25474,7 +25679,7 @@ fn build_status_bar_element(
                     );
                 }
                 let win_color = status_bar_window_tone_color(win, palette);
-                let win_label = format_status_bar_window_label(win, win_idx, width_tier);
+                let win_label = format_status_bar_window_label(win);
                 let show_reset = width_tier == StatusBarWidthTier::Wide
                     || (width_tier == StatusBarWidthTier::Medium && win_idx == 0);
                 let severity = win.severity_label_ko.as_deref().filter(|_| {
@@ -25482,6 +25687,9 @@ fn build_status_bar_element(
                         || win.remaining_percent.is_none()
                         || width_tier != StatusBarWidthTier::Narrow
                 });
+                if let Some(tip) = status_bar_window_tooltip(&win_label, win) {
+                    tip_parts.push(tip);
+                }
                 item = item.child(crate::ui_components::render_shell_quota_window(
                     win_label,
                     win.remaining_percent,
@@ -25492,14 +25700,14 @@ fn build_status_bar_element(
                     palette,
                 ));
             }
+            if !tip_parts.is_empty() {
+                item = item.tooltip(crate::ui_components::build_room_hint_tooltip(
+                    tip_parts.join(" / "),
+                    palette,
+                ));
+            }
         } else {
-            let pct_color = if meter.is_limited {
-                palette.failed
-            } else if meter.is_warning {
-                palette.needs
-            } else {
-                palette.text_tertiary
-            };
+            let pct_color = status_bar_no_window_tone_color(&meter, palette);
             let status_text = match meter.status_label_ko.as_deref() {
                 Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
                 Some(text) => text.to_string(),
@@ -26550,6 +26758,103 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let host_device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.surface_state
+            .observe_host_resources(&host_device_id, now_ms);
+        if let Some(notice) = self
+            .surface_state
+            .visible_host_resource_notice(&host_device_id, now_ms)
+        {
+            let menu_open = self.surface_state.host_alert_menu_open;
+            let snooze_slot = notice.can_snooze.then(|| {
+                let device_clear = host_device_id.clone();
+                let device_hour = host_device_id.clone();
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .id("host-alert-more")
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.surface_state.host_alert_menu_open =
+                                    !this.surface_state.host_alert_menu_open;
+                                cx.notify();
+                            }))
+                            .child(if menu_open { "접기" } else { "더 보기" }),
+                    );
+                if menu_open {
+                    row = row
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("이 기기에서 숨기기"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-clear")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.surface_state
+                                        .snooze_host_alert_until_clear(&device_clear);
+                                    cx.notify();
+                                }))
+                                .child("풀릴 때까지"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-hour")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    if this
+                                        .surface_state
+                                        .snooze_host_alert_for_hour(&device_hour, now_ms)
+                                    {
+                                        this.schedule_host_alert_expiry(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("1시간"),
+                        );
+                }
+                row.into_any_element()
+            });
+            workspace_col =
+                workspace_col.child(div().w_full().flex_shrink_0().px(px(space::S4U)).child(
+                    ui_components::nara::nara_host_notice_box_with_snooze(
+                        &notice,
+                        self.display_lang,
+                        menu_open,
+                        snooze_slot,
+                        palette,
+                    ),
+                ));
+        }
+
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
             workspace_capabilities(
@@ -26961,7 +27266,9 @@ impl Render for DeskApp {
                         } else {
                             let strip =
                                 self.subscription_strip(&subscriptions, visible, palette, cx);
+                            let connected = self.surface_state.connection.connected;
                             self.task_pane.update(cx, |pane, cx| {
+                                pane.connected = connected;
                                 pane.render_sidebar(window, cx, Some(strip))
                                     .into_any_element()
                             })
@@ -27437,13 +27744,17 @@ pub fn run() -> Result<()> {
         match resolved {
             StartupBootstrapOutcome::RemoteConnected(attached) => {
                 bench.lock().expect("bench").mark_auto_discovered(false);
-                backend.set_remote_tunnel(Some(attached.tunnel));
                 let mode = ConnectionMode::Remote {
                     destination: attached.destination,
                     instance_id: attached.instance_id,
                     local_port: attached.local_port,
                 };
-                backend.connect_client_with_mode(attached.client, mode.clone());
+                backend.connect_client_with_host_state(
+                    attached.client,
+                    mode.clone(),
+                    attached.host_mode,
+                    Some(attached.tunnel),
+                );
                 (None, mode, attached.host_mode, None)
             }
             StartupBootstrapOutcome::RemoteFailed(failure) => {
@@ -27475,8 +27786,12 @@ pub fn run() -> Result<()> {
                         .expect("bench")
                         .mark_auto_discovered(conn.auto_discovered);
                     backend.set_managed_server_supervised(conn.managed_server, args.clone());
-                    backend.set_remote_tunnel(conn.remote_tunnel);
-                    backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
+                    backend.connect_client_with_host_state(
+                        conn.client,
+                        conn.connection_mode.clone(),
+                        conn.initial_host_mode,
+                        conn.remote_tunnel,
+                    );
                     (None, conn.connection_mode, conn.initial_host_mode, None)
                 }
                 ResolvedConnection::DiscoveryFailed { error } => {
@@ -30703,6 +31018,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30712,6 +31029,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30730,6 +31049,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30739,6 +31060,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30757,6 +31080,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(21),
                     resets_at_short: Some("12/3".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("적음".to_string()),
                     is_warning: true,
                     is_limited: false,
@@ -30767,6 +31092,8 @@ mod tests {
                         window_label_ko: "5시간 남음".to_string(),
                         remaining_percent: Some(74),
                         resets_at_short: Some("11/30 13:30".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: None,
                         is_warning: false,
                         is_limited: false,
@@ -30776,6 +31103,8 @@ mod tests {
                         window_label_ko: "주간 남음".to_string(),
                         remaining_percent: Some(21),
                         resets_at_short: Some("12/3".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: Some("적음".to_string()),
                         is_warning: true,
                         is_limited: false,
@@ -30811,14 +31140,57 @@ mod tests {
         let mut windows = status_bar_meter_windows(&meters[2]);
         let gemini_weekly = windows.next().unwrap();
         assert!(windows.next().is_none());
-        assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Wide),
-            "주간 남음"
+        assert_eq!(format_status_bar_window_label(gemini_weekly), "주간");
+        let tip = status_bar_window_tooltip(
+            "5시간",
+            &StatusBarQuotaWindow {
+                window_id: "5h".into(),
+                window_label_ko: "5시간 남음".into(),
+                remaining_percent: Some(50),
+                resets_countdown_ko: Some("초기화까지 2시간".into()),
+                measured_at_ko: Some("잰 시각 14:00".into()),
+                ..Default::default()
+            },
         );
         assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Narrow),
-            "주간"
+            tip.as_deref(),
+            Some("5시간 · 초기화까지 2시간 · 잰 시각 14:00")
         );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(
+            status_bar_no_window_tone_color(&meters[3], dark),
+            dark.needs
+        );
+        let exhausted_meter = StatusBarQuotaMeter {
+            is_limited: true,
+            is_warning: false,
+            remaining_percent: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_no_window_tone_color(&exhausted_meter, dark),
+            dark.failed
+        );
+        assert_eq!(status_bar_window_tone_color(gemini_weekly, dark), dark.fg3);
+        let restricted_with_left = StatusBarQuotaWindow {
+            window_id: "5h".into(),
+            window_label_ko: "5시간 남음".into(),
+            remaining_percent: Some(25),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_window_tone_color(&restricted_with_left, dark),
+            dark.fg3
+        );
+        let exhausted = StatusBarQuotaWindow {
+            window_id: "weekly".into(),
+            window_label_ko: "주간 남음".into(),
+            remaining_percent: Some(0),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(status_bar_window_tone_color(&exhausted, dark), dark.failed);
 
         let mut short_window_limited = meters[2].clone();
         short_window_limited.windows[0].is_limited = true;
@@ -30828,6 +31200,8 @@ mod tests {
             remaining_percent: None,
             severity_label_ko: Some("사용 제한".into()),
             resets_at_short: None,
+            resets_countdown_ko: None,
+            measured_at_ko: None,
             is_warning: false,
             is_limited: true,
         });

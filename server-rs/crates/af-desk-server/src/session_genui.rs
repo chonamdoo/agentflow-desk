@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use af_protocol::a2ui_express::{
-    A2UI_WIRE_VERSION, A2UiCompileOptions, A2UiCompiledSurface, A2UiReplayMode, ExtractedA2UiBlock,
-    compile_a2ui_express, extract_a2ui_document_blocks, validate_stored_record,
+    A2UI_REFUSAL_MESSAGE, A2UI_WIRE_VERSION, A2UiCardFallback, A2UiCardResolution,
+    A2UiCompileOptions, A2UiCompiledSurface, A2UiFallbackKind, A2UiRejectionCode, A2UiReplayMode,
+    ExtractedA2UiBlock, compile_a2ui_express, extract_a2ui_document_blocks,
+    resolve_a2ui_express_card, resolve_a2ui_wire_card, validate_stored_record,
     validate_wire_messages,
 };
 use af_protocol::a2ui_templates::{
@@ -599,17 +601,223 @@ pub fn inspect_bot_model_surfaces(block: &Value) -> BotModelSurfaceCheck {
     }
 }
 
-pub fn compile_express_source_surface(source: &str, surface_id: &str) -> Option<Value> {
-    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
-    let compiled = compile_a2ui_express(source, &options).ok()?;
-    let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;
+fn refused_resolution(code: A2UiRejectionCode) -> A2UiCardResolution {
+    A2UiCardResolution {
+        kind: A2UiFallbackKind::Refused,
+        surface: None,
+        fallback: Some(A2UiCardFallback {
+            kind: A2UiFallbackKind::Refused,
+            text: A2UI_REFUSAL_MESSAGE.to_string(),
+            rejection_code: Some(code),
+            actions_dropped: true,
+            allow_composer_reply: false,
+        }),
+        unknown_components: Vec::new(),
+        legacy_kind: None,
+        auto_dispatch_actions: false,
+    }
+}
+
+const EMPTY_FALLBACK_TEXT: &str = "카드를 불러오지 못했어요";
+
+fn normalize_fallback_text(kind: A2UiFallbackKind, text: &str) -> String {
+    if kind == A2UiFallbackKind::Refused {
+        return A2UI_REFUSAL_MESSAGE.to_string();
+    }
+    let clean = redact_clean_text(text);
+    if clean.trim().is_empty() {
+        EMPTY_FALLBACK_TEXT.to_string()
+    } else {
+        clean
+    }
+}
+
+fn malformed_resolution(code: A2UiRejectionCode, text: String) -> A2UiCardResolution {
+    A2UiCardResolution {
+        kind: A2UiFallbackKind::MalformedPlainText,
+        surface: None,
+        fallback: Some(A2UiCardFallback {
+            kind: A2UiFallbackKind::MalformedPlainText,
+            text: normalize_fallback_text(A2UiFallbackKind::MalformedPlainText, &text),
+            rejection_code: Some(code),
+            actions_dropped: true,
+            allow_composer_reply: true,
+        }),
+        unknown_components: Vec::new(),
+        legacy_kind: None,
+        auto_dispatch_actions: false,
+    }
+}
+
+fn log_a2ui_fallback(surface_id: &str, resolution: &A2UiCardResolution) {
+    if let Some(fallback) = &resolution.fallback {
+        let code = fallback
+            .rejection_code
+            .map_or("none", A2UiRejectionCode::as_str);
+        eprintln!(
+            "{}",
+            json!({
+                "event": "a2ui_card_fallback",
+                "surfaceId": surface_id,
+                "kind": fallback.kind,
+                "rejectionCode": code,
+                "actionsDropped": fallback.actions_dropped,
+                "allowComposerReply": fallback.allow_composer_reply,
+            })
+        );
+    }
+}
+
+fn sanitize_and_validate_compiled_surface(
+    compiled: &A2UiCompiledSurface,
+    options: &A2UiCompileOptions,
+) -> Option<Value> {
+    let mut surface = compiled_a2ui_surface_value(compiled, &options.surface_id)?;
     if has_unredacted_secret_object_key(&surface) {
         return None;
     }
     redact_block_strings(&mut surface);
     let wire_message = create_surface_wire_message(&surface)?;
-    validate_wire_messages(&[wire_message], &options, A2UiReplayMode::Live).ok()?;
+    validate_wire_messages(&[wire_message], options, A2UiReplayMode::Live).ok()?;
     Some(surface)
+}
+
+fn sanitize_and_validate_unknown_surface(
+    compiled: &A2UiCompiledSurface,
+    options: &A2UiCompileOptions,
+) -> Option<Value> {
+    let mut surface = compiled_a2ui_surface_value(compiled, &options.surface_id)?;
+    if has_unredacted_secret_object_key(&surface) {
+        return None;
+    }
+    redact_block_strings(&mut surface);
+    let wire_message = create_surface_wire_message(&surface)?;
+    validate_wire_messages(&[wire_message], options, A2UiReplayMode::ReadOnlyReplay).ok()?;
+    Some(surface)
+}
+
+pub fn resolve_session_express_card(source: &str, surface_id: &str) -> A2UiCardResolution {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let mut resolution = resolve_a2ui_express_card(source, &options);
+    if let Some(fallback) = &mut resolution.fallback
+        && resolution.kind != A2UiFallbackKind::Refused
+    {
+        fallback.text = redact_clean_text(&fallback.text);
+    }
+    log_a2ui_fallback(surface_id, &resolution);
+    resolution
+}
+
+fn resolve_session_wire_card(messages: &[Value], surface_id: &str) -> A2UiCardResolution {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let mut resolution = resolve_a2ui_wire_card(messages, &options, A2UiReplayMode::Live);
+    if let Some(fallback) = &mut resolution.fallback
+        && resolution.kind != A2UiFallbackKind::Refused
+    {
+        fallback.text = redact_clean_text(&fallback.text);
+    }
+    log_a2ui_fallback(surface_id, &resolution);
+    resolution
+}
+
+fn make_fallback_genui_entry(fence_index: usize, resolution: &A2UiCardResolution) -> Option<Value> {
+    let fallback = resolution.fallback.as_ref()?;
+    let code = fallback.rejection_code.map(A2UiRejectionCode::as_str);
+    let safe_text = normalize_fallback_text(fallback.kind, &fallback.text);
+    let fb_json = json!({
+        "kind": fallback.kind,
+        "text": safe_text,
+        "rejectionCode": code,
+        "actionsDropped": fallback.actions_dropped,
+        "allowComposerReply": fallback.allow_composer_reply,
+    });
+    let mut entry = Map::new();
+    entry.insert("fenceIndex".to_string(), json!(fence_index));
+    entry.insert("fallback".to_string(), fb_json);
+    entry.insert(
+        "block".to_string(),
+        json!({
+            "kind": "fallback",
+            "fallback": safe_text,
+            "fallbackText": safe_text,
+            "text": safe_text,
+            "rejectionCode": code,
+            "actionsDropped": fallback.actions_dropped,
+            "allowComposerReply": fallback.allow_composer_reply,
+        }),
+    );
+    Some(Value::Object(entry))
+}
+
+fn push_session_resolution_entry(
+    fence_index: usize,
+    surface_id: &str,
+    resolution: A2UiCardResolution,
+    bytes_kept: &mut u64,
+    blocks: &mut SessionGenuiBlocks,
+) -> bool {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let entry = match resolution.kind {
+        A2UiFallbackKind::Rendered => {
+            let Some(compiled) = resolution.surface.as_ref() else {
+                return true;
+            };
+            match sanitize_and_validate_compiled_surface(compiled, &options) {
+                Some(surface) => {
+                    let mut entry = Map::new();
+                    entry.insert("fenceIndex".to_string(), json!(fence_index));
+                    entry.insert("a2ui".to_string(), surface.clone());
+                    entry.insert("block".to_string(), surface);
+                    Value::Object(entry)
+                }
+                None => {
+                    let refused = refused_resolution(A2UiRejectionCode::SecretFieldForbidden);
+                    log_a2ui_fallback(surface_id, &refused);
+                    let Some(fb) = make_fallback_genui_entry(fence_index, &refused) else {
+                        return true;
+                    };
+                    fb
+                }
+            }
+        }
+        A2UiFallbackKind::UnknownComponentTextOnly => {
+            let Some(mut entry_val) = make_fallback_genui_entry(fence_index, &resolution) else {
+                return true;
+            };
+            if let Some(compiled) = resolution.surface.as_ref()
+                && let Some(surface) = sanitize_and_validate_unknown_surface(compiled, &options)
+                && let Some(obj) = entry_val.as_object_mut()
+            {
+                obj.insert("a2ui".to_string(), surface);
+            }
+            entry_val
+        }
+        A2UiFallbackKind::MalformedPlainText | A2UiFallbackKind::Refused => {
+            let Some(fb) = make_fallback_genui_entry(fence_index, &resolution) else {
+                return true;
+            };
+            fb
+        }
+    };
+    let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
+    if !admit_genui_block(blocks.entries.len() as u64, *bytes_kept, entry_bytes) {
+        return false;
+    }
+    *bytes_kept += entry_bytes;
+    blocks.entries.push(entry);
+    blocks.stats.push(SessionBlockStats::default());
+    true
+}
+
+pub fn compile_express_source_surface(source: &str, surface_id: &str) -> Option<Value> {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let resolution = resolve_a2ui_express_card(source, &options);
+    if resolution.kind != A2UiFallbackKind::Rendered {
+        log_a2ui_fallback(surface_id, &resolution);
+        return None;
+    }
+    let compiled = resolution.surface?;
+    sanitize_and_validate_compiled_surface(&compiled, &options)
 }
 
 fn strip_all_form_surfaces(block: &mut Value) {
@@ -734,35 +942,75 @@ fn create_surface_wire_message(surface: &Value) -> Option<Value> {
     }))
 }
 
-fn compile_document_a2ui_surface(item: &DocumentA2UiBlock, surface_id: &str) -> Option<Value> {
+fn resolve_document_a2ui_block(item: &DocumentA2UiBlock, surface_id: &str) -> A2UiCardResolution {
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
-    let compiled = match item.kind {
+    match item.kind {
         DocumentA2UiBlockKind::Express => {
-            compile_a2ui_express(&item.block.source, &options).ok()?
+            resolve_session_express_card(&item.block.source, surface_id)
         }
         DocumentA2UiBlockKind::DirectJson => {
             if item.block.source.len() > options.input_limits.max_source_bytes {
-                return None;
+                let probe = resolve_a2ui_express_card(&item.block.source, &options);
+                let res = if probe.kind == A2UiFallbackKind::Refused {
+                    probe
+                } else {
+                    malformed_resolution(
+                        A2UiRejectionCode::SizeLimitExceeded,
+                        probe
+                            .fallback
+                            .map(|fb| fb.text)
+                            .unwrap_or_else(|| EMPTY_FALLBACK_TEXT.to_string()),
+                    )
+                };
+                log_a2ui_fallback(surface_id, &res);
+                return res;
             }
-            let raw = serde_json::from_str::<Value>(item.block.source.trim()).ok()?;
+            let raw = match serde_json::from_str::<Value>(item.block.source.trim()) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let probe = resolve_a2ui_express_card(&item.block.source, &options);
+                    let res = if probe.kind == A2UiFallbackKind::Refused {
+                        probe
+                    } else {
+                        malformed_resolution(
+                            A2UiRejectionCode::InvalidSyntax,
+                            probe
+                                .fallback
+                                .map(|fb| fb.text)
+                                .unwrap_or_else(|| item.block.source.trim().to_string()),
+                        )
+                    };
+                    log_a2ui_fallback(surface_id, &res);
+                    return res;
+                }
+            };
             let messages = match raw {
                 Value::Array(msgs) => msgs,
                 Value::Object(_) => vec![raw],
-                _ => return None,
+                _ => {
+                    let res = malformed_resolution(
+                        A2UiRejectionCode::InvalidSyntax,
+                        EMPTY_FALLBACK_TEXT.to_string(),
+                    );
+                    log_a2ui_fallback(surface_id, &res);
+                    return res;
+                }
             };
-            validate_wire_messages(&messages, &options, A2UiReplayMode::Live)
-                .ok()?
-                .surface
+            resolve_session_wire_card(&messages, surface_id)
         }
-    };
-    let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;
-    if has_unredacted_secret_object_key(&surface) {
-        return None;
     }
-    redact_block_strings(&mut surface);
-    let wire_message = create_surface_wire_message(&surface)?;
-    validate_wire_messages(&[wire_message], &options, A2UiReplayMode::Live).ok()?;
-    Some(surface)
+}
+
+fn find_unclosed_a2ui_tail(text: &str) -> Option<&str> {
+    let a = text.rfind("<a2ui>");
+    let b = text.rfind("<a2ui-json>");
+    let fenced_pos = match (a, b) {
+        (Some(x), Some(y)) => x.max(y),
+        (Some(x), None) => x,
+        (None, Some(y)) => y,
+        (None, None) => return None,
+    };
+    Some(&text[fenced_pos..])
 }
 
 fn append_a2ui_express_blocks(
@@ -774,8 +1022,42 @@ fn append_a2ui_express_blocks(
     if !text.contains("<a2ui>") && !text.contains("<a2ui-json>") {
         return;
     }
-    let Ok(extracted) = extract_a2ui_document_blocks(text) else {
-        return;
+    let extracted = match extract_a2ui_document_blocks(text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let surface_id = format!("express-{next_fence_index}");
+            if err.code != A2UiRejectionCode::UnclosedTag {
+                let res = malformed_resolution(err.code, EMPTY_FALLBACK_TEXT.to_string());
+                log_a2ui_fallback(&surface_id, &res);
+                return;
+            }
+            let res = if let Some(tail) = find_unclosed_a2ui_tail(text) {
+                let probe = resolve_session_express_card(tail, &surface_id);
+                if probe.kind == A2UiFallbackKind::Refused {
+                    probe
+                } else {
+                    malformed_resolution(
+                        err.code,
+                        probe
+                            .fallback
+                            .map(|fb| fb.text)
+                            .unwrap_or_else(|| EMPTY_FALLBACK_TEXT.to_string()),
+                    )
+                }
+            } else {
+                let res = malformed_resolution(err.code, EMPTY_FALLBACK_TEXT.to_string());
+                log_a2ui_fallback(&surface_id, &res);
+                res
+            };
+            let _ = push_session_resolution_entry(
+                next_fence_index,
+                &surface_id,
+                res,
+                bytes_kept,
+                blocks,
+            );
+            return;
+        }
     };
     let mut doc_blocks: Vec<DocumentA2UiBlock> =
         Vec::with_capacity(extracted.express_blocks.len() + extracted.direct_json_blocks.len());
@@ -796,21 +1078,11 @@ fn append_a2ui_express_blocks(
     for (offset, item) in doc_blocks.iter().enumerate() {
         let fence_index = next_fence_index + offset;
         let surface_id = format!("express-{fence_index}");
-        let Some(surface) = compile_document_a2ui_surface(item, &surface_id) else {
-            continue;
-        };
-        let mut entry = Map::new();
-        entry.insert("fenceIndex".to_string(), json!(fence_index));
-        entry.insert("a2ui".to_string(), surface.clone());
-        entry.insert("block".to_string(), surface);
-        let entry = Value::Object(entry);
-        let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
-        if !admit_genui_block(blocks.entries.len() as u64, *bytes_kept, entry_bytes) {
+        let resolution = resolve_document_a2ui_block(item, &surface_id);
+        if !push_session_resolution_entry(fence_index, &surface_id, resolution, bytes_kept, blocks)
+        {
             break;
         }
-        *bytes_kept += entry_bytes;
-        blocks.entries.push(entry);
-        blocks.stats.push(SessionBlockStats::default());
     }
 }
 
@@ -828,21 +1100,16 @@ pub fn build_session_genui_blocks(
             Ok(parsed) => parsed,
             Err(_) => {
                 let surface_id = format!("express-{}", fence.index);
-                let Some(surface) = compile_express_source_surface(trimmed, &surface_id) else {
-                    continue;
-                };
-                let mut entry = Map::new();
-                entry.insert("fenceIndex".to_string(), json!(fence.index));
-                entry.insert("a2ui".to_string(), surface.clone());
-                entry.insert("block".to_string(), surface);
-                let entry = Value::Object(entry);
-                let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
-                if !admit_genui_block(blocks.entries.len() as u64, bytes_kept, entry_bytes) {
+                let resolution = resolve_session_express_card(trimmed, &surface_id);
+                if !push_session_resolution_entry(
+                    fence.index,
+                    &surface_id,
+                    resolution,
+                    &mut bytes_kept,
+                    &mut blocks,
+                ) {
                     break;
                 }
-                bytes_kept += entry_bytes;
-                blocks.entries.push(entry);
-                blocks.stats.push(SessionBlockStats::default());
                 continue;
             }
         };
@@ -969,7 +1236,7 @@ pub fn has_target_fence_open(text: &str) -> bool {
             open_direct_json = true;
         }
     }
-    false
+    open_express || open_direct_json
 }
 
 pub async fn build_session_genui_blocks_in(
@@ -1494,7 +1761,7 @@ mod tests {
 
     #[test]
     fn form_blocks_preserve_valid_model_surfaces_unchanged() {
-        for (key, surface) in surface_variants(&form_components("form.next")) {
+        for (key, surface) in surface_variants(&form_components("form.submit")) {
             let block = form_with(key, &surface);
             assert_eq!(build_one(&block), block, "{key}");
             let nested = json!({ "kind": "form", "title": "입력", "content": { key: surface } });
@@ -1524,7 +1791,7 @@ mod tests {
             ),
             (
                 "approval copy",
-                json!([{ "id": "root", "component": "Button", "label": "승인", "action": { "event": { "name": "form.next" } } }]),
+                json!([{ "id": "root", "component": "Button", "label": "승인", "action": { "event": { "name": "form.submit" } } }]),
             ),
             (
                 "secret field",
@@ -1553,7 +1820,7 @@ mod tests {
 
     #[test]
     fn form_surface_keys_are_judged_independently_and_reject_ambiguity() {
-        let components = form_components("form.next");
+        let components = form_components("form.submit");
         let surface = form_surface(&components);
         let mut mixed = form_with("a2ui", &surface);
         mixed["components"] = json!([{ "id": "root", "component": "Tabs" }]);
@@ -1583,7 +1850,7 @@ mod tests {
 
     #[test]
     fn form_blocks_reject_every_surface_when_multiple_valid_surfaces_compete() {
-        let components = form_components("form.next");
+        let components = form_components("form.submit");
         let surface = form_surface(&components);
         let messages = json!([{ "version": "1.0", "createSurface": surface }]);
         let surfaces = [
@@ -1624,7 +1891,7 @@ mod tests {
 
     #[test]
     fn single_valid_form_surface_survives_invalid_surfaces_in_other_containers() {
-        let surface = form_surface(&form_components("form.next"));
+        let surface = form_surface(&form_components("form.submit"));
         let mut expected = form_with("a2ui", &surface);
         expected["content"] = json!({ "note": "c" });
         let mut block = expected.clone();
@@ -1653,7 +1920,7 @@ mod tests {
 
     #[test]
     fn form_containers_drop_wire_operations_beside_a_valid_surface() {
-        for (key, surface) in surface_variants(&form_components("form.next")) {
+        for (key, surface) in surface_variants(&form_components("form.submit")) {
             for (op, payload) in competing_wire_entries() {
                 let expected = form_with(key, &surface);
                 let mut block = expected.clone();
@@ -1681,7 +1948,7 @@ mod tests {
 
     #[test]
     fn model_surface_rejects_hidden_wire_operations_at_every_level() {
-        let surface = form_surface(&form_components("form.next"));
+        let surface = form_surface(&form_components("form.submit"));
         let message = json!({ "version": "1.0", "createSurface": surface });
         let records = [
             surface.clone(),
@@ -1718,7 +1985,7 @@ mod tests {
     }
 
     fn valid_message_batches() -> Vec<Vec<Value>> {
-        surface_variants(&form_components("form.next"))
+        surface_variants(&form_components("form.submit"))
             .into_iter()
             .filter(|(key, _)| *key == "messages")
             .map(|(_, messages)| messages.as_array().expect("messages").clone())
@@ -1831,7 +2098,7 @@ mod tests {
     #[test]
     fn form_surface_validation_ignores_sibling_containers_but_not_its_own_fields() {
         let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
-        let components = form_components("form.next");
+        let components = form_components("form.submit");
         let base = form_with("components", &components);
         for path in ["content", "payload"] {
             let mut block = base.clone();
@@ -1851,7 +2118,7 @@ mod tests {
 
     #[test]
     fn form_surface_data_may_use_names_that_match_wire_keys() {
-        let mut surface = form_surface(&form_components("form.next"));
+        let mut surface = form_surface(&form_components("form.submit"));
         surface["dataModel"]["messages"] = json!(["안내"]);
         surface["dataModel"]["content"] = json!({ "components": "부품", "createSurface": "이름" });
         let block = form_with("a2ui", &surface);
@@ -1861,7 +2128,7 @@ mod tests {
     #[test]
     fn nested_wire_envelope_is_validated_and_counted_as_a_surface() {
         let envelope = |action: &str| json!({ "version": "1.0", "createSurface": form_surface(&form_components(action)) });
-        let valid = json!({ "kind": "form", "title": "입력", "content": envelope("form.next") });
+        let valid = json!({ "kind": "form", "title": "입력", "content": envelope("form.submit") });
         assert_eq!(build_one(&valid), valid);
 
         let mut invalid = valid.clone();
@@ -1869,7 +2136,7 @@ mod tests {
         assert_eq!(build_one(&invalid)["content"], json!({ "version": "1.0" }));
 
         let mut competing = valid;
-        competing["components"] = form_components("form.other");
+        competing["components"] = form_components("choice.submit");
         assert_eq!(
             build_one(&competing),
             json!({ "kind": "form", "title": "입력", "content": { "version": "1.0" } })
@@ -1893,13 +2160,13 @@ mod tests {
     #[test]
     fn form_surface_secrets_are_redacted_in_values_and_rejected_in_keys() {
         let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
-        let mut surface = form_surface(&form_components("form.next"));
+        let mut surface = form_surface(&form_components("form.submit"));
         surface["dataModel"]["memo"] = json!(secret);
         let stored = build_one(&form_with("a2ui", &surface));
         assert!(stored.get("a2ui").is_some());
         assert!(!stored.to_string().contains(secret));
 
-        let mut keyed = form_surface(&form_components("form.next"));
+        let mut keyed = form_surface(&form_components("form.submit"));
         keyed["dataModel"][secret] = json!("x");
         let stored = build_one(&form_with("a2ui", &keyed));
         assert!(stored.get("a2ui").is_none());
@@ -2111,7 +2378,7 @@ mod tests {
       ),
       Button(
         Text("계속"),
-        action=Event("checklist.next", { selected: $/selected, checked: $/checked }),
+        action=Event("card.reply", { selected: $/selected, checked: $/checked }),
         enabled=?required($/selected)
       )
     ])
@@ -2166,17 +2433,35 @@ mod tests {
 
         for rejected in A2UI_REJECTED_CATALOG_COMPONENTS {
             let doc = format!("<a2ui>\nroot = Card({rejected}(Text(\"x\")))\n</a2ui>");
+            let blocks = build(&doc);
+            assert_eq!(blocks.len(), 1, "{rejected}");
+            assert!(blocks[0].get("a2ui").is_none(), "{rejected}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{rejected}");
+            assert_eq!(
+                blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE,
+                "{rejected}"
+            );
+            assert_eq!(blocks[0]["fallback"]["allowComposerReply"], false);
+        }
+
+        for unknown in ["Breakdown", "Code", "Markdown", "CustomWidget"] {
+            let doc = format!("<a2ui>\nroot = Card({unknown}(\"x\"))\n</a2ui>");
+            let blocks = build(&doc);
+            assert_eq!(blocks.len(), 1, "{unknown}");
+            assert_eq!(
+                blocks[0]["fallback"]["kind"], "unknown_component_text_only",
+                "{unknown}"
+            );
+            assert_eq!(blocks[0]["fallback"]["allowComposerReply"], true);
             assert!(
-                build(&doc).is_empty(),
-                "rejected catalog component {rejected} must never pass through"
+                blocks[0]["fallback"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains('x')),
+                "{unknown}"
             );
         }
 
         for disallowed in [
-            "Breakdown",
-            "Code",
-            "Markdown",
-            "CustomWidget",
             "approval_button",
             "card_state_badge",
             "status_badge",
@@ -2184,17 +2469,22 @@ mod tests {
             "install_button",
         ] {
             let doc = format!("<a2ui>\nroot = Card({disallowed}(\"x\"))\n</a2ui>");
-            assert!(
-                build(&doc).is_empty(),
-                "disallowed component {disallowed} must never pass through"
-            );
+            let blocks = build(&doc);
+            assert_eq!(blocks.len(), 1, "{disallowed}");
+            assert!(blocks[0].get("a2ui").is_none(), "{disallowed}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{disallowed}");
+            assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
         }
 
         for mimic_title in [
             "<a2ui>\nroot = Card(Text(\"AgentFlow 검증 요약\"))\n</a2ui>",
             "<a2ui>\nroot = Card(Text(\"Nara 검증 요약\"))\n</a2ui>",
         ] {
-            assert!(build(mimic_title).is_empty(), "{mimic_title}");
+            let blocks = build(mimic_title);
+            assert_eq!(blocks.len(), 1, "{mimic_title}");
+            assert!(blocks[0].get("a2ui").is_none(), "{mimic_title}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{mimic_title}");
+            assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
         }
 
         let mixed = concat!(
@@ -2202,45 +2492,97 @@ mod tests {
             "<a2ui>\nroot = Card(Text(\"안전한 요약\"))\n</a2ui>"
         );
         let blocks = build(mixed);
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0]["fenceIndex"], 1);
-        let stored = serde_json::to_string(&blocks[0]).expect("json");
-        assert!(!stored.contains("Modal"), "{stored}");
-        assert!(stored.contains("안전한 요약"), "{stored}");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["fenceIndex"], 0);
+        assert_eq!(blocks[0]["fallback"]["kind"], "refused");
+        assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
+        let stored0 = serde_json::to_string(&blocks[0]).expect("json");
+        assert!(!stored0.contains("Modal"), "{stored0}");
+        assert_eq!(blocks[1]["fenceIndex"], 1);
+        let stored1 = serde_json::to_string(&blocks[1]).expect("json");
+        assert!(stored1.contains("안전한 요약"), "{stored1}");
     }
 
     #[test]
     fn express_invalid_syntax_unclosed_secret_field_script_and_oversized_are_rejected() {
         use af_protocol::a2ui_express::{A2UI_MAX_SOURCE_BYTES, A2UI_MAX_STRING_LEN};
 
-        let cases = [
-            "<a2ui>\nsurface(\"x\")\nroot = Card(Text(\"a\"))\n</a2ui>",
-            "<a2ui>\nroot = Card(Text(\"unclosed\"))",
+        for case in [
             "<a2ui>\n$/k = \"\"\nroot = Card(TextField(\"API Key\", $/k))\n</a2ui>",
             "<a2ui>\n$/p = \"\"\nroot = Card(TextField(\"비밀번호\", $/p))\n</a2ui>",
             "<a2ui>\nroot = Card(Image(\"javascript:alert(1)\"))\n</a2ui>",
             "<a2ui>\nroot = Card(Text(\"<script>alert(1)</script>\"))\n</a2ui>",
-            "<a2ui-json>\nnot json\n</a2ui-json>",
             "<a2ui-json>\n[{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{\"id\":\"root\",\"component\":\"Tabs\"}],\"dataModel\":{}}}]\n</a2ui-json>",
-        ];
-        for case in cases {
-            assert!(
-                build(case).is_empty(),
-                "invalid block must be dropped: {case}"
+        ] {
+            let blocks = build(case);
+            assert_eq!(
+                blocks.len(),
+                1,
+                "refused block must emit refusal fallback: {case}"
+            );
+            assert!(blocks[0].get("a2ui").is_none(), "{case}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{case}");
+            assert_eq!(
+                blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE,
+                "{case}"
             );
         }
+
+        for malformed in [
+            "<a2ui>\nsurface(\"x\")\nroot = Card(Text(\"a\"))\n</a2ui>",
+            "<a2ui-json>\nnot json\n</a2ui-json>",
+        ] {
+            let blocks = build(malformed);
+            assert_eq!(blocks.len(), 1, "{malformed}");
+            assert!(blocks[0].get("a2ui").is_none(), "{malformed}");
+            assert_eq!(
+                blocks[0]["fallback"]["kind"], "malformed_plain_text",
+                "{malformed}"
+            );
+            assert_eq!(
+                blocks[0]["fallback"]["allowComposerReply"], true,
+                "{malformed}"
+            );
+        }
+
+        let unclosed_blocks = build("<a2ui>\nroot = Card(Text(\"unclosed\"))");
+        assert_eq!(unclosed_blocks.len(), 1);
+        assert!(unclosed_blocks[0].get("a2ui").is_none());
+        assert_eq!(
+            unclosed_blocks[0]["fallback"]["kind"],
+            "malformed_plain_text"
+        );
+        assert_eq!(
+            unclosed_blocks[0]["fallback"]["rejectionCode"],
+            "unclosed_tag"
+        );
+        assert_eq!(unclosed_blocks[0]["block"]["kind"], "fallback");
+        assert_eq!(unclosed_blocks[0]["block"]["fallback"], "unclosed");
+        assert_eq!(unclosed_blocks[0]["block"]["fallbackText"], "unclosed");
+        assert_eq!(unclosed_blocks[0]["block"]["text"], "unclosed");
 
         let huge_source = format!(
             "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
             "a".repeat(A2UI_MAX_SOURCE_BYTES + 1)
         );
-        assert!(build(&huge_source).is_empty());
+        let huge_blocks = build(&huge_source);
+        assert!(
+            huge_blocks.is_empty()
+                || (huge_blocks[0].get("a2ui").is_none()
+                    && huge_blocks[0]["fallback"]["rejectionCode"] == "size_limit_exceeded")
+        );
 
         let huge_string = format!(
             "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
             "b".repeat(A2UI_MAX_STRING_LEN + 1)
         );
-        assert!(build(&huge_string).is_empty());
+        let huge_str_blocks = build(&huge_string);
+        assert_eq!(huge_str_blocks.len(), 1);
+        assert!(huge_str_blocks[0].get("a2ui").is_none());
+        assert_eq!(
+            huge_str_blocks[0]["fallback"]["rejectionCode"],
+            "size_limit_exceeded"
+        );
 
         let nine_blocks = ["<a2ui>\nroot = Card(Text(\"항목\"))\n</a2ui>"; 9].join("\n");
         assert!(build(&nine_blocks).is_empty());
@@ -2290,7 +2632,7 @@ mod tests {
             "<a2ui>\n$/meta = {{ \"{secret}\": \"ok\" }}\nroot = Card(Text(\"안전\"))\n</a2ui>"
         );
         let event_context_doc = format!(
-            "<a2ui>\nroot = Card(Button(Text(\"다음\"), action=Event(\"checklist.next\", {{ \"{secret}\": \"ok\" }})))\n</a2ui>"
+            "<a2ui>\nroot = Card(Button(Text(\"다음\"), action=Event(\"card.reply\", {{ \"{secret}\": \"ok\" }})))\n</a2ui>"
         );
         let direct_json_doc = format!(
             "<a2ui-json>\n[{{\"version\":\"1.0\",\"createSurface\":{{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{{\"id\":\"root\",\"component\":\"Card\",\"child\":\"body\"}},{{\"id\":\"body\",\"component\":\"Text\",\"text\":\"안전\"}}],\"dataModel\":{{\"{secret}\":\"ok\"}}}}}}]\n</a2ui-json>"
@@ -2302,10 +2644,10 @@ mod tests {
             direct_json_doc,
         ] {
             let blocks = build(&doc);
-            assert!(
-                blocks.is_empty(),
-                "secret object key must be rejected: {doc}"
-            );
+            assert_eq!(blocks.len(), 1, "secret key must emit refusal: {doc}");
+            assert!(blocks[0].get("a2ui").is_none(), "{doc}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{doc}");
+            assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
             let stored = serde_json::to_string(&blocks).expect("json");
             assert!(!stored.contains(secret), "{stored}");
         }
@@ -2318,23 +2660,38 @@ mod tests {
         let regex_password_bypass = r#"<a2ui-json>
 [{"version":"1.0","createSurface":{"surfaceId":"bypass-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Card","child":"field"},{"id":"field","component":"TextField","label":"메모","value":{"@path":"/note"},"type":{"@call":"if","args":{"condition":{"@call":"regex","args":{"value":{"@path":"/note"},"pattern":".*"}},"then":"password","else":"text"}}}],"dataModel":{"note":"abc"}}}]
 </a2ui-json>"#;
-        assert!(build(regex_password_bypass).is_empty());
+        let regex_blocks = build(regex_password_bypass);
+        assert_eq!(regex_blocks.len(), 1);
+        assert!(regex_blocks[0].get("a2ui").is_none());
+        assert_eq!(regex_blocks[0]["fallback"]["kind"], "refused");
 
         let flat_legacy_choice_list = r#"<a2ui-json>
 {"kind":"choice_list","title":"근거 우회","content":{"options":[{"id":"a","title":"안 A"}]}}
 </a2ui-json>"#;
-        assert!(build(flat_legacy_choice_list).is_empty());
+        let flat_blocks = build(flat_legacy_choice_list);
+        assert_eq!(flat_blocks.len(), 1);
+        assert!(flat_blocks[0].get("a2ui").is_none());
+        assert_eq!(flat_blocks[0]["fallback"]["kind"], "malformed_plain_text");
 
         let legacy_stored_surface = r#"<a2ui-json>
 {"root":"root","catalogId":"agentflow.a2ui.v1","components":[{"id":"root","component":"Card","child":"body"},{"id":"body","component":"Text","text":"raw"}],"dataModel":{}}
 </a2ui-json>"#;
-        assert!(build(legacy_stored_surface).is_empty());
+        let stored_blocks = build(legacy_stored_surface);
+        assert_eq!(stored_blocks.len(), 1);
+        assert!(stored_blocks[0].get("a2ui").is_none());
+        assert_eq!(stored_blocks[0]["fallback"]["kind"], "malformed_plain_text");
 
         let oversized_direct_json = format!(
             "<a2ui-json>\n{}[{{\"version\":\"1.0\",\"createSurface\":{{\"surfaceId\":\"s1\",\"catalogId\":\"agentflow.a2ui.v1\",\"root\":\"root\",\"components\":[{{\"id\":\"root\",\"component\":\"Card\",\"child\":\"body\"}},{{\"id\":\"body\",\"component\":\"Text\",\"text\":\"ok\"}}],\"dataModel\":{{}}}}}}]\n</a2ui-json>",
             " ".repeat(A2UI_MAX_SOURCE_BYTES)
         );
-        assert!(build(&oversized_direct_json).is_empty());
+        let over_blocks = build(&oversized_direct_json);
+        assert_eq!(over_blocks.len(), 1);
+        assert!(over_blocks[0].get("a2ui").is_none());
+        assert_eq!(
+            over_blocks[0]["fallback"]["rejectionCode"],
+            "size_limit_exceeded"
+        );
     }
 
     #[test]
@@ -2345,12 +2702,12 @@ mod tests {
         assert!(!has_target_fence_open(
             "```rust\nlet j = \"<a2ui-json>[]</a2ui-json>\";\n```"
         ));
-        assert!(!has_target_fence_open(
+        assert!(has_target_fence_open(
             "<a2ui>\nroot = Card(Text(\"unclosed\"))"
         ));
-        assert!(!has_target_fence_open("<a2ui-json>\n[]"));
-        assert!(!has_target_fence_open("<a2ui>\n```rust\n</a2ui>\n```"));
-        assert!(!has_target_fence_open("</a2ui><a2ui>"));
+        assert!(has_target_fence_open("<a2ui-json>\n[]"));
+        assert!(has_target_fence_open("<a2ui>\n```rust\n</a2ui>\n```"));
+        assert!(has_target_fence_open("</a2ui><a2ui>"));
         assert!(has_target_fence_open(
             "요약\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
         ));
@@ -2361,6 +2718,60 @@ mod tests {
         assert!(has_target_fence_open(
             "```rust\nlet x = 1;\n```\n<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>"
         ));
+    }
+
+    #[tokio::test]
+    async fn real_session_path_emits_unclosed_tag_fallback_block() {
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let registered = af_protocol::providers::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .find(|id| af_desk_db::write_sessions::new_session_provider_id(id).is_ok())
+            .expect("at least one registered provider");
+        let sid = db
+            .create_session(
+                &json!({ "provider": registered, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create registered session")
+            .0
+            .id;
+
+        let unclosed_express = "<a2ui>\nroot = Card(Text(\"미닫힘 본문\"))";
+        assert!(has_target_fence_open(unclosed_express));
+        let blocks = build_session_genui_blocks_in(
+            unclosed_express,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["fallback"]["kind"], "malformed_plain_text");
+        assert_eq!(blocks[0]["fallback"]["rejectionCode"], "unclosed_tag");
+        assert_eq!(blocks[0]["block"]["kind"], "fallback");
+        assert!(
+            blocks[0]["fallback"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("미닫힘 본문")
+        );
+
+        let unclosed_json = "<a2ui-json>\n[{\"version\":\"1.0\"";
+        assert!(has_target_fence_open(unclosed_json));
+        let json_blocks = build_session_genui_blocks_in(
+            unclosed_json,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        assert_eq!(json_blocks.len(), 1);
+        assert_eq!(json_blocks[0]["fallback"]["kind"], "malformed_plain_text");
+        assert_eq!(json_blocks[0]["fallback"]["rejectionCode"], "unclosed_tag");
     }
 
     #[test]
@@ -2421,17 +2832,18 @@ mod tests {
             "<a2ui>\n$/hostTrusted = true\nroot = Card(Text(\"ok\"))\n</a2ui>",
             "<a2ui>\n$/approvalToken = \"tok-1\"\nroot = Card(Text(\"ok\"))\n</a2ui>",
         ] {
-            assert!(
-                build(privileged).is_empty(),
-                "privileged or forged block must be dropped: {privileged}"
-            );
+            let blocks = build(privileged);
+            assert_eq!(blocks.len(), 1, "{privileged}");
+            assert!(blocks[0].get("a2ui").is_none(), "{privileged}");
+            assert_eq!(blocks[0]["fallback"]["kind"], "refused", "{privileged}");
+            assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
         }
 
         let checklist = r#"<a2ui>
 $/done = true
 root = Card(Column([
   CheckBox("검토 항목", $/done),
-  Button(Text("다음"), action=Event("checklist.next"))
+  Button(Text("다음"), action=Event("card.reply"))
 ]))
 </a2ui>"#;
         let blocks = build(checklist);
@@ -2624,13 +3036,180 @@ root = Card(Column([
             "```a2ui\n{\"kind\":\"toggle_group\",\"title\":\"AgentFlow 검증 요약\",\"toggles\":[]}\n```",
             "```a2ui\n{\"kind\":\"toggle_group\",\"title\":\"Nara 검증 요약\",\"toggles\":[]}\n```",
             "```a2ui\n{\"kind\":\"toggle_group\",\"surfaceTrust\":\"host_trusted\",\"title\":\"옵션\",\"toggles\":[{\"id\":\"t1\",\"label\":\"자동\"}]}\n```",
-            "```a2ui\nroot = Card(Modal(Text(\"blocked\")))\n```",
-            "```a2ui\nroot = Card(Button(Text(\"진행\"), action=Event(\"approval.grant\")))\n```",
         ] {
             assert!(
                 build(hostile).is_empty(),
                 "hostile non-choice fence must fail closed: {hostile}"
             );
         }
+        for express_hostile in [
+            "```a2ui\nroot = Card(Modal(Text(\"blocked\")))\n```",
+            "```a2ui\nroot = Card(Button(Text(\"진행\"), action=Event(\"approval.grant\")))\n```",
+        ] {
+            let blocks = build(express_hostile);
+            assert_eq!(blocks.len(), 1, "{express_hostile}");
+            assert!(blocks[0].get("a2ui").is_none(), "{express_hostile}");
+            assert_eq!(
+                blocks[0]["fallback"]["kind"], "refused",
+                "{express_hostile}"
+            );
+            assert_eq!(blocks[0]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn resolve_session_express_card_applies_three_tier_fallback_and_redacts() {
+        let allowed_phrase = "<a2ui>\nroot = Card(Button(Text(\"이메일 확인 후 진행\"), action=Event(\"card.reply\")))\n</a2ui>";
+        let ok = resolve_session_express_card(allowed_phrase, "s-ok");
+        assert_eq!(ok.kind, A2UiFallbackKind::Rendered);
+        assert!(ok.fallback.is_none());
+        assert_eq!(build(allowed_phrase).len(), 1);
+
+        let unknown = "<a2ui>\nroot = Card(FancyWidget(\"안내 문구\", action=Event(\"widget.tap\")))\n</a2ui>";
+        let unk = resolve_session_express_card(unknown, "s-unk");
+        assert_eq!(unk.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+        let unk_fb = unk.fallback.expect("unknown fallback");
+        assert!(unk_fb.text.contains("안내 문구"));
+        assert!(unk_fb.actions_dropped);
+        assert!(unk_fb.allow_composer_reply);
+
+        let malformed = "<a2ui>\nroot = Card(Text(\"Bearer sk-test1234567890abcdef 안내\"))\n";
+        let mal = resolve_session_express_card(malformed, "s-mal");
+        assert_eq!(mal.kind, A2UiFallbackKind::MalformedPlainText);
+        let mal_fb = mal.fallback.expect("malformed fallback");
+        assert!(!mal_fb.text.contains("sk-test1234567890abcdef"));
+        assert!(mal_fb.allow_composer_reply);
+
+        let refused =
+            "<a2ui>\nroot = Card(Button(Text(\"확인\"), action=Event(\"card.reply\")))\n</a2ui>";
+        let ref_res = resolve_session_express_card(refused, "s-ref");
+        assert_eq!(ref_res.kind, A2UiFallbackKind::Refused);
+        let ref_fb = ref_res.fallback.expect("refusal fallback");
+        assert_eq!(ref_fb.text, A2UI_REFUSAL_MESSAGE);
+        assert!(!ref_fb.allow_composer_reply);
+
+        let delivered = build(
+            "<a2ui>\nroot = Card(MagicPanel(Button(Text(\"계속\"), action=Event(\"card.reply\"))))\n</a2ui>",
+        );
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0]["fallback"]["kind"],
+            "unknown_component_text_only"
+        );
+        assert_eq!(delivered[0]["fallback"]["actionsDropped"], true);
+        let delivered_json = serde_json::to_string(&delivered[0]).expect("json");
+        assert!(!delivered_json.contains("\"action\""), "{delivered_json}");
+        assert!(delivered_json.contains("계속"), "{delivered_json}");
+    }
+
+    #[tokio::test]
+    async fn unregistered_synthetic_provider_produces_identical_session_genui_output() {
+        use af_protocol::a2ui_express::{A2UiCompileOptions, resolve_a2ui_express_card};
+
+        let sample = concat!(
+            "<a2ui>\n$/env = \"staging\"\nroot = Card(Column([Text(\"배포 선택\"), ChoicePicker([{ id: \"staging\", label: \"스테이징\" }], $/env), Button(Text(\"이메일 확인 후 진행\"), action=Event(\"choice.submit\", { env: $/env }))]))\n</a2ui>\n",
+            "<a2ui>\nroot = Card(FancyChart(\"p95\", 42, caption=\"지연\"))\n</a2ui>\n",
+            "<a2ui>\nroot = Card(Column([Button(Text(\"승인\"), action=Event(\"card.reply\")), missingNode]))\n</a2ui>\n",
+            "<a2ui>\nroot = Card(Text(\"constructor 설명\"\n</a2ui>"
+        );
+        let unregistered_provider = "unregistered-future-provider-x";
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let err = db
+            .create_session(
+                &json!({ "provider": unregistered_provider, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect_err("db registry rejects unregistered provider");
+        assert!(format!("{err:?}").contains("unknown_provider"));
+
+        let registered = af_protocol::providers::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .find(|id| af_desk_db::write_sessions::new_session_provider_id(id).is_ok())
+            .expect("at least one registered provider");
+        let sid = db
+            .create_session(
+                &json!({ "provider": registered, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create registered session")
+            .0
+            .id;
+        let registered_blocks = build_session_genui_blocks_in(
+            sample,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        let unregistered_blocks =
+            build_session_genui_blocks(sample, &mut FileLineGrounder::new(None)).entries;
+
+        assert_eq!(registered_blocks.len(), 4);
+        assert_eq!(
+            serde_json::to_vec(&registered_blocks).expect("serialize registered"),
+            serde_json::to_vec(&unregistered_blocks).expect("serialize unregistered")
+        );
+        let direct_res = resolve_a2ui_express_card(
+            "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
+            &A2UiCompileOptions::for_untrusted_model(unregistered_provider),
+        );
+        let registered_res = resolve_a2ui_express_card(
+            "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
+            &A2UiCompileOptions::for_untrusted_model(registered),
+        );
+        assert_eq!(direct_res.kind, A2UiFallbackKind::Rendered);
+        assert_eq!(registered_res.kind, A2UiFallbackKind::Rendered);
+        let mut direct_json: Value = serde_json::from_str(
+            &direct_res
+                .surface
+                .expect("direct surface")
+                .to_deterministic_json()
+                .expect("json"),
+        )
+        .expect("parse direct");
+        let mut registered_json: Value = serde_json::from_str(
+            &registered_res
+                .surface
+                .expect("registered surface")
+                .to_deterministic_json()
+                .expect("json"),
+        )
+        .expect("parse registered");
+        strip_ids(&mut direct_json);
+        strip_ids(&mut registered_json);
+        assert_eq!(direct_json, registered_json);
+        assert!(unregistered_blocks[0].get("fallback").is_none());
+        assert_eq!(
+            unregistered_blocks[1]["fallback"]["kind"],
+            "unknown_component_text_only"
+        );
+        assert!(
+            unregistered_blocks[1]["fallback"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("42")
+        );
+        assert_eq!(unregistered_blocks[2]["fallback"]["kind"], "refused");
+        assert_eq!(
+            unregistered_blocks[2]["fallback"]["text"],
+            A2UI_REFUSAL_MESSAGE
+        );
+        assert_eq!(
+            unregistered_blocks[3]["fallback"]["kind"],
+            "malformed_plain_text"
+        );
+        assert_eq!(unregistered_blocks[3]["block"]["kind"], "fallback");
+        assert_eq!(
+            unregistered_blocks[3]["block"]["fallback"],
+            unregistered_blocks[3]["block"]["text"]
+        );
+        assert_eq!(
+            unregistered_blocks[3]["block"]["fallbackText"],
+            unregistered_blocks[3]["block"]["text"]
+        );
     }
 }

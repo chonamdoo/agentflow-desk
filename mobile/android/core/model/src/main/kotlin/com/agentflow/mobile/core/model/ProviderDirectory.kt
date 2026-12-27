@@ -12,6 +12,7 @@ data class ProviderEntry(
     val usesLogin: Boolean = true,
     val accountCapabilities: ProviderAccountCapabilities = ProviderAccountCapabilities.DEFAULT_DISABLED,
     val supportsReadOnly: Boolean = false,
+    val supportsCompact: Boolean? = null,
 )
 
 @Immutable

@@ -11,9 +11,10 @@ use desk_protocol::{
     validate_session_question_identifier,
 };
 
-use crate::features::workflows::plan_workflow::{PlanWorkflowText, explain_plan_refusal_ko};
+use crate::features::workflows::plan_workflow::{PlanWorkflowText, explain_plan_refusal};
 use crate::session_question_card::SessionQuestionMeta;
 use crate::theme::StatusTone;
+use crate::ui_components::nara::NaraDisplayLang;
 
 const MAX_OBSERVED_BATCHES: usize = 128;
 
@@ -29,6 +30,93 @@ pub struct SwarmActionGuardInput {
 pub struct SwarmActionNotice {
     pub message: String,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SwarmActionNoticeSource {
+    DecisionDispatch {
+        code: String,
+        message: String,
+        started_count: usize,
+    },
+    RetryDispatch {
+        code: String,
+        message: String,
+        retried: usize,
+        preserved: usize,
+        unknown: usize,
+    },
+    PlanRefusal {
+        code: String,
+        raw: String,
+        after_approval: bool,
+    },
+}
+
+fn format_retry_summary(
+    retried: usize,
+    preserved: usize,
+    unknown: usize,
+    lang: NaraDisplayLang,
+) -> String {
+    match lang {
+        NaraDisplayLang::Ko => {
+            format!("재시도 {retried}건 · 유지 {preserved}건 · 확인 필요 {unknown}건")
+        }
+        NaraDisplayLang::En => {
+            format!("Retried {retried} · Preserved {preserved} · Needs check {unknown}")
+        }
+    }
+}
+
+impl SwarmActionNoticeSource {
+    fn format(&self, lang: NaraDisplayLang) -> SwarmActionNotice {
+        let message = match self {
+            Self::DecisionDispatch {
+                code,
+                message,
+                started_count,
+            } => {
+                let detail = explain_plan_refusal(code, message, true, lang)
+                    .unwrap_or_else(|| message.clone());
+                match lang {
+                    NaraDisplayLang::Ko => format!(
+                        "일부 작업 시작에 실패했어요 ({code}): {detail} (시작됨 {started_count}건)"
+                    ),
+                    NaraDisplayLang::En => format!(
+                        "Some tasks failed to start ({code}): {detail} (started {started_count})"
+                    ),
+                }
+            }
+            Self::RetryDispatch {
+                code,
+                message,
+                retried,
+                preserved,
+                unknown,
+            } => {
+                let summary = format_retry_summary(*retried, *preserved, *unknown, lang);
+                let detail = explain_plan_refusal(code, message, true, lang)
+                    .unwrap_or_else(|| message.clone());
+                match lang {
+                    NaraDisplayLang::Ko => {
+                        format!("재시도 중 오류가 발생했어요 ({code}): {detail} · {summary}")
+                    }
+                    NaraDisplayLang::En => format!("Retry failed ({code}): {detail} · {summary}"),
+                }
+            }
+            Self::PlanRefusal {
+                code,
+                raw,
+                after_approval,
+            } => explain_plan_refusal(code, raw, *after_approval, lang)
+                .unwrap_or_else(|| raw.clone()),
+        };
+        SwarmActionNotice {
+            message,
+            is_error: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +233,9 @@ pub struct SwarmBatchesState {
     loading: bool,
     unsupported_server: bool,
     load_error: Option<String>,
+    display_lang: NaraDisplayLang,
     action_notice: Option<SwarmActionNotice>,
+    action_notice_source: Option<SwarmActionNoticeSource>,
     latest_applied_list_epoch: u64,
     realtime_refresh_required_epoch: Option<u64>,
     question_refresh_in_flight_epoch: Option<u64>,
@@ -257,51 +347,70 @@ fn allows_batch_retry(state: SwarmBatchState) -> bool {
     )
 }
 
+fn extract_error_code_and_message(message: &str) -> Option<(String, String)> {
+    let val = serde_json::from_str::<serde_json::Value>(message).ok()?;
+    let code = val
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(serde_json::Value::as_str)
+        })?;
+    let raw = val
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| val.get("message").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    Some((code.to_string(), raw.to_string()))
+}
+
+fn extract_plan_refusal(err: &DeskError, after_approval: bool) -> Option<(String, String, bool)> {
+    let DeskError::HttpStatus { message, .. } = err else {
+        return None;
+    };
+    let (code, raw) = extract_error_code_and_message(message)?;
+    explain_plan_refusal(&code, &raw, after_approval, NaraDisplayLang::Ko)?;
+    Some((code, raw, after_approval))
+}
+
 pub fn format_swarm_error_ko(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "인증이 만료되어 요청을 보낼 수 없어요.".to_string(),
         DeskError::HttpStatus { status, message } => {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(message) {
-                let code = val
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| {
-                        val.get("error")
-                            .and_then(|e| e.get("code"))
-                            .and_then(serde_json::Value::as_str)
-                    });
-                let raw = val["error"]["message"].as_str().unwrap_or_default();
-                if let Some(text) = code.and_then(|code| explain_plan_refusal_ko(code, raw)) {
+            if let Some((code, raw)) = extract_error_code_and_message(message) {
+                if let Some(text) = explain_plan_refusal(&code, &raw, false, NaraDisplayLang::Ko) {
                     return text;
                 }
-                match code {
-                    Some("owner_required") => {
+                match code.as_str() {
+                    "owner_required" => {
                         return "소유자 권한이 있는 요청만 승인·거절·재시도할 수 있어요."
                             .to_string();
                     }
-                    Some("plan_sha_mismatch") => {
+                    "plan_sha_mismatch" => {
                         return "계획이 변경되어 오래된 요청을 거절했어요. 최신 계획을 다시 확인해 주세요."
                             .to_string();
                     }
-                    Some("plan_already_consumed") => {
+                    "plan_already_consumed" => {
                         return "이미 처리된 계획이에요. 최신 상태를 다시 확인해 주세요."
                             .to_string();
                     }
-                    Some("slice_status_unknown") => {
+                    "slice_status_unknown" => {
                         return "제출 여부가 확정되지 않은 작업은 서버 확인 전까지 재전송할 수 없어요."
                             .to_string();
                     }
-                    Some("slice_already_succeeded") => {
+                    "slice_already_succeeded" => {
                         return "이미 완료되었거나 실행 중인 작업은 다시 시작하지 않아요."
                             .to_string();
                     }
-                    Some("scope_measurement_degraded") => {
+                    "scope_measurement_degraded" => {
                         return "범위 측정이 불안정해 실행과 통합을 보류했어요.".to_string();
                     }
-                    Some("estop_active" | "global_hold_active" | "boot_hold_active") => {
+                    "estop_active" | "global_hold_active" | "boot_hold_active" => {
                         return "안전 보류가 활성화되어 실행을 중단했어요.".to_string();
                     }
-                    Some("safe_read_only" | "readonly_forbidden") => {
+                    "safe_read_only" | "readonly_forbidden" => {
                         return "읽기 전용 상태에서는 실행할 수 없어요.".to_string();
                     }
                     _ => {}
@@ -444,6 +553,32 @@ impl SwarmBatchesState {
         self.action_notice.as_ref()
     }
 
+    pub fn set_display_lang(&mut self, lang: NaraDisplayLang) -> bool {
+        if self.display_lang == lang {
+            return false;
+        }
+        self.display_lang = lang;
+        if let Some(source) = &self.action_notice_source {
+            self.action_notice = Some(source.format(lang));
+        }
+        true
+    }
+
+    fn clear_action_notice(&mut self) {
+        self.action_notice = None;
+        self.action_notice_source = None;
+    }
+
+    fn set_plain_action_notice(&mut self, message: String, is_error: bool) {
+        self.action_notice = Some(SwarmActionNotice { message, is_error });
+        self.action_notice_source = None;
+    }
+
+    fn set_sourced_action_notice(&mut self, source: SwarmActionNoticeSource) {
+        self.action_notice = Some(source.format(self.display_lang));
+        self.action_notice_source = Some(source);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_in_flight(&self) -> bool {
         !self.in_flight_batches.is_empty()
@@ -460,7 +595,7 @@ impl SwarmBatchesState {
         self.loading = false;
         self.unsupported_server = false;
         self.load_error = None;
-        self.action_notice = None;
+        self.clear_action_notice();
         self.latest_applied_list_epoch = 0;
         self.realtime_refresh_required_epoch = None;
         self.question_refresh_in_flight_epoch = None;
@@ -482,7 +617,7 @@ impl SwarmBatchesState {
         self.in_flight_batches.clear();
         self.unsupported_server = false;
         self.load_error = None;
-        self.action_notice = None;
+        self.clear_action_notice();
         self.latest_applied_list_epoch = 0;
         self.realtime_refresh_required_epoch = None;
         self.question_refresh_in_flight_epoch = None;
@@ -750,11 +885,10 @@ impl SwarmBatchesState {
                     let key = batch_selection_key(project_id, batch_id);
                     self.selected_retry_refs_by_key.remove(&key);
                     self.ensure_valid_selected_batch();
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: "요청한 작업 묶음을 찾을 수 없어요. 최신 목록을 확인해 주세요."
-                            .to_string(),
-                        is_error: true,
-                    });
+                    self.set_plain_action_notice(
+                        "요청한 작업 묶음을 찾을 수 없어요. 최신 목록을 확인해 주세요.".to_string(),
+                        true,
+                    );
                 } else {
                     if is_detail_unsupported_error(&err) {
                         self.unsupported_server = true;
@@ -875,6 +1009,7 @@ impl SwarmBatchesState {
         }
         self.in_flight_batches.insert(batch_id.to_string());
         self.action_notice = None;
+        self.action_notice_source = None;
         Ok(SwarmDecisionRequest {
             project_id,
             batch_id: batch.batch_id.clone(),
@@ -912,32 +1047,33 @@ impl SwarmBatchesState {
                     })
                     .count();
                 if let Some(dispatch_err) = resp.dispatch_error {
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: format!(
-                            "일부 작업 시작에 실패했어요 ({}): {} (시작됨 {started_count}건)",
-                            dispatch_err.code,
-                            explain_plan_refusal_ko(&dispatch_err.code, &dispatch_err.message)
-                                .unwrap_or(dispatch_err.message)
-                        ),
-                        is_error: true,
+                    self.set_sourced_action_notice(SwarmActionNoticeSource::DecisionDispatch {
+                        code: dispatch_err.code,
+                        message: dispatch_err.message,
+                        started_count,
                     });
                 } else if action == SwarmBatchDecisionAction::Reject {
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: "제안된 작업 묶음을 거절했어요.".to_string(),
-                        is_error: false,
-                    });
+                    self.set_plain_action_notice(
+                        "제안된 작업 묶음을 거절했어요.".to_string(),
+                        false,
+                    );
                 } else {
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: format!("승인 완료 · 작업 {started_count}건을 시작했어요."),
-                        is_error: false,
-                    });
+                    self.set_plain_action_notice(
+                        format!("승인 완료 · 작업 {started_count}건을 시작했어요."),
+                        false,
+                    );
                 }
             }
             Err(err) => {
-                self.action_notice = Some(SwarmActionNotice {
-                    message: format_swarm_error_ko(&err),
-                    is_error: true,
-                });
+                if let Some((code, raw, after_approval)) = extract_plan_refusal(&err, false) {
+                    self.set_sourced_action_notice(SwarmActionNoticeSource::PlanRefusal {
+                        code,
+                        raw,
+                        after_approval,
+                    });
+                } else {
+                    self.set_plain_action_notice(format_swarm_error_ko(&err), true);
+                }
             }
         }
         self.begin_refresh_active()
@@ -992,6 +1128,7 @@ impl SwarmBatchesState {
         }
         self.in_flight_batches.insert(batch_id.to_string());
         self.action_notice = None;
+        self.action_notice_source = None;
         Ok(SwarmRetryRequest {
             project_id,
             batch_id: batch.batch_id.clone(),
@@ -1016,34 +1153,34 @@ impl SwarmBatchesState {
         self.in_flight_batches.remove(batch_id);
         match result {
             Ok(resp) => {
-                let summary = format!(
-                    "재시도 {}건 · 유지 {}건 · 확인 필요 {}건",
-                    resp.retried.len(),
-                    resp.preserved.len(),
-                    resp.unknown.len()
-                );
                 if let Some(dispatch_err) = resp.dispatch_error {
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: format!(
-                            "재시도 중 오류가 발생했어요 ({}): {} · {summary}",
-                            dispatch_err.code,
-                            explain_plan_refusal_ko(&dispatch_err.code, &dispatch_err.message)
-                                .unwrap_or(dispatch_err.message)
-                        ),
-                        is_error: true,
+                    self.set_sourced_action_notice(SwarmActionNoticeSource::RetryDispatch {
+                        code: dispatch_err.code,
+                        message: dispatch_err.message,
+                        retried: resp.retried.len(),
+                        preserved: resp.preserved.len(),
+                        unknown: resp.unknown.len(),
                     });
                 } else {
-                    self.action_notice = Some(SwarmActionNotice {
-                        message: summary,
-                        is_error: false,
-                    });
+                    let summary = format_retry_summary(
+                        resp.retried.len(),
+                        resp.preserved.len(),
+                        resp.unknown.len(),
+                        self.display_lang,
+                    );
+                    self.set_plain_action_notice(summary, false);
                 }
             }
             Err(err) => {
-                self.action_notice = Some(SwarmActionNotice {
-                    message: format_swarm_error_ko(&err),
-                    is_error: true,
-                });
+                if let Some((code, raw, after_approval)) = extract_plan_refusal(&err, true) {
+                    self.set_sourced_action_notice(SwarmActionNoticeSource::PlanRefusal {
+                        code,
+                        raw,
+                        after_approval,
+                    });
+                } else {
+                    self.set_plain_action_notice(format_swarm_error_ko(&err), true);
+                }
             }
         }
         self.begin_refresh_active()

@@ -1904,7 +1904,120 @@ fn measure_thread_pane(
     }
 
     measure_thread_work_items_bar(window, cx, win_w, win_h, theme, failures);
+    measure_thread_subtasks_sheet(window, cx, win_w, win_h, theme, failures);
     measure_thread_continuity(window, cx, &thread_pane, center_w, pane_h, &probe);
+}
+
+fn measure_thread_subtasks_sheet(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let center_w = win_w - SIDEBAR_W - DIFF_W;
+    let pane_h = win_h - CHROME_H;
+    let probe = new_probe();
+
+    let session: desk_protocol::Session = serde_json::from_value(serde_json::json!({
+        "id": "audit-subtasks-parent",
+        "projectId": "p-1",
+        "provider": "claude",
+        "role": "agent",
+        "status": "running",
+        "title": "부모 대화",
+        "autonomy": "supervised"
+    }))
+    .expect("session");
+    let mut threads = vec![desk_protocol::Thread {
+        id: "root".into(),
+        session_id: "audit-subtasks-parent".into(),
+        parent_thread_id: None,
+        parent_item_id: None,
+        title: Some("메인".into()),
+        agent_type: None,
+        created_at: "2026-12-27T00:00:00Z".into(),
+    }];
+    let mut items = Vec::new();
+    for i in 0..12 {
+        let child_id = format!("audit-subtasks-child-{i}");
+        let item_id = format!("sub-item-{i}");
+        threads.push(desk_protocol::Thread {
+            id: child_id.clone(),
+            session_id: session.id.clone(),
+            parent_thread_id: Some("root".into()),
+            parent_item_id: Some(item_id.clone()),
+            title: Some(format!("하위 작업 {i}")),
+            agent_type: Some("research".into()),
+            created_at: "2026-12-27T00:00:00Z".into(),
+        });
+        items.push(desk_protocol::ItemRecord {
+            session_id: session.id.clone(),
+            thread_id: "root".into(),
+            turn_id: "turn-1".into(),
+            position: i + 1,
+            item: serde_json::from_value(serde_json::json!({
+                "id": item_id,
+                "kind": "subagent",
+                "status": "in_progress",
+                "childThreadId": child_id,
+                "description": format!("긴 하위 작업 설명 항목 {i}")
+            }))
+            .expect("subagent item"),
+            created_at: "2026-12-27T00:00:00Z".into(),
+            updated_at: "2026-12-27T00:00:00Z".into(),
+        });
+    }
+    let snapshot = desk_protocol::SessionSnapshot {
+        seq: 1,
+        session,
+        project_archived: false,
+        threads,
+        turns: Vec::new(),
+        items,
+        work_items: Vec::new(),
+        earlier_turns: 0,
+        has_more_turns: None,
+        focused: None,
+    };
+    let projection = desk_protocol::SubagentParentProjection::from_snapshot(
+        &snapshot,
+        desk_protocol::LiveStreamSupport::Supported,
+        desk_protocol::SubagentAutonomyLevel::Supervised,
+    );
+
+    let thread_pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        pane.theme_mode = theme;
+        pane.show_header = true;
+        pane.session_id = Some("audit-subtasks-parent".into());
+        pane.session_status = "running".into();
+        pane.subtasks_sheet_open = true;
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.set_subagents(
+            "audit-subtasks-parent",
+            projection,
+            desk_protocol::LiveStreamSupport::Supported,
+        );
+        pane
+    });
+
+    let outer = prepaint_entity_in_window(thread_pane, center_w, pane_h, window, cx);
+    let map = probe.lock().expect("probe").clone();
+    let send_btn = map.get("thread-send-btn").copied().unwrap_or_default();
+    let pane_bottom = px_f(outer.origin.y + outer.size.height);
+    let send_bottom = px_f(send_btn.origin.y + send_btn.size.height);
+    println!(
+        "[subtasks_sheet] {win_w}x{win_h} ({theme:?}): pane_b={pane_bottom:.1} send_b={send_bottom:.1} send_h={:.1}",
+        px_f(send_btn.size.height)
+    );
+    if px_f(send_btn.size.height) <= 0.0 || send_bottom > pane_bottom + EPS {
+        failures.push(format!(
+            "subtasks_sheet {win_w}x{win_h}: composer send button clipped/pushed out (send_b={send_bottom:.1} > pane_b={pane_bottom:.1}, send_h={:.1})",
+            px_f(send_btn.size.height)
+        ));
+    }
 }
 
 fn sample_audit_work_items() -> Vec<SessionWorkItem> {
@@ -3900,6 +4013,7 @@ fn measure_working_card(
                 details: WorkingDetails::default(),
                 details_expanded: false,
                 waiting_in_room: false,
+                subtask_count: 0,
             },
             callbacks: Default::default(),
         }],
@@ -3981,6 +4095,7 @@ fn measure_working_room_late(
                     details: WorkingDetails::default(),
                     details_expanded: false,
                     waiting_in_room: false,
+                    subtask_count: 0,
                 },
                 callbacks: Default::default(),
             }],

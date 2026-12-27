@@ -542,15 +542,15 @@ mod tests {
             session_id: None,
         }];
 
-        let desk_settings = AccountFailoverSettingsData {
-            claude: ProviderAccountFailoverPolicy {
+        let desk_settings = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
                 auto_switch_on_limit: true,
                 backup_account_ids: vec!["acc-desk-only".to_string()],
                 auto_downgrade_model_on_limit: true,
                 fallback_models: vec!["claude-sonnet-4-6".to_string()],
             },
-            ..AccountFailoverSettingsData::default()
-        };
+        );
 
         let desk_backup = select_next_backup_account(&BackupSelectionRequest {
             provider: "claude",

@@ -1226,6 +1226,7 @@ impl InstructionChannel {
 pub struct ModelPolicy {
     pub refresh: ModelRefreshPolicy,
     pub reasoning_effort: bool,
+    pub strict_live_effort_validation: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
@@ -1376,6 +1377,10 @@ pub struct Capabilities {
     pub live_subagent_stream: StructuredProgressSupport,
     pub live_tool_approval: bool,
     pub interactive_question: bool,
+    pub subagents: bool,
+    pub fork_handoff: bool,
+    pub images: bool,
+    pub plan_mode: bool,
     pub subagent_stop: bool,
     pub history_hide: bool,
     pub hooks: bool,

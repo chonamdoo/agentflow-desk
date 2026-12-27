@@ -623,6 +623,15 @@ impl DeskDb {
         self.bots().upsert_bot_watch_cursor(body)
     }
 
+    pub fn upsert_bot_watch_cursor_with_owner(
+        &self,
+        body: &Value,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .upsert_bot_watch_cursor_with_owner(body, is_owner)
+    }
+
     pub fn delete_bot_channel_binding(
         &self,
         bot_id: &str,
@@ -708,6 +717,80 @@ impl DeskDb {
 
     pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
         self.bots().reconcile_orphaned_bot_routine_runs_on_boot()
+    }
+
+    pub fn read_routine_precheck_state(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<Option<(RoutinePrecheckConfig, Option<String>)>, DbError> {
+        self.bots().read_routine_precheck_state(bot_id, routine_id)
+    }
+
+    pub fn mark_bot_run_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+        self.bots().mark_bot_run_precheck(run_id)
+    }
+
+    pub fn mark_bot_run_running_after_precheck(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .mark_bot_run_running_after_precheck(bot_id, routine_id, run_id, expected_config)
+    }
+
+    pub fn record_routine_precheck_quiet_skip(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        sha256: &str,
+    ) -> Result<Value, DbError> {
+        self.bots().record_routine_precheck_quiet_skip(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            sha256,
+        )
+    }
+
+    pub fn record_routine_precheck_changed(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        sha256: &str,
+    ) -> Result<bool, DbError> {
+        self.bots().record_routine_precheck_changed(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            sha256,
+        )
+    }
+
+    pub fn record_routine_precheck_failure(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        error_summary: &str,
+    ) -> Result<Value, DbError> {
+        self.bots().record_routine_precheck_failure(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            error_summary,
+        )
     }
 
     pub fn try_promote_queued_bot_run(

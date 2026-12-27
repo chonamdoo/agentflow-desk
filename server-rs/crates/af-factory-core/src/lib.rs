@@ -24,9 +24,10 @@ pub use events::{
 pub use limits::{
     AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
     DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS, DEFAULT_MAX_CONCURRENT_BUILDS,
-    DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES, DEFAULT_MAX_REVIEWABLE_LINES,
-    DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits, LimitValidationError,
-    PUBLISH_MAX_ATTEMPTS, PostMergeWatch, validate_limits_for_mode,
+    DEFAULT_MAX_FIX_ATTEMPTS, DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES,
+    DEFAULT_MAX_REVIEWABLE_LINES, DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits,
+    LimitValidationError, MAX_FACTORY_FIX_ATTEMPTS, PUBLISH_MAX_ATTEMPTS, PostMergeWatch,
+    validate_limits_for_mode,
 };
 pub use metrics::{
     EventRecord, FactoryMetrics, ItemCostRecord, MIN_SHA_PREFIX_LEN, MergedCommit, MetricsExtras,
@@ -48,8 +49,8 @@ pub use regression::{
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
-    RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
-    VerifySubstage, WorkType,
+    RejectedReason, ReviseFeedback, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp,
+    TrustKind, VerifySubstage, WorkType, step_for_stage,
 };
 pub use vision::{
     MAX_PROTECTED_GLOB_LEN, MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS,

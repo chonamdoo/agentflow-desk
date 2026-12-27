@@ -96,6 +96,7 @@ fn sample_auth_expired_card() -> WorkingCardData {
         details: WorkingDetails::default(),
         details_expanded: false,
         waiting_in_room: false,
+        subtask_count: 0,
     }
 }
 
@@ -118,6 +119,7 @@ fn sample_stopped_reason_card(reason: &str) -> WorkingCardData {
         details: WorkingDetails::default(),
         details_expanded: false,
         waiting_in_room: false,
+        subtask_count: 0,
     }
 }
 

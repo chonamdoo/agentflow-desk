@@ -303,7 +303,7 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     let legacy = fx
         .patch_settings(json!({"providers":{"autoSwitchOnLimit":true}}))
         .await;
-    for p in ["claude", "codex", "agy"] {
+    for &p in af_protocol::providers::ACCOUNT_FAILOVER_PROVIDERS {
         assert_eq!(
             initial["providers"]["accountFailover"][p],
             json!({
@@ -355,6 +355,7 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     let bad_raw = [
         r#"{"providers":{"accountFailover":"bad"}}"#,
         r#"{"providers":{"accountFailover":{"gemini":{"autoSwitchOnLimit":true}}}}"#,
+        r#"{"providers":{"accountFailover":{"acme":{"autoSwitchOnLimit":true}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":"true"}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":[""]}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,

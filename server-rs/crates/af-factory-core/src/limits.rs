@@ -6,6 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: u32 = 1;
 pub const DEFAULT_MAX_OPEN_PRS: u32 = 2;
 pub const DEFAULT_CONSECUTIVE_FAILURE_LIMIT: u32 = 3;
+pub const MAX_FACTORY_FIX_ATTEMPTS: u32 = (af_review_gate::rounds::MAX_REVIEW_ROUNDS - 1) as u32;
+pub const DEFAULT_MAX_FIX_ATTEMPTS: u32 = MAX_FACTORY_FIX_ATTEMPTS;
 pub const DEFAULT_MAX_REVIEWABLE_LINES: u32 = 1_000;
 pub const DEFAULT_MAX_REVIEWABLE_FILES: u32 = 50;
 pub const DEFAULT_INTAKE_BATCH_LIMIT: u32 = 3;
@@ -74,6 +76,8 @@ pub struct FactoryLimits {
     pub max_reviewable_lines: u32,
     #[serde(default = "default_max_reviewable_files")]
     pub max_reviewable_files: u32,
+    #[serde(default = "default_max_fix_attempts")]
+    pub max_fix_attempts: u32,
     #[serde(default)]
     pub protected_paths: Vec<String>,
     #[serde(default)]
@@ -102,6 +106,7 @@ impl Default for FactoryLimits {
             consecutive_failure_limit: default_consecutive_failure_limit(),
             max_reviewable_lines: default_max_reviewable_lines(),
             max_reviewable_files: default_max_reviewable_files(),
+            max_fix_attempts: default_max_fix_attempts(),
             protected_paths: Vec::new(),
             trusted_authors: Vec::new(),
             intake_batch_limit: default_intake_batch_limit(),
@@ -139,6 +144,10 @@ impl FactoryLimits {
         }
         item_spend_usd >= limit
     }
+
+    pub fn effective_max_fix_attempts(&self) -> u32 {
+        self.max_fix_attempts.min(MAX_FACTORY_FIX_ATTEMPTS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +155,7 @@ pub enum LimitValidationError {
     AutoMergeUnavailable,
     DailyBudgetRequired,
     InvalidItemBudget,
+    InvalidMaxFixAttempts,
 }
 
 impl LimitValidationError {
@@ -154,6 +164,7 @@ impl LimitValidationError {
             Self::AutoMergeUnavailable => "auto_merge_unavailable",
             Self::DailyBudgetRequired => "daily_budget_required",
             Self::InvalidItemBudget => "invalid_item_budget",
+            Self::InvalidMaxFixAttempts => "invalid_max_fix_attempts",
         }
     }
 }
@@ -181,6 +192,9 @@ pub fn validate_limits_for_mode(
     {
         return Err(LimitValidationError::InvalidItemBudget);
     }
+    if limits.max_fix_attempts > MAX_FACTORY_FIX_ATTEMPTS {
+        return Err(LimitValidationError::InvalidMaxFixAttempts);
+    }
     Ok(())
 }
 
@@ -202,6 +216,10 @@ fn default_max_reviewable_lines() -> u32 {
 
 fn default_max_reviewable_files() -> u32 {
     DEFAULT_MAX_REVIEWABLE_FILES
+}
+
+fn default_max_fix_attempts() -> u32 {
+    DEFAULT_MAX_FIX_ATTEMPTS
 }
 
 fn default_intake_batch_limit() -> u32 {
