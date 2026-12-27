@@ -4203,16 +4203,20 @@ impl DeskApp {
                     let _ = jump_ui_tx.try_send(BackendMsg::SelectSession(sid));
                 }),
                 Arc::new(move |card, approve| {
-                    let _ = inbox_bot_decide_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
-                        card.card_id.clone(),
-                    ));
+                    if !card.is_skill_script() {
+                        let _ = inbox_bot_decide_tx.try_send(
+                            BackendMsg::OptimisticRemoveBotApproval(card.card_id.clone()),
+                        );
+                    }
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
             .with_bot_question_answer_handler(Arc::new(move |card, selected_option| {
-                let _ = inbox_bot_answer_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
-                    card.card_id.clone(),
-                ));
+                if !card.is_skill_script() {
+                    let _ = inbox_bot_answer_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
+                        card.card_id.clone(),
+                    ));
+                }
                 backend_for_bot_answer.answer_bot_approval_card(card, selected_option);
             }))
             .with_shared_question_in_flight(inbox_question_in_flight)
@@ -4414,15 +4418,19 @@ impl DeskApp {
                         backend_for_approve_send.execute_outbound_send_approval(card);
                     }),
                     on_decide_bot_approval: Arc::new(move |card, approve| {
-                        let _ = bot_decide_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
-                            card.card_id.clone(),
-                        ));
+                        if !card.is_skill_script() {
+                            let _ = bot_decide_tx.try_send(
+                                BackendMsg::OptimisticRemoveBotApproval(card.card_id.clone()),
+                            );
+                        }
                         backend_for_decide_bot_approval.decide_bot_approval_card(card, approve);
                     }),
                     on_deny_bot_approval: Arc::new(move |card| {
-                        let _ = bot_deny_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
-                            card.card_id.clone(),
-                        ));
+                        if !card.is_skill_script() {
+                            let _ = bot_deny_tx.try_send(BackendMsg::OptimisticRemoveBotApproval(
+                                card.card_id.clone(),
+                            ));
+                        }
                         backend_for_bot_deny_approval.deny_bot_approval_card(card);
                     }),
                     on_update_execution_mode: Arc::new(move |bot_id, mode| {
@@ -9007,6 +9015,7 @@ impl DeskApp {
             let shared_in_flight = self.shared_question_in_flight.clone();
             self.inbox_pane.update(cx, |pane, cx| {
                 pane.bot_action_busy = false;
+                pane.read_only_connection = false;
                 pane.set_question_metas(HashMap::new());
                 pane.set_malformed_question_ids(HashSet::new());
                 pane.question_drafts =
@@ -14423,6 +14432,10 @@ impl DeskApp {
             BackendMsg::BotSendReadOnly => {
                 self.bots_pane
                     .update(cx, |pane, cx| pane.lock_read_only_send(cx));
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.read_only_connection = true;
+                    cx.notify();
+                });
             }
             BackendMsg::BotPromptResult(result) => {
                 self.apply_bots_action_result(result, true, cx);

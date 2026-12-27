@@ -234,6 +234,11 @@ path = "tests/entrypoints/run_state_journey_real_server.rs"
 harness = false
 
 [[test]]
+name = "skill_script_approval_real_server_journey"
+path = "tests/entrypoints/run_skill_script_approval_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "code_review_settings_real_server_journey"
 path = "tests/entrypoints/run_code_review_settings_real_server_journey.rs"
 harness = false

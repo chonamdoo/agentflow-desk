@@ -2789,8 +2789,12 @@ async fn run_all_journeys(
     }
 
     let live = live_approval::run(cx, &harness).await;
+    let skill_script = match live {
+        Ok(()) => run_skill_script_approval_journey(cx, &harness).await,
+        Err(err) => Err(err),
+    };
     harness.primary_win.shutdown(cx);
-    live?;
+    skill_script?;
     real_pending_rooms.assert_unchanged("after full state journey")?;
     println!(
         "GPUI_891_REAL_SERVER_STATE_JOURNEY_PASS serverBinSha256={}",
@@ -2799,9 +2803,431 @@ async fn run_all_journeys(
     Ok(())
 }
 
-pub fn run() {
-    let root = create_private_temp_dir("af-gpui-891-state-journey")
-        .expect("create private temp journey root");
+fn zip_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn build_skill_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut local = Vec::new();
+    let mut central = Vec::new();
+    let mut offset = 0u32;
+    for &(path, content) in entries {
+        let name = path.as_bytes();
+        let data = content.as_bytes();
+        let crc = zip_crc32(data);
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(&0u32.to_le_bytes());
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name);
+        local.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+
+        offset += 30 + name.len() as u32 + data.len() as u32;
+    }
+    let central_len = central.len() as u32;
+    let mut out = Vec::with_capacity(local.len() + central.len() + 22);
+    out.extend_from_slice(&local);
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&central_len.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn create_skill_script_approval(
+    base_url: &str,
+    token: &str,
+) -> Result<(String, String, String), String> {
+    let (bot_st, bot_raw) = http_json_request(
+        base_url,
+        Some(token),
+        "POST",
+        "/api/bots",
+        Some(&json!({
+            "displayName": "Script bot",
+            "slug": "gpui-2714-script-bot",
+            "role": "Runs skills"
+        })),
+    )?;
+    if !matches!(bot_st, 200 | 201) {
+        return Err(format!("POST /api/bots failed: {bot_st} {bot_raw}"));
+    }
+    let bot_val: Value =
+        serde_json::from_str(&bot_raw).map_err(|e| format!("parse POST /api/bots: {e}"))?;
+    let bot_id = bot_val
+        .pointer("/bot/botId")
+        .or_else(|| bot_val.get("botId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing botId in {bot_raw}"))?
+        .to_owned();
+
+    let zip = build_skill_zip(&[
+        (
+            "script-helper/SKILL.md",
+            "---\nname: script-helper\ndescription: Helper with script\n---\n# Script Helper\n",
+        ),
+        ("script-helper/scripts/run.sh", "echo 1\n"),
+    ]);
+    let import_path = format!("/api/bots/{bot_id}/skills/import");
+    let (imp_st, imp_raw) = http_json_request(
+        base_url,
+        Some(token),
+        "POST",
+        &import_path,
+        Some(&json!({
+            "zipBase64": crate::composer::encode_base64(&zip),
+            "fileName": "script-helper.zip"
+        })),
+    )?;
+    if !matches!(imp_st, 200 | 201) {
+        return Err(format!("POST {import_path} failed: {imp_st} {imp_raw}"));
+    }
+
+    let run_path = format!("/api/bots/{bot_id}/runs");
+    let (run_st, run_raw) = http_json_request(
+        base_url,
+        Some(token),
+        "POST",
+        &run_path,
+        Some(&json!({ "domain": "custom" })),
+    )?;
+    if !matches!(run_st, 200 | 201) {
+        return Err(format!("POST {run_path} failed: {run_st} {run_raw}"));
+    }
+    let run_val: Value =
+        serde_json::from_str(&run_raw).map_err(|e| format!("parse POST {run_path}: {e}"))?;
+    let run_id = run_val
+        .get("runId")
+        .or_else(|| run_val.pointer("/run/runId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing runId in {run_raw}"))?
+        .to_owned();
+
+    let act_path = format!("/api/bots/{bot_id}/skills/activate");
+    let (act_st, act_raw) = http_json_request(
+        base_url,
+        Some(token),
+        "POST",
+        &act_path,
+        Some(&json!({
+            "runId": run_id,
+            "skillId": "script-helper",
+            "skillDir": format!("bots/{bot_id}/skills/script-helper")
+        })),
+    )?;
+    let act_val: Value =
+        serde_json::from_str(&act_raw).map_err(|e| format!("parse POST {act_path}: {e}"))?;
+    if act_st != 403
+        || act_val.pointer("/error/code").and_then(Value::as_str)
+            != Some("script_execution_not_approved")
+    {
+        return Err(format!(
+            "expected 403 script_execution_not_approved from {act_path}, got {act_st} {act_raw}"
+        ));
+    }
+    let approval_id = act_val
+        .pointer("/approval/approvalId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing approvalId in {act_raw}"))?
+        .to_owned();
+    let skill_name = act_val
+        .pointer("/approval/skillScript/skillName")
+        .and_then(Value::as_str)
+        .unwrap_or("script-helper")
+        .to_owned();
+    Ok((bot_id, approval_id, skill_name))
+}
+
+#[cfg(feature = "gallery-observe")]
+fn dispatch_left_click_at(
+    window: &mut gpui::Window,
+    cx: &mut App,
+    position: gpui::Point<gpui::Pixels>,
+) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let modifiers = Modifiers::default();
+    window.observe_dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    window.observe_dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.observe_dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+fn trigger_skill_script_approve(
+    cx: &mut AsyncApp,
+    h: &RealJourneyHarness,
+    probe: &crate::bots_pane::LayoutProbe,
+    approval_id: &str,
+) -> Result<(), String> {
+    #[cfg(feature = "gallery-observe")]
+    {
+        let _ = approval_id;
+        let approve_center = probe
+            .lock()
+            .ok()
+            .and_then(|map| map.get("inbox-skill-script-approve").map(|b| b.center()))
+            .ok_or_else(|| "missing inbox-skill-script-approve bounds".to_owned())?;
+        h.primary_win
+            .handle
+            .update(cx, |_, window, cx| {
+                dispatch_left_click_at(window, cx, approve_center);
+            })
+            .map_err(|e| format!("dispatch click on inbox-skill-script-approve: {e}"))
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    {
+        let _ = probe;
+        h.primary_win
+            .app
+            .read_with(cx, |app, cx| {
+                let pane = app.inbox_pane.read(cx);
+                let card = pane
+                    .visible_bot_approvals()
+                    .iter()
+                    .find(|c| c.approval_id == approval_id)
+                    .cloned()
+                    .ok_or_else(|| format!("missing skillScript card {approval_id} for approve"))?;
+                (pane.decision_handler())(card, true);
+                Ok::<(), String>(())
+            })
+            .map_err(|e| format!("read inbox_pane for approve: {e}"))?
+    }
+}
+
+async fn run_skill_script_approval_journey(
+    cx: &mut AsyncApp,
+    h: &RealJourneyHarness,
+) -> Result<(), String> {
+    let (base_url, owner_token) = h.base_url_and_token()?;
+    let (bot_id, approval_id, skill_name) = create_skill_script_approval(&base_url, &owner_token)?;
+    let probe = crate::bots_pane::LayoutProbe::default();
+    h.primary_win
+        .backend
+        .ui_tx
+        .try_send(crate::backend::BackendMsg::NavigateConfirm)
+        .map_err(|e| format!("navigate confirm: {e}"))?;
+    h.primary_win
+        .app
+        .update(cx, |app, cx| {
+            app.inbox_pane.update(cx, |pane, cx| {
+                pane.layout_probe = Some(Arc::clone(&probe));
+                cx.notify();
+            });
+        })
+        .map_err(|e| format!("attach inbox layout_probe: {e}"))?;
+    h.primary_win.backend.refresh_bot_approvals();
+
+    let wait_res = wait_for_condition(
+        cx,
+        Duration::from_secs(8),
+        &format!(
+            "skillScript approval card {approval_id} with skillName={skill_name}, reason, and approve button bounds on Confirm"
+        ),
+        |cx| {
+            h.primary_win
+                .handle
+                .update(cx, |_, window, cx| {
+                    if let Ok(mut map) = probe.lock() {
+                        map.clear();
+                    }
+                    window.refresh();
+                    window.draw(cx).clear();
+                    let app = h.primary_win.app.read(cx);
+                    if app.center_mode != CenterMode::Confirm {
+                        return false;
+                    }
+                    let pane = app.inbox_pane.read(cx);
+                    let Some(card) = pane
+                        .visible_bot_approvals()
+                        .iter()
+                        .find(|c| c.approval_id == approval_id)
+                    else {
+                        return false;
+                    };
+                    let palette = crate::theme::ThemePalette::for_mode(pane.theme_mode);
+                    let card_matches = card.is_skill_script()
+                        && card.skill_script.as_ref().is_some_and(|s| {
+                            s.skill_name == skill_name
+                                && s.files
+                                    .iter()
+                                    .any(|f| f.rel_path == "scripts/run.sh" && f.bytes == 7)
+                        })
+                        && crate::bots_pane::format_bot_approval_prompt(card, &[])
+                            == crate::ui_components::SKILL_SCRIPT_APPROVAL_TITLE_KO
+                        && crate::ui_components::explain_bot_approval_reason_ko(card)
+                            == crate::ui_components::SKILL_SCRIPT_KEPT_NOTICE_KO
+                        && crate::ui_components::render_skill_script_files_panel(card, palette)
+                            .is_some();
+                    if !card_matches {
+                        return false;
+                    }
+                    let vp = window.viewport_size();
+                    let map = match probe.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return false,
+                    };
+                    let non_empty = |key: &'static str| {
+                        map.get(key)
+                            .is_some_and(|b| b.size.width > px(0.0) && b.size.height > px(0.0))
+                    };
+                    if !(non_empty("inbox-skill-script-card")
+                        && non_empty("inbox-skill-script-title")
+                        && non_empty("inbox-skill-script-files")
+                        && non_empty("inbox-skill-script-reason"))
+                    {
+                        return false;
+                    }
+                    map.get("inbox-skill-script-approve").is_some_and(|b| {
+                        let center = b.center();
+                        b.size.width > px(0.0)
+                            && b.size.height > px(0.0)
+                            && center.x >= px(0.0)
+                            && center.x <= vp.width
+                            && center.y >= px(0.0)
+                            && center.y <= vp.height
+                    })
+                })
+                .map_err(|e| format!("poll skillScript card on Confirm: {e}"))
+        },
+    )
+    .await;
+
+    let outcome = match wait_res {
+        Ok(()) => {
+            trigger_skill_script_approve(cx, h, &probe, &approval_id)?;
+
+            wait_for_condition(
+                cx,
+                Duration::from_secs(8),
+                &format!("server approval {approval_id} approved and removed from Confirm"),
+                |cx| {
+                    let server_ok =
+                        fetch_approval_status(&base_url, &owner_token, &bot_id, &approval_id)?
+                            .as_deref()
+                            == Some("approved");
+                    let ui_cleared = h
+                        .primary_win
+                        .app
+                        .read_with(cx, |app, cx| {
+                            app.inbox_pane
+                                .read(cx)
+                                .visible_bot_approvals()
+                                .iter()
+                                .all(|c| c.approval_id != approval_id)
+                        })
+                        .map_err(|e| format!("read visible_bot_approvals: {e}"))?;
+                    Ok(server_ok && ui_cleared)
+                },
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    };
+
+    let _ = h.primary_win.app.update(cx, |app, cx| {
+        app.inbox_pane.update(cx, |pane, _| {
+            pane.layout_probe = None;
+        });
+    });
+    outcome?;
+    println!("GPUI_2714_SKILL_SCRIPT_APPROVAL_JOURNEY_PASS approvalId={approval_id}");
+    Ok(())
+}
+
+async fn run_skill_script_only_inner(
+    cx: &mut AsyncApp,
+    server: Arc<Mutex<Option<IsolatedRealServer>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+) -> Result<(), String> {
+    let (base_url, owner_token, client_home) = {
+        let guard = server.lock().expect("server lock");
+        let srv = guard.as_ref().ok_or_else(|| "missing server".to_owned())?;
+        (
+            srv.base_url.clone(),
+            srv.token.clone(),
+            srv.root_path().join("gpui-client-home"),
+        )
+    };
+    let readonly_token =
+        provision_mobile_token_named(&base_url, &owner_token, "mobile:readonly", "GPUI-2714-RO")?;
+    let cfg = DeskConfig::new(base_url, owner_token).map_err(|e| format!("DeskConfig: {e}"))?;
+    let owner_client = DeskClient::new(cfg).map_err(|e| format!("DeskClient: {e}"))?;
+    let rt_init = Arc::clone(&runtime);
+    let primary_win = cx
+        .update(|cx| LiveGpuiWindow::open(cx, &rt_init, owner_client, &client_home, 1440.0, 900.0))
+        .map_err(|e| format!("open primary window: {e}"))??;
+    let harness = RealJourneyHarness {
+        server,
+        runtime,
+        readonly_token,
+        primary_win,
+    };
+    let outcome = run_skill_script_approval_journey(cx, &harness).await;
+    harness.primary_win.shutdown(cx);
+    outcome
+}
+
+fn run_with_isolated_server(label: &str, only_skill_script: bool) {
+    let root = create_private_temp_dir(label).expect("create private temp journey root");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let server = match IsolatedRealServer::start(root) {
         Ok(srv) => Arc::new(Mutex::new(Some(srv))),
@@ -2835,7 +3261,11 @@ pub fn run() {
         .run(move |cx: &mut App| {
             cx.bind_keys(build_app_keybindings());
             cx.spawn(async move |cx| {
-                let result = run_all_journeys(cx, Arc::clone(&server_exit), runtime).await;
+                let result = if only_skill_script {
+                    run_skill_script_only_inner(cx, Arc::clone(&server_exit), runtime).await
+                } else {
+                    run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
+                };
                 if let Ok(mut g) = server_exit.lock() {
                     drop(g.take());
                 }
@@ -2852,4 +3282,12 @@ pub fn run() {
             })
             .detach();
         });
+}
+
+pub fn run_skill_script_only() {
+    run_with_isolated_server("af-gpui-2714-skill-script", true);
+}
+
+pub fn run() {
+    run_with_isolated_server("af-gpui-891-state-journey", false);
 }
