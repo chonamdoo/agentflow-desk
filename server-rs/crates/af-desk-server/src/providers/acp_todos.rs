@@ -31,7 +31,11 @@ impl AcpTodoReader {
     }
 
     pub(crate) fn observe(&mut self, update: &Value) {
-        let _ = self.observe_inner(update, false);
+        if let Some(change) = self.observe_inner(update) {
+            let _ = self
+                .tx
+                .send(NormalizedProgressEvent::TodoPlanChange(Box::new(change)));
+        }
     }
 
     #[cfg(test)]
@@ -39,14 +43,10 @@ impl AcpTodoReader {
         &mut self,
         update: &Value,
     ) -> Option<NormalizedTodoPlanChange> {
-        self.observe_inner(update, true)
+        self.observe_inner(update)
     }
 
-    fn observe_inner(
-        &mut self,
-        update: &Value,
-        capture_plan_change: bool,
-    ) -> Option<NormalizedTodoPlanChange> {
+    fn observe_inner(&mut self, update: &Value) -> Option<NormalizedTodoPlanChange> {
         if is_replay_update(update) {
             return None;
         }
@@ -55,13 +55,9 @@ impl AcpTodoReader {
                 update
                     .get("entries")
                     .and_then(|v| read_steps_with_completeness(v, true))?,
-                capture_plan_change
-                    .then(|| extract_todo_source_cursor(update))
-                    .flatten(),
+                extract_todo_source_cursor(update),
             ),
-            Some("tool_call" | "tool_call_update") => {
-                self.steps_of_succeeded_call(update, capture_plan_change)?
-            }
+            Some("tool_call" | "tool_call_update") => self.steps_of_succeeded_call(update)?,
             _ => return None,
         };
         let emit_legacy = batch.explicit_empty
@@ -69,37 +65,25 @@ impl AcpTodoReader {
             || (batch.skipped_count > 0
                 && batch.malformed_count == 0
                 && batch.truncated_count == 0);
-        if capture_plan_change {
-            if emit_legacy {
-                let _ = self.tx.send(NormalizedProgressEvent::TodoList {
-                    provider_item_id: None,
-                    status: NormalizedItemStatus::InProgress,
-                    todos: batch.todos.clone(),
-                });
-            }
-            Some(NormalizedTodoPlanChange::from_snapshot_batch(
-                None,
-                NormalizedItemStatus::InProgress,
-                batch,
-                true,
-                source_cursor,
-            ))
-        } else {
-            if emit_legacy {
-                let _ = self.tx.send(NormalizedProgressEvent::TodoList {
-                    provider_item_id: None,
-                    status: NormalizedItemStatus::InProgress,
-                    todos: batch.todos,
-                });
-            }
-            None
+        if emit_legacy {
+            let _ = self.tx.send(NormalizedProgressEvent::TodoList {
+                provider_item_id: None,
+                status: NormalizedItemStatus::InProgress,
+                todos: batch.todos.clone(),
+            });
         }
+        Some(NormalizedTodoPlanChange::from_snapshot_batch(
+            None,
+            NormalizedItemStatus::InProgress,
+            batch,
+            true,
+            source_cursor,
+        ))
     }
 
     fn steps_of_succeeded_call(
         &mut self,
         update: &Value,
-        capture_source_cursor: bool,
     ) -> Option<(ParsedTodoBatch, Option<String>)> {
         let call = update.get("toolCallId").and_then(value_to_id)?;
         if !self.open_calls.contains_key(&call)
@@ -117,7 +101,7 @@ impl AcpTodoReader {
         {
             open.batch = Some(read);
         }
-        if capture_source_cursor && let Some(cursor) = extract_todo_source_cursor(update) {
+        if let Some(cursor) = extract_todo_source_cursor(update) {
             open.source_cursor = Some(cursor);
         }
         let status = update.get("status").and_then(Value::as_str);
@@ -173,7 +157,7 @@ mod tests {
         }
         drop(reader);
         std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|event| match event {
+            .filter_map(|event| match event {
                 NormalizedProgressEvent::TodoList {
                     provider_item_id,
                     status,
@@ -181,8 +165,11 @@ mod tests {
                 } => {
                     assert_eq!(provider_item_id, None);
                     assert_eq!(status, NormalizedItemStatus::InProgress);
-                    Value::Array(todos.iter().map(|todo| todo.to_wire_json()).collect())
+                    Some(Value::Array(
+                        todos.iter().map(|todo| todo.to_wire_json()).collect(),
+                    ))
                 }
+                NormalizedProgressEvent::TodoPlanChange(_) => None,
                 NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
                     panic!("expected a to-do list")
                 }
@@ -601,7 +588,9 @@ mod tests {
                 assert_eq!(todos.len(), 1);
                 assert_eq!(todos[0].text, "Inspect");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -628,7 +617,9 @@ mod tests {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert!(todos.is_empty());
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -642,8 +633,26 @@ mod tests {
                 assert_eq!(todos.len(), 1);
                 assert_eq!(todos[0].text, "Live only");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
+            }
+        }
+        match rx.try_recv().expect("normalized observe plan change") {
+            NormalizedProgressEvent::TodoPlanChange(change) => {
+                assert_eq!(
+                    change.semantics,
+                    NormalizedTodoChangeSemantics::ReplaceComplete
+                );
+                assert!(change.complete_input);
+                assert_eq!(change.entries.len(), 1);
+                assert_eq!(change.entries[0].text, "Live only");
+            }
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo plan change")
             }
         }
     }

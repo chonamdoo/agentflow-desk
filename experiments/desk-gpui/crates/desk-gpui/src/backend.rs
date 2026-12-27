@@ -18,10 +18,10 @@ use desk_protocol::{
     AfStartRunRequest, AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision,
     AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
-    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
-    BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
-    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotCreateOptionsResponse,
+    BotImportPreviewResponse, BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
+    BotSkillItem, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
     CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
     CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
     CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
@@ -147,6 +147,8 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub provider: String,
+    pub autonomy: Option<String>,
+    pub effective_autonomy: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -385,6 +387,7 @@ pub enum BackendMsg {
     SessionCompacted {
         connection: u64,
         session_id: String,
+        request_seq: u64,
         result: Result<(), String>,
     },
     SessionCompactionPolicyPatched {
@@ -708,6 +711,11 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
+    BotCreateOptionsLoaded {
+        request_seq: u64,
+        connection_cycle: u64,
+        result: Result<BotCreateOptionsResponse, String>,
+    },
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportApprovalCreated {
         intent_id: String,
@@ -2484,6 +2492,7 @@ pub struct BackendController {
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
     work_items_history_req_seq: AtomicU64,
+    create_options_req_seq: AtomicU64,
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
@@ -2845,6 +2854,7 @@ impl BackendController {
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
             work_items_history_req_seq: AtomicU64::new(0),
+            create_options_req_seq: AtomicU64::new(0),
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
@@ -3985,6 +3995,8 @@ impl BackendController {
                         }
                     }
                     let provider = snap.session.provider.clone();
+                    let autonomy = snap.session.autonomy.clone();
+                    let effective_autonomy = snap.session.effective_autonomy.clone();
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
                         .iter()
@@ -4008,6 +4020,8 @@ impl BackendController {
                         title,
                         status,
                         provider,
+                        autonomy,
+                        effective_autonomy,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -4246,12 +4260,13 @@ impl BackendController {
         });
     }
 
-    pub fn compact_session(&self, session_id: String) {
+    pub fn compact_session(&self, session_id: String, request_seq: u64) {
         let connection = self.connection_generation();
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
                 connection,
                 session_id,
+                request_seq,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -4289,6 +4304,7 @@ impl BackendController {
                 .send(BackendMsg::SessionCompacted {
                     connection,
                     session_id,
+                    request_seq,
                     result,
                 })
                 .await;
@@ -7434,6 +7450,24 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_connection_snapshot(&self, connection: u64) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            refresh_connection_snapshot(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((&active_connection, connection)),
+            )
+            .await;
+        });
+    }
+
     pub fn refresh_resolved_inbox(&self) {
         let Some((client, generation)) = self.tagged_client() else {
             return;
@@ -7893,6 +7927,46 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx.send(BackendMsg::BotTemplatesLoaded(res)).await;
         });
+    }
+
+    pub fn current_connection_cycle(&self) -> Option<u64> {
+        self.client_slot
+            .lock()
+            .expect("client")
+            .as_ref()
+            .map(|c| c.gate().connection_cycle())
+    }
+
+    pub fn invalidate_bot_create_options(&self) {
+        self.create_options_req_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn load_bot_create_options(&self) -> (u64, Option<u64>) {
+        let request_seq = self.create_options_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreateOptionsLoaded {
+                request_seq,
+                connection_cycle: 0,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return (request_seq, Some(0));
+        };
+        let connection_cycle = client.gate().connection_cycle();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_bot_create_options()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotCreateOptionsLoaded {
+                    request_seq,
+                    connection_cycle,
+                    result: res,
+                })
+                .await;
+        });
+        (request_seq, Some(connection_cycle))
     }
 
     pub fn preview_bot_template(&self, template_id: String, pack_version: u32) {
@@ -9549,11 +9623,19 @@ impl BackendController {
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let existing = client
-                .get_bot_detail(&bot_id)
-                .await
-                .map(|d| d.capabilities)
-                .unwrap_or_default();
+            let existing = match client.get_bot_detail(&bot_id).await {
+                Ok(detail) => detail.capabilities,
+                Err(err) => {
+                    if rt_gen_ref.load(Ordering::Acquire) == connection {
+                        decrement_bot_patch_counter(&active_ref, &bot_id);
+                    }
+                    let reason = err.refusal_message().unwrap_or_else(|| {
+                        "봇 정보를 읽지 못해 브라우저 권한을 저장하지 않았습니다.".to_string()
+                    });
+                    let _ = tx.send(BackendMsg::BotsActionResult(Err(reason))).await;
+                    return;
+                }
+            };
             let mut next_caps: Vec<BotCapabilityInput> = existing
                 .into_iter()
                 .filter(|cap| {
@@ -16251,6 +16333,7 @@ mod tests {
             BackendMsg::SessionCompacted {
                 connection: 3,
                 session_id: "same-session-id".into(),
+                request_seq: 1,
                 result: Ok(()),
             },
             BackendMsg::SessionCompactionPolicyPatched {
@@ -17441,6 +17524,7 @@ mod tests {
             effort: None,
             account_id: None,
             autonomy: None,
+            effective_autonomy: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,

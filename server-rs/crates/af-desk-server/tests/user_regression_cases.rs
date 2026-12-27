@@ -1203,6 +1203,7 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     assert_eq!(cst_rejected, StatusCode::BAD_REQUEST, "err={err_rejected}");
     assert_eq!(err_rejected["error"]["code"], "invalid_effort");
 
+    let mut session_ids = Vec::new();
     for (model, effort, expected_thought) in [
         ("gemini-4-neon-high", Value::Null, "high"),
         ("gemini-4-neon", json!("low"), "low"),
@@ -1223,6 +1224,7 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
         .await;
         assert_eq!(cst, StatusCode::CREATED, "body={created}");
         let sid = created["sessionId"].as_str().expect("session id");
+        session_ids.push(sid.to_string());
         assert_eq!(created["session"]["effort"], effort);
 
         let (mst, _) = http_req(
@@ -1245,13 +1247,29 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
             .expect("canonical staged skills dir")
             .display()
             .to_string();
-    for (((_, args), turn_rpcs), expected_thought) in turns.iter().zip(&rpcs).zip(["high", "low"]) {
+    for ((((_, args), turn_rpcs), expected_thought), sid) in turns
+        .iter()
+        .zip(&rpcs)
+        .zip(["high", "low"])
+        .zip(&session_ids)
+    {
+        let expected_attachments_dir = fs::canonicalize(
+            root.join("data")
+                .join("chat-attachments")
+                .join("sessions-v2")
+                .join(af_desk_db::write::sha256_lower_hex(sid.as_bytes())),
+        )
+        .expect("canonical session attachments dir")
+        .display()
+        .to_string();
         assert_eq!(
             args,
             &[
                 "acp",
                 "--stdio",
                 "--process-per-session",
+                "--add-dir",
+                expected_attachments_dir.as_str(),
                 "--add-dir",
                 expected_skills_dir.as_str(),
             ]

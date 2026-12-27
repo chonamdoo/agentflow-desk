@@ -3125,7 +3125,7 @@ fn validate_stage_model_entry(
             ));
         }
     };
-    if !is_valid_managed_worker_model_name(&resolved_model) {
+    if !is_valid_managed_worker_model_name(provider, &resolved_model) {
         return Err((
             "invalid_request",
             format!("Stage '{stage_id}' model '{resolved_model}' is invalid"),

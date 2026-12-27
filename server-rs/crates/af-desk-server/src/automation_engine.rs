@@ -562,6 +562,27 @@ pub fn run_to_work_summary(run: &AutomationRunRecord) -> Value {
     })
 }
 
+pub const AUTOMATION_CONTRACT_EVENTS: &[&str] = &[
+    "session.finished",
+    "session.failed",
+    "session.needs_input",
+    "session.pr_feedback",
+    "pr.opened",
+    "pr.merged",
+    "pr.checks_failed",
+    "pr.review_requested",
+    "issue.opened",
+    "issue.labeled",
+    "issue.commented",
+];
+
+pub fn canonical_automation_event_name(event: &str) -> &str {
+    match event.trim() {
+        "github.issue.opened" => "issue.opened",
+        other => other,
+    }
+}
+
 pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
     match jstr(trigger, "type")
         .unwrap_or("manual")
@@ -579,7 +600,9 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
             out
         }
         "event" => {
-            let mut out = json!({ "type": "event", "event": jstr(trigger, "event").unwrap_or("session.finished") });
+            let raw_event = jstr(trigger, "event").unwrap_or("session.finished");
+            let mut out =
+                json!({ "type": "event", "event": canonical_automation_event_name(raw_event) });
             if let Some(f) = trigger.get("filter").filter(|v| v.is_object()) {
                 out["filter"] = f.clone();
             }
@@ -1557,21 +1580,73 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
 
 pub use crate::automation_scope::resolve_effective_project_id;
 
+fn neutralize_template_delimiters(raw: &str) -> String {
+    let mut out = raw.to_string();
+    while out.contains("{{") || out.contains("}}") {
+        out = out.replace("{{", "{ {").replace("}}", "} }");
+    }
+    out
+}
+
+fn is_invisible_or_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn strip_unsafe_event_chars(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut count = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let is_ctrl = ch.is_control() && !matches!(ch, '\n' | '\t');
+        if is_invisible_or_bidi_char(ch) || is_ctrl {
+            continue;
+        }
+        out.push(ch);
+        count += 1;
+        if count >= max_chars {
+            break;
+        }
+    }
+    neutralize_template_delimiters(&out)
+}
+
 fn resolve_template_value(ctx: &Value, path: &str) -> Option<String> {
     let val = ctx
         .get(path)
         .or_else(|| path.split('.').try_fold(ctx, |c, s| c.get(s)))?;
     match val {
-        Value::String(s) => Some(s.clone()),
+        Value::String(s) => Some(neutralize_template_delimiters(s)),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Array(arr) => Some(
             arr.iter()
                 .filter_map(|i| i.as_str().or_else(|| i.get("name").and_then(Value::as_str)))
+                .map(neutralize_template_delimiters)
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        Value::Object(_) => Some(val.to_string()),
+        Value::Object(_) => Some(neutralize_template_delimiters(&val.to_string())),
         Value::Null => None,
     }
 }
@@ -1600,7 +1675,143 @@ fn render_template_placeholders(template: &str, ctx: &Value) -> String {
     out
 }
 
-fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Value>) -> String {
+pub(crate) fn build_default_template_context(
+    project_name: Option<&str>,
+    tz_name: Option<&str>,
+    now_ms: i64,
+) -> Value {
+    let offset = crate::schedule::resolve_timezone_offset(tz_name, 0);
+    let dt = chrono::DateTime::from_timestamp_millis(now_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&offset);
+    let mut map = Map::new();
+    map.insert("date".to_string(), json!(dt.format("%Y-%m-%d").to_string()));
+    map.insert("time".to_string(), json!(dt.format("%H:%M").to_string()));
+    if let Some(name) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("project".to_string(), json!({ "name": name }));
+    }
+    Value::Object(map)
+}
+
+fn merge_prompt_context(defaults: &Value, trigger_context: Option<&Value>) -> Value {
+    let mut merged = defaults.as_object().cloned().unwrap_or_default();
+    if let Some(src) = trigger_context.and_then(Value::as_object) {
+        for (k, v) in src {
+            if k == "project"
+                && let (Some(Value::Object(dst_proj)), Some(src_proj)) =
+                    (merged.get_mut("project"), v.as_object())
+            {
+                for (pk, pv) in src_proj {
+                    dst_proj.insert(pk.clone(), pv.clone());
+                }
+                continue;
+            }
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+fn resolved_triage_policy_json(action: &Value, project_autonomy_mode: Option<&str>) -> Value {
+    let policy = action.get("policy").and_then(Value::as_object);
+    let labels_obj = policy
+        .and_then(|p| p.get("labels"))
+        .and_then(Value::as_object);
+    let label_list = |key: &str, default_val: &str| -> Vec<String> {
+        let parsed: Vec<String> = labels_obj
+            .and_then(|l| l.get(key))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_unsafe_event_chars(s, 64))
+            .collect();
+        if parsed.is_empty() {
+            vec![default_val.to_string()]
+        } else {
+            parsed
+        }
+    };
+    let comment = policy
+        .and_then(|p| p.get("comment"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let close_rejected = policy
+        .and_then(|p| p.get("closeRejected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requested_auto_start = policy
+        .and_then(|p| p.get("autoStart"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let project_blocks_auto_start = project_autonomy_mode.is_some_and(|m| {
+        matches!(
+            m.trim().to_ascii_lowercase().as_str(),
+            "manual" | "read_only" | "readonly"
+        )
+    });
+    let mut out = json!({
+        "labels": {
+            "ready": label_list("ready", "triage:ready"),
+            "needs_info": label_list("needs_info", "needs-info"),
+            "unsafe": label_list("unsafe", "triage:unsafe"),
+            "out_of_scope": label_list("out_of_scope", "out-of-scope"),
+            "duplicate": label_list("duplicate", "duplicate"),
+        },
+        "comment": comment,
+        "closeRejected": close_rejected,
+        "autoStart": requested_auto_start && !project_blocks_auto_start,
+    });
+    for k in ["provider", "model", "autonomy"] {
+        if let Some(v) = policy
+            .and_then(|p| p.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out[k] = json!(strip_unsafe_event_chars(v, 128));
+        }
+    }
+    out
+}
+
+fn build_triage_prompt(
+    auto: &AutomationRecord,
+    trigger_context: Option<&Value>,
+    merged_ctx: &Value,
+    project_autonomy_mode: Option<&str>,
+) -> String {
+    let policy_json = resolved_triage_policy_json(&auto.action, project_autonomy_mode);
+    let mut parts = vec![render_template_placeholders(
+        "Triage the GitHub issue for {{project.name}} and report the decision via POST /api/automations/triage/report.",
+        merged_ctx,
+    )];
+    parts.push(format!("Triage policy: {policy_json}"));
+    if let Some(instructions) = jstr(&auto.action, "instructions") {
+        let rendered_ins = render_template_placeholders(instructions, merged_ctx);
+        parts.push(format!("Additional instructions: {rendered_ins}"));
+    }
+    if let Some(ctx) = trigger_context.filter(|c| !c.is_null()) {
+        let s = serde_json::to_string(ctx).unwrap_or_default();
+        if !s.is_empty() && s != "{}" {
+            parts.push(format!("Trigger context: {s}"));
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn build_automation_prompt_with_defaults(
+    auto: &AutomationRecord,
+    trigger_context: Option<&Value>,
+    defaults: &Value,
+    project_autonomy_mode: Option<&str>,
+) -> String {
+    let merged = merge_prompt_context(defaults, trigger_context);
+    if jstr(&auto.action, "type") == Some("triage") {
+        return build_triage_prompt(auto, trigger_context, &merged, project_autonomy_mode);
+    }
     let base = jstr(&auto.action, "prompt")
         .or_else(|| jstr(&auto.action, "text"))
         .or_else(|| jstr(&auto.action, "message"))
@@ -1612,10 +1823,10 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or(&auto.name);
+    let rendered = render_template_placeholders(base, &merged);
     let Some(ctx) = trigger_context.filter(|c| !c.is_null()) else {
-        return base.to_string();
+        return rendered;
     };
-    let rendered = render_template_placeholders(base, ctx);
     let s = serde_json::to_string(ctx).unwrap_or_default();
     if s.is_empty() || s == "{}" {
         rendered
@@ -1624,11 +1835,21 @@ fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Val
     }
 }
 
+#[cfg(test)]
+fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Value>) -> String {
+    let defaults = build_default_template_context(None, None, now_millis());
+    build_automation_prompt_with_defaults(auto, trigger_context, &defaults, None)
+}
+
 fn resolve_automation_provider(
     auto: &AutomationRecord,
     settings: &Value,
 ) -> Result<String, DbError> {
+    let policy_provider = (jstr(&auto.action, "type") == Some("triage"))
+        .then(|| auto.action.get("policy").and_then(|p| jstr(p, "provider")))
+        .flatten();
     let requested = jstr(&auto.action, "provider")
+        .or(policy_provider)
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             crate::policy_shadow::resolve_default_provider_for_kind(
@@ -2588,17 +2809,45 @@ async fn execute_automation_run_inner(
     let prepared = tokio::task::spawn_blocking(move || {
         let auto = db.get_automation(&aid)?;
         let eff_pid = resolve_effective_project_id(&db, &auto, pid_opt.as_deref());
+        let project_rec = eff_pid.as_deref().and_then(|pid| db.get_project(pid).ok());
         let now_ms = override_now_ms.unwrap_or_else(now_millis);
-        let quiet_default_tz = resolve_project_tz(&db, eff_pid.as_deref());
+        let quiet_default_tz = project_rec
+            .as_ref()
+            .and_then(|p| p.timezone.clone())
+            .filter(|s| !s.trim().is_empty());
+        let project_name = project_rec.as_ref().map(|p| p.name.clone());
+        let project_autonomy_mode = project_rec.as_ref().map(|p| p.autonomy_mode.clone());
+        let action_type = jstr(&auto.action, "type").unwrap_or("start_session");
+        let is_message_pm = action_type == "message_pm";
+        let is_triage = action_type == "triage";
+        let target_pm_session = if is_message_pm || is_triage {
+            db.active_role_session_id("pm", eff_pid.as_deref())
+                .ok()
+                .flatten()
+                .and_then(|sid| db.get_session(&sid).ok())
+                .filter(|s| s.archived_at.is_none() && s.status != "archived")
+        } else {
+            None
+        };
         let settings = af_desk_db::read_settings_json(&data_dir);
         let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
         let project_paused = match eff_pid.as_deref() {
             Some(pid) => db.is_automation_project_paused(&auto.id, pid)?,
             None => false,
         };
-        let requested_model = jstr(&auto.action, "model").map(ToString::to_string);
+        let policy_model = is_triage
+            .then(|| auto.action.get("policy").and_then(|p| jstr(p, "model")))
+            .flatten();
+        let requested_model = jstr(&auto.action, "model")
+            .or(policy_model)
+            .map(ToString::to_string);
         let requested_account = jstr(&auto.action, "accountId").map(ToString::to_string);
-        let judged = match resolve_automation_provider(&auto, &settings) {
+        let pm_provider = target_pm_session.as_ref().map(|s| s.provider.clone());
+        let provider_res = match pm_provider.as_deref() {
+            Some(p) => new_session_provider_id(p),
+            None => resolve_automation_provider(&auto, &settings),
+        };
+        let judged = match provider_res {
             Ok(provider) => {
                 let (autonomy_input, grant) = crate::policy_shadow::build_automation_autonomy_input(
                     &db,
@@ -2634,7 +2883,9 @@ async fn execute_automation_run_inner(
                 .map_err(AutomationExecuteError::PolicyDenied)?;
                 Ok((autonomy_input, grant, enforced))
             }
-            Err(err) if trig == "manual" && promote_run_id.is_none() => return Err(err.into()),
+            Err(err) if trig == "manual" && promote_run_id.is_none() && !is_message_pm => {
+                return Err(err.into());
+            }
             Err(unregistered) => {
                 crate::policy_shadow::enforce_stop_policy(
                     &db,
@@ -2909,6 +3160,7 @@ async fn execute_automation_run_inner(
             "startedBy": { "kind": "user" },
             "startMeta": {
                 "autonomyExplicit": true,
+                "automationRunOwned": true,
                 "elevationGrant": crate::policy_shadow::elevation_grant_as_str(auto_grant),
             }
         });
@@ -2990,6 +3242,36 @@ async fn execute_automation_run_inner(
         }
         let (session, created_new_session) = if let Some(sess) = existing_session {
             (sess, false)
+        } else if let Some(pm_sess) = target_pm_session {
+            (pm_sess, false)
+        } else if is_message_pm {
+            let pm_err = json!({
+                "code": "pm_session_not_found",
+                "message": "No active PM session found for project",
+            });
+            let failed = match bind_admitted_run_session(
+                &db,
+                &admitted_run_id,
+                None,
+                "failed",
+                true,
+                Some(&pm_err),
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    release_failed_run_no_read(
+                        &db,
+                        &admitted_run_id,
+                        None,
+                        false,
+                        None,
+                        &err.to_string(),
+                    );
+                    return Err(err.into());
+                }
+            };
+            drop(admission);
+            return Ok(PreparedOutcome::Finished(Box::new(failed)));
         } else {
             let (session, _) = match crate::session_runner::require_start_folder(
                 &db,
@@ -3014,19 +3296,59 @@ async fn execute_automation_run_inner(
             };
             (session, true)
         };
+        if let Some(issue_num) = ctx_clone
+            .as_ref()
+            .and_then(|c| {
+                c.pointer("/issue/number")
+                    .or_else(|| c.get("issueNumber"))
+                    .and_then(Value::as_i64)
+            })
+            .filter(|&n| n > 0)
+            && let Err(err) = db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE automation_runs SET issue_number = ?2 WHERE id = ?1",
+                    af_desk_db::rusqlite::params![run.id, issue_num],
+                )?;
+                Ok(())
+            })
+        {
+            let bound_sid = (!created_new_session).then_some(session.id.as_str());
+            release_failed_run_no_read(
+                &db,
+                &run.id,
+                bound_sid,
+                created_new_session,
+                None,
+                &err.to_string(),
+            );
+            cleanup_unused_new_session(&db, created_new_session, &session.id);
+            return Err(err.into());
+        }
         drop(admission);
-        let prompt = build_automation_prompt(&auto, ctx_clone.as_ref());
-        let turn_model = effective_model.as_ref().map(|model| {
-            af_desk_db::write_sessions::ChatTurnModel {
-                provider: resolved_provider.clone(),
-                model: model.clone(),
-                account_id: resolved_account.clone(),
-                effort: None,
-                clear_effort: false,
-                subscription_only: true,
-                preserve_account_if_same_provider: true,
-            }
-        });
+        let default_tz = jstr(&auto.trigger, "timezone").or(quiet_default_tz.as_deref());
+        let default_ctx =
+            build_default_template_context(project_name.as_deref(), default_tz, now_ms);
+        let prompt = build_automation_prompt_with_defaults(
+            &auto,
+            ctx_clone.as_ref(),
+            &default_ctx,
+            project_autonomy_mode.as_deref(),
+        );
+        let turn_model = if !created_new_session && (is_message_pm || is_triage) {
+            None
+        } else {
+            effective_model
+                .as_ref()
+                .map(|model| af_desk_db::write_sessions::ChatTurnModel {
+                    provider: resolved_provider.clone(),
+                    model: model.clone(),
+                    account_id: resolved_account.clone(),
+                    effort: None,
+                    clear_effort: false,
+                    subscription_only: true,
+                    preserve_account_if_same_provider: true,
+                })
+        };
         Ok(PreparedOutcome::Ready(Box::new(PreparedRun {
             run,
             session,
@@ -3941,16 +4263,36 @@ pub async fn run_automation_scheduler_tick(
                 legacy_slot_key.clone(),
                 scope_pid.clone(),
             );
+            enum SkipNextCheck {
+                Stopped,
+                AlreadyHandled,
+                Proceed(Option<String>, Option<Box<AutomationRunRecord>>),
+            }
             let state = Arc::clone(&runtime.state);
-            let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
+            let data_dir_c = runtime.data_dir.clone();
+            let check = run_db_err(&runtime.db, move |db| {
+                let _admission = lock_admission(db, &state)?;
                 let snap = db.load_automation_schedule_snapshot()?;
                 let eff = resolve_project_schedule_state(&auto_c, scope_c.as_deref(), &snap);
-                if !eff.enabled {
-                    return Ok(None);
+                let fresh_settings = af_desk_db::read_settings_json(&data_dir_c);
+                let fresh_global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&fresh_settings);
+                let project_paused = !eff.project_enabled || eff.project_schedule_paused;
+                let stopped = crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    state.current_host_mode(),
+                    fresh_global_paused || eff.global_paused,
+                    project_paused,
+                )
+                .is_err();
+                if stopped {
+                    return Ok(SkipNextCheck::Stopped);
                 }
-                let _admission = lock_admission(db, &state)?;
+                if !eff.enabled {
+                    return Ok(SkipNextCheck::AlreadyHandled);
+                }
                 if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 if sk_c != legacy_sk_c
                     && db.has_automation_run_for_work_key_and_project(
@@ -3959,18 +4301,19 @@ pub async fn run_automation_scheduler_tick(
                         scope_c.as_deref(),
                     )?
                 {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 let skipped =
                     db.consume_automation_skip_next(&auto_c, scope_c.as_deref(), &sk_c)?;
-                Ok(Some((scope_c, skipped)))
+                Ok(SkipNextCheck::Proceed(scope_c, skipped.map(Box::new)))
             })
-            .await
-            else {
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
+            .await;
+            let (eff_pid, skipped) = match check {
+                Ok(SkipNextCheck::Stopped) => continue,
+                Ok(SkipNextCheck::Proceed(eff_pid, skipped)) => (eff_pid, skipped.map(|r| *r)),
+                Ok(SkipNextCheck::AlreadyHandled) | Err(_) => {
+                    let _ = runtime.db.load_or_advance_automation_cursor(
+                        &AdvanceAutomationCursorRequest {
                             automation_id: &auto.id,
                             project_scope_key: scope_key,
                             schedule_version: &sched_ver,
@@ -3979,8 +4322,10 @@ pub async fn run_automation_scheduler_tick(
                             catch_up_missed: guards_cfg.catch_up_missed,
                             claim_slot_ms: Some(latest_due),
                             clear_pending: true,
-                        });
-                continue;
+                        },
+                    );
+                    continue;
+                }
             };
             if let Some(skipped) = skipped {
                 let _ =
@@ -4155,7 +4500,7 @@ fn matches_event_filter(trigger: &Value, payload: &Value) -> bool {
         ),
         (
             "branches",
-            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/branch|/branches",
+            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/headBranch|/pr/baseBranch|/pr/branch|/branches",
             true,
         ),
         (
@@ -4212,8 +4557,196 @@ fn string_id_array(val: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
+fn is_trusted_external_author(payload: &Value, nested: Option<&Value>) -> bool {
+    if payload.get("untrustedExternal").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let assoc = nested
+        .and_then(|n| {
+            n.get("authorAssociation")
+                .or_else(|| n.get("author_association"))
+        })
+        .or_else(|| {
+            payload
+                .get("authorAssociation")
+                .or_else(|| payload.get("author_association"))
+        })
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    matches!(assoc.as_deref(), Some("owner" | "member" | "collaborator"))
+}
+
+fn sanitize_string_list(val: Option<&Value>, max_items: usize, max_len: usize) -> Vec<Value> {
+    val.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(max_items)
+        .filter_map(|i| i.as_str().or_else(|| i.get("name").and_then(Value::as_str)))
+        .map(|s| Value::String(strip_unsafe_event_chars(s.trim(), max_len)))
+        .collect()
+}
+
+fn sanitize_issue_event_payload(event_type: &str, payload: &Value) -> Value {
+    let issue_obj = payload.get("issue");
+    let trusted = is_trusted_external_author(payload, issue_obj);
+    let mut safe_issue = Map::new();
+    if let Some(iss) = issue_obj.and_then(Value::as_object) {
+        for k in ["projectId", "number", "state", "comments"] {
+            if let Some(v) = iss.get(k) {
+                safe_issue.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(author) = iss.get("author").and_then(Value::as_str) {
+            safe_issue.insert(
+                "author".to_string(),
+                json!(strip_unsafe_event_chars(author, 128)),
+            );
+        }
+        if let Some(url) = iss.get("url").and_then(Value::as_str) {
+            safe_issue.insert("url".to_string(), json!(safe_http_event_url(Some(url))));
+        }
+        if iss.get("labels").is_some() {
+            safe_issue.insert(
+                "labels".to_string(),
+                Value::Array(sanitize_string_list(iss.get("labels"), 32, 64)),
+            );
+        }
+        if trusted {
+            if let Some(title) = iss.get("title").and_then(Value::as_str) {
+                safe_issue.insert(
+                    "title".to_string(),
+                    json!(strip_unsafe_event_chars(title, 512)),
+                );
+            }
+            if let Some(body) = iss.get("body").and_then(Value::as_str) {
+                safe_issue.insert(
+                    "body".to_string(),
+                    json!(strip_unsafe_event_chars(body, 2_000)),
+                );
+            }
+        }
+    }
+    let mut out = json!({
+        "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+        "issue": Value::Object(safe_issue),
+        "untrustedExternal": !trusted,
+    });
+    if let Some(dk) = payload.get("dedupKey").and_then(Value::as_str) {
+        out["dedupKey"] = json!(strip_unsafe_event_chars(dk, 256));
+    }
+    if let Some(labels) = payload.get("labels") {
+        out["labels"] = Value::Array(sanitize_string_list(Some(labels), 32, 64));
+    }
+    if event_type == "issue.labeled" {
+        out["added"] = Value::Array(sanitize_string_list(payload.get("added"), 32, 64));
+    }
+    if event_type == "issue.commented" {
+        let comments: Vec<Value> = payload
+            .get("comments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(10)
+            .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
+            .map(|c| {
+                let c_trusted = is_trusted_external_author(c, None);
+                let mut cm = Map::new();
+                for k in ["id", "createdAt", "fromSelf"] {
+                    if let Some(v) = c.get(k) {
+                        cm.insert(k.to_string(), v.clone());
+                    }
+                }
+                if let Some(author) = c.get("author").and_then(Value::as_str) {
+                    cm.insert(
+                        "author".to_string(),
+                        json!(strip_unsafe_event_chars(author, 128)),
+                    );
+                }
+                if let Some(url) = c.get("url").and_then(Value::as_str) {
+                    cm.insert("url".to_string(), json!(safe_http_event_url(Some(url))));
+                }
+                if c_trusted && let Some(body) = c.get("body").and_then(Value::as_str) {
+                    cm.insert(
+                        "body".to_string(),
+                        json!(strip_unsafe_event_chars(body, 2_000)),
+                    );
+                }
+                cm.insert("untrustedExternal".to_string(), json!(!c_trusted));
+                Value::Object(cm)
+            })
+            .collect();
+        out["comments"] = Value::Array(comments);
+    }
+    out
+}
+
+fn sanitize_pr_checks_summary(raw: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(state) = raw.get("state").and_then(Value::as_str) {
+        out.insert(
+            "state".to_string(),
+            json!(strip_unsafe_event_chars(state, 32)),
+        );
+    }
+    for k in ["total", "passed", "failed", "pending"] {
+        if let Some(n) = raw.get(k).and_then(Value::as_i64) {
+            out.insert(k.to_string(), json!(n));
+        }
+    }
+    Value::Object(out)
+}
+
+fn sanitize_pr_event_payload(event_type: &str, payload: &Value) -> Value {
+    let pr_obj = payload.get("pr");
+    let trusted = is_trusted_external_author(payload, pr_obj);
+    let mut safe_pr = Map::new();
+    if let Some(pr) = pr_obj.and_then(Value::as_object) {
+        for k in ["projectId", "number", "state", "headSha"] {
+            if let Some(v) = pr.get(k) {
+                safe_pr.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(checks) = pr.get("checks").filter(|v| v.is_object()) {
+            safe_pr.insert("checks".to_string(), sanitize_pr_checks_summary(checks));
+        }
+        for k in ["author", "baseBranch"] {
+            if let Some(s) = pr.get(k).and_then(Value::as_str) {
+                safe_pr.insert(k.to_string(), json!(strip_unsafe_event_chars(s, 256)));
+            }
+        }
+        if trusted && let Some(s) = pr.get("headBranch").and_then(Value::as_str) {
+            safe_pr.insert(
+                "headBranch".to_string(),
+                json!(strip_unsafe_event_chars(s, 256)),
+            );
+        }
+        if let Some(url) = pr.get("url").and_then(Value::as_str) {
+            safe_pr.insert("url".to_string(), json!(safe_http_event_url(Some(url))));
+        }
+        if trusted && let Some(title) = pr.get("title").and_then(Value::as_str) {
+            safe_pr.insert(
+                "title".to_string(),
+                json!(strip_unsafe_event_chars(title, 512)),
+            );
+        }
+    }
+    let mut out = json!({
+        "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
+        "pr": Value::Object(safe_pr),
+        "untrustedExternal": !trusted,
+    });
+    if let Some(dk) = payload.get("dedupKey").and_then(Value::as_str) {
+        out["dedupKey"] = json!(strip_unsafe_event_chars(dk, 256));
+    }
+    if event_type == "pr.review_requested" {
+        out["reviewers"] = Value::Array(sanitize_string_list(payload.get("reviewers"), 32, 128));
+    }
+    out
+}
+
 pub fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> Value {
-    if event_type == "session.pr_feedback" {
+    let canonical = canonical_automation_event_name(event_type);
+    if canonical == "session.pr_feedback" {
         return json!({
             "sessionId": payload.get("sessionId").cloned().unwrap_or(Value::Null),
             "projectId": payload.get("projectId").cloned().unwrap_or(Value::Null),
@@ -4259,33 +4792,44 @@ pub fn sanitize_automation_event_payload(event_type: &str, payload: &Value) -> V
             "untrustedExternal": true,
         });
     }
+    if canonical.starts_with("issue.") {
+        return sanitize_issue_event_payload(canonical, payload);
+    }
+    if canonical.starts_with("pr.") {
+        return sanitize_pr_event_payload(canonical, payload);
+    }
     payload.clone()
 }
 
 pub(crate) fn pr_feedback_slot_work_key(event_type: &str, payload: &Value) -> Option<String> {
-    if event_type != "session.pr_feedback" {
-        return None;
+    if event_type == "session.pr_feedback" {
+        let repo = payload
+            .get("repository")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let pr = payload.get("prNumber").and_then(Value::as_i64)?;
+        let head = payload
+            .get("headSha")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let sid = payload
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(format!(
+            "pr_feedback:{}:{pr}:{head}:{sid}",
+            repo.to_ascii_lowercase()
+        ));
     }
-    let repo = payload
-        .get("repository")
+    payload
+        .get("dedupKey")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let pr = payload.get("prNumber").and_then(Value::as_i64)?;
-    let head = payload
-        .get("headSha")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let sid = payload
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(format!(
-        "pr_feedback:{}:{pr}:{head}:{sid}",
-        repo.to_ascii_lowercase()
-    ))
+        .filter(|s| !s.is_empty())
+        .map(|k| format!("event:{k}"))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4362,7 +4906,17 @@ async fn dispatch_automation_event_skipping_completed(
     scope: &RecallProjectScope,
     completed: &mut HashSet<String>,
 ) -> (Vec<AutomationRunRecord>, bool) {
-    if is_internal_lifecycle_event(event_type) {
+    let canonical_event = canonical_automation_event_name(event_type);
+    if is_internal_lifecycle_event(canonical_event) {
+        return (Vec::new(), false);
+    }
+    if canonical_event == "issue.commented"
+        && let Some(arr) = payload.get("comments").and_then(Value::as_array)
+        && !arr.is_empty()
+        && arr
+            .iter()
+            .all(|c| c.get("fromSelf").and_then(Value::as_bool) == Some(true))
+    {
         return (Vec::new(), false);
     }
     let event_scope = scope.clone();
@@ -4370,8 +4924,8 @@ async fn dispatch_automation_event_skipping_completed(
     let Ok((automations, default_project)) = listed else {
         return (Vec::new(), true);
     };
-    let safe_payload = sanitize_automation_event_payload(event_type, payload);
-    let slot_work_key = pr_feedback_slot_work_key(event_type, &safe_payload);
+    let safe_payload = sanitize_automation_event_payload(canonical_event, payload);
+    let slot_work_key = pr_feedback_slot_work_key(canonical_event, &safe_payload);
     let mut dispatched = Vec::new();
     let mut deferred = false;
     for auto in automations {
@@ -4381,7 +4935,8 @@ async fn dispatch_automation_event_skipping_completed(
         if !jstr(&auto.trigger, "type")
             .unwrap_or("manual")
             .eq_ignore_ascii_case("event")
-            || jstr(&auto.trigger, "event") != Some(event_type)
+            || jstr(&auto.trigger, "event").map(canonical_automation_event_name)
+                != Some(canonical_event)
             || !matches_event_filter(&auto.trigger, payload)
         {
             continue;
@@ -4498,7 +5053,18 @@ async fn handle_automation_event(
         return (Vec::new(), false);
     }
     if let Some(sid) = session_id {
-        match run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await {
+        let turn_id = payload
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let is_auto = run_db_err(&runtime.db, move |db| match turn_id.as_deref() {
+            Some(tid) => db.is_automation_run_turn(&sid, tid),
+            None => db.is_automation_run_session(&sid),
+        })
+        .await;
+        match is_auto {
             Ok(true) => return (Vec::new(), false),
             Ok(false) => {}
             Err(_) => return (Vec::new(), true),
@@ -7048,6 +7614,134 @@ mod tests {
             .expect("write automations setting");
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn mid_tick_global_pause_keeps_due_slot_and_skip_next_until_released() {
+        let (root, runtime, pid) = test_db_runtime("stop-mid-tick");
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let auto_skip = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Mid-Tick Skip Stop",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": {
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "catchUpMissed": false,
+                    "quietHours": { "start": "02:00", "end": "06:00", "timezone": "UTC" }
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create automation");
+        runtime
+            .db
+            .set_automation_schedule_flag(&auto_skip.id, &pid, None, Some(true), false)
+            .expect("set skip_next");
+        let settings_path = runtime.data_dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({ "automations": { "enabled": true } }).to_string(),
+        )
+        .expect("write enabled setting");
+        let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tripped_hook = Arc::clone(&tripped);
+        let settings_hook = settings_path.clone();
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    let touches_cursor = matches!(
+                        ctx.action,
+                        AuthAction::Read {
+                            table_name: "automation_schedule_cursors",
+                            ..
+                        } | AuthAction::Insert {
+                            table_name: "automation_schedule_cursors"
+                        } | AuthAction::Update {
+                            table_name: "automation_schedule_cursors",
+                            ..
+                        }
+                    );
+                    if touches_cursor
+                        && !tripped_hook.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = std::fs::write(
+                            &settings_hook,
+                            json!({ "automations": { "enabled": false } }).to_string(),
+                        );
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install authorizer");
+
+        let has_skip = || {
+            let snap = runtime.db.load_automation_schedule_snapshot().unwrap();
+            resolve_project_schedule_state(&auto_skip, Some(&pid), &snap).has_skip
+        };
+        let count_runs = |filter: &str| -> i64 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        &format!("SELECT COUNT(*) FROM automation_runs WHERE {filter}"),
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("count runs")
+        };
+
+        let mut sched = AutomationSchedulerState::new(june_10_ms(2, 59, 0));
+        let stopped_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(3, 0, 30)).await;
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::Authorization;
+                conn.authorizer(
+                    None::<fn(af_desk_db::rusqlite::hooks::AuthContext<'_>) -> Authorization>,
+                )?;
+                Ok(())
+            })
+            .expect("clear authorizer");
+
+        assert!(
+            tripped.load(std::sync::atomic::Ordering::SeqCst),
+            "authorizer should have tripped global pause mid-tick"
+        );
+        assert!(stopped_runs.is_empty());
+        assert_eq!(count_runs("1 = 1"), 0);
+        assert!(has_skip());
+        let cursor_after_stop = read_cursor_snapshot(&runtime.db, &auto_skip.id, &pid)
+            .expect("cursor row exists after precheck");
+        assert_eq!(cursor_after_stop.2, None);
+
+        std::fs::write(
+            &settings_path,
+            json!({ "automations": { "enabled": true } }).to_string(),
+        )
+        .expect("re-enable automations");
+        let mut sched = AutomationSchedulerState::new(june_10_ms(3, 59, 0));
+        let active_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(4, 0, 30)).await;
+        let skip_row = active_runs
+            .iter()
+            .find(|r| r.automation_id == auto_skip.id)
+            .expect("skip_next consumed after release");
+        assert_eq!(skip_row.status, "skipped");
+        assert_eq!(skip_row.skip_reason.as_deref(), Some("skip_next"));
+        assert!(!has_skip());
+        assert_eq!(count_runs("skip_reason = 'skip_next'"), 1);
+        let cursor_after_release = read_cursor_snapshot(&runtime.db, &auto_skip.id, &pid)
+            .expect("cursor row exists after release");
+        assert!(cursor_after_release.2.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

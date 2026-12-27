@@ -357,6 +357,25 @@ impl SessionsDb<'_> {
             "session.tool_approval.requested",
             &payload,
         )?;
+        af_desk_db_core::append_event_on_conn(
+            &tx,
+            Some(session_id),
+            "session.needs_input",
+            &json!({
+                "sessionId": session_id,
+                "projectId": session.project_id,
+                "turnId": turn_id,
+                "approvalId": rec.approval_id,
+                "toolName": rec.tool_name,
+                "riskLevel": rec.risk_level.as_str(),
+                "dedupKey": format!("session.needs_input:{session_id}:{}", rec.approval_id),
+                "session": {
+                    "id": session_id,
+                    "purpose": session.purpose,
+                    "workKey": session.work_key
+                }
+            }),
+        )?;
         tx.commit()?;
         Ok((rec, created_estop_epoch))
     }

@@ -646,6 +646,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
@@ -657,6 +658,10 @@ pub async fn handle(
                     || p.contains_key("blackboxModels")
                     || p.contains_key("httpEndpointHosts")
                     || p.contains_key("cliAutoUpdate")
+                    || af_desk_db::settings::patch_touches_owner_account_failover_opt_in(
+                        &body,
+                        Some(&persisted_settings_for_gate),
+                    )
             }
             Some(_) => true,
         };

@@ -6,6 +6,7 @@ mod db_batch3_sessions_bots;
 mod dc4_conversation_refs;
 mod derived_sessions_tests;
 mod idle_compaction;
+mod pm_coordination_db;
 mod pm_swarm_db;
 mod pm_swarm_tests;
 mod pm_swarm_work_tests;

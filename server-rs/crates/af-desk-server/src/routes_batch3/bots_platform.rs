@@ -5143,8 +5143,50 @@ pub async fn handle(
                 )));
             }
             let is_toggle = body.get("action").and_then(Value::as_str) == Some("set_disabled");
+            let scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
-                db.upsert_bot_watch_cursor_with_owner(&body, is_owner)
+                let mut body = body;
+                let target_pid = body
+                    .pointer("/watermark/watchTarget/projectId")
+                    .or_else(|| body.pointer("/spec/watchTarget/projectId"))
+                    .or_else(|| body.pointer("/watchTarget/projectId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let allowed = scope.allowed_in(db)?;
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                if let Some(pid) = target_pid {
+                    let mut storage_pid = pid.clone();
+                    aliases.storage_id(&mut storage_pid);
+                    if let Some(ref list) = allowed
+                        && !list.iter().any(|p| p == &storage_pid || p == &pid)
+                    {
+                        return Err(af_desk_db::DbError::NotFound {
+                            code: "project_not_found",
+                            message: format!("Project {pid} not found"),
+                        });
+                    }
+                    let proj = db.get_project(&storage_pid)?;
+                    if proj.archived_at.is_some() {
+                        return Err(af_desk_db::DbError::Conflict {
+                            code: "project_archived",
+                            message: format!("Project {pid} is archived"),
+                        });
+                    }
+                    if storage_pid != pid {
+                        for ptr in [
+                            "/watermark/watchTarget/projectId",
+                            "/spec/watchTarget/projectId",
+                            "/watchTarget/projectId",
+                        ] {
+                            if let Some(slot) = body.pointer_mut(ptr) {
+                                *slot = json!(storage_pid);
+                            }
+                        }
+                    }
+                }
+                db.upsert_bot_watch_cursor_with_access(&body, is_owner, allowed.as_deref())
             })
             .await;
             return Some(match res {
