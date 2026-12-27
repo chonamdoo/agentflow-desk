@@ -290,6 +290,7 @@ path = "tests/entrypoints/run_work_items_real_server_journey.rs"
 harness = false
 required-features = ["gallery-observe"]
 
+[[test]]
 name = "incident_publish_capability_real_server_journey"
 path = "tests/entrypoints/run_incident_publish_capability_real_server_journey.rs"
 harness = false
