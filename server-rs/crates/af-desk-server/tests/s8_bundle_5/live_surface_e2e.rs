@@ -4072,7 +4072,9 @@ async fn d21_s3_cancel_safe_project_archive_session_archive_and_delete_e2e() {
             .archived_at
             .is_some()
     );
-    gate_entered_p.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), gate_entered_p.notified())
+        .await
+        .expect("timed out waiting for detached project archive cleanup gate");
     gate_release_p.notify_one();
     assert_surface_device_and_browser_cleaned(
         &h,
@@ -4161,7 +4163,12 @@ async fn d21_s3_cancel_safe_project_archive_session_archive_and_delete_e2e() {
         },
     )
     .await;
-    let _ = server_state.batch3_state.session_lock(&sess_a).lock().await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        server_state.batch3_state.session_lock(&sess_a).lock(),
+    )
+    .await
+    .expect("timed out waiting for archive session_lock release");
 
     let (sess_d, surf_d, pid_d) = setup_session_with_surface_and_browser(
         &h,
@@ -4248,7 +4255,12 @@ async fn d21_s3_cancel_safe_project_archive_session_archive_and_delete_e2e() {
         },
     )
     .await;
-    let _ = server_state.batch3_state.session_lock(&sess_d).lock().await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        server_state.batch3_state.session_lock(&sess_d).lock(),
+    )
+    .await
+    .expect("timed out waiting for delete session_lock release");
     let mut saw_del_tabs = false;
     let mut saw_del_state = false;
     while !(saw_del_tabs && saw_del_state) {

@@ -743,6 +743,49 @@ mod tests {
         assert!(slot.latest_frame().await.is_none());
     }
 
+    struct NotifyPendingWriteStream {
+        inner: tokio::io::DuplexStream,
+        write_pending: Arc<tokio::sync::Notify>,
+    }
+
+    impl tokio::io::AsyncRead for NotifyPendingWriteStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for NotifyPendingWriteStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(res, std::task::Poll::Pending) {
+                self.write_pending.notify_one();
+            }
+            res
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
     #[tokio::test]
     async fn open_workbench_releases_session_lock_before_ws_send() {
         let root = std::env::temp_dir().join(format!("af-wb-ws-lock-{}", Uuid::new_v4()));
@@ -779,6 +822,11 @@ mod tests {
         };
 
         let (server_io, _client_io) = tokio::io::duplex(1);
+        let write_pending = Arc::new(tokio::sync::Notify::new());
+        let server_io = NotifyPendingWriteStream {
+            inner: server_io,
+            write_pending: Arc::clone(&write_pending),
+        };
         let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let open_msg = json!({ "type": "open" });
         {
@@ -795,7 +843,12 @@ mod tests {
                 res = &mut msg_fut => {
                     panic!("expected handle_client_message WS send to block on backpressure, got {res:?}");
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    write_pending.notified(),
+                ) => {
+                    res.expect("timed out waiting for AsyncWrite::poll_write to return Pending");
+                }
             }
             assert!(
                 session_lock.try_lock().is_ok(),
