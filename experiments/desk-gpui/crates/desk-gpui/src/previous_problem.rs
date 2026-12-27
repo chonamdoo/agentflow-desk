@@ -353,6 +353,7 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(no_follow_flag());
     }
+    verify_same_dir(parent, parent_id)?;
     let mut file = options.open(&tmp)?;
     let tmp_meta = file.metadata()?;
     if !tmp_meta.file_type().is_file() {
@@ -363,6 +364,7 @@ pub(crate) fn write_hidden_file_atomic(path: &Path, hidden: &[String]) -> std::i
     }
     let tmp_id = node_id(&tmp_meta);
     let result = (|| -> std::io::Result<()> {
+        verify_same_dir(parent, parent_id)?;
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
