@@ -750,22 +750,6 @@ fn session_stored_elevation_grant_with(
     }
 }
 
-pub fn session_stored_elevation_grant(session: &SessionRecord) -> ElevationGrant {
-    if let Some(raw_val) = session
-        .start_meta
-        .as_ref()
-        .and_then(|meta| meta.get("elevationGrant"))
-        .filter(|v| !v.is_null())
-    {
-        return elevation_grant_from_str(raw_val.as_str()).unwrap_or(ElevationGrant::Absent);
-    }
-    if crate::session_runner::is_unattended_session(session) {
-        ElevationGrant::Absent
-    } else {
-        ElevationGrant::Owner
-    }
-}
-
 fn parent_session_id_of(session: &SessionRecord) -> Option<&str> {
     session
         .parent_session_id
@@ -1960,6 +1944,7 @@ impl WriteTargetsInput {
         Self::Targets(Vec::new())
     }
 
+    #[cfg(test)]
     pub fn from_paths(paths: Vec<PathBuf>) -> Self {
         Self::Targets(paths)
     }

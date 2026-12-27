@@ -637,3 +637,143 @@ async fn a_push_server_that_never_answers_holds_up_nothing_else() {
     assert!(!rig.release_held.swap(true, Ordering::AcqRel));
     rig.harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn computed_af_inbox_items_push_once_and_respect_project_scope_and_redaction() {
+    let rig = Rig::start("push-computed-af").await;
+    let (other, _) =
+        crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
+            .await;
+    rig.add_phone("apns", "apns-every-project", &[]).await;
+    rig.add_phone("apns", "apns-this-project", &[&rig.project])
+        .await;
+    rig.add_phone("apns", "apns-other-project", &[&other]).await;
+
+    let mk_item = |id: &str,
+                   kind: &str,
+                   notify: &str,
+                   project_id: &str,
+                   run: &str,
+                   attempts: i64,
+                   stderr: &str| {
+        af_desk_db::InboxItemRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            notify: notify.to_string(),
+            title: NOTICE.to_string(),
+            body: Some(stderr.to_string()),
+            project_id: Some(project_id.to_string()),
+            session_id: None,
+            thread_id: None,
+            item_id: None,
+            request_id: None,
+            issue: None,
+            pr: None,
+            automation_run_id: None,
+            attempts,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: format!("2026-12-27T00:0{attempts}:00Z"),
+            resolved_at: None,
+            resolution: Some(json!({
+                "af": {
+                    "project": project_id,
+                    "cardKey": "card-secret",
+                    "run": run,
+                    "stderrTail": stderr,
+                }
+            })),
+            questions: None,
+        }
+    };
+
+    let fail_tick_1 = mk_item(
+        &format!("af:{}:card-1:attach_failed", rig.project),
+        "attach_failed",
+        "failure",
+        &rig.project,
+        "run-1",
+        1,
+        "simulated failure",
+    );
+    let fail_tick_2 = mk_item(
+        &format!("af:{}:card-1:attach_failed", rig.project),
+        "attach_failed",
+        "failure",
+        &rig.project,
+        "run-1",
+        2,
+        "simulated failure",
+    );
+    let other_needs_interactive = mk_item(
+        &format!("af:{other}:card-2:attach_needs_interactive"),
+        "attach_needs_interactive",
+        "needs_you",
+        &other,
+        "run-other-1",
+        1,
+        "conformance ok",
+    );
+
+    rig.harness
+        .server()
+        .publish_computed_af_inbox(vec![fail_tick_1, other_needs_interactive.clone()]);
+    rig.harness
+        .server()
+        .publish_computed_af_inbox(vec![fail_tick_2, other_needs_interactive]);
+
+    let mut expected = vec![
+        heard(
+            "apns-every-project",
+            &format!("{PROJECT}: 실패한 일이 있어요"),
+            "notifications",
+        ),
+        heard(
+            "apns-this-project",
+            &format!("{PROJECT}: 실패한 일이 있어요"),
+            "notifications",
+        ),
+        heard(
+            "apns-every-project",
+            "다른 프로젝트: 대화형으로 이어갈 일이 있어요",
+            "notifications",
+        ),
+        heard(
+            "apns-other-project",
+            "다른 프로젝트: 대화형으로 이어갈 일이 있어요",
+            "notifications",
+        ),
+    ];
+    expected.sort();
+    assert_eq!(rig.everything_heard(4).await, expected);
+
+    let fail_new_run = mk_item(
+        &format!("af:{}:card-1:attach_failed", rig.project),
+        "attach_failed",
+        "failure",
+        &rig.project,
+        "run-2",
+        1,
+        "simulated failure",
+    );
+    rig.harness
+        .server()
+        .publish_computed_af_inbox(vec![fail_new_run]);
+    let mut expected_new_run = vec![
+        heard(
+            "apns-every-project",
+            &format!("{PROJECT}: 실패한 일이 있어요"),
+            "notifications",
+        ),
+        heard(
+            "apns-this-project",
+            &format!("{PROJECT}: 실패한 일이 있어요"),
+            "notifications",
+        ),
+    ];
+    expected_new_run.sort();
+    assert_eq!(rig.everything_heard(2).await, expected_new_run);
+
+    rig.harness.shutdown().await;
+}

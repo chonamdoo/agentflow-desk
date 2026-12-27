@@ -234,9 +234,10 @@ pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
 };
 pub use held_queue::{
-    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_STATE_HELD,
-    OWNER_REQUIRED_BEHIND_HELD_MESSAGE, OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE,
-    PreStartTurnOutcome, QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
+    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_REASON_SESSION_ARCHIVED,
+    HELD_STATE_ARCHIVED_LEFTOVER, HELD_STATE_HELD, OWNER_REQUIRED_BEHIND_HELD_MESSAGE,
+    OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE, PreStartTurnOutcome,
+    QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
 };
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,

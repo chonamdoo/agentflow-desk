@@ -18,7 +18,7 @@
 9. **듀얼 병렬 리뷰 & 정리**: 코드나 계약이 바뀌는 모든 PR은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
 10. **컨텍스트 스코핑 · CLI 위임 · 주기적 Unship (`ADR-0023`)**: 루트 지침은 포인터만 유지하고 절차는 읽기 전용 스킬과 프로바이더 CLI 네이티브 기능(하위 지침·훅·LSP·`.ignore`/`permissions.deny`)에 위임하며, 스킬 스캔은 작업 `cwd` 기준으로 분리한다.
 
-11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증, 에뮬레이터와 공유 자원 사용은 단독 실행한다.
+11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증(`bash tools/server-tests.sh`), 에뮬레이터와 공유 자원 사용은 단독 실행한다.
 
 ## 기계 강제 린트 포인터
 
@@ -30,3 +30,4 @@
 | 스킬 다이제스트·MCP 중복·Feature Map 셀렉터 | 스킬 락 불일치·중복 설명·유령 셀렉터 금지 | `tools/check-skills-ci.sh`, `af-feature-map-check` |
 | 어댑터 밖 프로바이더 이름 비교 | 이름 대신 설명자나 서버 값으로 판단 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `provider-name-shrink-only`, 목록 `tools/provider-name-branch-pending.txt`, `ADR-0013 §2.8`) |
 | 문서 `파일:줄` 참조(저장소 경로·`agentflow-core:`·`external:` 접두사) | 사라진 파일·줄 수를 넘는 참조 금지 | `sh tools/lint-diff.sh --staged` (`af-adr-lint` `doc-ref-shrink-only`, 목록 `tools/doc-ref-pending.txt`, `ADR-0029 §3.2`) |
+| 서버 시험 시간 회귀 가드(#3152) | 새 단독 `af-desk-server/tests/*.rs`·새 `cargo` 호출 시험·목록 증가·낡은 항목 금지 | `sh tools/lint-diff.sh --staged` / `--check-repo-guards` (`af-adr-lint` `server-standalone-test-shrink-only`·`server-nested-cargo-test-shrink-only`, 목록 `tools/server-{standalone,nested-cargo}-tests-pending.txt`, 끄기 `AF_TEST_TIME_GUARD_OFF=1`·`AFDESK_B_OFF=1`·`AF_B_OFF=1`) |

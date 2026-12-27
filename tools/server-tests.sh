@@ -11,7 +11,11 @@ NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
 FALLBACK_CPUS=4
+TARGET_SECONDS=298
+TARGET_REF_CPUS=18
+SLOWEST_TEST_LIMIT=10
 COUNT_PATTERN='^[1-9][0-9]*$'
+NONNEG_COUNT_PATTERN='^(0|[1-9][0-9]{0,8})$'
 HASH_PATTERN='^[0-9a-f]{40}$'
 MEMORY_DISK_NAME="afm"
 MEMORY_DISK_DIR=/var/tmp
@@ -48,11 +52,22 @@ case "$COMMAND" in
   *) usage >&2; exit 2 ;;
 esac
 
+TMPDIR_BASE="${TMPDIR:-/tmp}"
+case "$TMPDIR_BASE" in
+  /*) ;;
+  *)
+    [ -d "$TMPDIR_BASE" ] || die "TMPDIR 폴더가 없습니다: $TMPDIR_BASE"
+    TMPDIR_BASE="$(CDPATH= cd -P -- "$TMPDIR_BASE" && pwd -P)"
+    ;;
+esac
+export TMPDIR="$TMPDIR_BASE"
+
 cd "$REPO_ROOT"
 
 cargo nextest --version >/dev/null 2>&1 \
   || die "cargo nextest 가 없습니다. 설치: cargo install --locked cargo-nextest"
 command -v jq >/dev/null 2>&1 || die "jq 가 없습니다."
+command -v python3 >/dev/null 2>&1 || die "python3 가 없습니다."
 
 TARGET_DIR="${CARGO_TARGET_DIR:-server-rs/target}"
 case "$TARGET_DIR" in
@@ -62,6 +77,8 @@ esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
 WARM_JOBS="$FALLBACK_CPUS"
+DETECTED_CPUS=0
+EFFECTIVE_TARGET_SECONDS="$TARGET_SECONDS"
 SCCACHE_MANAGED=0
 unset CARGO_BUILD_BUILD_DIR
 JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
@@ -212,6 +229,375 @@ use_memory_disk() {
   [ -n "$TEST_TMP_DIR" ] || echo "==> [+${SECONDS}s] 시험 임시 폴더: 보통 디스크"
 }
 
+load_provider_clis() {
+  python3 - "$REPO_ROOT" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+mod_path = root / "server-rs/crates/af-desk-server/src/providers/mod.rs"
+policy_path = root / "server-rs/crates/af-policy/src/providers.rs"
+providers_dir = mod_path.parent
+
+if not mod_path.is_file():
+    sys.exit(f"missing provider registry: {mod_path}")
+if not policy_path.is_file():
+    sys.exit(f"missing provider policy registry: {policy_path}")
+
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+def skip_rust_token(src: str, i: int):
+    n = len(src)
+    ch = src[i]
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if src[j] == "\\":
+                j += 2
+                continue
+            if src[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    if ch in ("r", "b") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+        k = i + 1
+        if ch == "b" and k < n and src[k] == "r":
+            k += 1
+        if ch == "b" and k < n and src[k] == '"':
+            j = k + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    return j + 1
+                j += 1
+            return n
+        if (ch == "r" or (ch == "b" and k > i + 1)) and k < n and src[k] in '#"':
+            hashes = 0
+            while k < n and src[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and src[k] == '"':
+                end_tok = '"' + ("#" * hashes)
+                end_idx = src.find(end_tok, k + 1)
+                return n if end_idx == -1 else end_idx + len(end_tok)
+    if ch == "'":
+        if i + 2 < n and src[i + 1] == "\\":
+            if src[i + 2] == "x" and i + 5 < n and src[i + 5] == "'":
+                return i + 6
+            if src[i + 2] == "u":
+                end_u = src.find("'", i + 3)
+                if end_u != -1 and end_u - i <= 12:
+                    return end_u + 1
+            if i + 3 < n and src[i + 3] == "'":
+                return i + 4
+        elif i + 2 < n and src[i + 2] == "'":
+            return i + 3
+    return None
+
+def strip_comments(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        end_lit = skip_rust_token(src, i)
+        if end_lit is not None:
+            out.append(src[i:end_lit])
+            i = end_lit
+            continue
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if src[j] == "/" and j + 1 < n and src[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif src[j] == "*" and j + 1 < n and src[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    if src[j] == "\n":
+                        out.append("\n")
+                    j += 1
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+def brace_block_end(src: str, open_idx: int) -> int:
+    depth = 0
+    i = open_idx
+    n = len(src)
+    while i < n:
+        end_lit = skip_rust_token(src, i)
+        if end_lit is not None:
+            i = end_lit
+            continue
+        ch = src[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    sys.exit("unterminated brace block in provider registry")
+
+def brace_block(src: str, open_idx: int) -> str:
+    return src[open_idx + 1 : brace_block_end(src, open_idx)]
+
+def strip_cfg_test_mods(src: str) -> str:
+    out = []
+    pos = 0
+    pattern = re.compile(r"#\[cfg\(\s*test\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
+    while True:
+        m = pattern.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        out.append(src[pos : m.start()])
+        open_idx = m.end() - 1
+        end_idx = brace_block_end(src, open_idx)
+        pos = end_idx + 1
+    return "".join(out)
+
+def extract_binary_names(src: str) -> list:
+    return re.findall(r'\bbinary_name\s*:\s*"([^"]+)"', src)
+
+def strip_attrs(src: str) -> str:
+    return re.sub(r"#\[[^\]]*\]", "", src)
+
+mod_src = strip_comments(mod_path.read_text(encoding="utf-8"))
+policy_src = strip_comments(policy_path.read_text(encoding="utf-8"))
+
+imports = {}
+for m in re.finditer(
+    r"(?:pub(?:\([^)]*\))?\s+)?use\s+self::([A-Za-z0-9_]+)::(\{[^}]+\}|[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?)\s*;",
+    mod_src,
+):
+    mod_name, body = m.group(1), m.group(2).strip()
+    if body.startswith("{") and body.endswith("}"):
+        items = [part.strip() for part in body[1:-1].split(",") if part.strip()]
+    else:
+        items = [body]
+    for item in items:
+        if item in ("self", "*"):
+            continue
+        if " as " in item:
+            alias = item.split(" as ", 1)[1].strip()
+        else:
+            alias = item
+        if alias:
+            imports[alias] = mod_name
+
+sup_match = re.search(r"\bsupported_providers!\s*\{", mod_src)
+if not sup_match:
+    sys.exit(f"missing supported_providers! in {mod_path}")
+sup_block = strip_attrs(brace_block(mod_src, sup_match.end() - 1))
+supported = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*=>\s*([A-Za-z_][A-Za-z0-9_]*)", sup_block)
+if not supported:
+    sys.exit(f"empty supported_providers! in {mod_path}")
+
+pol_match = re.search(r"\bprovider_registry!\s*\{", policy_src)
+if not pol_match:
+    sys.exit(f"missing provider_registry! in {policy_path}")
+pol_block = strip_attrs(brace_block(policy_src, pol_match.end() - 1))
+policy_ids = {}
+for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=>\s*ProviderRegistration\s*\{", pol_block):
+    variant = m.group(1)
+    body = brace_block(pol_block, m.end() - 1)
+    id_match = re.search(r'\bid\s*:\s*"([^"]+)"', body)
+    if not id_match:
+        sys.exit(f"missing id for provider {variant} in {policy_path}")
+    policy_ids[variant] = id_match.group(1)
+
+file_cache = {mod_path: mod_src}
+seen_ids = set()
+rows = []
+for variant, adapter in supported:
+    pid = policy_ids.get(variant)
+    if not pid:
+        sys.exit(f"missing ProviderRegistration for {variant} in {policy_path}")
+    if not NAME_RE.match(pid):
+        sys.exit(f"invalid provider id '{pid}' for {variant}")
+    if pid in seen_ids:
+        sys.exit(f"duplicate provider id '{pid}'")
+    seen_ids.add(pid)
+    mod_name = imports.get(adapter)
+    adapter_file = (providers_dir / f"{mod_name}.rs") if mod_name else mod_path
+    if not adapter_file.is_file():
+        sys.exit(f"missing adapter file for {adapter}: {adapter_file}")
+    if adapter_file not in file_cache:
+        file_cache[adapter_file] = strip_comments(adapter_file.read_text(encoding="utf-8"))
+    adapter_src = file_cache[adapter_file]
+    impl_match = re.search(
+        rf"\bimpl\s+(?:[A-Za-z0-9_:]+::)?ProviderAdapter\s+for\s+{re.escape(adapter)}\b[^{{]*\{{",
+        adapter_src,
+    )
+    if not impl_match:
+        sys.exit(f"missing impl ProviderAdapter for {adapter} in {adapter_file}")
+    impl_body = brace_block(adapter_src, impl_match.end() - 1)
+    desc_match = re.search(
+        r"\bconst\s+DESCRIPTOR\s*:\s*ProviderDescriptor\s*=\s*ProviderDescriptor\s*\{",
+        impl_body,
+    )
+    if not desc_match:
+        sys.exit(f"missing ProviderDescriptor for {adapter} in {adapter_file}")
+    desc_body = brace_block(impl_body, desc_match.end() - 1)
+    bin_names = extract_binary_names(desc_body)
+    if not bin_names:
+        sys.exit(f"missing binary_name for {adapter} in {adapter_file}")
+    for candidate in extract_binary_names(impl_body):
+        if candidate not in bin_names:
+            bin_names.append(candidate)
+    non_test_src = strip_cfg_test_mods(adapter_src)
+    for candidate in extract_binary_names(non_test_src):
+        if candidate not in bin_names:
+            bin_names.append(candidate)
+    for binary_name in bin_names:
+        if not NAME_RE.match(binary_name):
+            sys.exit(f"invalid binary_name '{binary_name}' for {adapter}")
+        rows.append((binary_name, pid, pid.upper()))
+
+if not rows:
+    sys.exit("no registered provider CLIs found")
+for binary_name, pid, upper_id in rows:
+    print(f"{binary_name}\t{pid}\t{upper_id}")
+PY
+}
+
+prepend_path_dir() {
+  local dir="$1"
+  case ":$PATH:" in
+    ":$dir:"*) ;;
+    *) export PATH="$dir:$PATH" ;;
+  esac
+}
+
+write_provider_shim() {
+  local binary_name="$1" shim="$PROVIDER_BLOCK_BIN/$1" escaped_hit_dir
+  escaped_hit_dir="${PROVIDER_HIT_DIR//\'/\'\\\'\'}"
+  cat > "$shim" <<SHIM
+#!/bin/sh
+bin='$binary_name'
+hit_dir='$escaped_hit_dir'
+test_name="\${NEXTEST_TEST_NAME:-}"
+if [ -z "\$test_name" ]; then
+  pid="\$PPID"
+  hop=0
+  while [ "\$hop" -lt 6 ] && [ -n "\$pid" ] && [ "\$pid" -gt 1 ]; do
+    cmd_line="\$(ps -o args= -p "\$pid" 2>/dev/null || true)"
+    case "\$cmd_line" in
+      *" --exact "*)
+        test_name="\${cmd_line#* --exact }"
+        test_name="\${test_name%% *}"
+        break
+        ;;
+    esac
+    next_pid="\$(ps -o ppid= -p "\$pid" 2>/dev/null | tr -d ' ' || true)"
+    if [ -z "\$next_pid" ] || [ "\$next_pid" = "\$pid" ]; then
+      break
+    fi
+    pid="\$next_pid"
+    hop=\$((hop + 1))
+  done
+fi
+if [ -z "\$test_name" ]; then
+  test_name="\${NEXTEST_BINARY_ID:-}"
+fi
+if [ -z "\$test_name" ]; then
+  test_name="\${AF_TEST_CONTEXT:-unknown}"
+fi
+if [ -d "\$hit_dir" ]; then
+  if hit_file="\$(mktemp "\$hit_dir/hit.XXXXXX" 2>/dev/null)"; then
+    printf 'binary=%s\ttest=%s\tpid=%s\tppid=%s\n' "\$bin" "\$test_name" "\$\$" "\$PPID" > "\$hit_file"
+  else
+    printf 'binary=%s\ttest=%s\tpid=%s\tppid=%s\n' "\$bin" "\$test_name" "\$\$" "\$PPID" >> "\$hit_dir/hits.log" 2>/dev/null || true
+  fi
+fi
+printf 'FAIL: blocked real provider CLI %s during server test (%s)\n' "\$bin" "\$test_name" >&2
+exit 126
+SHIM
+  chmod 0755 "$shim"
+}
+
+clear_inherited_bypass_env() {
+  local key keys
+  unset AFDESK_TEST_PROVIDER_BIN AFDESK_ISOLATED_BIN_DIR
+  UNSET_BYPASS_ENV_ARGS=(-u AFDESK_TEST_PROVIDER_BIN -u AFDESK_ISOLATED_BIN_DIR)
+  keys="$(python3 -c 'import os; [print(k) for k in sorted(os.environ) if k.startswith("AFDESK_TEST_DISCOVERY_BIN_")]')" \
+    || die "상속된 AFDESK_TEST_DISCOVERY_BIN_* 목록을 읽지 못했습니다."
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      unset "$key"
+    fi
+    UNSET_BYPASS_ENV_ARGS+=(-u "$key")
+  done <<< "$keys"
+}
+
+setup_provider_block() {
+  local rows binary_name pid upper_id seen_bins=" "
+  rows="$(load_provider_clis)" || die "프로바이더 등록부에서 차단할 CLI 목록을 읽지 못했습니다."
+  [ -n "$rows" ] || die "프로바이더 등록부에서 찾은 CLI가 0개입니다."
+  clear_inherited_bypass_env
+  PROVIDER_BLOCK_BIN="$WORK_DIR/provider-block-bin"
+  PROVIDER_HIT_DIR="$WORK_DIR/provider-cli-hits"
+  rm -rf "$PROVIDER_BLOCK_BIN" "$PROVIDER_HIT_DIR"
+  mkdir -m 700 "$PROVIDER_BLOCK_BIN" "$PROVIDER_HIT_DIR"
+  BLOCKED_PROVIDER_BINS=()
+  while IFS=$'\t' read -r binary_name pid upper_id; do
+    [ -n "$binary_name" ] && [ -n "$pid" ] && [ -n "$upper_id" ] \
+      || die "프로바이더 CLI 목록 형식이 잘못됐습니다."
+    case "$seen_bins" in
+      *" $binary_name "*) ;;
+      *)
+        seen_bins="$seen_bins$binary_name "
+        BLOCKED_PROVIDER_BINS+=("$binary_name")
+        write_provider_shim "$binary_name"
+        ;;
+    esac
+  done <<< "$rows"
+  [ "${#BLOCKED_PROVIDER_BINS[@]}" -gt 0 ] || die "차단할 프로바이더 CLI가 0개입니다."
+  prepend_path_dir "$PROVIDER_BLOCK_BIN"
+  export AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1
+  echo "==> [+${SECONDS}s] 프로바이더 CLI 차단: ${#BLOCKED_PROVIDER_BINS[@]}개 (${BLOCKED_PROVIDER_BINS[*]})"
+}
+
+run_with_sanitized_env() {
+  env ${UNSET_BYPASS_ENV_ARGS[@]+"${UNSET_BYPASS_ENV_ARGS[@]}"} AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 "$@"
+}
+
+check_provider_block_hits() {
+  local hit_file count=0
+  local -a lines=()
+  [ -n "$PROVIDER_HIT_DIR" ] && [ -d "$PROVIDER_HIT_DIR" ] || return 0
+  for hit_file in "$PROVIDER_HIT_DIR"/*; do
+    [ -f "$hit_file" ] || continue
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      lines+=("$line")
+      count=$((count + 1))
+    done < "$hit_file"
+  done
+  if [ "$count" -gt 0 ]; then
+    echo "FAIL: 차단된 실제 프로바이더 CLI 호출이 감지되었습니다 (${count}건):" >&2
+    printf '  %s\n' "${lines[@]}" >&2
+    return 1
+  fi
+  return 0
+}
+
 use_direct_git() {
   local real linked direct
   [ "$(command -v git)" = "$GIT_SHIM" ] && [ -x "$XCRUN_BIN" ] || return 0
@@ -230,10 +616,15 @@ use_direct_git() {
 
 SERVER_BIN_META_SCHEMA=1
 GIVEN_SERVER_BIN=""
+PROVIDER_BLOCK_BIN=""
+PROVIDER_HIT_DIR=""
+BLOCKED_PROVIDER_BINS=()
+UNSET_BYPASS_ENV_ARGS=()
 MEMORY_DISK=""
 MEMORY_POINT=""
 MEMORY_ROOT=""
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR_BASE%/}/af-server-tests.XXXXXX")"
+WORK_DIR="$(CDPATH= cd -P -- "$WORK_DIR" && pwd -P)"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -508,7 +899,7 @@ nextest_group() {
   local group="$1" action="$2"
   shift 2
   group_select "$group" || return 1
-  cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
+  run_with_sanitized_env cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
 nextest_names() {
@@ -538,7 +929,7 @@ cargo_names() {
   [ -z "$2" ] || read -r -a flags <<< "$2"
   [ -z "$3" ] || read -r -a filters <<< "$3"
 
-  if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false cargo test --locked \
+  if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false run_with_sanitized_env cargo test --locked \
     --manifest-path "$MANIFEST" -p "$pkg" ${flags[@]+"${flags[@]}"} \
     --message-format=json-render-diagnostics -- --list ${filters[@]+"${filters[@]}"} > "$raw" 2>&1; then
     grep -v '^{' "$raw" >&2 || true
@@ -634,6 +1025,7 @@ collect_nextest() {
 
 verify_sets() {
   local index=0 server_count=0 other_count=0 only_cargo only_nextest stale twice extra_count
+  setup_provider_block
   collect_nextest
   twice="$(LC_ALL=C sort "$WORK_DIR/nextest.raw" | uniq -d)"
   if [ -n "$twice" ]; then
@@ -668,6 +1060,7 @@ verify_sets() {
   fi
   extra_count="$(wc -l < "$WORK_DIR/extra.names" | tr -d ' ')"
   collect_features
+  check_provider_block_hits || die "verify 중 차단된 실제 프로바이더 CLI 호출이 감지되었습니다."
   sed 's/^/추가 시험 (nextest 만): /' "$WORK_DIR/extra.names"
   sed 's/^/기능 시험 (cargo test 로 따로): /' "$WORK_DIR/feature.names"
   echo "OK: 고른 시험 집합이 같습니다 (cargo $((server_count + other_count))건, 추가 ${extra_count}건)."
@@ -874,14 +1267,14 @@ warm_group() {
   if ! jq -ej '[."rust-binaries"[]? | ."binary-path" | select(type == "string")] | unique | map(. + "\u0000") | add' \
       "$built" > "$paths" \
     || [ ! -s "$paths" ] \
-    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
+    || ! run_with_sanitized_env xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
     echo "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2
     return 1
   fi
 }
 
 run_once() {
-  "$1" --help > /dev/null 2>&1 < /dev/null || true
+  run_with_sanitized_env "$1" --help > /dev/null 2>&1 < /dev/null || true
 }
 
 test_group() {
@@ -889,7 +1282,7 @@ test_group() {
   [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
   (
     [ "$SCCACHE_MANAGED" != 1 ] || unset RUSTC_WRAPPER
-    cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+    run_with_sanitized_env cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
       --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
       --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
   ) || rc=$?
@@ -945,7 +1338,7 @@ job_feature_build() {
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     read -r -a args <<< "${FEATURE_FLAGS[$index]}"
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
-      cargo test --locked --manifest-path "$MANIFEST" \
+      run_with_sanitized_env cargo test --locked --manifest-path "$MANIFEST" \
       -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
     index=$((index + 1))
   done
@@ -968,7 +1361,8 @@ run_feature_line() {
   echo "==> 기능 줄: cargo test -p $pkg ${args[*]}"
   CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false \
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
-    cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
+    AF_TEST_CONTEXT="feature:$pkg" \
+    run_with_sanitized_env cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
     > "$out" 2>&1 || rc=$?
   cat "$out"
   cat "$out" >> "$WORK_DIR/feature.log"
@@ -1162,13 +1556,75 @@ record_group_counts() {
   printf -v "IGN_$group" '%s' "$i"
 }
 
+timing_guard_disabled() {
+  [ "${AF_TEST_TIME_GUARD_OFF:-0}" = 1 ] \
+    || [ "${AFDESK_B_OFF:-0}" = 1 ] \
+    || [ "${AF_B_OFF:-0}" = 1 ]
+}
+
+resolve_target_seconds() {
+  local val="${SERVER_TESTS_TARGET_SECONDS:-$TARGET_SECONDS}"
+  [[ "$val" =~ $NONNEG_COUNT_PATTERN ]] \
+    || die "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: '$val'"
+  EFFECTIVE_TARGET_SECONDS="$val"
+}
+
+slowest_tests_json() {
+  local report="$1" limit="$SLOWEST_TEST_LIMIT"
+  python3 - "$report" "$limit" <<'PY'
+import json
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+report = pathlib.Path(sys.argv[1])
+limit = int(sys.argv[2])
+rows = []
+for group in ("server", "other", "nested"):
+    path = report / group / "junit.xml"
+    if not path.is_file():
+        continue
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        continue
+    for case in root.iter("testcase"):
+        raw_time = case.attrib.get("time")
+        if raw_time is None:
+            continue
+        try:
+            seconds = float(raw_time)
+        except ValueError:
+            continue
+        if seconds < 0:
+            continue
+        rows.append({
+            "group": group,
+            "classname": case.attrib.get("classname", ""),
+            "name": case.attrib.get("name", ""),
+            "raw_seconds": seconds,
+        })
+rows.sort(key=lambda item: (-item["raw_seconds"], item["group"], item["classname"], item["name"]))
+top = [
+    {
+        "group": item["group"],
+        "classname": item["classname"],
+        "name": item["name"],
+        "seconds": round(item["raw_seconds"], 3),
+    }
+    for item in rows[:limit]
+]
+print(json.dumps(top, ensure_ascii=False))
+PY
+}
+
 write_timing_report() {
   local status="$1" init_dur="$2" report_start="$3" run_start="$4"
   local report_dir="$TARGET_DIR/nextest/default"
   local tsv="$report_dir/timings.tsv"
   local json="$report_dir/timings.json"
   local total_passed=0 total_failed=0 total_ignored=0
-  local total_state="ok" report_dur total_dur job
+  local total_state="ok" report_dur total_dur job slowest_json='[]' slowest_count=0
   local state_var dur_var pass_var fail_var ign_var
   local -a rows=()
   [ "$status" -eq 0 ] || total_state="fail"
@@ -1182,6 +1638,10 @@ write_timing_report() {
   done
   report_dur=$((SECONDS - report_start))
   total_dur=$((SECONDS - run_start))
+  if ! timing_guard_disabled; then
+    slowest_json="$(slowest_tests_json "$TARGET_DIR/nextest" 2>/dev/null || printf '[]')"
+    slowest_count="$(printf '%s' "$slowest_json" | jq -r 'length' 2>/dev/null || printf '0')"
+  fi
   rows+=("init	ok	$init_dur	0	0	0")
   for job in "${JOBS[@]}"; do
     state_var="STATE_$job"
@@ -1203,7 +1663,9 @@ write_timing_report() {
     --argjson exitCode "$status" \
     --argjson server "$SERVER_THREADS" \
     --argjson other "$OTHER_THREADS" \
-    --argjson nested "$NESTED_THREADS" '
+    --argjson nested "$NESTED_THREADS" \
+    --argjson targetSeconds "$EFFECTIVE_TARGET_SECONDS" \
+    --argjson slowestTests "$slowest_json" '
       [inputs | select(length > 0) | split("\t") | {
         phase: .[0],
         state: .[1],
@@ -1214,8 +1676,10 @@ write_timing_report() {
       }] | {
         schemaVersion: 1,
         exitCode: $exitCode,
+        targetSeconds: $targetSeconds,
         threads: { server: $server, other: $other, nested: $nested },
-        phases: .
+        phases: .,
+        slowestTests: $slowestTests
       }
     ' < <(printf '%s\n' "${rows[@]}") > "$json" \
     || { echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2; return 0; }
@@ -1223,7 +1687,14 @@ write_timing_report() {
   echo "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
   printf '%-14s %-8s %7s %7s %7s %7s\n' phase state seconds passed failed ignored
   printf '%s\n' "${rows[@]}" | awk -F '\t' '{ printf "%-14s %-8s %7s %7s %7s %7s\n", $1, $2, $3, $4, $5, $6 }'
+  if ! timing_guard_disabled && [ "$slowest_count" -gt 0 ]; then
+    echo "==> 가장 긴 시험 상위 ${SLOWEST_TEST_LIMIT}개:"
+    printf '%s' "$slowest_json" | jq -r '.[] | "  \(.seconds)s\t\(.group)\t\(.classname)\t\(.name)"'
+  fi
   echo "==> 시간 요약 파일: $tsv, $json"
+  if ! timing_guard_disabled && [ "$EFFECTIVE_TARGET_SECONDS" -gt 0 ] && [ "$total_dur" -gt "$EFFECTIVE_TARGET_SECONDS" ]; then
+    echo "경고: 전체 시험 시간 ${total_dur}초가 목표 ${EFFECTIVE_TARGET_SECONDS}초(CPU ${TARGET_REF_CPUS}개 기준, 현재 CPU ${DETECTED_CPUS}개)를 넘었습니다. 실패로 처리하지 않습니다." >&2
+  fi
 }
 
 resolve_threads() {
@@ -1237,6 +1708,7 @@ resolve_threads() {
     echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
   fi
   WARM_JOBS="$cpus"
+  DETECTED_CPUS="$cpus"
   if [ "$cpus" -ge 16 ]; then
     SERVER_THREADS=$((cpus * 8 / 9))
     OTHER_THREADS=$((cpus * 4 / 9))
@@ -1339,6 +1811,7 @@ run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   local run_start="$SECONDS" init_dur report_start
   resolve_server_bin_env
+  resolve_target_seconds
   resolve_threads
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
@@ -1363,6 +1836,7 @@ run_all() {
   mkdir -m 700 "${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   export AFDESK_TEST_DB_TEMPLATE_DIR="${TEST_TMP_DIR:-$WORK_DIR}/db-template"
   use_direct_git
+  setup_provider_block
   init_dur=$((SECONDS - run_start))
 
   while :; do
@@ -1409,6 +1883,7 @@ run_all() {
     echo "FAIL: 기능 줄을 돌리지 못했습니다: -p ${FEATURE_PKGS[$index]} ${FEATURE_FLAGS[$index]}" >&2
     index=$((index + 1))
   done
+  check_provider_block_hits || status=1
   write_timing_report "$status" "$init_dur" "$report_start" "$run_start"
   echo "==> [+${SECONDS}s] 모두 끝: 종료값 $status"
   return "$status"

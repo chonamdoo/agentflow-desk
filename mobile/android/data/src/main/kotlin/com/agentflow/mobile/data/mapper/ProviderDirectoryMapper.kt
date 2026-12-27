@@ -14,6 +14,7 @@ internal fun mapProviderDirectory(
     ProviderDirectory(
         descriptors.mapNotNull { descriptor ->
             val id = descriptor.id.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val runner = runners.firstOrNull { it.id.equals(id, ignoreCase = true) }?.capabilities
             ProviderEntry(
                 id = ProviderId(id),
                 displayName = descriptor.displayName.trim().ifEmpty { id },
@@ -21,7 +22,9 @@ internal fun mapProviderDirectory(
                 usesLogin = !descriptor.loginCommand.isNullOrBlank(),
                 accountCapabilities = descriptor.capabilities.toDomain(),
                 supportsReadOnly = descriptor.capabilities.readOnly,
-                supportsCompact = runners.firstOrNull { it.id.equals(id, ignoreCase = true) }?.capabilities?.compact,
+                supportsCompact = runner?.compact,
+                liveTodoStream = runner?.liveTodoStream ?: descriptor.capabilities.liveTodoStream,
+                liveSubagentStream = runner?.liveSubagentStream ?: descriptor.capabilities.liveSubagentStream,
             )
         }.distinctBy { it.id.wire.lowercase() }.toImmutableList(),
     )

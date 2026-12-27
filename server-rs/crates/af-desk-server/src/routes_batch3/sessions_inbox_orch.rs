@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, SavedChatAttachment,
-    register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
-    rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
+    AttachmentError, PendingUploads, register_saved_attachments_as_artifacts_on_db,
+    rehydrate_saved_attachments, rehydrate_saved_attachments_from_body, stage_session_uploads,
+    validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -721,6 +721,7 @@ struct TurnDispatchEnv<'a> {
     provenance: crate::policy_shadow::TurnProvenance,
     recall_scope: crate::approved_recall::RecallProjectScope,
     sender_device: Option<af_desk_db::held_queue::VerifiedSenderDevice>,
+    side_chat_delivery: Option<Value>,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
@@ -738,6 +739,7 @@ impl<'a> TurnDispatchEnv<'a> {
             provenance: crate::policy_shadow::TurnProvenance::for_actor(ctx.actor),
             recall_scope,
             sender_device,
+            side_chat_delivery: None,
         })
     }
 }
@@ -822,6 +824,269 @@ pub(crate) async fn interrupt_work_session(
     deliver_host_turn(db, &state.session, realtime, data_dir, action, json!({})).await
 }
 
+const SIDE_CHAT_DELIVER_MAX_CHARS: usize = SIDE_CHAT_QUESTION_MAX_CHARS;
+const SIDE_CHAT_IDEMPOTENCY_KEY_MAX_CHARS: usize = 128;
+const SIDE_CHAT_TITLE_MAX_CHARS: usize = 80;
+
+fn map_side_chat_delivery_status(raw: &str) -> &'static str {
+    match raw {
+        "running" | "starting" => "started",
+        "queued" => "queued",
+        "completed" => "completed",
+        "interrupted" => "interrupted",
+        _ => "failed",
+    }
+}
+
+fn sanitize_side_chat_title(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .map(|s| af_redact::strip_untrusted_control_and_bidi_chars(s, false))
+        .unwrap_or_default();
+    let redacted = af_redact::redact_text_secrets_untruncated_json(cleaned.trim());
+    let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated =
+        af_desk_db::validation::truncate_utf8_chars(&single_line, SIDE_CHAT_TITLE_MAX_CHARS);
+    if truncated.is_empty() {
+        "Side chat".to_string()
+    } else {
+        truncated.to_string()
+    }
+}
+
+pub async fn deliver_side_chat_message_to_parent(
+    db: &Arc<DeskDb>,
+    state: &Batch3State,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    side_chat_session_id: &str,
+    raw_message: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Value, (String, String)> {
+    let message = raw_message.trim();
+    if message.is_empty() || message.chars().count() > SIDE_CHAT_DELIVER_MAX_CHARS {
+        return Err((
+            "invalid_params".to_string(),
+            format!("`message` must be 1..={SIDE_CHAT_DELIVER_MAX_CHARS} characters"),
+        ));
+    }
+    if af_redact::contains_known_plaintext_secret_prefix(message)
+        || matches!(
+            af_redact::inspect_chat_markdown_for_persistence(message),
+            af_redact::SecretVerdict::Sensitive { .. }
+        )
+    {
+        return Err((
+            "secret_in_content".to_string(),
+            "`message` looks like it holds a secret; remove it and try again".to_string(),
+        ));
+    }
+    let clean_key = match idempotency_key {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > SIDE_CHAT_IDEMPOTENCY_KEY_MAX_CHARS
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err((
+                    "invalid_params".to_string(),
+                    format!(
+                        "`idempotencyKey` must be 1..={SIDE_CHAT_IDEMPOTENCY_KEY_MAX_CHARS} printable characters"
+                    ),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let side_id = side_chat_session_id.trim().to_string();
+    let message_owned = message.to_string();
+    let data_dir_check = data_dir.to_path_buf();
+    let verified = run_db(db, move |db| {
+        let side_chat = match db.get_session(&side_id) {
+            Ok(s) => s,
+            Err(DbError::NotFound { .. }) => {
+                return Err(DbError::NotFound {
+                    code: "session_not_found",
+                    message: "Side chat session was not found".to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        if side_chat.archived_at.is_some() || side_chat.status == "archived" {
+            return Err(DbError::Conflict {
+                code: "session_archived",
+                message: "Cannot deliver from an archived side chat".to_string(),
+            });
+        }
+        let Some(parent_id) =
+            crate::session_runner::verified_side_chat_parent_id(&side_chat).map(ToOwned::to_owned)
+        else {
+            return Err(DbError::Forbidden {
+                code: "not_side_chat",
+                message: "Only a verified side chat session can call deliver_to_parent".to_string(),
+            });
+        };
+        let parent = match db.get_session(&parent_id) {
+            Ok(s) => s,
+            Err(DbError::NotFound { .. }) => {
+                return Err(DbError::NotFound {
+                    code: "parent_session_not_found",
+                    message: "The parent conversation was deleted or does not exist".to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        parent.validate_wire_role()?;
+        if parent
+            .forked_from
+            .as_ref()
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+            == Some("side_chat")
+        {
+            return Err(DbError::Conflict {
+                code: "invalid_parent_session",
+                message: "Parent session cannot be another side chat".to_string(),
+            });
+        }
+        if parent.project_id != side_chat.project_id {
+            return Err(DbError::Forbidden {
+                code: "cross_project_parent_forbidden",
+                message: "Cannot deliver across different projects".to_string(),
+            });
+        }
+        if parent.archived_at.is_some() || parent.status == "archived" {
+            let code = if matches!(parent.role.as_str(), "pm" | "orchestrator") {
+                "role_session_archived"
+            } else {
+                "session_archived"
+            };
+            return Err(DbError::Conflict {
+                code,
+                message: "Cannot deliver to an archived parent conversation".to_string(),
+            });
+        }
+        if let Some(pid) = parent.project_id.as_deref() {
+            match db.get_project(pid) {
+                Ok(project) if project.archived_at.is_some() => {
+                    return Err(DbError::Conflict {
+                        code: "project_archived",
+                        message: "Cannot deliver to a parent conversation in an archived project"
+                            .to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(DbError::NotFound { .. }) => {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: "Parent project was deleted or does not exist".to_string(),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if session_violates_agy_read_only(db, &data_dir_check, &parent, None) {
+            return Err(agy_ro_conflict_err());
+        }
+        let active_or_latest_turn_id = db.resolve_side_chat_request_turn_id(&side_chat.id)?;
+        let side_prov_key = crate::policy_shadow::last_turn_provenance_key(&side_chat.id);
+        let side_prov = db
+            .get_policy_flag(&side_prov_key)?
+            .as_deref()
+            .and_then(crate::policy_shadow::TurnProvenance::decode)
+            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+        let side_actor = format!("session:{}", side_chat.id);
+        let delivery_prov = crate::policy_shadow::narrow_turn_provenance(
+            side_prov,
+            crate::policy_shadow::TurnProvenance::for_actor(&side_actor),
+        );
+        let title = sanitize_side_chat_title(side_chat.title.as_deref());
+        Ok((
+            side_chat.id,
+            parent.id,
+            title,
+            active_or_latest_turn_id,
+            side_actor,
+            delivery_prov,
+        ))
+    })
+    .await
+    .map_err(|err| dispatch_error_pair(err.into()))?;
+
+    let (side_id, parent_id, title, turn_id_opt, side_actor, delivery_prov) = verified;
+    let hash_input = match clean_key.as_deref() {
+        Some(key) => format!("{side_id}\0key\0{key}"),
+        None => {
+            let scope = turn_id_opt.as_deref().unwrap_or("none");
+            format!("{side_id}\0turn\0{scope}\0{message_owned}")
+        }
+    };
+    let digest = af_desk_db::write::sha256_lower_hex(hash_input.as_bytes());
+    let client_message_id = format!(
+        "{}{digest}",
+        af_desk_db::write_sessions::RESERVED_SIDE_CHAT_DELIVER_PREFIX
+    );
+    let short_id: String = side_id.chars().take(8).collect();
+    let formatted_text = format!("[From side chat {short_id}]\n\n{message_owned}");
+    let body = json!({
+        "input": { "text": formatted_text },
+        "clientMessageId": client_message_id,
+        "whenBusy": "queue",
+    });
+    let side_chat_delivery = json!({
+        "sessionId": side_id,
+        "title": title,
+        "turnId": turn_id_opt,
+    });
+    let env = TurnDispatchEnv {
+        db,
+        state: &state.session,
+        realtime,
+        data_dir,
+        actor: &side_actor,
+        provenance: delivery_prov,
+        recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
+        sender_device: None,
+        side_chat_delivery: Some(side_chat_delivery),
+    };
+    let lock = state.session_lock(&parent_id);
+    let _guard = lock.lock().await;
+    let dispatched = dispatch_session_turn_action_locked(
+        &env,
+        parent_id.clone(),
+        "messages".to_string(),
+        body,
+        (None, af_desk_db::write_sessions::TurnEffortPatch::Unchanged),
+        PendingUploads::default(),
+        (None, false, TurnOrigin::Host),
+    )
+    .await
+    .map_err(dispatch_error_pair)?;
+    let raw_status = dispatched
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("failed");
+    let delivery_status = map_side_chat_delivery_status(raw_status);
+    let duplicate = dispatched.get("duplicate").and_then(Value::as_bool) == Some(true);
+    let turn_id = dispatched
+        .get("turnId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let item_id = dispatched
+        .get("itemId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok(json!({
+        "parentSessionId": parent_id,
+        "sideChatSessionId": side_id,
+        "turnId": turn_id,
+        "itemId": item_id,
+        "deliveryStatus": delivery_status,
+        "duplicate": duplicate,
+        "clientMessageId": client_message_id,
+    }))
+}
+
 async fn deliver_host_turn(
     db: &Arc<DeskDb>,
     state: &Arc<crate::session_state::SessionRuntimeState>,
@@ -839,6 +1104,7 @@ async fn deliver_host_turn(
         provenance: crate::policy_shadow::TurnProvenance::for_actor("bot:pm_runtime"),
         recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         sender_device: None,
+        side_chat_delivery: None,
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -982,6 +1248,7 @@ async fn dispatch_session_turn_action_locked_inner(
     let actor_for_db = env.actor.to_string();
     let is_owner = crate::http_primitives::is_owner_approval_actor(env.actor);
     let sender_device_for_db = env.sender_device.clone();
+    let side_chat_delivery_for_db = env.side_chat_delivery.clone();
     let mut body = body;
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
@@ -1301,19 +1568,23 @@ async fn dispatch_session_turn_action_locked_inner(
                 key: &prov_key,
                 narrow: &narrow,
             };
-            db.append_session_turn_with_sender(
-                &sid_c,
-                &act,
-                &body,
-                models,
-                (
-                    role_guard.as_ref(),
-                    &prior,
-                    Some(&mut || pending.publish()),
-                    calls_bot,
-                ),
-                (origin, is_owner, sender_device_for_db.as_ref()),
-            )
+            if let Some(ref meta) = side_chat_delivery_for_db {
+                db.append_session_turn_from_side_chat(&sid_c, &body, role_guard.as_ref(), &prior, meta)
+            } else {
+                db.append_session_turn_with_sender(
+                    &sid_c,
+                    &act,
+                    &body,
+                    models,
+                    (
+                        role_guard.as_ref(),
+                        &prior,
+                        Some(&mut || pending.publish()),
+                        calls_bot,
+                    ),
+                    (origin, is_owner, sender_device_for_db.as_ref()),
+                )
+            }
         } else {
             db.append_session_turn_guarded(&sid_c, &act, &body, models, role_guard.as_ref(), origin)
         };
@@ -1629,33 +1900,39 @@ fn find_last_user_prompt(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,
-) -> (
-    String,
-    Vec<SavedChatAttachment>,
-    crate::policy_shadow::TurnProvenance,
-) {
-    if let Ok(mut messages) = db.list_items(session_id) {
-        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
-        let received_last = messages.iter().map(|rec| &rec.created_at).max();
-        for rec in messages.iter().rev() {
-            let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
-            if let Some(prompt) = extract_prompt_text(&rec.item) {
-                let sender = crate::policy_shadow::message_sender_db(
-                    db,
-                    session_id,
-                    &rec.turn_id,
-                    received_last == Some(&rec.created_at),
-                );
-                return (prompt, attachments, sender);
-            }
+) -> Result<(crate::restart_resume::ResumeInput, Option<String>), DbError> {
+    let mut messages = db.list_items(session_id)?;
+    let leftovers = db.archived_leftover_turn_ids(session_id)?;
+    let received_last = messages
+        .iter()
+        .filter(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"))
+        .map(|rec| rec.created_at.clone())
+        .max();
+    messages.retain(|rec| {
+        rec.item.get("kind").and_then(Value::as_str) == Some("user_message")
+            && !leftovers.contains(&rec.turn_id)
+    });
+    for rec in messages.iter().rev() {
+        let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
+        if let Some(prompt) = extract_prompt_text(&rec.item) {
+            let sender = crate::policy_shadow::message_sender_db(
+                db,
+                session_id,
+                &rec.turn_id,
+                received_last.as_ref() == Some(&rec.created_at),
+            );
+            return Ok(((prompt, attachments, sender), Some(rec.turn_id.clone())));
         }
     }
-    (
-        "Continue the previous task.".to_string(),
-        Vec::new(),
-        crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
-            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
-    )
+    Ok((
+        (
+            "Continue the previous task.".to_string(),
+            Vec::new(),
+            crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
+                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
+        ),
+        None,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -1956,6 +2233,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 provenance: crate::policy_shadow::TurnProvenance::for_actor("system:role_wake"),
                 recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
                 sender_device: None,
+                side_chat_delivery: None,
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -3448,6 +3726,11 @@ pub async fn handle(
             None
         };
         let create_force = force.clone();
+        if has_initial_turn
+            && let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body)
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let owner = conflicts::owner(ctx.actor)
             .ok()
             .map(|()| ctx.actor.to_owned());
@@ -4094,12 +4377,14 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let (fallback_prompt, fallback_turn_id) =
+                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec)?;
                     let ((last_prompt, last_attachments, last_sender), recovery_source) =
                         crate::restart_resume::input_after_restart(
                             db,
                             &sid_c,
                             &data_dir_for_rec,
-                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec),
+                            fallback_prompt,
                             extract_prompt_text,
                         )?;
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
@@ -4184,9 +4469,11 @@ pub async fn handle(
                         current.project_id.as_deref(),
                     )?;
                     let val = match recovery_source {
-                        crate::restart_resume::RecoverySource::Unchanged => {
-                            db.resume_session_recovery(&sid_c)?
-                        }
+                        crate::restart_resume::RecoverySource::Unchanged => db
+                            .resume_session_recovery_for_turn(
+                                &sid_c,
+                                fallback_turn_id.as_deref(),
+                            )?,
                         crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
                             db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
                         }
@@ -8277,6 +8564,7 @@ mod tests {
             provenance: crate::policy_shadow::TurnProvenance::for_actor("owner"),
             recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             sender_device: None,
+            side_chat_delivery: None,
         };
         super::dispatch_session_turn_action_locked(
             &env,

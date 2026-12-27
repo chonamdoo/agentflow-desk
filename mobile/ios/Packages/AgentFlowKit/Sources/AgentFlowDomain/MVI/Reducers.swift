@@ -3826,12 +3826,17 @@ public struct ProjectSessionReducer: MviReducer {
                   next.queuedMessages.contains(where: { $0.id == messageId }) else {
                 return ReduceResult(state: next)
             }
+            if let blocked = QueuedMessageBlock.resolve(messageId, in: next.queuedMessages).statusKo {
+                next.queueNotice = blocked
+                return ReduceResult(state: next)
+            }
             next.queueActionMessageId = messageId
             next.queueNotice = nil
             return ReduceResult(state: next, effects: [.postSendQueuedNow(sessionId: next.sessionId, messageId: messageId)])
 
         case .holdQueuedMessage(let messageId):
-            guard next.queuedMessages.contains(where: { $0.id == messageId }) else {
+            guard next.queuedMessages.contains(where: { $0.id == messageId }),
+                  QueuedMessageBlock.resolve(messageId, in: next.queuedMessages) == .open else {
                 return ReduceResult(state: next)
             }
             if next.heldQueuedMessageIds.contains(messageId) {
@@ -3847,6 +3852,10 @@ public struct ProjectSessionReducer: MviReducer {
                   !next.isOffline,
                   next.queueActionMessageId == nil,
                   let target = next.queuedMessages.first(where: { $0.id == messageId }) else {
+                return ReduceResult(state: next)
+            }
+            if target.isParkedByHost {
+                next.queueNotice = QueuedMessageBlock.parked.statusKo
                 return ReduceResult(state: next)
             }
             next.queueActionMessageId = messageId

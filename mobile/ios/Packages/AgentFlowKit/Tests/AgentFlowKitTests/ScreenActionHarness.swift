@@ -109,10 +109,11 @@ final class ScreenActionURLProtocol: URLProtocol, @unchecked Sendable {
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
         )!
-        server.finish(request) { [self] in
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
-            client?.urlProtocolDidFinishLoading(self)
+        nonisolated(unsafe) let loading = self
+        server.finish(request) {
+            loading.client?.urlProtocol(loading, didReceive: response, cacheStoragePolicy: .notAllowed)
+            loading.client?.urlProtocol(loading, didLoad: Data(reply.json.utf8))
+            loading.client?.urlProtocolDidFinishLoading(loading)
         }
     }
 }
@@ -146,6 +147,11 @@ final class HostedScreen {
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
     }
 
+    func show() {
+        window.orderFrontRegardless()
+        settle()
+    }
+
     func element(_ id: String) -> NSAccessibilityElementProtocol? {
         elements().first { ($0 as AnyObject).accessibilityIdentifier?() == id }
     }
@@ -162,6 +168,18 @@ final class HostedScreen {
     func press(_ id: String) -> Bool {
         settle()
         guard let target = element(id) as AnyObject?, target.isAccessibilityEnabled?() == true else { return false }
+        _ = target.accessibilityPerformPress?()
+        settle()
+        return true
+    }
+
+    @discardableResult
+    func press(label: String) -> Bool {
+        settle()
+        let target = elements().map { $0 as AnyObject }.first {
+            $0.accessibilityLabel?() == label && $0.isAccessibilityEnabled?() == true
+        }
+        guard let target else { return false }
         _ = target.accessibilityPerformPress?()
         settle()
         return true
@@ -194,7 +212,7 @@ final class HostedScreen {
 
     private func elements() -> [NSAccessibilityElementProtocol] {
         var found: [NSAccessibilityElementProtocol] = []
-        var queue: [Any] = [window]
+        var queue: [Any] = [window] + window.sheets
         while !queue.isEmpty {
             let next = queue.removeFirst()
             if let element = next as? NSAccessibilityElementProtocol { found.append(element) }

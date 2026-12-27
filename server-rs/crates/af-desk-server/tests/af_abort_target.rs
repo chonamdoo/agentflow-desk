@@ -4,19 +4,17 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_desk_server::server::{RunningServer, spawn_server_isolated};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const RUN_ID: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";
@@ -28,8 +26,7 @@ struct Harness {
     repo: String,
     args_log: PathBuf,
     port: u16,
-    state: Arc<ServerState>,
-    task: JoinHandle<()>,
+    server: RunningServer,
 }
 
 impl Harness {
@@ -46,8 +43,12 @@ impl Harness {
         let data_dir = root.join("home");
         let state_root = root.join("state-root");
         let repo_dir = root.join("repo");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
         fs::create_dir_all(&data_dir).expect("home");
         fs::create_dir_all(&state_root).expect("state-root");
+        fs::create_dir_all(&discovery_home).expect("discovery-home");
+        fs::create_dir_all(&discovery_bin).expect("discovery-bin");
         fs::create_dir_all(repo_dir.join(".git")).expect("repo .git");
 
         let args_log = root.join("af-argv.log");
@@ -74,13 +75,9 @@ impl Harness {
         )
         .expect("write tools.lock.json");
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let port = listener.local_addr().expect("addr").port();
         let cfg = Config {
             host: "127.0.0.1".to_string(),
-            port,
+            port: 0,
             token: TEST_TOKEN.to_string(),
             version: "0.7.10-abort".to_string(),
             host_mode: HostMode::Normal,
@@ -97,23 +94,16 @@ impl Harness {
             web_dir: None,
             migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
-        let state = Arc::new(
-            ServerState::from_config(cfg, port, None)
-                .await
-                .expect("from_config"),
-        );
-        let signals = ShutdownSignals::register().expect("signals");
-        let srv_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            let _ = serve_with_signals(listener, srv_state, signals).await;
-        });
+        let server = spawn_server_isolated(cfg, discovery_home, discovery_bin)
+            .await
+            .expect("spawn_server_isolated");
+        let port = server.port();
         Self {
             root,
             repo: repo_dir.display().to_string(),
             args_log,
             port,
-            state,
-            task,
+            server,
         }
     }
 
@@ -156,9 +146,8 @@ impl Harness {
             .collect()
     }
 
-    fn finish(self) {
-        self.task.abort();
-        self.state.release_lock();
+    async fn finish(self) {
+        self.server.shutdown().await;
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -175,7 +164,7 @@ async fn t11_abort_run_sends_abort_with_run() {
         h.recorded(),
         vec![format!("[abort][--run][{RUN_ID}]{{human=1}}")]
     );
-    h.finish();
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -200,7 +189,7 @@ async fn t12_abort_sends_request_target_and_card_origin() {
             "[abort][--origin][card:c-77]{human=1}".to_string(),
         ]
     );
-    h.finish();
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -289,7 +278,7 @@ async fn t13_untargeted_abort_is_rejected_without_calling_af() {
         "af must not be called: {:?}",
         h.recorded()
     );
-    h.finish();
+    h.finish().await;
 }
 
 #[tokio::test]
@@ -322,5 +311,5 @@ async fn t14_claim_close_follow_m1_and_gc_is_unavailable() {
             format!("[reconcile][--run][{RUN_ID}][--end-workers]{{human=1}}"),
         ]
     );
-    h.finish();
+    h.finish().await;
 }

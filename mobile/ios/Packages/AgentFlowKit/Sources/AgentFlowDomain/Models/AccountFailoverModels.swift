@@ -11,6 +11,7 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
     public let perAccountUsageSource: Bool
     public let latestVersionCheck: Bool
     public let optInAutoUpdate: Bool
+    public let readOnly: Bool?
 
     public init(
         officialLogin: Bool = false,
@@ -20,7 +21,8 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         concurrentMultiAccount: Bool = false,
         perAccountUsageSource: Bool = false,
         latestVersionCheck: Bool = false,
-        optInAutoUpdate: Bool = false
+        optInAutoUpdate: Bool = false,
+        readOnly: Bool? = nil
     ) {
         self.officialLogin = officialLogin
         self.identityVerification = identityVerification
@@ -30,6 +32,7 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         self.perAccountUsageSource = perAccountUsageSource
         self.latestVersionCheck = latestVersionCheck
         self.optInAutoUpdate = optInAutoUpdate
+        self.readOnly = readOnly
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -41,6 +44,7 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         case perAccountUsageSource
         case latestVersionCheck
         case optInAutoUpdate
+        case readOnly
     }
 
     public init(from decoder: Decoder) throws {
@@ -53,6 +57,7 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         self.perAccountUsageSource = try container.decodeIfPresent(Bool.self, forKey: .perAccountUsageSource) ?? false
         self.latestVersionCheck = try container.decodeIfPresent(Bool.self, forKey: .latestVersionCheck) ?? false
         self.optInAutoUpdate = try container.decodeIfPresent(Bool.self, forKey: .optInAutoUpdate) ?? false
+        self.readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly)
     }
 
     public var supportsMultiAccount: Bool {
@@ -221,6 +226,7 @@ public struct AccountFailoverSnapshot: Sendable, Equatable {
     public let policies: [ProviderId: ProviderFailoverPolicyData]
     public let accounts: [ProviderAccountItem]
     public let allowConversationAccountSwitch: Bool
+    public let allowAccountManagement: Bool
     public let multiAccountLoginAvailable: Bool
     public let providerCapabilities: [ProviderId: ProviderAccountCapabilities]
     public let providers: ProviderDirectory
@@ -230,8 +236,10 @@ public struct AccountFailoverSnapshot: Sendable, Equatable {
         allowConversationAccountSwitch: Bool = false,
         multiAccountLoginAvailable: Bool = false,
         providerCapabilities: [ProviderId: ProviderAccountCapabilities] = [:],
-        providers: ProviderDirectory = ProviderDirectory()
+        providers: ProviderDirectory = ProviderDirectory(),
+        allowAccountManagement: Bool = false
     ) {
+        self.allowAccountManagement = allowAccountManagement
         self.providers = providers
         self.policies = policies
         self.accounts = accounts
@@ -291,6 +299,7 @@ public struct AccountFailoverSettingsSlice: Sendable, Equatable {
     public let errorMessage: String?
     public let slices: [ProviderFailoverSlice]
     public let allowConversationAccountSwitch: Bool
+    public let allowAccountManagement: Bool
     public let multiAccountLoginAvailable: Bool
     public let selectedNewChatAccounts: [ProviderId: String]
     public let isProviderListMissing: Bool
@@ -301,8 +310,10 @@ public struct AccountFailoverSettingsSlice: Sendable, Equatable {
         allowConversationAccountSwitch: Bool = false,
         multiAccountLoginAvailable: Bool = false,
         selectedNewChatAccounts: [ProviderId: String] = [:],
-        isProviderListMissing: Bool = false
+        isProviderListMissing: Bool = false,
+        allowAccountManagement: Bool = false
     ) {
+        self.allowAccountManagement = allowAccountManagement
         self.isProviderListMissing = isProviderListMissing
         self.isLoading = isLoading
         self.errorMessage = errorMessage
@@ -436,8 +447,9 @@ public enum AccountFailoverProjection {
             let providerAccounts = snapshot.accounts
                 .filter { $0.provider == provider }
                 .sorted { lhs, rhs in
-                    let lOrd = lhs.defaultDisplayNumber ?? (lhs.priority + 1)
-                    let rOrd = rhs.defaultDisplayNumber ?? (rhs.priority + 1)
+                    if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                    let lOrd = lhs.defaultDisplayNumber ?? Int.max
+                    let rOrd = rhs.defaultDisplayNumber ?? Int.max
                     return lOrd != rOrd ? lOrd < rOrd : lhs.id < rhs.id
                 }
             let reported = snapshot.providerCapabilities[provider]
@@ -534,7 +546,8 @@ public struct AccountFailoverState: Sendable, Equatable {
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
             multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
-            selectedNewChatAccounts: selectedNewChatAccounts
+            selectedNewChatAccounts: selectedNewChatAccounts,
+            allowAccountManagement: snapshot.allowAccountManagement
         )
         self.activeFailoverToast = activeFailoverToast
         self.activeLimitNotice = activeLimitNotice
@@ -548,7 +561,8 @@ public struct AccountFailoverState: Sendable, Equatable {
             allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
             multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
             selectedNewChatAccounts: selectedNewChatAccounts,
-            isProviderListMissing: hasLoadedSnapshot && snapshot.providers.entries.isEmpty
+            isProviderListMissing: hasLoadedSnapshot && snapshot.providers.entries.isEmpty,
+            allowAccountManagement: snapshot.allowAccountManagement
         )
     }
 }
@@ -585,7 +599,8 @@ public struct AccountFailoverReducer: MviReducer {
                 allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
                 multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
                 providerCapabilities: snapshot.providerCapabilities,
-                providers: snapshot.providers
+                providers: snapshot.providers,
+                allowAccountManagement: snapshot.allowAccountManagement
             )
             if !snapshot.allowConversationAccountSwitch {
                 next.selectedNewChatAccounts = [:]

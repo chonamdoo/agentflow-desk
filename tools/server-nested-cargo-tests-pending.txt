@@ -1,0 +1,12 @@
+server-rs/crates/af-desk-server/tests/host_boot_hold_and_adopt.rs	builds desk-skills via cargo when skills-sync feature is enabled
+server-rs/crates/af-desk-server/tests/oncall_repro_e2e.rs	builds af-skill-eval-loop via cargo if binary is absent
+server-rs/crates/af-desk-server/tests/qa_codemode_mcp_e2e.rs	fallback cargo build when AFDESK_JOURNEY_RUNNER_BIN is unset
+server-rs/crates/af-desk-server/tests/s8_bundle_5/qa_node_report_evidence_real_node_e2e.rs	fallback cargo build when AFDESK_QA_NODE_BIN is unset
+server-rs/crates/af-desk-server/tests/skills_sync_e2e.rs	builds desk-skills via cargo for skills-sync feature test
+server-rs/crates/af-desk-server/tests/support/server_bin.rs	fallback cargo build when AFDESK_SERVER_BIN and CARGO_BIN_EXE_af-desk-server are unset
+server-rs/crates/af-desk-tools/tests/prebuilt_test_binaries.rs	runs cargo test --no-run against temporary fixture crate
+server-rs/crates/af-desk-tools/tests/settings_effect_gate.rs	runs cargo test --no-run against temporary fixture crate
+server-rs/crates/af-journey-runner/tests/j09_fake_cost.rs	fallback cargo build when AFDESK_SERVER_BIN is unset
+server-rs/crates/af-journey-runner/tests/journey_l1_core.rs	fallback cargo build when AFDESK_SERVER_BIN is unset
+server-rs/crates/af-journey-runner/tests/journey_l1_sandbox.rs	fallback cargo build when AFDESK_SERVER_BIN is unset
+server-rs/crates/af-skills-sync/tests/common/mod.rs	fallback cargo build when AFDESK_DESK_SKILLS_BIN is unset

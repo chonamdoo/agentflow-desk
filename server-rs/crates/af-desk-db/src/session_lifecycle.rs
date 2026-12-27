@@ -1,4 +1,8 @@
 use crate::migrate::DeskDb;
+use crate::settings::{
+    DefaultProviderKind, default_settings_json, read_settings_json,
+    resolve_default_provider_for_kind,
+};
 use af_desk_db_core::DbError;
 use af_desk_db_core::UsageInitiatorKind;
 use af_desk_db_core::models::SessionRecord;
@@ -6,9 +10,15 @@ use af_desk_db_sessions::SessionsDb;
 pub use af_desk_db_sessions::session_lifecycle::*;
 use serde_json::Value;
 
-const DEFAULT_TRIAGE_PROVIDER: &str = "codex";
-
 impl DeskDb {
+    fn default_triage_provider(&self) -> String {
+        let settings = self
+            .data_dir()
+            .map(read_settings_json)
+            .unwrap_or_else(default_settings_json);
+        resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings)
+    }
+
     pub fn report_triage_ready(
         &self,
         project_id: &str,
@@ -17,6 +27,7 @@ impl DeskDb {
         body: &Value,
         initiator: UsageInitiatorKind,
     ) -> Result<(Value, i64), DbError> {
+        let default_provider = self.default_triage_provider();
         SessionsDb(&self.handle).report_triage_ready(
             project_id,
             issue_number,
@@ -26,7 +37,7 @@ impl DeskDb {
             TriageDeps {
                 create_session: crate::write_sessions::create_session_on_conn,
                 get_inbox: crate::read::get_inbox_item_on_conn,
-                default_provider: DEFAULT_TRIAGE_PROVIDER,
+                default_provider,
             },
         )
     }
@@ -37,6 +48,7 @@ impl DeskDb {
         body: &Value,
         initiator: UsageInitiatorKind,
     ) -> Result<(Value, i64), DbError> {
+        let default_provider = self.default_triage_provider();
         SessionsDb(&self.handle).accept_triage_inbox_item(
             item_id,
             body,
@@ -44,7 +56,7 @@ impl DeskDb {
             TriageDeps {
                 create_session: crate::write_sessions::create_session_on_conn,
                 get_inbox: crate::read::get_inbox_item_on_conn,
-                default_provider: DEFAULT_TRIAGE_PROVIDER,
+                default_provider,
             },
         )
     }
