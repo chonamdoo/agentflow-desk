@@ -2640,6 +2640,7 @@ pub struct DeskApp {
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
     cloud_hosts_load_error: Option<String>,
+    pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
     remote_attach_progress: Option<RemoteAttachProgress>,
     remote_attach_attempt_gen: Arc<AtomicU64>,
@@ -2982,16 +2983,14 @@ impl DeskApp {
     }
 
     fn retry_from_server_error(&mut self, cx: &mut Context<Self>) {
-        if self.cloud_hosts_load_error.is_some() {
+        if self.pending_startup_target_resolution {
             self.reload_cloud_hosts_registry();
             if let Some(err) = self.cloud_hosts_load_error.clone() {
                 self.server_error = Some(err);
                 cx.notify();
                 return;
             }
-            if let Some(reg_path) = &self.cloud_registry_path
-                && uses_saved_startup_target(&self.args)
-            {
+            if let Some(reg_path) = &self.cloud_registry_path {
                 let mut candidate_args = self.args.clone();
                 match apply_saved_startup_target(&mut candidate_args, &self.cloud_hosts_registry) {
                     Ok(true) => {
@@ -3004,12 +3003,15 @@ impl DeskApp {
                             cx.notify();
                             return;
                         }
+                        self.pending_startup_target_resolution = false;
                         self.server_error = None;
                         self.args = candidate_args;
                         self.start_remote_attach_retry(cx);
                         return;
                     }
-                    Ok(false) => {}
+                    Ok(false) => {
+                        self.pending_startup_target_resolution = false;
+                    }
                     Err(err) => {
                         let msg = format!(
                             "호스트 목록을 읽지 못했습니다 ({}): {err}",
@@ -3021,6 +3023,8 @@ impl DeskApp {
                         return;
                     }
                 }
+            } else {
+                self.pending_startup_target_resolution = false;
             }
         }
         self.server_error = None;
@@ -3081,6 +3085,7 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        self.pending_startup_target_resolution = false;
         self.remote_attach_attempt_gen
             .fetch_add(1, Ordering::AcqRel);
         self.remote_attach_progress = None;
@@ -3126,6 +3131,7 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        self.pending_startup_target_resolution = false;
         self.args = candidate_args;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
@@ -5897,6 +5903,8 @@ impl DeskApp {
                     )),
                 ),
             };
+        let pending_startup_target_resolution =
+            uses_saved_startup_target(args) && cloud_hosts_load_error.is_some();
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5921,6 +5929,7 @@ impl DeskApp {
             cloud_registry_path,
             cloud_hosts_registry,
             cloud_hosts_load_error: cloud_hosts_load_error.clone(),
+            pending_startup_target_resolution,
             show_target_switcher_menu: false,
             remote_attach_progress: initial_remote_attach_progress,
             remote_attach_attempt_gen: Arc::new(AtomicU64::new(0)),
@@ -26275,18 +26284,9 @@ impl Render for DeskApp {
             });
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
-            let backend = self.backend.clone();
             let ui_tx = self.backend.ui_tx.clone();
-            let args = self.args.clone();
-            let is_remote = self.args.is_remote_mode()
-                || self.args.remote_ssh.is_some()
-                || self.connection_mode.is_remote();
             move || {
-                if is_remote {
-                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                } else {
-                    backend.retry_discovery(args.clone());
-                }
+                let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
             }
         }) {
             workspace_col = workspace_col.child(banner);
@@ -27137,14 +27137,10 @@ pub fn run() -> Result<()> {
             }
             RegistryLoadOutcome::NotFound => {}
             RegistryLoadOutcome::Failed { path, reason } => {
-                let msg = format!(
+                startup_registry_error = Some(format!(
                     "호스트 목록을 읽지 못했습니다 ({}): {reason}",
                     path.display()
-                );
-                if args.bench_report.is_some() {
-                    bail!("{msg}");
-                }
-                startup_registry_error = Some(msg);
+                ));
             }
         }
     }

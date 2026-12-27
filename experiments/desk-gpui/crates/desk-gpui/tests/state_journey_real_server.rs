@@ -945,6 +945,8 @@ impl LiveGpuiWindow {
             std::ffi::OsStr::new("desk-gpui"),
             std::ffi::OsStr::new("--home"),
             client_home.as_os_str(),
+            std::ffi::OsStr::new("--port"),
+            std::ffi::OsStr::new("0"),
         ]);
         let backend = Arc::new(
             BackendController::new(Arc::clone(runtime), ui_tx)
@@ -2568,8 +2570,13 @@ async fn run_cloud_host_registry_journey(
                         "switch_to_local_target overwrote corrupt cloud-hosts.json".to_owned()
                     );
                 }
-                if !matches!(this.action_notice, Some((_, true))) {
-                    return Err("switch_to_local_target cleared error action_notice".to_owned());
+                match &this.action_notice {
+                    Some((msg, true)) if msg.contains("호스트 목록을 읽지 못해 저장을 거부했습니다") => {}
+                    other => {
+                        return Err(format!(
+                            "switch_to_local_target did not report persist refusal: {other:?}"
+                        ));
+                    }
                 }
 
                 this.switch_to_cloud_profile(linux, cx);
@@ -2580,14 +2587,22 @@ async fn run_cloud_host_registry_journey(
                         "switch_to_cloud_profile overwrote corrupt cloud-hosts.json".to_owned()
                     );
                 }
-                if !matches!(this.action_notice, Some((_, true))) {
-                    return Err("switch_to_cloud_profile cleared error action_notice".to_owned());
+                match &this.action_notice {
+                    Some((msg, true)) if msg.contains("호스트 목록을 읽지 못해 저장을 거부했습니다") => {}
+                    other => {
+                        return Err(format!(
+                            "switch_to_cloud_profile did not report persist refusal: {other:?}"
+                        ));
+                    }
                 }
 
-                if this.persist_cloud_hosts_registry().is_ok() {
-                    return Err(
-                        "persist_cloud_hosts_registry should fail on corrupt file".to_owned()
-                    );
+                match this.persist_cloud_hosts_registry() {
+                    Err(err) if err.to_string().contains("호스트 목록을 읽지 못해 저장을 거부했습니다") => {}
+                    other => {
+                        return Err(format!(
+                            "persist_cloud_hosts_registry unexpected result on corrupt file: {other:?}"
+                        ));
+                    }
                 }
                 let after_persist = fs::read_to_string(&reg_path)
                     .map_err(|e| format!("read after persist attempt: {e}"))?;
@@ -2596,6 +2611,110 @@ async fn run_cloud_host_registry_journey(
                         "persist_cloud_hosts_registry overwrote corrupt cloud-hosts.json"
                             .to_owned(),
                     );
+                }
+
+                let original_args = this.args.clone();
+                let original_pending = this.pending_startup_target_resolution;
+                let original_server_error = this.server_error.clone();
+                let original_notice = this.action_notice.clone();
+                let original_progress = this.remote_attach_progress.clone();
+                let original_registry = this.cloud_hosts_registry.clone();
+
+                let step_result: Result<(), String> = (|| {
+                    this.args = Args::parse_from(["desk-gpui"]);
+                    this.pending_startup_target_resolution = true;
+                    this.server_error = None;
+                    this.retry_from_server_error(cx);
+                    if !this.pending_startup_target_resolution {
+                        return Err(
+                            "retry_from_server_error cleared pending flag while registry corrupt"
+                                .to_owned(),
+                        );
+                    }
+                    match &this.server_error {
+                        Some(msg)
+                            if msg.contains("호스트 목록을 읽지 못했습니다")
+                                && msg.contains("cloud-hosts.json") => {}
+                        other => {
+                            return Err(format!(
+                                "expected retry_from_server_error to keep registry error, got {other:?}"
+                            ));
+                        }
+                    }
+
+                    let repaired_remote = r#"{
+                        "activeTarget": "home-linux",
+                        "hosts": [{
+                            "id": "home-linux",
+                            "label": "집 리눅스",
+                            "destination": "ops@100.64.10.2",
+                            "provider": "linux-host"
+                        }]
+                    }"#;
+                    fs::write(&reg_path, repaired_remote)
+                        .map_err(|e| format!("write repaired remote registry: {e}"))?;
+                    this.reload_cloud_hosts_registry();
+                    if !this.pending_startup_target_resolution {
+                        return Err(
+                            "reload_cloud_hosts_registry must not clear pending_startup_target_resolution"
+                                .to_owned(),
+                        );
+                    }
+                    this.retry_from_server_error(cx);
+                    if this.pending_startup_target_resolution {
+                        return Err(
+                            "retry_from_server_error should clear pending flag after applying remote target"
+                                .to_owned(),
+                        );
+                    }
+                    if this.args.remote_ssh.as_deref() != Some("ops@100.64.10.2") {
+                        return Err(format!(
+                            "expected remote target ops@100.64.10.2, got {:?}",
+                            this.args.remote_ssh
+                        ));
+                    }
+                    if this.server_error.is_some() {
+                        return Err(format!(
+                            "expected server_error cleared after applying remote target, got {:?}",
+                            this.server_error
+                        ));
+                    }
+
+                    this.remote_attach_attempt_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    this.remote_attach_progress = None;
+                    fs::write(&reg_path, corrupt)
+                        .map_err(|e| format!("rewrite corrupt json for explicit home check: {e}"))?;
+                    this.args = original_args.clone();
+                    this.pending_startup_target_resolution = false;
+                    this.cloud_hosts_load_error = Some("corrupt".to_owned());
+                    this.server_error = Some("previous error".to_owned());
+                    this.retry_from_server_error(cx);
+                    if this.server_error.is_some() {
+                        return Err(format!(
+                            "explicit --home retry should not be blocked by corrupt registry, got {:?}",
+                            this.server_error
+                        ));
+                    }
+                    if this.cloud_hosts_load_error.is_none() {
+                        return Err(
+                            "explicit --home retry should preserve cloud_hosts_load_error".to_owned(),
+                        );
+                    }
+                    Ok(())
+                })();
+
+                this.remote_attach_attempt_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                this.args = original_args;
+                this.pending_startup_target_resolution = original_pending;
+                this.server_error = original_server_error;
+                this.action_notice = original_notice;
+                this.remote_attach_progress = original_progress;
+                this.cloud_hosts_registry = original_registry;
+
+                if let Err(err) = step_result {
+                    return Err(err);
                 }
                 Ok(())
             })

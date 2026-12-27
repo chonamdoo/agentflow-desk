@@ -175,6 +175,20 @@ pub struct CloudHostsRegistry {
 }
 
 impl CloudHostsRegistry {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen_ids = std::collections::HashSet::new();
+        for host in &self.hosts {
+            let id = host.id.trim();
+            if id.is_empty() {
+                anyhow::bail!("host profile id must not be empty");
+            }
+            if !seen_ids.insert(id) {
+                anyhow::bail!("duplicate host profile id '{id}'");
+            }
+        }
+        self.validate_active_target()
+    }
+
     pub fn validate_active_target(&self) -> Result<()> {
         let Some(target) = non_empty_trimmed(self.active_target.as_deref()) else {
             return Ok(());
@@ -201,7 +215,8 @@ impl CloudHostsRegistry {
 
     #[cfg(test)]
     pub fn profile_by_id(&self, id: &str) -> Option<&CloudHostProfile> {
-        self.hosts.iter().find(|h| h.id == id)
+        let target = id.trim();
+        self.hosts.iter().find(|h| h.id.trim() == target)
     }
 
     pub fn profile_for_destination(&self, destination: &str) -> Option<&CloudHostProfile> {
@@ -221,7 +236,8 @@ impl CloudHostsRegistry {
     }
 
     pub fn upsert_profile(&mut self, profile: CloudHostProfile) {
-        if let Some(existing) = self.hosts.iter_mut().find(|h| h.id == profile.id) {
+        let target = profile.id.trim();
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.id.trim() == target) {
             *existing = profile;
         } else {
             self.hosts.push(profile);
@@ -275,7 +291,7 @@ pub fn load_registry_checked(path: &Path) -> RegistryLoadOutcome {
             };
         }
     };
-    if let Err(err) = registry.validate_active_target() {
+    if let Err(err) = registry.validate() {
         return RegistryLoadOutcome::Failed {
             path: path.to_path_buf(),
             reason: err.to_string(),
@@ -290,6 +306,7 @@ pub fn load_registry(path: &Path) -> Result<CloudHostsRegistry> {
 }
 
 pub fn save_registry_atomic(path: &Path, registry: &CloudHostsRegistry) -> Result<()> {
+    registry.validate()?;
     let parent = path
         .parent()
         .context("cloud-hosts.json must have a parent directory")?;
@@ -670,6 +687,55 @@ mod tests {
             RegistryLoadOutcome::Failed { ref path, .. } if path == &empty_dest_target
         ));
         assert!(load_registry(&empty_dest_target).is_err());
+
+        let dup_ids = dir.join("duplicate-ids.json");
+        fs::write(
+            &dup_ids,
+            r#"{"activeTarget":"local","hosts":[{"id":" prod ","label":"Prod 1","destination":"a@100.64.0.1"},{"id":"prod","label":"Prod 2","destination":"b@100.64.0.2"}]}"#,
+        )
+        .expect("write duplicate ids");
+        assert!(matches!(
+            load_registry_checked(&dup_ids),
+            RegistryLoadOutcome::Failed { ref path, ref reason }
+                if path == &dup_ids && reason.contains("duplicate host profile id 'prod'")
+        ));
+        assert!(load_registry(&dup_ids).is_err());
+
+        let blank_id = dir.join("blank-id.json");
+        fs::write(
+            &blank_id,
+            r#"{"activeTarget":"local","hosts":[{"id":"   ","label":"Blank ID","destination":"a@100.64.0.1"}]}"#,
+        )
+        .expect("write blank id");
+        assert!(matches!(
+            load_registry_checked(&blank_id),
+            RegistryLoadOutcome::Failed { ref path, ref reason }
+                if path == &blank_id && reason.contains("must not be empty")
+        ));
+        assert!(load_registry(&blank_id).is_err());
+
+        let mut dup_reg = CloudHostsRegistry::default();
+        let mut p1 = sample_profile();
+        p1.id = " prod ".to_string();
+        let mut p2 = sample_profile();
+        p2.id = "prod".to_string();
+        dup_reg.hosts.push(p1);
+        dup_reg.hosts.push(p2);
+        assert!(save_registry_atomic(&dir.join("reject-dup.json"), &dup_reg).is_err());
+
+        let mut upsert_reg = CloudHostsRegistry::default();
+        let mut initial = sample_profile();
+        initial.id = "prod".to_string();
+        upsert_reg.upsert_profile(initial);
+        let mut trimmed_update = sample_profile();
+        trimmed_update.id = " prod ".to_string();
+        trimmed_update.label = "Updated".to_string();
+        upsert_reg.upsert_profile(trimmed_update);
+        assert_eq!(upsert_reg.hosts.len(), 1);
+        assert_eq!(
+            upsert_reg.profile_by_id("prod").map(|p| p.label.as_str()),
+            Some("Updated")
+        );
 
         #[cfg(unix)]
         {
