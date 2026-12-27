@@ -53,10 +53,10 @@ atomic_write() {
   local content="$3"
   local dir tmp
   dir=$(dirname "$target")
-  mkdir -p "$dir"
-  tmp=$(mktemp "$dir/.tmp.XXXXXX")
-  printf '%s\n' "$content" > "$tmp"
-  chmod "$mode" "$tmp"
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.tmp.XXXXXX") || return 1
+  printf '%s\n' "$content" > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$target"
 }
 
@@ -197,10 +197,17 @@ assert_data_secret_dir_empty() {
   local name="$1"
   local data_dir="$DATA_MOUNT/desk-home/$name"
   local root_dir="$BINDING_DIR/$name"
+  local found=""
   assert_safe_mount_path "$data_dir" || return 1
-  if [ -d "$data_dir" ] && [ -n "$(find "$data_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-    echo "afdesk-hostctl: refusing non-empty $data_dir; move existing credentials to $root_dir, verify $data_dir is empty, and revoke/re-login credentials that may remain in prior 28-day /data snapshots" >&2
-    return 1
+  if [ -d "$data_dir" ]; then
+    if ! found=$(find "$data_dir" -mindepth 1 -maxdepth 1 -print -quit); then
+      echo "afdesk-hostctl: failed to inspect $data_dir" >&2
+      return 1
+    fi
+    if [ -n "$found" ]; then
+      echo "afdesk-hostctl: refusing non-empty $data_dir; move existing credentials to $root_dir, verify $data_dir is empty, and revoke/re-login credentials that may remain in prior 28-day /data snapshots" >&2
+      return 1
+    fi
   fi
 }
 
@@ -253,9 +260,8 @@ ensure_desk_home_private() {
     printf 'make-private %s\n' "$DESK_HOME_BIND_TARGET" >> "$ROOT/mock-binds.log"
     return 0
   fi
-  if mountpoint -q "$DESK_HOME_BIND_TARGET" 2>/dev/null; then
-    mount --make-private "$DESK_HOME_BIND_TARGET"
-  fi
+  mountpoint -q "$DESK_HOME_BIND_TARGET" 2>/dev/null || return 1
+  mount --make-private "$DESK_HOME_BIND_TARGET"
 }
 
 is_secret_dir_mounted_from_root() {
@@ -288,9 +294,16 @@ ensure_root_secret_dir_bind_rw() {
       echo "afdesk-hostctl: unexpected mountpoint at $bind_target (expected $root_dir)" >&2
       return 1
     fi
-    if [ -d "$bind_target" ] && [ -n "$(find "$bind_target" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-      echo "afdesk-hostctl: refusing to mount $root_dir over non-empty $bind_target; move existing credentials to $root_dir, verify $bind_target is empty, and revoke/re-login credentials that may remain in prior 28-day /data snapshots" >&2
-      return 1
+    if [ -d "$bind_target" ]; then
+      local found=""
+      if ! found=$(find "$bind_target" -mindepth 1 -maxdepth 1 -print -quit); then
+        echo "afdesk-hostctl: failed to inspect $bind_target" >&2
+        return 1
+      fi
+      if [ -n "$found" ]; then
+        echo "afdesk-hostctl: refusing to mount $root_dir over non-empty $bind_target; move existing credentials to $root_dir, verify $bind_target is empty, and revoke/re-login credentials that may remain in prior 28-day /data snapshots" >&2
+        return 1
+      fi
     fi
     if [ ! -d "$bind_target" ]; then
       mkdir "$bind_target" || return 1
@@ -456,9 +469,10 @@ enter_quarantine() {
     mount_data_ro || true
     ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "ro" || true
     if [ ! -L "$DESK_HOME_BIND_TARGET" ]; then
-      ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "ro" || true
-      if ensure_desk_home_private; then
-        desk_private=1
+      if ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "ro"; then
+        if ensure_desk_home_private; then
+          desk_private=1
+        fi
       fi
     fi
   fi
@@ -636,6 +650,7 @@ cmd_adopt_begin() {
   fi
   assert_server_stopped
   rm -f "$START_OK_FILE"
+  local meta=""
   if ! {
     mount_data_rw &&
     ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw" &&
@@ -646,22 +661,21 @@ cmd_adopt_begin() {
     assert_data_secret_dir_empty "agy-gated" &&
     ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" &&
     ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" &&
-    verify_all_secret_dir_mounts
-  }; then
-    enter_quarantine "adopt-begin failed"
-    exit 1
-  fi
-  local meta
-  meta=$(python3 - "$retired_id" <<'PY'
+    verify_all_secret_dir_mounts &&
+    meta=$(python3 - "$retired_id" <<'PY'
 import datetime, json, sys
 print(json.dumps({
     "originalRetired": sys.argv[1],
     "startedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
 }))
 PY
-)
-  atomic_write "$RETIREMENT_FILE" 0644 "$meta"
-  atomic_write "$MODE_FILE" 0644 "adopting"
+) &&
+    atomic_write "$RETIREMENT_FILE" 0644 "$meta" &&
+    atomic_write "$MODE_FILE" 0644 "adopting"
+  }; then
+    enter_quarantine "adopt-begin failed"
+    exit 1
+  fi
 }
 
 cmd_adopt_commit() {
@@ -711,6 +725,10 @@ cmd_sync_secret_mounts() {
     exit 1
   fi
   assert_server_stopped
+  local had_start_ok=0
+  if [ -f "$START_OK_FILE" ]; then
+    had_start_ok=1
+  fi
   rm -f "$START_OK_FILE"
   assert_safe_mount_path "$DESK_HOME_BIND_TARGET"
   if [ "$TEST_MODE" -eq 0 ]; then
@@ -730,12 +748,15 @@ cmd_sync_secret_mounts() {
   ensure_root_secret_dir_bind_rw "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET"
   ensure_root_secret_dir_bind_rw "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET"
   verify_all_secret_dir_mounts
-  atomic_write "$START_OK_FILE" 0644 "ok"
+  if [ "$had_start_ok" -eq 1 ]; then
+    recover_before_start
+    atomic_write "$START_OK_FILE" 0644 "ok"
+  fi
 }
 
 main() {
   if [ "$#" -lt 1 ]; then
-    echo "Usage: afdesk-hostctl <boot-guard|status|resume|adopt-begin|adopt-commit|deploy|rollback|deploy-recover>" >&2
+    echo "Usage: afdesk-hostctl <boot-guard|status|resume|adopt-begin|adopt-commit|deploy|rollback|deploy-recover|sync-secret-mounts>" >&2
     exit 2
   fi
   local sub="$1"

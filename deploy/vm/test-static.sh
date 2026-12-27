@@ -539,8 +539,8 @@ fi
 
 H_NE_PROF="$TMP_DIR/h-nonempty-profiles"
 setup_mock_host "$H_NE_PROF" "mid-1" "vol-nep-1" "mid-1" "vol-nep-1"
-mkdir -p "$H_NE_PROF/home/afdesk/.agentflow-desk/profiles"
-printf '{"token":"legacy"}\n' > "$H_NE_PROF/home/afdesk/.agentflow-desk/profiles/oauth.json"
+mkdir -p "$H_NE_PROF/data/desk-home/profiles" "$H_NE_PROF/home/afdesk/.agentflow-desk/profiles"
+printf '{"token":"legacy"}\n' > "$H_NE_PROF/data/desk-home/profiles/oauth.json"
 NE_PROF_ERR="$TMP_DIR/ne-prof.err"
 if run_hostctl "$H_NE_PROF" boot-guard 2>"$NE_PROF_ERR"; then
   fail "hostctl boot-guard: must refuse non-empty profiles mountpoint"
@@ -554,8 +554,8 @@ fi
 
 H_NE_AGY="$TMP_DIR/h-nonempty-agy"
 setup_mock_host "$H_NE_AGY" "mid-1" "vol-nea-1" "mid-1" "vol-nea-1"
-mkdir -p "$H_NE_AGY/home/afdesk/.agentflow-desk/agy-gated"
-printf '{"session":"legacy"}\n' > "$H_NE_AGY/home/afdesk/.agentflow-desk/agy-gated/state.json"
+mkdir -p "$H_NE_AGY/data/desk-home/agy-gated" "$H_NE_AGY/home/afdesk/.agentflow-desk/agy-gated"
+printf '{"session":"legacy"}\n' > "$H_NE_AGY/data/desk-home/agy-gated/state.json"
 NE_AGY_ERR="$TMP_DIR/ne-agy.err"
 if run_hostctl "$H_NE_AGY" boot-guard 2>"$NE_AGY_ERR"; then
   fail "hostctl boot-guard: must refuse non-empty agy-gated mountpoint"
@@ -667,7 +667,20 @@ else
   fail "hostctl sync-secret-mounts: left stale start-ok after failure"
 fi
 
+H_SYNC_NO_OK="$TMP_DIR/h-sync-no-start-ok"
+setup_mock_host "$H_SYNC_NO_OK" "mid-1" "vol-sync-nook" "mid-1" "vol-sync-nook"
+mkdir -p "$H_SYNC_NO_OK/run/afdesk" "$H_SYNC_NO_OK/home/afdesk/.agentflow-desk"
+printf 'boot-hold\n' > "$H_SYNC_NO_OK/run/afdesk/mode"
+if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC_NO_OK" \
+    bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts && \
+   [ ! -e "$H_SYNC_NO_OK/run/afdesk/start-ok" ]; then
+  pass "hostctl sync-secret-mounts: keeps start-ok absent when start-ok was not previously present"
+else
+  fail "hostctl sync-secret-mounts: created start-ok when start-ok was previously absent"
+fi
+
 printf 'normal\n' > "$H_SYNC/run/afdesk/mode"
+printf 'ok\n' > "$H_SYNC/run/afdesk/start-ok"
 if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC" \
     bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts && \
    [ -f "$H_SYNC/run/afdesk/start-ok" ] && \
@@ -684,9 +697,9 @@ for name in ("profiles", "agy-gated"):
     assert f"{secret_root} -> {secret_target} (rw)" in binds
 PY
 then
-  pass "hostctl sync-secret-mounts: mounts, verifies, and writes start-ok on already-booted VM"
+  pass "hostctl sync-secret-mounts: mounts, verifies, and restores start-ok on already-booted VM"
 else
-  fail "hostctl sync-secret-mounts: mounts, verifies, and writes start-ok on already-booted VM"
+  fail "hostctl sync-secret-mounts: mounts, verifies, and restores start-ok on already-booted VM"
 fi
 
 PROV_VERIFY_FN="$TMP_DIR/provision-verify-secret.sh"
