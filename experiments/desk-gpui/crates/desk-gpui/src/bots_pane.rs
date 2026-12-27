@@ -4788,8 +4788,10 @@ impl BotsPane {
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
-        } else if editor_targets_removed_room(self.room_members_editor_room_id.as_deref(), &self.rooms)
-        {
+        } else if editor_targets_removed_room(
+            self.room_members_editor_room_id.as_deref(),
+            &self.rooms,
+        ) {
             self.close_room_members_editor();
         }
         cx.notify();
@@ -14501,8 +14503,9 @@ impl BotsPane {
                     .items_center()
                     .gap(px(space::legacy::PX5))
                     .when(!is_saving_members, |d| {
-                        d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
-                            cx.listener(move |this, _, _, cx| {
+                        d.hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if is_room_members_saving(
                                     &this.room_members_saving_requests,
                                     &chip_room_id,
@@ -14511,8 +14514,7 @@ impl BotsPane {
                                 }
                                 toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
                                 cx.notify();
-                            }),
-                        )
+                            }))
                     })
                     .child(render_resolved_bot_avatar(
                         &avatar,
@@ -14570,18 +14572,21 @@ impl BotsPane {
                         .items_center()
                         .gap(px(space::legacy::PX5))
                         .when(!is_saving_members, |d| {
-                            d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
-                                cx.listener(move |this, _, _, cx| {
+                            d.hover(|s| s.bg(rgb(palette.s3)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if is_room_members_saving(
                                         &this.room_members_saving_requests,
                                         &chip_room_id,
                                     ) {
                                         return;
                                     }
-                                    toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
+                                    toggle_room_member_id(
+                                        &mut this.room_members_draft_ids,
+                                        &bot_id,
+                                    );
                                     cx.notify();
-                                }),
-                            )
+                                }))
                         })
                         .child(render_resolved_bot_avatar(
                             &avatar,
@@ -14696,12 +14701,12 @@ impl BotsPane {
                                         palette.fg2
                                     }))
                                     .when(!is_saving_members, |d| {
-                                        d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer().on_click(
-                                            cx.listener(|this, _, _, cx| {
+                                        d.hover(|s| s.bg(rgb(palette.s3)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
                                                 this.close_room_members_editor();
                                                 cx.notify();
-                                            }),
-                                        )
+                                            }))
                                     })
                                     .child("취소"),
                             )
@@ -28620,8 +28625,14 @@ mod bot_tone_picker_tests {
             room_id: "room-b".to_string(),
             ..Default::default()
         }];
-        assert!(editor_targets_removed_room(Some("room-a"), &rooms_without_a));
-        assert!(!editor_targets_removed_room(Some("room-b"), &rooms_without_a));
+        assert!(editor_targets_removed_room(
+            Some("room-a"),
+            &rooms_without_a
+        ));
+        assert!(!editor_targets_removed_room(
+            Some("room-b"),
+            &rooms_without_a
+        ));
         assert!(!editor_targets_removed_room(None, &rooms_without_a));
 
         assert!(!finish_room_members_save_tracking(&mut saving, "room-a", 6));
