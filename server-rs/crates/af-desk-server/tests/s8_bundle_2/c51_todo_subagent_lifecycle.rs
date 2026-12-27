@@ -1375,6 +1375,34 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
 }
 
 #[cfg(unix)]
+async fn shutdown_subagent_server(child: &mut tokio::process::Child) {
+    let pid = child.id().expect("server pid");
+    let term = std::process::Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send sigterm");
+    assert!(term.success(), "kill -TERM {pid} failed: {term}");
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("graceful shutdown timeout")
+        .expect("wait for server exit");
+    assert!(exit.success(), "expected clean exit on SIGTERM, got {exit}");
+}
+
+fn collect_remaining_entries(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        out.push(path.clone());
+        if path.is_dir() {
+            collect_remaining_entries(&path, out);
+        }
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn subagent_snapshot_tracks_failure_interrupt_and_restart() {
     for (action, expected) in [
@@ -1465,12 +1493,21 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
         fs::write(cli.with_extension("release"), action).expect("release");
         let snap = wait_for_session_idle(port, sid).await;
         let actual = children(&snap);
-        server.kill().await.expect("stop server");
+        shutdown_subagent_server(&mut server).await;
         let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
             .expect("reopen");
         let events = db.list_events_after(0, 1000).expect("replay");
         db.close().expect("close");
-        fs::remove_dir_all(root).expect("cleanup");
+        if let Err(err) = fs::remove_dir_all(&root) {
+            let mut remaining = Vec::new();
+            collect_remaining_entries(&root, &mut remaining);
+            remaining.sort();
+            panic!(
+                "cleanup failed for {}: kind={:?}, err={err}, remaining={remaining:?}",
+                root.display(),
+                err.kind()
+            );
+        }
         if action == "complete" {
             for item in &mut initial[1..] {
                 item["summary"] = json!("Done");

@@ -181,6 +181,7 @@ impl ToolApprovalBroker {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_ttl_override(&self, ttl: Option<Duration>) {
         if let Ok(mut guard) = self.ttl_override_ms.lock() {
             *guard = ttl.map(|d| {

@@ -669,6 +669,7 @@ pub fn spawn_af_inbox_broadcaster(
                 versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor), &pr_notices);
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
+            realtime.publish_computed_af_inbox(computed.clone());
             items.extend(computed);
             realtime.publish_frame(json!({
                 "type": "inbox",
@@ -851,5 +852,90 @@ mod tests {
         let msg = af_inbox_read_only_message("af:proj-a:card:1:attach_needs_interactive");
         assert!(msg.contains("resolution.af.cause"), "{msg}");
         assert!(!msg.contains("raise settings.autonomy.ownerCap"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn broadcaster_forwards_non_empty_computed_af_items_to_push_channel() {
+        let dir =
+            std::env::temp_dir().join(format!("af-broadcaster-push-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let mut af_rx = realtime.subscribe_computed_af_inbox();
+        let mut frame_rx = realtime.subscribe_frames();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (pr_tx, pr_rx) = watch::channel(Vec::new());
+        let supervisor = AfAttachSupervisor::new(
+            dir.clone(),
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal)
+                .mode_handle(),
+            None,
+            shutdown_rx.clone(),
+            crate::features::af_cli::attach::AfAttachConfig::default(),
+        );
+        spawn_af_inbox_broadcaster(
+            &supervisor,
+            dir.clone(),
+            Arc::clone(&db),
+            Arc::clone(&realtime),
+            pr_rx,
+            shutdown_rx,
+        );
+
+        let item = InboxItemRecord {
+            id: "af:proj-a:card-1:run-1:pr_unreachable".to_string(),
+            kind: "run_failed".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            notify: "failure".to_string(),
+            title: "PR unreachable".to_string(),
+            body: Some("secret stderr".to_string()),
+            project_id: Some("proj-a".to_string()),
+            session_id: None,
+            thread_id: None,
+            item_id: None,
+            request_id: None,
+            issue: None,
+            pr: None,
+            automation_run_id: None,
+            attempts: 1,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+            resolved_at: None,
+            resolution: Some(json!({ "af": { "project": "proj-a", "run": "run-1" } })),
+            questions: None,
+        };
+        pr_tx.send(vec![item.clone()]).expect("send pr notice");
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), af_rx.recv())
+            .await
+            .expect("forwarded timeout")
+            .expect("forwarded items");
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].id, item.id);
+        let frame = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+            .await
+            .expect("frame timeout")
+            .expect("frame");
+        assert!(frame.contains(&item.id), "{frame}");
+
+        pr_tx.send(Vec::new()).expect("clear pr notices");
+        let cleared = tokio::time::timeout(Duration::from_secs(5), af_rx.recv())
+            .await
+            .expect("cleared push snapshot timeout")
+            .expect("cleared push snapshot");
+        assert!(cleared.is_empty(), "{cleared:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+            .await
+            .expect("clear frame timeout")
+            .expect("clear frame");
+
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

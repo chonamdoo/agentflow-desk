@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
+use crate::features::qa::state::QaNodeStatus;
 use crate::icons::DeskAssets;
 use crate::{DeskApp, build_app_keybindings};
 
@@ -351,8 +352,45 @@ pub fn run() {
                     cx.background_executor().timer(Duration::from_millis(20)).await;
                 }
 
+                let initial_obs = app_entity
+                    .read_with(cx, |app, cx| app.qa_pane_observation(cx))
+                    .expect("read initial qa_pane_observation");
+                assert_eq!(initial_obs.node_status, QaNodeStatus::Unknown);
+                assert!(!initial_obs.has_qa_verifier_bot);
+
                 let _ = ui_tx_flow.try_send(BackendMsg::SelectProject(pid.clone()));
                 let _ = ui_tx_flow.try_send(BackendMsg::OpenTaskQa("run-gpui-real".to_string()));
+                let node_deadline = Instant::now();
+                loop {
+                    let obs = app_entity
+                        .read_with(cx, |app, cx| app.qa_pane_observation(cx))
+                        .expect("read qa node status after real-server load");
+                    if obs.node_status == QaNodeStatus::Offline {
+                        break;
+                    }
+                    assert!(
+                        node_deadline.elapsed() < Duration::from_secs(10),
+                        "DeskApp QaPane did not transition from Unknown to Offline after real-server list_qa_nodes"
+                    );
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
+                let _ = ui_tx_flow.try_send(BackendMsg::QaNodesLoaded(Err(
+                    "simulated node query failure".to_string(),
+                )));
+                let err_deadline = Instant::now();
+                loop {
+                    let obs = app_entity
+                        .read_with(cx, |app, cx| app.qa_pane_observation(cx))
+                        .expect("read qa node status after node error");
+                    if obs.node_status == QaNodeStatus::Unknown {
+                        break;
+                    }
+                    assert!(
+                        err_deadline.elapsed() < Duration::from_secs(5),
+                        "DeskApp QaPane did not reset node status to Unknown on QaNodesLoaded(Err)"
+                    );
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
                 backend_flow.create_qa_request(
                     pid.clone(),
                     "run-gpui-real".to_string(),
@@ -372,6 +410,7 @@ pub fn run() {
                         && sha == head_sha
                     {
                         assert_ne!(sha, "0000000");
+                        assert_eq!(obs.selected_request_node_online, Some(false));
                         break rid;
                     }
                     assert!(
@@ -380,6 +419,27 @@ pub fn run() {
                     );
                     cx.background_executor().timer(Duration::from_millis(20)).await;
                 };
+
+                let _ = ui_tx_flow.try_send(BackendMsg::QaNodesLoaded(Err(
+                    "simulated node query failure with existing offline request".to_string(),
+                )));
+                let req_err_deadline = Instant::now();
+                loop {
+                    let obs = app_entity
+                        .read_with(cx, |app, cx| app.qa_pane_observation(cx))
+                        .expect("read qa node status after node error with existing request");
+                    if obs.node_status == QaNodeStatus::Unknown
+                        && obs.effective_node_status == QaNodeStatus::Unknown
+                        && obs.selected_request_node_online == Some(false)
+                    {
+                        break;
+                    }
+                    assert!(
+                        req_err_deadline.elapsed() < Duration::from_secs(5),
+                        "DeskApp QaPane let request node_online=false override Unknown node status"
+                    );
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
 
                 let (upload_tx, upload_rx) = async_channel::bounded::<()>(1);
                 let client_upload = client_flow.clone();
