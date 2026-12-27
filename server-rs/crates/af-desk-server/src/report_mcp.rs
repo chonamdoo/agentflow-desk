@@ -16,6 +16,7 @@ use crate::work_items::{ReportServerFuture, ReportServerGuard};
 
 pub(crate) struct ReportMcpHost {
     pub(crate) realtime: Arc<Batch4State>,
+    pub(crate) data_dir: Option<std::path::PathBuf>,
     pub(crate) install_token: String,
     pub(crate) version: String,
     pub(crate) batch3: std::sync::OnceLock<std::sync::Weak<Batch3State>>,
@@ -88,7 +89,7 @@ impl ReportMcpServer {
                         realtime: &turn.host.realtime,
                         computer_use: &turn.host.realtime.computer_use,
                         batch3: &turn.batch3,
-                        data_dir: None,
+                        data_dir: turn.host.data_dir.as_deref(),
                         install_token: &turn.host.install_token,
                         version: &turn.host.version,
                         csp_host: None,

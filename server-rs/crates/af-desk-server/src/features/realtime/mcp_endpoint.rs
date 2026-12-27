@@ -1814,7 +1814,7 @@ async fn handle_tool_call(
                     );
                 };
                 let idempotency_key = match args_obj.get("idempotencyKey") {
-                    None | Some(Value::Null) => None,
+                    None => None,
                     Some(Value::String(s)) => Some(s.as_str()),
                     Some(_) => {
                         return jsonrpc_ok(
@@ -3196,6 +3196,16 @@ mod tests {
         let realtime = Arc::new(Batch4State::default());
         let computer_use = Arc::new(ComputerUseManager::new());
         let batch3 = crate::routes_batch3::Batch3State::default();
+        let noop_cli = temp.join("noop-provider-cli.sh");
+        fs::write(&noop_cli, "#!/bin/sh\nexit 0\n").expect("write noop cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&noop_cli).expect("stat noop").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&noop_cli, perms).expect("chmod noop");
+        }
+        *batch3.env.test_provider_bin.lock().expect("lock") = Some(noop_cli);
         batch3.env.set_host_mode(Some(
             crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::Normal)
                 .mode_handle(),
@@ -3488,18 +3498,37 @@ mod tests {
             "cross_project_parent_forbidden"
         );
 
-        db.append_session_turn_guarded(
-            &parent.id,
-            "messages",
-            &json!({ "input": { "text": "parent active work" } }),
-            (
+        let active_parent_turn = db
+            .append_session_turn_guarded(
+                &parent.id,
+                "messages",
+                &json!({ "input": { "text": "parent active work" } }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                ),
                 None,
-                &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
-            ),
-            None,
-            af_desk_db::write_sessions::TurnOrigin::Owner,
-        )
-        .expect("active parent turn");
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("active parent turn");
+        let (parent_cancel_tx, _parent_cancel_rx) = tokio::sync::oneshot::channel();
+        batch3
+            .session
+            .active_turns
+            .lock()
+            .expect("active_turns lock")
+            .insert(
+                parent.id.clone(),
+                crate::runtime_state::ActiveTurnHandle {
+                    turn_id: active_parent_turn["turnId"]
+                        .as_str()
+                        .expect("turn id")
+                        .to_string(),
+                    cancel_tx: parent_cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
 
         let (_, queued_first) = call_mcp_with_data_dir(
             &db,
@@ -3761,6 +3790,249 @@ mod tests {
             af_protocol::policy::ElevationGrant::Owner
         );
         let _ = crate::session_runner::cancel_active_turn(&batch3.session, &idle_parent.id);
+
+        let (_, null_key_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "null key test", "idempotencyKey": null }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            null_key_resp["result"]["structuredContent"]["error"]["code"],
+            "invalid_params"
+        );
+
+        let reserved_err = db
+            .append_session_turn_guarded(
+                &parent.id,
+                "messages",
+                &json!({
+                    "input": { "text": "spoofed" },
+                    "clientMessageId": "side-chat-deliver:spoof"
+                }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                ),
+                None,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect_err("reserved prefix must fail");
+        assert!(matches!(
+            reserved_err,
+            af_desk_db::DbError::InvalidInput { code, .. } if code == "invalid_client_message_id"
+        ));
+
+        let (rec_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("rec parent");
+        let (rec_side, _) = db
+            .create_side_chat_session(
+                &rec_parent.id,
+                &json!({ "question": "Recovery retry test" }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("rec side");
+        let orig_side_turn = db
+            .append_session_turn_guarded(
+                &rec_side.id,
+                "messages",
+                &json!({ "input": { "text": "Original request" } }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                ),
+                None,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("orig side turn");
+        let orig_side_turn_id = orig_side_turn["turnId"]
+            .as_str()
+            .expect("orig turn id")
+            .to_string();
+        db.issue_mcp_token(
+            "tok-rec-side",
+            "session_side_chat_deliver",
+            &rec_side.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue rec token");
+        let (rec_cancel_tx, _rec_cancel_rx) = tokio::sync::oneshot::channel();
+        let rec_busy = db
+            .append_session_turn_guarded(
+                &rec_parent.id,
+                "messages",
+                &json!({ "input": { "text": "keep rec parent busy" } }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                ),
+                None,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("rec busy");
+        batch3
+            .session
+            .active_turns
+            .lock()
+            .expect("active_turns lock")
+            .insert(
+                rec_parent.id.clone(),
+                crate::runtime_state::ActiveTurnHandle {
+                    turn_id: rec_busy["turnId"].as_str().expect("turn id").to_string(),
+                    cancel_tx: rec_cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        let (_, rec_first) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-rec-side",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "Approve after recovery" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            rec_first["result"]["structuredContent"]["data"]["duplicate"],
+            false
+        );
+        db.fail_session_turn(
+            &rec_side.id,
+            orig_side_turn["threadId"].as_str().expect("thread id"),
+            &orig_side_turn_id,
+            "interrupted",
+            "simulated crash",
+            None,
+        )
+        .expect("fail orig side turn");
+        db.resume_session_recovery_for_turn(&rec_side.id, Some(&orig_side_turn_id))
+            .expect("queue resume recovery");
+        let (_, rec_retry) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-rec-side",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "Approve after recovery" }
+                }
+            }),
+        )
+        .await;
+        let rec_first_data = &rec_first["result"]["structuredContent"]["data"];
+        let rec_retry_data = &rec_retry["result"]["structuredContent"]["data"];
+        assert_eq!(rec_retry_data["duplicate"], true, "{rec_retry}");
+        assert_eq!(rec_retry_data["turnId"], rec_first_data["turnId"]);
+        assert_eq!(rec_retry_data["itemId"], rec_first_data["itemId"]);
+        assert_eq!(db.list_turns(&rec_parent.id).expect("rec turns").len(), 2);
+
+        let (arch_proj, _) = db
+            .create_project(&json!({
+                "name": "ArchProj",
+                "path": temp.join("proj-arch").to_string_lossy()
+            }))
+            .expect("arch proj");
+        let (arch_proj_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": arch_proj.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": temp.join("proj-arch").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("arch proj parent");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET archived_at = '2026-12-27T00:00:00Z' WHERE id = ?1",
+                [&arch_proj.id],
+            )?;
+            Ok(())
+        })
+        .expect("archive project");
+        let arch_proj_narrow = |prev: &str| Some(prev.to_string());
+        let arch_proj_prior = af_desk_db::write_sessions::PriorFlagNarrow {
+            key: "last_turn_prov:arch-proj-test",
+            narrow: &arch_proj_narrow,
+        };
+        let arch_proj_err = db
+            .append_session_turn_from_side_chat(
+                &arch_proj_parent.id,
+                &json!({ "input": { "text": "must fail" } }),
+                None,
+                &arch_proj_prior,
+                &json!({ "sessionId": "sc-arch", "title": "t", "turnId": null }),
+            )
+            .expect_err("archived project must fail inside write tx");
+        assert!(matches!(
+            arch_proj_err,
+            af_desk_db::DbError::Conflict { code, .. } if code == "project_archived"
+        ));
+
+        let (pm_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("pm parent");
+        db.set_session_archived(&pm_parent.id, true)
+            .expect("archive pm");
+        let pm_arch_err = db
+            .append_session_turn_from_side_chat(
+                &pm_parent.id,
+                &json!({ "input": { "text": "must fail" } }),
+                None,
+                &arch_proj_prior,
+                &json!({ "sessionId": "sc-pm", "title": "t", "turnId": null }),
+            )
+            .expect_err("archived pm parent must fail inside write tx");
+        assert!(matches!(
+            pm_arch_err,
+            af_desk_db::DbError::Conflict { code, .. } if code == "role_session_archived"
+        ));
 
         let _ = db.revoke_all_session_work_items_tokens().expect("revoke");
         assert_eq!(db.verify_mcp_token("tok-side-chat").expect("verify"), None);

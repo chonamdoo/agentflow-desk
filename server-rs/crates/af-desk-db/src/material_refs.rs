@@ -72,7 +72,7 @@ pub(crate) fn save_recovery_source_tx(
     set_policy_flag_on_tx(tx, &key, source_turn_id.unwrap_or(""), now_ms)
 }
 
-fn load_recovery_source(
+pub(crate) fn load_recovery_source(
     conn: &Connection,
     session_id: &str,
     turn_id: &str,

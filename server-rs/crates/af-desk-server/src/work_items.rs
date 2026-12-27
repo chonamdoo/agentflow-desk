@@ -245,17 +245,16 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             )
         }
         SessionMcpScope::SideChatDeliver => {
-            let endpoint = state.local_mcp_endpoint()?;
-            let url = endpoint.trim();
-            if url.is_empty() {
-                return None;
-            }
+            let host = Arc::clone(state.report_mcp_host.as_ref()?);
+            let (url, server) = host
+                .start_report_server(Arc::clone(db), token.clone())
+                .await?;
             (
-                url.to_string(),
+                url,
                 SIDE_CHAT_DELIVER_MCP_SERVER_NAME,
                 SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
                 SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
-                None,
+                Some(server),
             )
         }
     };
@@ -3076,11 +3075,31 @@ mod tests {
                 af_desk_db::UsageInitiatorKind::Owner,
             )
             .expect("create session");
-        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+        struct EphemeralTestStarter;
+        impl crate::session_state::ReportServerStarter for EphemeralTestStarter {
+            fn start_report_server(
+                self: std::sync::Arc<Self>,
+                _db: std::sync::Arc<DeskDb>,
+                _token: String,
+            ) -> super::ReportServerFuture {
+                Box::pin(async move {
+                    let listener =
+                        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                            .await
+                            .ok()?;
+                    let port = listener.local_addr().ok()?.port();
+                    let url = format!("http://127.0.0.1:{port}/mcp");
+                    Some((url, Box::new(listener) as super::ReportServerGuard))
+                })
+            }
+        }
+        let mut runtime_state = crate::session_state::SessionRuntimeState::new(
             std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
                 std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
             )),
-        ));
+        );
+        runtime_state.report_mcp_host = Some(std::sync::Arc::new(EphemeralTestStarter));
+        let state = std::sync::Arc::new(runtime_state);
         state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
         let instructions = TurnInstructions::empty();
         let account_env = AccountRuntimeEnv::default();
@@ -3107,6 +3126,10 @@ mod tests {
             )
             .await
             .expect("side chat active mcp");
+            assert_ne!(
+                active.attachment.url, "http://127.0.0.1:45123/mcp",
+                "side chat MCP must use dedicated ephemeral loopback port, not main desk port"
+            );
             assert_eq!(
                 active.attachment.server_name,
                 super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME

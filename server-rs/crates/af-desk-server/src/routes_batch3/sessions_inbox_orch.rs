@@ -989,27 +989,34 @@ pub async fn deliver_side_chat_message_to_parent(
                 message: "Cannot deliver to an archived parent conversation".to_string(),
             });
         }
-        if let Some(pid) = parent.project_id.as_deref()
-            && let Ok(project) = db.get_project(pid)
-            && project.archived_at.is_some()
-        {
-            return Err(DbError::Conflict {
-                code: "project_archived",
-                message: "Cannot deliver to a parent conversation in an archived project"
-                    .to_string(),
-            });
+        if let Some(pid) = parent.project_id.as_deref() {
+            match db.get_project(pid) {
+                Ok(project) if project.archived_at.is_some() => {
+                    return Err(DbError::Conflict {
+                        code: "project_archived",
+                        message: "Cannot deliver to a parent conversation in an archived project"
+                            .to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(DbError::NotFound { .. }) => {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: "Parent project was deleted or does not exist".to_string(),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
         }
         if session_violates_agy_read_only(db, &data_dir_check, &parent, None) {
             return Err(agy_ro_conflict_err());
         }
-        let turns = db.list_turns(&side_chat.id).unwrap_or_default();
-        let active_or_latest_turn_id = turns
-            .iter()
-            .rev()
-            .find(|t| matches!(t.status.as_str(), "running" | "starting"))
-            .or_else(|| turns.last())
-            .map(|t| t.id.clone());
-        let side_prov = crate::policy_shadow::get_last_turn_provenance_db(db, &side_chat.id)
+        let active_or_latest_turn_id = db.resolve_side_chat_request_turn_id(&side_chat.id)?;
+        let side_prov_key = crate::policy_shadow::last_turn_provenance_key(&side_chat.id);
+        let side_prov = db
+            .get_policy_flag(&side_prov_key)?
+            .as_deref()
+            .and_then(crate::policy_shadow::TurnProvenance::decode)
             .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
         let side_actor = format!("session:{}", side_chat.id);
         let delivery_prov = crate::policy_shadow::narrow_turn_provenance(
@@ -3665,6 +3672,11 @@ pub async fn handle(
             None
         };
         let create_force = force.clone();
+        if has_initial_turn
+            && let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body)
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let owner = conflicts::owner(ctx.actor)
             .ok()
             .map(|()| ctx.actor.to_owned());

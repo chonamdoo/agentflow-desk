@@ -807,6 +807,7 @@ impl ServerState {
         let report_mcp_host = local_mcp_active.then(|| {
             Arc::new(crate::report_mcp::ReportMcpHost {
                 realtime: Arc::clone(&batch4_state),
+                data_dir: data_dir.clone(),
                 install_token: auth.token.clone(),
                 version: config.version.clone(),
                 batch3: Default::default(),
