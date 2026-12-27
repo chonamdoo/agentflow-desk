@@ -2286,3 +2286,169 @@ fn session_effective_autonomy_deserializes_and_updates_via_domain_event() {
         Some("read_only")
     );
 }
+
+#[test]
+fn af_compositions_decode_team_pin_variants_and_stay_backward_compatible() {
+    use desk_protocol::{
+        AfCompositionDetailResponse, AfCompositionListResponse, AfTeamCompositionPin,
+    };
+
+    let legacy_list: AfCompositionListResponse = serde_json::from_value(json!({
+        "project": "proj-legacy",
+        "kit": {},
+        "builtins": [{
+            "id": "core-stage1",
+            "selector": "core-stage1",
+            "source": "builtin",
+            "label": "기본 1단계",
+            "summary": "표준 흐름",
+            "valid": true
+        }],
+        "customs": []
+    }))
+    .expect("legacy list without team pin fields");
+    assert_eq!(legacy_list.pinned_composition, None);
+    let legacy_item = &legacy_list.builtins[0];
+    assert!(!legacy_item.pinned);
+    assert_eq!(legacy_item.selectable, None);
+    assert!(legacy_item.is_selectable());
+    assert!(!legacy_item.is_blocked_by_team_pin());
+    assert_eq!(legacy_item.blocked_reason, None);
+    assert_eq!(legacy_item.team_pin_conflict, None);
+
+    let pinned_list: AfCompositionListResponse = serde_json::from_value(json!({
+        "project": "proj-pin",
+        "kit": {},
+        "hasLiveRuns": false,
+        "activeRunCount": 0,
+        "pinnedComposition": {
+            "kind": "id",
+            "id": "bugfix",
+            "version": 1,
+            "selector": "bugfix",
+            "label": "bugfix@1",
+            "routable": true,
+            "reason": null,
+            "source": ".agent-flow/team.yaml"
+        },
+        "builtins": [
+            {
+                "id": "core-stage1",
+                "selector": "core-stage1",
+                "source": "builtin",
+                "label": "기본 1단계",
+                "summary": "표준 흐름",
+                "valid": true,
+                "pinned": false,
+                "selectable": false,
+                "blockedReason": "the team pins bugfix@1",
+                "teamPinConflict": {
+                    "code": "composition_conflicts_team_pin",
+                    "message": "the team pins bugfix@1",
+                    "pinnedLabel": "bugfix@1",
+                    "routable": true
+                }
+            },
+            {
+                "id": "bugfix",
+                "selector": "bugfix",
+                "source": "builtin",
+                "label": "버그 수정",
+                "summary": "수정 흐름",
+                "valid": true,
+                "pinned": true,
+                "selectable": true
+            }
+        ],
+        "customs": []
+    }))
+    .expect("pinned list");
+    assert!(matches!(
+        pinned_list.pinned_composition,
+        Some(AfTeamCompositionPin::Id {
+            ref id,
+            version: 1,
+            ref selector,
+            routable: true,
+            ..
+        }) if id == "bugfix" && selector.as_deref() == Some("bugfix")
+    ));
+    assert!(!pinned_list.builtins[0].is_selectable());
+    assert!(pinned_list.builtins[0].is_blocked_by_team_pin());
+    assert_eq!(
+        pinned_list.builtins[0]
+            .team_pin_conflict
+            .as_ref()
+            .map(|c| c.pinned_label.as_str()),
+        Some("bugfix@1")
+    );
+    assert!(pinned_list.builtins[1].pinned);
+    assert!(pinned_list.builtins[1].is_selectable());
+    assert!(!pinned_list.builtins[1].is_blocked_by_team_pin());
+
+    let path_detail: AfCompositionDetailResponse = serde_json::from_value(json!({
+        "project": "proj-path",
+        "kit": {},
+        "pinnedComposition": {
+            "kind": "path",
+            "path": ".agent-flow/compositions/team.yaml",
+            "blobDigest": "abc123",
+            "label": "the graph at .agent-flow/compositions/team.yaml",
+            "routable": false,
+            "reason": "path pin unsupported",
+            "source": ".agent-flow/team.yaml"
+        },
+        "item": {
+            "id": "core-stage1",
+            "selector": "core-stage1",
+            "source": "builtin",
+            "label": "기본 1단계",
+            "summary": "표준 흐름",
+            "valid": true,
+            "pinned": false,
+            "selectable": false,
+            "teamPinConflict": {
+                "code": "composition_conflicts_team_pin",
+                "message": "path pin unsupported",
+                "pinnedLabel": "the graph at .agent-flow/compositions/team.yaml",
+                "routable": false
+            }
+        }
+    }))
+    .expect("path pinned detail");
+    assert!(matches!(
+        path_detail.pinned_composition,
+        Some(AfTeamCompositionPin::Path {
+            ref path,
+            ref blob_digest,
+            routable: false,
+            ..
+        }) if path == ".agent-flow/compositions/team.yaml" && blob_digest == "abc123"
+    ));
+    assert!(path_detail.item.is_blocked_by_team_pin());
+
+    let invalid_pin: AfTeamCompositionPin = serde_json::from_value(json!({
+        "kind": "invalid",
+        "label": ".agent-flow/team.yaml",
+        "routable": false,
+        "reason": "symlink rejected",
+        "source": ".agent-flow/team.yaml"
+    }))
+    .expect("invalid pin");
+    assert!(matches!(
+        invalid_pin,
+        AfTeamCompositionPin::Invalid {
+            routable: false,
+            reason: Some(ref reason),
+            ..
+        } if reason == "symlink rejected"
+    ));
+
+    let unknown_pin: AfTeamCompositionPin = serde_json::from_value(json!({
+        "kind": "future_kind",
+        "label": "future",
+        "source": ".agent-flow/team.yaml"
+    }))
+    .expect("unknown pin kind stays forward compatible");
+    assert_eq!(unknown_pin, AfTeamCompositionPin::Unknown);
+}
