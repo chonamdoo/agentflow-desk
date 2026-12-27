@@ -113,6 +113,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
         onConfirm={() => removing && remove.mutate(removing)}
         saving={remove.isPending}
         confirmLabel="Remove server"
+        note={t("agents.mcp.providerOnly")}
       />
     </div>
   );

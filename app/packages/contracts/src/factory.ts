@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_FACTORY_FIX_ATTEMPTS } from "./checks";
 
 /**
  * Project autonomy modes, the software factory and the dark factory (§10.1). The factory loop
@@ -136,6 +137,7 @@ export const FactoryLimits = z.object({
    */
   specApproval: z.boolean().default(false),
   maxOpenPrs: z.int().nonnegative().default(2),
+  maxFixAttempts: z.int().min(0).max(MAX_FACTORY_FIX_ATTEMPTS).default(MAX_FACTORY_FIX_ATTEMPTS),
   maxReviewableLines: z.int().nonnegative().default(1000),
   maxReviewableFiles: z.int().nonnegative().default(50),
   intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),
@@ -149,6 +151,7 @@ export const NO_SIZE_LIMIT = 4_294_967_295;
 
 const PositiveNumber = z.number().positive();
 const PositiveInt = z.int().positive();
+const OverFixAttempts = z.int().gt(MAX_FACTORY_FIX_ATTEMPTS);
 const LimitsRecord = z.record(z.string(), z.unknown());
 
 export function stripBudgetUsd(raw: unknown): Record<string, unknown> {
@@ -174,6 +177,9 @@ export function fromServerLimitNames(raw: unknown): unknown {
   budget("itemBudget", limits.itemBudgetUsd);
   count("maxConcurrentSessions", limits.maxConcurrentBuilds);
   count("pauseAfterConsecutiveFailures", limits.consecutiveFailureLimit);
+  if (OverFixAttempts.safeParse(limits.maxFixAttempts).success) {
+    limits.maxFixAttempts = MAX_FACTORY_FIX_ATTEMPTS;
+  }
   return limits;
 }
 

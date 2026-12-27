@@ -171,10 +171,12 @@ export function McpServerDialog({
         <DialogContent className="sm:max-w-xl" data-testid="mcp-server-dialog">
           <DialogHeader>
             <DialogTitle>{locked ? `Edit ${editing.name}` : "Add MCP server"}</DialogTitle>
-            <DialogDescription>
-              Written to the provider's own config, with a diff preview and a backup first. Test the
-              connection before you save.
-            </DialogDescription>
+            <DialogDescription>{t("agents.mcp.dialogDescription")}</DialogDescription>
+            {locked && (
+              <p className="t-ui text-muted-foreground" data-testid="mcp-provider-only">
+                {t("agents.mcp.providerOnly")}
+              </p>
+            )}
           </DialogHeader>
           <div className="space-y-4">
             {!locked && (

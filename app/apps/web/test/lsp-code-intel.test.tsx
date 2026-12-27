@@ -1,5 +1,5 @@
 import type { CapabilityState } from "@codeden/contracts";
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodeIntelPanel } from "@/components/lsp/code-intel-panel";
@@ -341,7 +341,61 @@ describe("CodeIntelPanel", () => {
     expect(screen.queryByTestId("virtual-diff")).toBeNull();
   });
 
-  it("tells the owner to approve a pending install in the desktop app, not the browser", async () => {
+  it("approves the pending install with the owner origin and the issued surface", async () => {
+    const pendingProposal = {
+      proposal: {
+        approvalId: "ap-1",
+        intentHash: "hash-1",
+        version: "2026-03-01",
+        source: {
+          officialProvider: "rust-lang/rust-analyzer",
+          httpsUrl: "https://github.com/rust-lang/rust-analyzer/releases/download/x",
+          sha256: "a".repeat(64),
+          sizeBytes: 128,
+        },
+        targetPath: "/tmp/tools/rust-analyzer",
+        requiredPermissions: {
+          outboundDomain: "github.com",
+          writeDir: "/tmp/tools",
+          executableMode: "0755",
+          toolchainInvocation: false,
+          readScope: "project",
+        },
+        expiresAtMs: 1,
+      },
+      proposalCard: { surfaceId: "surface-1" },
+    };
+    stubFetch((url) =>
+      url.endsWith("/api/lsp/install/action")
+        ? json({ ok: true })
+        : json(
+            status([
+              server({
+                installed: false,
+                binaryPath: null,
+                compatibility: "not_installed",
+                detectedVersion: null,
+                installState: "pending_approval",
+                pendingProposal,
+              }),
+            ]),
+          ),
+    );
+    renderPanel();
+    await openPanel();
+    const card = await screen.findByRole("group", { name: "rust-analyzer 설치 안내" });
+    fireEvent.click(within(card).getByRole("button", { name: "설치 승인" }));
+    await waitFor(() => expect(bodies("/api/lsp/install/action")).toHaveLength(1));
+    expect(bodies("/api/lsp/install/action")[0]).toEqual({
+      action: "lsp.install.approve",
+      surfaceId: "surface-1",
+      approvalId: "ap-1",
+      intentHash: "hash-1",
+      origin: "owner",
+    });
+  });
+
+  it("offers no approval when the server sends no proposal to this viewer", async () => {
     let state = "pending_approval";
     stubFetch(() =>
       json(
@@ -359,9 +413,9 @@ describe("CodeIntelPanel", () => {
     renderPanel();
     await openPanel();
     const card = await screen.findByRole("group", { name: "rust-analyzer 설치 안내" });
-    expect(within(card).getByText("데스크톱 앱 승인 대기")).toBeTruthy();
+    expect(within(card).getByText("설치 승인 대기")).toBeTruthy();
     expect(within(card).getByRole("status").textContent).toContain(
-      "브라우저에서는 승인할 수 없습니다",
+      "서버가 있는 컴퓨터의 소유자만 승인할 수 있습니다",
     );
     expect(within(card).queryByRole("button", { name: /승인/ })).toBeNull();
     state = "cancelled";

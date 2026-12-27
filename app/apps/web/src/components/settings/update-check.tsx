@@ -125,8 +125,17 @@ export function UpdateCheck({
   if (!data && online && !queryErrorMessage && !checkFailure) return null;
 
   const busy = data?.state === "installing" || data?.state === "restarting";
+  const notConfigured =
+    data?.checkConfigured === false &&
+    !busy &&
+    evaluation.phase !== "checking" &&
+    evaluation.phase !== "offline" &&
+    !queryErrorMessage &&
+    !checkFailure;
   let text: string;
-  if (evaluation.phase === "disabled") {
+  if (notConfigured) {
+    text = t("settings.updateCheck.notConfigured");
+  } else if (evaluation.phase === "disabled") {
     text = t("settings.updateCheck.checksOff");
   } else if (data?.state === "installing") {
     text = t("settings.updateCheck.installing", { version: data.target ?? "" });
@@ -158,7 +167,8 @@ export function UpdateCheck({
     Boolean(data?.updateAvailable) &&
     Boolean(data && canUpdate(data)) &&
     data?.state === "idle";
-  const showCheckButton = evaluation.phase !== "disabled" && (data ? data.enabled : true);
+  const showCheckButton =
+    !notConfigured && evaluation.phase !== "disabled" && (data ? data.enabled : true);
   const triggerRefresh = () => {
     if (refresh.isPending || fetchStatus === "fetching") return;
     const token = coordinatorRef.current.start();
@@ -172,7 +182,7 @@ export function UpdateCheck({
       ref={rootRef}
       className="mt-[var(--s2u)] space-y-[var(--s1_5u)] text-[length:var(--t-2xs)]"
       data-testid="update-check"
-      data-phase={evaluation.phase}
+      data-phase={notConfigured ? "not-configured" : evaluation.phase}
     >
       <div className="flex flex-wrap items-center gap-[var(--s2u)]">
         <span
@@ -204,9 +214,10 @@ export function UpdateCheck({
           </div>
         )}
       </div>
-      {(evaluation.phase === "error" ||
-        evaluation.phase === "offline" ||
-        evaluation.phase === "unverified") &&
+      {!notConfigured &&
+        (evaluation.phase === "error" ||
+          evaluation.phase === "offline" ||
+          evaluation.phase === "unverified") &&
         evaluation.lastKnownLatest && (
           <p
             className="text-[var(--fg3,var(--muted-foreground))] tabular-nums"

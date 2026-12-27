@@ -36,7 +36,10 @@ import type {
   LoadedAgentConfig,
   LocalSttStatus,
   MaterialRef,
+  McpCustomInstallRequest,
+  McpCustomPreviewTestRequest,
   McpMarketplaceCatalogResponse,
+  McpMarketplaceInstallEnvelope,
   McpMarketplaceInstallRequest,
   McpMarketplaceInstallsResponse,
   McpMarketplaceInstallView,
@@ -46,6 +49,8 @@ import type {
   McpMarketplaceRemoteRefreshRequest,
   McpMarketplaceRemoteRefreshResponse,
   McpMarketplaceToggleRequest,
+  McpOAuthTokenRequest,
+  McpOAuthTokenResponse,
   McpServerDiffRequest,
   McpServerListResponse,
   McpServerTarget,
@@ -443,6 +448,10 @@ export interface McpMarketplaceApi {
   refreshRemote(
     req: McpMarketplaceRemoteRefreshRequest,
   ): Promise<McpMarketplaceRemoteRefreshResponse>;
+  testCustom(req: McpCustomPreviewTestRequest): Promise<McpServerTestResult>;
+  installCustom(req: McpCustomInstallRequest): Promise<McpMarketplaceInstallEnvelope>;
+  saveOAuthToken(installId: string, req: McpOAuthTokenRequest): Promise<McpOAuthTokenResponse>;
+  refreshOAuthToken(installId: string): Promise<void>;
 }
 
 export interface GithubApi {

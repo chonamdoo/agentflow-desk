@@ -22,6 +22,8 @@ import {
   ImageTestResponse,
   LoadedAgentConfig,
   LocalSttStatus,
+  McpCustomInstallRequest,
+  McpCustomPreviewTestRequest,
   McpMarketplaceCatalogResponse,
   McpMarketplaceInstallEnvelope,
   McpMarketplaceInstallsResponse,
@@ -29,6 +31,8 @@ import {
   McpMarketplaceRemoteRefreshResponse,
   McpMarketplaceTestInstallEnvelope,
   McpMarketplaceUninstallResponse,
+  McpOAuthTokenRequest,
+  McpOAuthTokenResponse,
   McpServerListResponse,
   McpServerTestResult,
   McpServerWriteResponse,
@@ -193,6 +197,23 @@ export function httpMcpMarketplaceApi(http: Fetcher): McpMarketplaceApi {
       http.post("/mcp-marketplace/refresh-remote", req, (v) =>
         McpMarketplaceRemoteRefreshResponse.parse(v),
       ),
+    testCustom: (req) =>
+      http.post("/mcp-marketplace/preview-test", McpCustomPreviewTestRequest.parse(req), (v) =>
+        McpServerTestResult.parse(v),
+      ),
+    installCustom: (req) =>
+      http.post("/mcp-marketplace/install", McpCustomInstallRequest.parse(req), (v) =>
+        McpMarketplaceInstallEnvelope.parse(v),
+      ),
+    saveOAuthToken: (installId, req) =>
+      http.post(
+        `/mcp-marketplace/installs/${enc(installId)}/oauth/token`,
+        McpOAuthTokenRequest.parse(req),
+        (v) => McpOAuthTokenResponse.parse(v),
+      ),
+    refreshOAuthToken: async (installId) => {
+      await http.post(`/mcp-marketplace/installs/${enc(installId)}/oauth/refresh`, {}, () => null);
+    },
   };
 }
 
