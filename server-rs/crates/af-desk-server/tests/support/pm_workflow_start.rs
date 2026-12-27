@@ -1181,3 +1181,88 @@ async fn team_yaml_path_pin_and_invalid_pin_block_all_starts_before_slice_creati
     );
     assert_eq!(stored_slices(&fx, &seeded), 0);
 }
+
+#[tokio::test]
+async fn team_yaml_opt_in_pin_blocks_default_start_and_allows_explicit_doc_stage1() {
+    let (fx, seeded) = workflow_fixture("wf-team-pin-optin", "claude").await;
+    let alpha = fx.sub("alpha");
+    write_team_yaml(
+        &alpha,
+        "schema: 1\ncomposition:\n  id: doc-stage1\n  version: 1\n",
+    );
+    commit_flows(&alpha);
+
+    let (status, list_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_resp}");
+    assert_eq!(list_resp["pinnedComposition"]["kind"], "id");
+    assert_eq!(list_resp["pinnedComposition"]["label"], "doc-stage1@1");
+    assert_eq!(list_resp["pinnedComposition"]["selector"], "doc-stage1");
+    assert_eq!(list_resp["pinnedComposition"]["routable"], false);
+    assert!(
+        list_resp["pinnedComposition"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("opt-in")
+    );
+    let builtins = list_resp["builtins"].as_array().expect("builtins");
+    let doc_item = find_item(builtins, "doc-stage1");
+    assert_eq!(doc_item["pinned"], true);
+    assert_eq!(doc_item["selectable"], true);
+    let bugfix_item = find_item(builtins, "bugfix");
+    assert_eq!(bugfix_item["pinned"], false);
+    assert_eq!(bugfix_item["selectable"], false);
+    assert_eq!(bugfix_item["teamPinConflict"]["routable"], false);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "opt-in pin blocks default start",
+        json!([
+            [
+                "default",
+                "start_session",
+                start_args("req-optin-def", None)
+            ],
+            [
+                "bugfix",
+                "start_session",
+                start_args("req-optin-bugfix", Some("bugfix"))
+            ],
+        ]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "default")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "bugfix")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "explicit doc-stage1 succeeds",
+        json!([[
+            "explicit",
+            "start_session",
+            start_args(FIXED_REQUEST, Some("doc-stage1"))
+        ]]),
+    )
+    .await;
+    let start = assert_ok_envelope(pm_entry(&record, "explicit"), "afdesk.pm-start-session/1");
+    let slice_id = start["slice_id"].as_str().expect("slice id");
+    assert_eq!(
+        fx.af_start_lines(),
+        vec![expected_start(slice_id, Some("doc-stage1"))]
+    );
+}

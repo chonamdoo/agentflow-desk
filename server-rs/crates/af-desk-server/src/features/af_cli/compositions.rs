@@ -1403,17 +1403,33 @@ fn custom_compositions_dir(
     Ok(Some(comp_dir))
 }
 
+const OPT_IN_COMPOSITIONS: &[(&str, u64)] =
+    &[("parallel", 1), ("orchestrate", 1), ("doc-stage1", 1)];
+
+pub(crate) fn builtin_composition_version(id: &str) -> Option<u64> {
+    let seed = BUILTIN_SEEDS.iter().find(|seed| seed.id == id)?;
+    Some(
+        seed.yaml
+            .lines()
+            .find_map(|line| line.strip_prefix("version:").map(str::trim))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1),
+    )
+}
+
 pub(crate) fn is_builtin_composition_version(id: &str, version: u64) -> bool {
-    BUILTIN_SEEDS.iter().any(|seed| {
-        seed.id == id
-            && seed
-                .yaml
-                .lines()
-                .find_map(|line| line.strip_prefix("version:").map(str::trim))
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(1)
-                == version
-    })
+    builtin_composition_version(id) == Some(version)
+}
+
+pub(crate) fn is_default_startable_team_pin(id: &str, version: u64) -> bool {
+    is_builtin_composition_version(id, version) && !OPT_IN_COMPOSITIONS.contains(&(id, version))
+}
+
+pub(crate) fn builtin_pin_catalog() -> super::team_pin::BuiltinPinCatalog {
+    super::team_pin::BuiltinPinCatalog {
+        is_builtin: is_builtin_composition_version,
+        is_default_startable: is_default_startable_team_pin,
+    }
 }
 
 pub(crate) fn read_team_pin(project_root: &Path) -> super::team_pin::TeamCompositionPin {
@@ -1498,10 +1514,11 @@ async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full
             Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
         };
     let team_pin = read_team_pin(&real_root);
+    let catalog = builtin_pin_catalog();
     for item in builtins.iter_mut().chain(customs.iter_mut()) {
-        team_pin.annotate_item(item, is_builtin_composition_version);
+        team_pin.annotate_item(item, catalog);
     }
-    let pinned_composition = team_pin.to_json(is_builtin_composition_version);
+    let pinned_composition = team_pin.to_json(catalog);
 
     json_response_opts(
         StatusCode::OK,
@@ -1536,11 +1553,12 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
     let has_live_runs = active_run_count > 0;
 
     let team_pin = read_team_pin(&real_root);
-    let pinned_composition = team_pin.to_json(is_builtin_composition_version);
+    let catalog = builtin_pin_catalog();
+    let pinned_composition = team_pin.to_json(catalog);
 
     if let Some(seed) = BUILTIN_SEEDS.iter().find(|s| s.id == id) {
         let mut item = build_builtin_item(seed, has_live_runs);
-        team_pin.annotate_item(&mut item, is_builtin_composition_version);
+        team_pin.annotate_item(&mut item, catalog);
         return json_response_opts(
             StatusCode::OK,
             &json!({
@@ -1571,7 +1589,7 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
 
     match read_custom_item(ctx.data_dir, &real_root, id, has_live_runs).await {
         Ok(mut item) => {
-            team_pin.annotate_item(&mut item, is_builtin_composition_version);
+            team_pin.annotate_item(&mut item, catalog);
             json_response_opts(
                 StatusCode::OK,
                 &json!({

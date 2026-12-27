@@ -41,8 +41,7 @@ fn usable(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) ->
                 .to_string(),
         );
     }
-    if let Some(conflict) = team_pin.check_item(item, compositions::is_builtin_composition_version)
-    {
+    if let Some(conflict) = team_pin.check_item(item, compositions::builtin_pin_catalog()) {
         return Usable::BlockedByTeamPin(conflict.message);
     }
     let fans_out = item["nodes"]
@@ -84,9 +83,24 @@ fn invalid(message: String) -> PmToolError {
 
 pub(super) fn check_team_pin(root: &Path) -> Result<(), PmToolError> {
     let team_pin = compositions::read_team_pin(root);
-    if let Some(conflict) =
-        team_pin.check_default_start(compositions::is_builtin_composition_version)
-    {
+    if let Some(conflict) = team_pin.check_default_start(compositions::builtin_pin_catalog()) {
+        return Err(PmToolError::new(conflict.code, conflict.message));
+    }
+    Ok(())
+}
+
+pub(super) fn check_team_pin_for_selector(root: &Path, selector: &str) -> Result<(), PmToolError> {
+    let team_pin = compositions::read_team_pin(root);
+    let (source, version) = match compositions::builtin_composition_version(selector) {
+        Some(ver) => ("builtin", Some(ver)),
+        None => ("custom", None),
+    };
+    if let Some(conflict) = team_pin.check_selector(
+        source,
+        selector,
+        version,
+        compositions::builtin_pin_catalog(),
+    ) {
         return Err(PmToolError::new(conflict.code, conflict.message));
     }
     Ok(())
