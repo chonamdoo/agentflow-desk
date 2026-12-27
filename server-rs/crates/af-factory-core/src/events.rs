@@ -668,6 +668,9 @@ fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Reje
             request_id,
             run: None,
         } => {
+            if state.is_spec_blocking_build() {
+                return Err(Rejected::SpecApprovalRequired);
+            }
             let mut next_state = state.clone();
             next_state.data = StageData::Building {
                 request_id: request_id.clone(),
@@ -1701,7 +1704,8 @@ fn handle_spec_decided(
     feedback: Option<String>,
     decided_at: &str,
 ) -> Result<ItemState, Rejected> {
-    if !state.is_spec_pending() {
+    let auto_approve = decision == SpecDecision::Approve && by.trim() == "auto";
+    if !state.is_spec_pending() && !(auto_approve && state.is_spec_changes_requested()) {
         return Err(Rejected::SpecNotPending);
     }
     let actor = require_non_empty(by, "by")?;

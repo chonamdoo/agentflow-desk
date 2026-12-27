@@ -182,11 +182,18 @@ fn sanitize_revise_line(raw: &str) -> String {
     )
 }
 
+fn sanitize_multiline_feedback(raw: &str, max_chars: usize) -> String {
+    let redacted = af_redact::redact_sensitive_text_untruncated(raw);
+    let normalized = redacted.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    let truncated: String = trimmed.chars().take(max_chars).collect();
+    escape_angle_brackets(&truncated)
+}
+
 pub fn format_start_task_with_spec_feedback(base: String, spec_feedback: Option<&str>) -> String {
     let Some(clean) = spec_feedback
-        .map(sanitize_revise_line)
-        .map(|line| line.trim().chars().take(4_000).collect::<String>())
-        .filter(|line| !line.is_empty())
+        .map(|raw| sanitize_multiline_feedback(raw, 4_000))
+        .filter(|text| !text.is_empty())
     else {
         return base;
     };

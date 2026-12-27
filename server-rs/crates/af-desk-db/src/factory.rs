@@ -8,7 +8,6 @@ pub use af_desk_db_delivery::factory::{
     MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
     factory_learn_from_reviews_enabled, is_factory_autonomy_mode,
     migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
-    spec_version_matches,
 };
 use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
 use af_factory_core::{InboxKind, ItemEvent, ItemState};
@@ -203,7 +202,7 @@ impl DeskDb {
         expected_version_ms: Option<i64>,
         event: &ItemEvent,
         at: &str,
-    ) -> Result<FactoryItemStateRow, crate::DbError> {
+    ) -> Result<Value, crate::DbError> {
         DeliveryDb(&self.handle).decide_factory_item_spec_for_active_project(
             project_id,
             item_id,
@@ -211,6 +210,22 @@ impl DeskDb {
             event,
             at,
         )
+    }
+
+    pub fn list_factory_item_spec_feedback(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<String>, crate::DbError> {
+        DeliveryDb(&self.handle).list_factory_item_spec_feedback(project_id, item_id)
+    }
+
+    pub fn get_open_factory_inbox_body(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Option<String>, crate::DbError> {
+        DeliveryDb(&self.handle).get_open_factory_inbox_body(project_id, item_id)
     }
 
     pub fn apply_item_event(

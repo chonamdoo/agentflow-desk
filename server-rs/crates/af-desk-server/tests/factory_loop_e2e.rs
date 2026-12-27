@@ -5612,6 +5612,36 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
     assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}");
     assert_eq!(bad_ver["error"]["code"], "invalid_request");
 
+    let (st, empty_fb) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "   ",
+            "version": v1_requested_at
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{empty_fb}");
+    assert_eq!(empty_fb["error"]["code"], "invalid_request");
+
+    let (st, long_fb) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "x".repeat(4_001),
+            "version": v1_requested_at
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{long_fb}");
+    assert_eq!(long_fb["error"]["code"], "invalid_request");
+
     let (st, req_changes) = http_req(
         env.srv.port(),
         &env.token,
@@ -5698,12 +5728,36 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
     let reask_inbox = get_inbox(&env, "open").await;
     assert_eq!(reask_inbox.len(), 1, "{reask_inbox:?}");
     assert_eq!(reask_inbox[0]["kind"], "spec_approval");
+    let reask_body = reask_inbox[0]["body"].as_str().expect("reask inbox body");
     assert!(
-        reask_inbox[0]["body"]
-            .as_str()
-            .is_some_and(|b| b.contains("add rollback steps")),
+        reask_body.contains("add rollback steps"),
         "re-opened inbox item must include revision feedback: {:?}",
         reask_inbox[0]
+    );
+    let inbox_id = reask_inbox[0]["id"].as_str().expect("inbox id").to_string();
+    let summarized_body = format!("요약 문장\n\n{reask_body}");
+    env.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE inbox_items SET body = ?2 WHERE id = ?1",
+                [&inbox_id, &summarized_body],
+            )?;
+            Ok(())
+        })
+        .expect("inject utility summary");
+    let (st, tick_same_round) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_same_round}");
+    let kept_inbox = get_inbox(&env, "open").await;
+    assert_eq!(
+        kept_inbox[0]["body"].as_str(),
+        Some(summarized_body.as_str())
     );
 
     let (st, stale_approve) = http_req(
@@ -5754,6 +5808,63 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         "add rollback steps"
     );
 
+    let (st, req_changes_r2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "split the PR token sk-1234567890abcdef1234567890",
+            "version": v2_requested_at
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{req_changes_r2}");
+    let expected_redacted_r2 = af_redact::redact_sensitive_text_untruncated(
+        "split the PR token sk-1234567890abcdef1234567890",
+    );
+    assert_eq!(req_changes_r2["item"]["specApproval"]["rounds"], 2);
+    assert_eq!(
+        req_changes_r2["item"]["specApproval"]["feedback"],
+        expected_redacted_r2
+    );
+    assert!(!expected_redacted_r2.contains("sk-1234567890abcdef1234567890"));
+
+    let (st, tick_r2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_r2}");
+    assert_eq!(tick_r2["buildsStarted"], 0);
+    let (st, item_v3) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{item_v3}");
+    let v3_requested_at = item_v3["item"]["specApproval"]["requestedAt"]
+        .as_str()
+        .expect("v3 requestedAt")
+        .to_string();
+    assert_ne!(v3_requested_at, v2_requested_at);
+    let r2_inbox = get_inbox(&env, "open").await;
+    assert!(
+        r2_inbox[0]["body"]
+            .as_str()
+            .is_some_and(|b| b.contains(&expected_redacted_r2)
+                && !b.contains("sk-1234567890abcdef1234567890")),
+        "r2 inbox must show redacted feedback: {:?}",
+        r2_inbox[0]
+    );
+
     let (st, approved) = http_req(
         env.srv.port(),
         &env.token,
@@ -5761,12 +5872,13 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
         Some(json!({
             "decision": "approve",
-            "version": v2_requested_at
+            "version": v3_requested_at
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{approved}");
     assert_eq!(approved["item"]["specApproval"]["state"], "approved");
+    assert!(approved["item"]["specApproval"].get("sentAt").is_none());
 
     let (st, tick3) = http_req(
         env.srv.port(),
@@ -5789,9 +5901,347 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         .expect("approved spec must start af build on next pass");
     assert_eq!(
         started_req.spec_feedback.as_deref(),
-        Some("add rollback steps")
+        Some(format!("1. add rollback steps\n2. {expected_redacted_r2}").as_str())
+    );
+    let (st, started_item) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started_item}");
+    assert!(
+        started_item["item"]["specApproval"]["sentAt"]
+            .as_str()
+            .is_some(),
+        "approved spec must record sentAt once af start is accepted"
     );
     assert!(get_inbox(&env, "open").await.is_empty());
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn spec_approval_edge_guards_legacy_updated_at_board_down_and_auto_approve() {
+    let env = BuildEnv::new_with_db_inbox(
+        "spec-approval-edges",
+        json!({
+            "maxConcurrentBuilds": 2,
+            "maxOpenPrs": 2,
+            "dailyBudgetUsd": 50.0,
+            "specApproval": true
+        }),
+    )
+    .await;
+
+    let legacy_id = "legacy-spec-1".to_string();
+    let legacy_v1 = "2026-12-20T10:00:00Z".to_string();
+    let legacy_json = json!({
+        "title": "Legacy spec item",
+        "stage": "building",
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": legacy_v1,
+            "rounds": 0
+        }
+    })
+    .to_string();
+    env.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                 VALUES (?1, ?2, 'building', 'issue:acme/demo#980', ?3, 1, '2026-12-20T09:59:00Z', ?4)",
+                [&legacy_id, &env.pid, &legacy_json, &legacy_v1],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy row");
+
+    let (st, stale_legacy) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{legacy_id}/spec", env.pid),
+        Some(json!({
+            "decision": "approve",
+            "version": "2026-12-20T09:00:00Z"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_legacy}");
+    assert_eq!(stale_legacy["error"]["code"], "spec_changed");
+
+    let (st, legacy_changes) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{legacy_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "legacy feedback",
+            "version": legacy_v1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_changes}");
+    assert_eq!(
+        legacy_changes["item"]["specApproval"]["state"],
+        "changes_requested"
+    );
+    assert!(
+        env.db()
+            .get_factory_item_state(&env.pid, &legacy_id)
+            .expect("read upgraded state")
+            .is_some(),
+        "legacy row without run must upgrade to ItemState"
+    );
+
+    env.set_runs(vec![board_run(
+        "run-existing-980",
+        980,
+        BoardRunDesired::Done,
+    )]);
+    let (st, tick_no_adopt) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_no_adopt}");
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Publish { .. })),
+        "changes_requested must never adopt existing board run or publish"
+    );
+    let (st, legacy_reasked) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{legacy_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_reasked}");
+    assert_eq!(legacy_reasked["item"]["specApproval"]["state"], "pending");
+    assert!(
+        legacy_reasked["item"]["data"]["run"].is_null(),
+        "run must remain null: {legacy_reasked}"
+    );
+    let legacy_v2 = legacy_reasked["item"]["specApproval"]["requestedAt"]
+        .as_str()
+        .expect("legacy v2")
+        .to_string();
+    env.set_runs(vec![]);
+
+    let typed_updated_at = "2026-12-21T12:00:00Z".to_string();
+    let typed_id = "typed-no-req-at".to_string();
+    let typed_state = json!({
+        "id": typed_id,
+        "issue": {
+            "repo": "acme/demo",
+            "number": 981,
+            "title": "Typed without requestedAt",
+            "author": "alice",
+            "labels": [],
+            "created_at": 1000
+        },
+        "work_type": "feature",
+        "trust": "trusted",
+        "last_request_id": "req-981",
+        "protected_touched": false,
+        "retry_count": 0,
+        "specApproval": {
+            "state": "pending",
+            "rounds": 0
+        },
+        "data": {
+            "stage": "building",
+            "request_id": "req-981",
+            "run": null
+        }
+    })
+    .to_string();
+    env.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                 VALUES (?1, ?2, 'building', 'issue:acme/demo#981', ?3, 1, '2026-12-21T11:59:00Z', ?4)",
+                [&typed_id, &env.pid, &typed_state, &typed_updated_at],
+            )?;
+            Ok(())
+        })
+        .expect("seed typed row without requestedAt");
+
+    let (st, typed_stale) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{typed_id}/spec", env.pid),
+        Some(json!({
+            "decision": "approve",
+            "version": "2026-12-21T11:00:00Z"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{typed_stale}");
+    assert_eq!(typed_stale["error"]["code"], "spec_changed");
+
+    let (st, typed_changes) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{typed_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "keep telemetry",
+            "version": typed_updated_at
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{typed_changes}");
+    assert_eq!(
+        typed_changes["item"]["specApproval"]["state"],
+        "changes_requested"
+    );
+
+    let (st, legacy_c2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{legacy_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "reask during board outage",
+            "version": legacy_v2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_c2}");
+
+    env.af.set_board(
+        &env.pid,
+        Err(PortError::CommandFailed {
+            code: Some(1),
+            message: "board unavailable".to_string(),
+        }),
+    );
+    let (st, tick_no_board) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_no_board}");
+    assert_eq!(tick_no_board["buildsStarted"], 0);
+    let (st, legacy_after_outage) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{legacy_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_after_outage}");
+    assert_eq!(
+        legacy_after_outage["item"]["specApproval"]["state"],
+        "pending"
+    );
+    assert!(
+        legacy_after_outage["item"]["specApproval"]["sentAt"]
+            .as_str()
+            .is_some()
+    );
+
+    let (st, typed_c2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{typed_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{typed_c2}");
+    let typed_v2 = typed_c2["item"]["specApproval"]["requestedAt"]
+        .as_str()
+        .expect("typed v2")
+        .to_string();
+    let (st, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{typed_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "keep telemetry v2",
+            "version": typed_v2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": {
+                "maxConcurrentBuilds": 2,
+                "maxOpenPrs": 2,
+                "dailyBudgetUsd": 50.0,
+                "specApproval": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    env.set_runs(vec![]);
+    let (st, tick_auto) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/tick", env.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tick_auto}");
+    assert_eq!(tick_auto["buildsStarted"], 2);
+    let (st, typed_after_auto) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{typed_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{typed_after_auto}");
+    assert_eq!(
+        typed_after_auto["item"]["specApproval"]["state"],
+        "approved"
+    );
+    assert_eq!(typed_after_auto["item"]["specApproval"]["by"], "auto");
+    let typed_start = env
+        .af
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            AfCallRecord::Start { request, .. } if request.origin == "issue:981" => Some(request),
+            _ => None,
+        })
+        .expect("auto-approved changes_requested item must start");
+    assert_eq!(
+        typed_start.spec_feedback.as_deref(),
+        Some("1. keep telemetry\n2. keep telemetry v2")
+    );
 
     env.finish().await;
 }

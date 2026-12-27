@@ -2822,6 +2822,51 @@ fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requ
         Err(Rejected::SpecNotPending)
     );
 
+    assert_eq!(
+        next(
+            &pending,
+            ItemEvent::StartAccepted {
+                run: "run-premature".to_string(),
+            }
+        ),
+        Err(Rejected::SpecApprovalRequired)
+    );
+    assert_eq!(
+        next(
+            &changes,
+            ItemEvent::StartAccepted {
+                run: "run-premature-rev".to_string(),
+            }
+        ),
+        Err(Rejected::SpecApprovalRequired)
+    );
+
+    let auto_approved = next(
+        &changes,
+        ItemEvent::SpecDecided {
+            decision: af_factory_core::SpecDecision::Approve,
+            by: "auto".to_string(),
+            feedback: None,
+            decided_at: "2026-12-07T10:07:00Z".to_string(),
+        },
+    )
+    .expect("auto-approve changes_requested when specApproval turned off");
+    assert!(auto_approved.is_spec_approved());
+    assert_eq!(
+        auto_approved
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.by.as_deref()),
+        Some("auto")
+    );
+    assert_eq!(
+        auto_approved
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.feedback.as_deref()),
+        Some("split PR into smaller commits")
+    );
+
     let retried = next(
         &changes,
         ItemEvent::Retry {
