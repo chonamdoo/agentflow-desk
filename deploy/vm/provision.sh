@@ -61,6 +61,8 @@ NFT_DST="$NFT_DIR/afdesk-filter.nft"
 UMASK_PROFILE_DST="/etc/profile.d/99-afdesk-umask.sh"
 BOOT_GUARD_DST="/etc/systemd/system/afdesk-boot-guard.service"
 BINDING_FILE="/var/lib/afdesk/binding.json"
+PROFILES_ROOT_DIR="/var/lib/afdesk/profiles"
+PROFILES_BIND_TARGET="$AFDESK_HOME/.agentflow-desk/profiles"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -105,6 +107,19 @@ read_data_disk_serial() {
   printf '%s' "$serial"
 }
 
+check_profiles_root_dir() {
+  local uid="$1"
+  local gid="$2"
+  test -d "$PROFILES_ROOT_DIR" && test "$(stat -c '%u:%g %a' "$PROFILES_ROOT_DIR")" = "${uid}:${gid} 700"
+}
+
+check_profiles_off_data_mount() {
+  local profiles_src data_src
+  profiles_src=$(findmnt -n -o SOURCE --target "$PROFILES_BIND_TARGET" 2>/dev/null || true)
+  data_src=$(findmnt -n -o SOURCE --target "$AFDESK_DATA_MOUNT" 2>/dev/null || true)
+  test -n "$profiles_src" && test -n "$data_src" && test "${profiles_src%%\[*}" != "${data_src%%\[*}"
+}
+
 run_check() {
   local failures=0
   check_item() {
@@ -119,8 +134,9 @@ run_check() {
   }
 
   id -u "$AFDESK_USER" >/dev/null 2>&1 || fail "user $AFDESK_USER does not exist"
-  local uid
+  local uid gid
   uid=$(id -u "$AFDESK_USER")
+  gid=$(id -g "$AFDESK_USER")
 
   check_item "user home on root volume" test "$(getent passwd "$AFDESK_USER" | cut -d: -f6)" = "$AFDESK_HOME"
   check_item "loginctl linger enabled" test "$(loginctl show-user "$AFDESK_USER" -p Linger --value 2>/dev/null)" = "yes"
@@ -159,6 +175,9 @@ run_check() {
   check_item "/data mounted" mountpoint -q "$AFDESK_DATA_MOUNT"
   check_item "af-state bind mounted" mountpoint -q "$AFDESK_HOME/.local/state/agent-flow"
   check_item "desk-home bind mounted" mountpoint -q "$AFDESK_HOME/.agentflow-desk"
+  check_item "profiles root dir (0700 ${AFDESK_USER}:${AFDESK_USER})" check_profiles_root_dir "$uid" "$gid"
+  check_item "profiles bind mounted" mountpoint -q "$PROFILES_BIND_TARGET"
+  check_item "profiles backing device off /data" check_profiles_off_data_mount
   check_item "/run/afdesk/mode present" test -f /run/afdesk/mode
   check_item "data volume serial non-empty" test -n "$(read_data_disk_serial)"
   check_item "binding.json present" test -f "$BINDING_FILE"
@@ -225,6 +244,9 @@ install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" \
   "$AFDESK_HOME/.local/state" \
   "$AFDESK_HOME/.local/state/agent-flow" \
   "$AFDESK_HOME/.agentflow-desk"
+install -d -m 0700 -o "$AFDESK_USER" -g "$AFDESK_USER" \
+  "$PROFILES_ROOT_DIR" \
+  "$PROFILES_BIND_TARGET"
 
 if [ ! -f "$AUTHKEYS_FILE" ]; then
   install -m 0644 -o root -g root /dev/null "$AUTHKEYS_FILE"

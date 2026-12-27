@@ -267,7 +267,7 @@ assert_grep "lima.yaml defines local additionalDisks" 'afdesk-reh-data' "$SCRIPT
 
 # 8. Functional tests of afdesk-hostctl (§7.4 state machine & strict empty-serial quarantine).
 TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
 
 run_hostctl() {
   local root="$1"
@@ -330,6 +330,27 @@ else
   fail "hostctl boot-guard: matching binding -> boot-hold"
 fi
 
+if python3 - "$H3" <<'PY'
+import os, stat, sys
+root = sys.argv[1]
+profiles_root = os.path.join(root, "var/lib/afdesk/profiles")
+profiles_target = os.path.join(root, "home/afdesk/.agentflow-desk/profiles")
+assert os.path.isdir(profiles_root), "missing profiles root dir"
+assert os.path.isdir(profiles_target), "missing profiles bind target dir"
+assert stat.S_IMODE(os.stat(profiles_root).st_mode) == 0o700, oct(os.stat(profiles_root).st_mode)
+assert stat.S_IMODE(os.stat(profiles_target).st_mode) == 0o700, oct(os.stat(profiles_target).st_mode)
+binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
+desk_line = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (rw)"
+prof_line = f"{profiles_root} -> {profiles_target} (rw)"
+assert desk_line in binds and prof_line in binds, binds
+assert binds.index(desk_line) < binds.index(prof_line), binds
+PY
+then
+  pass "hostctl boot-guard: binds profiles root (0700) after desk-home (rw)"
+else
+  fail "hostctl boot-guard: binds profiles root (0700) after desk-home (rw)"
+fi
+
 # 8e. status --json reports accurate mode and startOk; resume succeeds in boot-hold -> normal.
 STATUS_QUAR=$(run_hostctl "$H2" status --json)
 STATUS_HOLD=$(run_hostctl "$H3" status --json)
@@ -389,6 +410,112 @@ if ! run_hostctl "$H4" adopt-commit 2>/dev/null && [ "$(cat "$H4/run/afdesk/mode
   pass "hostctl adopt-commit: refuses empty serial"
 else
   fail "hostctl adopt-commit: refuses empty serial"
+fi
+
+H5="$TMP_DIR/h5-quarantine-ro-existing-profiles"
+setup_mock_host "$H5" "mid-1" "vol-snap-5" "mid-1" "vol-orig-5"
+mkdir -p "$H5/var/lib/afdesk/profiles" "$H5/home/afdesk/.agentflow-desk/profiles"
+chmod 0555 "$H5/home/afdesk/.agentflow-desk"
+run_hostctl "$H5" boot-guard 2>/dev/null
+chmod 0755 "$H5/home/afdesk/.agentflow-desk"
+if [ "$(cat "$H5/run/afdesk/mode")" = "quarantine" ] && \
+   [ ! -e "$H5/run/afdesk/start-ok" ] && \
+   [ -f "$H5/mock-tailscale-reset" ] && \
+   python3 - "$H5" <<'PY'
+import os, sys
+root = sys.argv[1]
+binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
+desk_line = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (ro)"
+prof_line = f"{root}/var/lib/afdesk/profiles -> {root}/home/afdesk/.agentflow-desk/profiles (ro)"
+assert desk_line in binds and prof_line in binds, binds
+assert binds.index(desk_line) < binds.index(prof_line), binds
+PY
+then
+  pass "hostctl quarantine: binds profiles (ro) over read-only desk-home"
+else
+  fail "hostctl quarantine: binds profiles (ro) over read-only desk-home"
+fi
+
+H6="$TMP_DIR/h6-quarantine-ro-missing-profiles"
+setup_mock_host "$H6" "mid-1" "vol-snap-6" "mid-1" "vol-orig-6"
+mkdir -p "$H6/var/lib/afdesk/profiles" "$H6/home/afdesk/.agentflow-desk"
+chmod 0555 "$H6/home/afdesk/.agentflow-desk"
+run_hostctl "$H6" boot-guard 2>/dev/null
+chmod 0755 "$H6/home/afdesk/.agentflow-desk"
+if [ "$(cat "$H6/run/afdesk/mode")" = "quarantine" ] && \
+   [ ! -e "$H6/run/afdesk/start-ok" ] && \
+   [ -f "$H6/mock-tailscale-reset" ] && \
+   ! grep -Fq "$H6/var/lib/afdesk/profiles ->" "$H6/mock-binds.log"; then
+  pass "hostctl quarantine: skips missing profiles mountpoint on read-only desk-home without failing"
+else
+  fail "hostctl quarantine: skips missing profiles mountpoint on read-only desk-home without failing"
+fi
+
+run_hostctl "$H6" adopt-begin --original-retired i-0old6
+if [ "$(cat "$H6/run/afdesk/mode")" = "adopting" ] && \
+   python3 - "$H6" <<'PY'
+import os, stat, sys
+root = sys.argv[1]
+profiles_root = os.path.join(root, "var/lib/afdesk/profiles")
+profiles_target = os.path.join(root, "home/afdesk/.agentflow-desk/profiles")
+assert stat.S_IMODE(os.stat(profiles_root).st_mode) == 0o700, oct(os.stat(profiles_root).st_mode)
+assert stat.S_IMODE(os.stat(profiles_target).st_mode) == 0o700, oct(os.stat(profiles_target).st_mode)
+binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
+desk_rw = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (rw)"
+prof_rw = f"{profiles_root} -> {profiles_target} (rw)"
+assert desk_rw in binds and prof_rw in binds, binds
+assert binds.index(desk_rw) < binds.index(prof_rw), binds
+PY
+then
+  pass "hostctl adopt-begin: creates and binds profiles (rw, 0700) after quarantine"
+else
+  fail "hostctl adopt-begin: creates and binds profiles (rw, 0700) after quarantine"
+fi
+
+PROV_CHECK_FNS="$TMP_DIR/provision-profiles-check.sh"
+sed -n '/^check_profiles_root_dir() {$/,/^}$/p; /^check_profiles_off_data_mount() {$/,/^}$/p' \
+  "$SCRIPT_DIR/provision.sh" > "$PROV_CHECK_FNS"
+PROV_ROOT_MOCK="$TMP_DIR/prov-profiles-root"
+mkdir -p "$PROV_ROOT_MOCK"
+if bash -euo pipefail -c '
+  . "$1"
+  PROFILES_ROOT_DIR="$2"
+  PROFILES_BIND_TARGET="/home/afdesk/.agentflow-desk/profiles"
+  AFDESK_DATA_MOUNT="/data"
+  findmnt() {
+    case "$*" in
+      *"$PROFILES_BIND_TARGET"*) printf "%s\n" "$MOCK_PROFILES_SRC" ;;
+      *"$AFDESK_DATA_MOUNT"*) printf "%s\n" "$MOCK_DATA_SRC" ;;
+      *) return 1 ;;
+    esac
+  }
+  stat() {
+    printf "%s\n" "$MOCK_STAT_OUT"
+  }
+  MOCK_PROFILES_SRC="/dev/nvme0n1p1[/var/lib/afdesk/profiles]" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
+  MOCK_PROFILES_SRC="/dev/sda1" MOCK_DATA_SRC="/dev/sdb" check_profiles_off_data_mount
+  ! MOCK_PROFILES_SRC="/dev/nvme1n1[/desk-home/profiles]" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
+  ! MOCK_PROFILES_SRC="/dev/nvme1n1" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
+  ! MOCK_PROFILES_SRC="" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
+  ! MOCK_PROFILES_SRC="/dev/nvme0n1p1" MOCK_DATA_SRC="" check_profiles_off_data_mount
+  MOCK_STAT_OUT="1001:1001 700" check_profiles_root_dir 1001 1001
+  ! MOCK_STAT_OUT="1001:1001 755" check_profiles_root_dir 1001 1001
+  ! MOCK_STAT_OUT="0:0 700" check_profiles_root_dir 1001 1001
+  PROFILES_ROOT_DIR="$2/missing"
+  ! MOCK_STAT_OUT="1001:1001 700" check_profiles_root_dir 1001 1001
+' _ "$PROV_CHECK_FNS" "$PROV_ROOT_MOCK" && \
+   python3 - "$SCRIPT_DIR/provision.sh" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+check_block = text[text.index("run_check() {"):text.index('if [ "$CHECK_ONLY" -eq 1 ]; then')]
+assert 'check_profiles_root_dir "$uid" "$gid"' in check_block
+assert 'mountpoint -q "$PROFILES_BIND_TARGET"' in check_block
+assert 'check_profiles_off_data_mount' in check_block
+PY
+then
+  pass "provision.sh --check: verifies profiles root mode/owner and off-/data backing device"
+else
+  fail "provision.sh --check: verifies profiles root mode/owner and off-/data backing device"
 fi
 
 while IFS= read -r line; do

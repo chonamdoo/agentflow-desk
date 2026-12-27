@@ -42,6 +42,8 @@ BINDING_FILE="$BINDING_DIR/binding.json"
 DEPLOY_RECORD="$BINDING_DIR/deploy/record.json"
 STATE_BIND_TARGET="$AFDESK_HOME/.local/state/agent-flow"
 DESK_HOME_BIND_TARGET="$AFDESK_HOME/.agentflow-desk"
+PROFILES_ROOT_DIR="$BINDING_DIR/profiles"
+PROFILES_BIND_TARGET="$DESK_HOME_BIND_TARGET/profiles"
 
 atomic_write() {
   local target="$1"
@@ -182,12 +184,24 @@ ensure_bind_mount() {
   local dst="$2"
   local access="$3"
   if [ "$TEST_MODE" -eq 1 ]; then
-    mkdir -p "$dst"
+    if [ ! -d "$dst" ]; then
+      if [ "$access" = "ro" ]; then
+        mkdir -p "$dst" 2>/dev/null || return 0
+      else
+        mkdir -p "$dst"
+      fi
+    fi
     printf '%s -> %s (%s)\n' "$src" "$dst" "$access" >> "$ROOT/mock-binds.log"
     return 0
   fi
   [ -d "$src" ] || return 0
-  mkdir -p "$dst"
+  if [ ! -d "$dst" ]; then
+    if [ "$access" = "ro" ]; then
+      mkdir -p "$dst" 2>/dev/null || return 0
+    else
+      mkdir -p "$dst"
+    fi
+  fi
   if ! mountpoint -q "$dst"; then
     mount --bind "$src" "$dst"
   fi
@@ -196,6 +210,22 @@ ensure_bind_mount() {
   else
     mount -o remount,rw,bind "$dst"
   fi
+}
+
+ensure_profiles_bind_rw() {
+  mkdir -p "$PROFILES_ROOT_DIR"
+  chmod 0700 "$PROFILES_ROOT_DIR"
+  if [ "$TEST_MODE" -eq 0 ] && id -u "$AFDESK_USER" >/dev/null 2>&1; then
+    chown "$AFDESK_USER:$AFDESK_USER" "$PROFILES_ROOT_DIR"
+  fi
+  if [ "$TEST_MODE" -eq 1 ] || ! mountpoint -q "$PROFILES_BIND_TARGET"; then
+    mkdir -p "$PROFILES_BIND_TARGET"
+    chmod 0700 "$PROFILES_BIND_TARGET"
+    if [ "$TEST_MODE" -eq 0 ] && id -u "$AFDESK_USER" >/dev/null 2>&1; then
+      chown "$AFDESK_USER:$AFDESK_USER" "$PROFILES_BIND_TARGET"
+    fi
+  fi
+  ensure_bind_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" "rw"
 }
 
 reset_tailscale_serve() {
@@ -239,6 +269,9 @@ enter_quarantine() {
     mount_data_ro || true
     ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "ro"
     ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "ro"
+    if [ "$TEST_MODE" -eq 1 ] || [ -d "$PROFILES_ROOT_DIR" ]; then
+      ensure_bind_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" "ro"
+    fi
   fi
   atomic_write "$MODE_FILE" 0644 "quarantine"
   reset_tailscale_serve
@@ -296,6 +329,7 @@ cmd_boot_guard() {
   fi
   ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw"
   ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
+  ensure_profiles_bind_rw
 
   atomic_write "$MODE_FILE" 0644 "boot-hold"
   recover_before_start
@@ -402,6 +436,7 @@ cmd_adopt_begin() {
   mount_data_rw
   ensure_bind_mount "$DATA_MOUNT/af-state" "$STATE_BIND_TARGET" "rw"
   ensure_bind_mount "$DATA_MOUNT/desk-home" "$DESK_HOME_BIND_TARGET" "rw"
+  ensure_profiles_bind_rw
   local meta
   meta=$(python3 - "$retired_id" <<'PY'
 import datetime, json, sys

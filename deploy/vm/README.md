@@ -10,8 +10,8 @@ Non-GCP host expansion (bare-metal Linux, AWS EC2, Mac Mini), 6-month history re
 
 | Volume | Paths | Notes |
 |---|---|---|
-| Root volume | `/home/afdesk` (`~/.config/systemd/user/afdesk-root.service`), `/etc/afdesk/git-credential` (`afdesk:afdesk 0400`), `/var/lib/afdesk/binding.json`, `/etc/ssh/authorized_keys.d/afdesk`, `/etc/systemd/`, `/var/lib/tailscale` | Excluded from `/data` snapshots so restored volumes cannot reintroduce old SSH keys, units, or credentials. |
-| Data volume (`/data`) | `/data/repos`, `/data/af-state`, `/data/desk-home` | Bind-mounted onto `/home/afdesk/.local/state/agent-flow` and `/home/afdesk/.agentflow-desk` by `afdesk-boot-guard.service`. |
+| Root volume | `/home/afdesk` (`~/.config/systemd/user/afdesk-root.service`), `/etc/afdesk/git-credential` (`afdesk:afdesk 0400`), `/var/lib/afdesk/binding.json`, `/var/lib/afdesk/profiles` (`afdesk:afdesk 0700`), `/etc/ssh/authorized_keys.d/afdesk`, `/etc/systemd/`, `/var/lib/tailscale` | Excluded from `/data` snapshots so restored volumes cannot reintroduce old SSH keys, units, or credentials. `/home/afdesk/.agentflow-desk/profiles` is bind-mounted from `/var/lib/afdesk/profiles` (`0700`) so N-account CLI credentials never enter `/data` snapshots. |
+| Data volume (`/data`) | `/data/repos`, `/data/af-state`, `/data/desk-home` | Bind-mounted onto `/home/afdesk/.local/state/agent-flow` and `/home/afdesk/.agentflow-desk` by `afdesk-boot-guard.service` (with `/home/afdesk/.agentflow-desk/profiles` overlaid from root-volume `/var/lib/afdesk/profiles`). |
 
 No `AGENT_FLOW_STATE_ROOT` or `XDG_STATE_HOME` environment variables are set anywhere; SSH sessions, user timers, and `afdesk-server.service` all resolve `/home/afdesk/.local/state/agent-flow`.
 
@@ -183,7 +183,7 @@ Single-owner dedicated Linux VM deployment for always-on personal assistant sche
 - **Data deletion**:
   - Per-connection local revocation: `DELETE /api/personal-connections/revoke/{connectionId}` immediately clears permissions, active web sessions, caches, and connection-scoped vault secrets while preserving action dedup audit records.
   - Provider-side revocation: run `POST /api/connectors/{id}/oauth/revoke` (`PA03`) with explicit preview confirmation.
-  - Full host decommission: stop `afdesk-*` units, shred `/etc/afdesk/*` and `/var/lib/afdesk/binding.json`, delete the `/data` volume and snapshots, and remove the Tailscale node.
+  - Full host decommission: stop `afdesk-*` units, shred `/etc/afdesk/*`, `/var/lib/afdesk/binding.json`, and `/var/lib/afdesk/profiles/*`, delete the `/data` volume and snapshots, and remove the Tailscale node.
 
 ### Static Checks vs Live Restore Measurements
 
