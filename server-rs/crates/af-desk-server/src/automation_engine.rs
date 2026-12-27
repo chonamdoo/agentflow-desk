@@ -4587,8 +4587,8 @@ fn capture_automation_cursor_and_subscribe(
     String,
     broadcast::Receiver<crate::event_hub::RealtimeEvent>,
 ) {
-    let initial_seq = db.head_seq().ok();
     let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
+    let initial_seq = db.head_seq().ok();
     let event_rx = realtime.subscribe();
     (initial_seq, subscribed_at_ts, event_rx)
 }
@@ -4596,7 +4596,7 @@ fn capture_automation_cursor_and_subscribe(
 fn load_event_seq_floor_before_ts(db: &DeskDb, ts: &str) -> Result<i64, DbError> {
     db.with_conn(|conn| {
         let floor_seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE ts < ?1",
+            "SELECT COALESCE(MIN(seq) - 1, (SELECT COALESCE(MAX(seq), 0) FROM events)) FROM events WHERE ts >= ?1",
             [ts],
             |row| row.get(0),
         )?;
@@ -4732,6 +4732,7 @@ struct AutomationRecoveryState {
 }
 
 impl AutomationRecoveryState {
+    #[cfg(test)]
     fn new(last_event_seq: Option<i64>) -> Self {
         Self::new_with_subscribed_at(last_event_seq, chrono::Utc::now().to_rfc3339())
     }
@@ -4783,9 +4784,7 @@ async fn recover_automation_cursor_after_drain(
             floor_seq
         } else {
             match recovery.earliest_live_seq_seen.take() {
-                Some(earliest) if earliest > 0 => {
-                    head_seq.min(earliest.saturating_sub(1)).max(floor_seq)
-                }
+                Some(earliest) if earliest > 0 => head_seq.min(earliest.saturating_sub(1)),
                 _ => head_seq.max(floor_seq),
             }
         };
@@ -10049,7 +10048,7 @@ mod tests {
             .expect("create auto");
 
         let history_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let subscribed_at_ts = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
         runtime
             .db
             .with_conn(|conn| {
@@ -10157,7 +10156,7 @@ mod tests {
             .expect("create auto");
 
         let history_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let subscribed_at_ts = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
         runtime
             .db
             .with_conn(|conn| {
@@ -10250,6 +10249,149 @@ mod tests {
         assert_eq!(recovery.earliest_live_seq_seen, None);
         assert_eq!(recovery.last_event_seq, Some(seeded_seqs[1]));
         assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_init_lag_recovers_out_of_order_ts_event_inserted_after_post_sub_event() {
+        let (root, runtime, pid) = test_db_runtime("3508b-r6-m1-ooo-lag");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Out-of-Order Lag Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "recover out-of-order event",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let old_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let racing_ts = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let subscribed_at_ts =
+            (chrono::Utc::now() + chrono::Duration::milliseconds(10)).to_rfc3339();
+        let post_ts = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+
+        let (seq_history, seq_post, seq_racing) = runtime
+            .db
+            .with_conn(|conn| {
+                let p1 = json!({ "projectId": pid, "phase": "history" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [p1.as_str(), old_ts.as_str()],
+                )?;
+                let s1 = conn.last_insert_rowid();
+
+                let p2 = json!({ "projectId": pid, "phase": "post" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [p2.as_str(), post_ts.as_str()],
+                )?;
+                let s2 = conn.last_insert_rowid();
+
+                let p3 = json!({ "projectId": pid, "phase": "racing" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [p3.as_str(), racing_ts.as_str()],
+                )?;
+                let s3 = conn.last_insert_rowid();
+                Ok((s1, s2, s3))
+            })
+            .expect("seed out-of-order events");
+        assert!(seq_history < seq_post && seq_post < seq_racing);
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let mut recovery = AutomationRecoveryState::new_with_subscribed_at(None, subscribed_at_ts);
+
+        for pad in 0..1024 {
+            runtime
+                .realtime
+                .publish_event(seq_racing + 1 + pad, "noop.lag", None, None, json!({}));
+        }
+
+        assert!(matches!(
+            event_rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        assert!(
+            handle_automation_event_lag(&runtime, &mut event_rx, &mut events_open, &mut recovery)
+                .await
+        );
+        assert_eq!(recovery.last_event_seq, Some(seq_racing));
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn non_lag_recovery_preserves_earliest_live_event_with_ts_before_subscribe() {
+        let (root, runtime, pid) = test_db_runtime("3508b-r6-m1-ooo-live");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Out-of-Order Live Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "do not skip racing live event",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let old_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let racing_ts = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        let subscribed_at_ts = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+
+        let (seq_history, seq_racing) = runtime
+            .db
+            .with_conn(|conn| {
+                let p1 = json!({ "projectId": pid, "phase": "history" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [p1.as_str(), old_ts.as_str()],
+                )?;
+                let s1 = conn.last_insert_rowid();
+
+                let p2 = json!({ "projectId": pid, "phase": "racing" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [p2.as_str(), racing_ts.as_str()],
+                )?;
+                let s2 = conn.last_insert_rowid();
+                Ok((s1, s2))
+            })
+            .expect("seed racing live event");
+        assert!(seq_history < seq_racing);
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let mut recovery = AutomationRecoveryState::new_with_subscribed_at(None, subscribed_at_ts);
+        record_uninitialized_live_event_seq(
+            &recovery.last_event_seq,
+            &mut recovery.earliest_live_seq_seen,
+            seq_racing,
+        );
+
+        assert!(
+            recover_automation_cursor_after_drain(
+                &runtime,
+                &mut event_rx,
+                &mut events_open,
+                &mut recovery,
+            )
+            .await
+        );
+        assert_eq!(recovery.last_event_seq, Some(seq_racing));
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
