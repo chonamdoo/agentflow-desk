@@ -92,10 +92,61 @@ fn resolve_desk_server_bin() -> PathBuf {
     candidate
 }
 
+fn write_delegate_fake_af(bin_dir: &Path, data_dir: &Path, repo_dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin_dir).expect("create fake af bin_dir");
+    let af_bin = bin_dir.join("af");
+    let data_dir_str = data_dir.display().to_string();
+    let repo_dir_str = repo_dir.display().to_string();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{data_dir_str}"}}\n'
+  exit 0
+fi
+if [ "$1" = "host" ] && [ "$2" = "id" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-0000000000bb\n'
+  exit 0
+fi
+if [ "$1" = "project" ] && [ "$2" = "add" ]; then
+  sqlite3 "{data_dir_str}/projection.db" "CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT); INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES ('proj-del-e2e', '{repo_dir_str}', NULL);"
+  printf '{{"project":{{"id":"proj-del-e2e","path":"{repo_dir_str}"}},"added":true,"kit":{{"action":"unchanged","version":"2.0.0","capabilities":[]}}}}\n'
+  exit 0
+fi
+if [ "$1" = "start" ]; then
+  printf '{{"requested":"req-del-e2e","origin":"desktop","run":"run-del-e2e"}}\n'
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  printf '{{"schema":"af-board/1","projects":[{{"id":"proj-del-e2e","path":"{repo_dir_str}","board":{{"cards":[],"runs":[],"requests":[]}}}}]}}\n'
+  exit 0
+fi
+if [ "$1" = "board" ]; then
+  printf '{{"projects":[]}}\n'
+  exit 0
+fi
+exit 0
+"#,
+    );
+    std::fs::write(&af_bin, script).expect("write fake af script");
+    std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod af");
+    std::fs::write(
+        data_dir.join("tools.lock.json"),
+        serde_json::json!({
+            "schema": 1,
+            "af": { "path": af_bin.display().to_string() }
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+    af_bin
+}
+
 fn start_isolated_desk_server(
     root: &Path,
     data_dir: &Path,
     fake_host_home: &Path,
+    af_bin: &Path,
     token: &str,
 ) -> (String, ChildGuard) {
     let bin = resolve_desk_server_bin();
@@ -124,6 +175,7 @@ fn start_isolated_desk_server(
         .env("AFDESK_TOKEN", token)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
+        .env("AF_BIN", af_bin)
         .env("HOME", fake_host_home)
         .env_remove("AGY_HOME")
         .stdout(Stdio::piped())
@@ -215,84 +267,146 @@ async fn check_wizard_signing_secret(client: &DeskClient, base_url: &str, token:
         .expect("remove the wizard connection");
 }
 
-async fn check_delegate_af_real_server(client: &DeskClient, root: &Path) {
-    let repo_dir = root.join("delegate-af-repo");
-    std::fs::create_dir_all(&repo_dir).expect("create delegate repo dir");
-    let git_init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo_dir)
-        .status()
-        .expect("git init");
-    assert!(git_init.success(), "git init failed");
+async fn check_delegate_af_real_server(client: &DeskClient, repo_dir: &Path) {
+    let repo_str = repo_dir.to_str().expect("repo_dir utf8");
+    client
+        .add_project_by_path_detailed(repo_str)
+        .await
+        .expect("register project via /api/af/project-add");
+    let project_id = "proj-del-e2e".to_string();
 
-    let bot = client
+    let comps = client
+        .list_af_compositions(&project_id)
+        .await
+        .expect("list_af_compositions should succeed");
+    assert_eq!(comps.project, project_id);
+
+    let bot_l0 = client
         .create_bot(&desk_protocol::CreateBotRequest {
-            slug: "delegate-af-e2e-bot".to_string(),
-            display_name: "Delegate AF E2E Bot".to_string(),
+            slug: "delegate-af-e2e-l0".to_string(),
+            display_name: "Delegate AF L0 Bot".to_string(),
             kind: "worker".to_string(),
             role: "coding delegation check".to_string(),
             autonomy_level: 0,
             ..Default::default()
         })
         .await
-        .expect("create bot for delegate-af check");
+        .expect("create l0 bot for delegate-af check");
+
+    let l0_outcome = client
+        .delegate_bot_af(
+            &bot_l0.bot_id,
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Should require approval".to_string(),
+                project_id: project_id.clone(),
+                composition: None,
+                conversation_id: bot_l0.conversation_id.clone(),
+            },
+        )
+        .await
+        .expect("l0 delegate_bot_af should decode cleanly");
+    assert!(
+        matches!(
+            l0_outcome,
+            desk_protocol::DelegateAfOutcome::Refused {
+                status: 409,
+                code: Some(ref c),
+                ..
+            } if c == "approval_required"
+        ),
+        "expected 409 approval_required for L0 bot, got {l0_outcome:?}"
+    );
+
+    let bot_paused = client
+        .create_bot(&desk_protocol::CreateBotRequest {
+            slug: "delegate-af-e2e-paused".to_string(),
+            display_name: "Delegate AF Paused Bot".to_string(),
+            kind: "worker".to_string(),
+            role: "coding delegation paused check".to_string(),
+            autonomy_level: 3,
+            ..Default::default()
+        })
+        .await
+        .expect("create paused candidate bot");
+    client
+        .patch_bot(
+            &bot_paused.bot_id,
+            &desk_protocol::BotPatchRequest {
+                state: Some("paused".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pause bot");
+    let paused_outcome = client
+        .delegate_bot_af(
+            &bot_paused.bot_id,
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Should be blocked while paused".to_string(),
+                project_id: project_id.clone(),
+                composition: None,
+                conversation_id: bot_paused.conversation_id.clone(),
+            },
+        )
+        .await
+        .expect("paused delegate_bot_af should decode cleanly");
+    assert!(
+        matches!(
+            paused_outcome,
+            desk_protocol::DelegateAfOutcome::Refused {
+                status: 409,
+                code: Some(ref c),
+                ..
+            } if c == "scope_paused"
+        ),
+        "expected 409 scope_paused for paused bot, got {paused_outcome:?}"
+    );
+
+    let bot_l3 = client
+        .create_bot(&desk_protocol::CreateBotRequest {
+            slug: "delegate-af-e2e-l3".to_string(),
+            display_name: "Delegate AF L3 Bot".to_string(),
+            kind: "worker".to_string(),
+            role: "coding delegation l3 check".to_string(),
+            autonomy_level: 3,
+            ..Default::default()
+        })
+        .await
+        .expect("create l3 bot for delegate-af check");
+
+    let l3_outcome = client
+        .delegate_bot_af(
+            &bot_l3.bot_id,
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Add delegate-af unit check".to_string(),
+                project_id: project_id.clone(),
+                composition: None,
+                conversation_id: bot_l3.conversation_id.clone(),
+            },
+        )
+        .await
+        .expect("l3 delegate_bot_af should decode cleanly");
+    assert!(
+        matches!(
+            l3_outcome,
+            desk_protocol::DelegateAfOutcome::Delegated { .. }
+                | desk_protocol::DelegateAfOutcome::NotDelegated { .. }
+        ),
+        "expected delegated or not-delegated outcome for L3 bot, got {l3_outcome:?}"
+    );
 
     let room = client
         .create_room(&desk_protocol::CreateRoomRequest {
             room_id: None,
             name: "Delegate AF Room".to_string(),
             mode: "pipeline".to_string(),
-            coordinator_bot_id: Some(bot.bot_id.clone()),
-            member_bot_ids: vec![bot.bot_id.clone()],
+            coordinator_bot_id: Some(bot_l3.bot_id.clone()),
+            member_bot_ids: vec![bot_l3.bot_id.clone()],
             max_hops: Some(2),
             starter_prompt: None,
         })
         .await
         .expect("create room for delegate-af check");
-
-    let added_project_id = client
-        .add_project_by_path(repo_dir.to_str().expect("repo_dir utf8"))
-        .await
-        .ok()
-        .flatten();
-    let project_id = added_project_id.unwrap_or_else(|| "nonexistent-delegate-proj".to_string());
-
-    let comps_res = client.list_af_compositions(&project_id).await;
-    match comps_res {
-        Ok(list) => assert_eq!(list.project, project_id),
-        Err(desk_protocol::DeskError::HttpStatus { status, .. }) => {
-            assert!(
-                matches!(status, 400 | 404 | 409 | 501 | 503),
-                "unexpected list_af_compositions status {status}"
-            );
-        }
-        Err(other) => panic!("unexpected list_af_compositions error: {other:?}"),
-    }
-
-    let bot_outcome = client
-        .delegate_bot_af(
-            &bot.bot_id,
-            &desk_protocol::BotDelegateAfRequest {
-                task: "Add delegate-af unit check".to_string(),
-                project_id: project_id.clone(),
-                composition: None,
-                conversation_id: bot.conversation_id.clone(),
-            },
-        )
-        .await
-        .expect("delegate_bot_af should decode cleanly");
-    match bot_outcome {
-        desk_protocol::DelegateAfOutcome::Delegated { .. }
-        | desk_protocol::DelegateAfOutcome::NotDelegated { .. } => {}
-        desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
-            assert!(
-                status != 500
-                    && (status != 404
-                        || matches!(code.as_deref(), Some("not_found" | "project_not_found"))),
-                "unexpected delegate_bot_af refusal: status={status} code={code:?}"
-            );
-        }
-    }
 
     let room_outcome = client
         .delegate_room_af(
@@ -301,23 +415,19 @@ async fn check_delegate_af_real_server(client: &DeskClient, root: &Path) {
                 task: "Add room delegate-af check".to_string(),
                 project_id: project_id.clone(),
                 composition: None,
-                bot_id: Some(bot.bot_id.clone()),
+                bot_id: Some(bot_l3.bot_id.clone()),
             },
         )
         .await
         .expect("delegate_room_af should decode cleanly");
-    match room_outcome {
-        desk_protocol::DelegateAfOutcome::Delegated { .. }
-        | desk_protocol::DelegateAfOutcome::NotDelegated { .. } => {}
-        desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
-            assert!(
-                status != 500
-                    && (status != 404
-                        || matches!(code.as_deref(), Some("not_found" | "project_not_found"))),
-                "unexpected delegate_room_af refusal: status={status} code={code:?}"
-            );
-        }
-    }
+    assert!(
+        matches!(
+            room_outcome,
+            desk_protocol::DelegateAfOutcome::Delegated { .. }
+                | desk_protocol::DelegateAfOutcome::NotDelegated { .. }
+        ),
+        "expected delegated or not-delegated outcome for active room, got {room_outcome:?}"
+    );
 
     client
         .archive_room(&room.room_id)
@@ -330,7 +440,7 @@ async fn check_delegate_af_real_server(client: &DeskClient, root: &Path) {
                 task: "Should fail when archived".to_string(),
                 project_id,
                 composition: None,
-                bot_id: Some(bot.bot_id.clone()),
+                bot_id: Some(bot_l3.bot_id.clone()),
             },
         )
         .await
@@ -978,13 +1088,23 @@ pub fn run() {
     ));
     let data_dir = root.join("data");
     let fake_host_home = root.join("fake-host-home");
+    let repo_dir = root.join("delegate-af-repo");
+    let bin_dir = root.join("bin");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
+    std::fs::create_dir_all(&repo_dir).expect("create delegate repo dir");
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git init");
+    assert!(git_init.success(), "git init failed");
+    let af_bin = write_delegate_fake_af(&bin_dir, &data_dir, &repo_dir);
 
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let token = "channels-ops-real-server-token-0123456789abcdef";
     let (base_url, server_guard) =
-        start_isolated_desk_server(&root, &data_dir, &fake_host_home, token);
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, &af_bin, token);
     let server_guard = Arc::new(Mutex::new(Some(server_guard)));
     let panic_server_guard = Arc::clone(&server_guard);
     let panic_tmp_guard = Arc::clone(&tmp_guard);
@@ -1008,6 +1128,7 @@ pub fn run() {
     let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
     let slot_for_switch = Arc::clone(&client_slot);
     let export_root = root.clone();
+    let delegate_repo_dir = repo_dir.clone();
     let base_url_for_switch = base_url.clone();
     let confirmed_id = seeded.confirmed_id;
     let pending_id = seeded.pending_id;
@@ -1192,7 +1313,7 @@ pub fn run() {
                     network_res.is_ok(),
                     "network status must succeed independently of tailscale/probe: {network_res:?}"
                 );
-                check_delegate_af_real_server(&client_for_perf, &export_root).await;
+                check_delegate_af_real_server(&client_for_perf, &delegate_repo_dir).await;
             });
 
             let replacement_client = DeskClient::new(

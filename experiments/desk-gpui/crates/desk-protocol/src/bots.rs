@@ -2239,6 +2239,7 @@ impl DeskClient {
         let url = self.bot_scoped_url(bot_id, Some("delegate-af"))?;
         let response = self
             .authorized_request(Method::POST, url)?
+            .timeout(crate::af_ops::AF_START_RUN_TIMEOUT)
             .json(&normalized)
             .send()
             .await
@@ -2260,6 +2261,7 @@ impl DeskClient {
         let url = self.build_room_url("api/rooms", Some(room_id), &["delegate-af"])?;
         let response = self
             .authorized_request(Method::POST, url)?
+            .timeout(crate::af_ops::AF_START_RUN_TIMEOUT)
             .json(&normalized)
             .send()
             .await

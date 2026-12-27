@@ -33,6 +33,7 @@ pub struct DelegateAfState {
     pub task_focused: bool,
     pub task_bounds: Option<Bounds<Pixels>>,
     pub task_caret_x: Option<Pixels>,
+    pub task_caret_y: Option<Pixels>,
     pub projects: Vec<DelegateAfProjectOption>,
     pub chosen_project_id: Option<String>,
     pub chosen_composition: Option<String>,
@@ -51,6 +52,61 @@ pub struct DelegateAfState {
     pub error_target_key: Option<DelegateAfTargetKey>,
 }
 
+pub fn is_bot_delegate_eligible(state: &str, autonomy_level: u8) -> bool {
+    state.trim().eq_ignore_ascii_case("active") && autonomy_level == 3
+}
+
+pub fn is_timeout_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
+pub fn localize_delegate_error(message: &str, english: bool) -> (DelegateAfTone, String) {
+    if is_timeout_error_message(message) {
+        return (
+            DelegateAfTone::Warning,
+            if english {
+                "Timed out waiting for delegation result. Check the project board before retrying to avoid duplicate runs.".to_string()
+            } else {
+                "실행 결과를 아직 알 수 없어요. 중복 실행 전에 프로젝트 보드를 확인해 주세요."
+                    .to_string()
+            },
+        );
+    }
+    if message.trim() == "Not connected to server" {
+        return (
+            DelegateAfTone::Error,
+            if english {
+                "Not connected to server.".to_string()
+            } else {
+                "서버에 연결되지 않았어요.".to_string()
+            },
+        );
+    }
+    if let Some(actual) = message
+        .trim()
+        .strip_prefix("Unexpected composition list project:")
+    {
+        let actual = actual.trim();
+        return (
+            DelegateAfTone::Error,
+            if english {
+                format!("Received compositions for a different project: {actual}")
+            } else {
+                format!("다른 프로젝트의 작업 구성 목록을 받았어요: {actual}")
+            },
+        );
+    }
+    (
+        DelegateAfTone::Error,
+        if english {
+            format!("Delegation failed: {message}")
+        } else {
+            format!("코딩 맡기기 실패: {message}")
+        },
+    )
+}
+
 impl DelegateAfState {
     pub fn active_buffer(&self) -> Option<&ComposerBuffer> {
         self.task_focused.then_some(&self.task_input)
@@ -64,18 +120,30 @@ impl DelegateAfState {
         self.task_focused = false;
     }
 
+    fn reset_compositions(&mut self) {
+        self.compositions.clear();
+        self.compositions_project_id = None;
+        self.compositions_error = None;
+        self.compositions_loading = false;
+        self.compositions_request_gen = self.compositions_request_gen.wrapping_add(1);
+    }
+
     pub fn sync_projects(&mut self, projects: Vec<DelegateAfProjectOption>) {
         self.projects = projects;
-        if let Some(chosen) = self.chosen_project_id.as_deref()
-            && !self.projects.iter().any(|p| p.id == chosen)
-        {
-            self.chosen_project_id = None;
-            self.chosen_composition = None;
-            self.compositions.clear();
-            self.compositions_project_id = None;
-            self.compositions_error = None;
-            self.compositions_loading = false;
-            self.compositions_request_gen = self.compositions_request_gen.wrapping_add(1);
+        let chosen_missing = self
+            .chosen_project_id
+            .as_deref()
+            .is_some_and(|id| !self.projects.iter().any(|p| p.id == id));
+        let comps_missing = self
+            .compositions_project_id
+            .as_deref()
+            .is_some_and(|id| !self.projects.iter().any(|p| p.id == id));
+        if chosen_missing || comps_missing {
+            if chosen_missing {
+                self.chosen_project_id = None;
+                self.chosen_composition = None;
+            }
+            self.reset_compositions();
         }
     }
 
@@ -84,14 +152,13 @@ impl DelegateAfState {
             return false;
         }
         self.connection_gen = generation;
+        self.open = false;
         self.submitting = false;
         self.submit_gen = self.submit_gen.wrapping_add(1);
-        self.compositions_loading = false;
-        self.compositions_request_gen = self.compositions_request_gen.wrapping_add(1);
-        self.compositions.clear();
-        self.compositions_project_id = None;
-        self.compositions_error = None;
+        self.chosen_project_id = None;
         self.chosen_composition = None;
+        self.chosen_room_bot_id = None;
+        self.reset_compositions();
         self.task_input.clear();
         self.result = None;
         self.result_target_key = None;
@@ -110,15 +177,15 @@ impl DelegateAfState {
         self.target_key = next_target;
         self.submitting = false;
         self.submit_gen = self.submit_gen.wrapping_add(1);
+        self.chosen_project_id = None;
         self.chosen_composition = None;
         self.chosen_room_bot_id = None;
+        self.reset_compositions();
         self.task_input.clear();
         self.result = None;
         self.result_target_key = None;
         self.error_message = None;
         self.error_target_key = None;
-        self.compositions_loading = false;
-        self.compositions_request_gen = self.compositions_request_gen.wrapping_add(1);
     }
 
     pub fn effective_project_id(&self, bot_project_id: Option<&str>) -> Option<String> {
@@ -139,6 +206,7 @@ impl DelegateAfState {
         &mut self,
         target: DelegateAfTargetKey,
         bot_project_id: Option<&str>,
+        can_load_compositions: bool,
     ) -> Option<(String, u64)> {
         let same_target = self.target_key.as_ref() == Some(&target);
         if self.open && same_target {
@@ -150,9 +218,20 @@ impl DelegateAfState {
             self.on_target_switched(Some(target));
         }
         self.open = true;
-        self.chosen_project_id = self.effective_project_id(bot_project_id);
-        self.chosen_composition = None;
+        let next_project = self.effective_project_id(bot_project_id);
+        let project_changed = self.chosen_project_id != next_project;
+        self.chosen_project_id = next_project;
+        if project_changed {
+            self.chosen_composition = None;
+            self.reset_compositions();
+        }
         let project_id = self.chosen_project_id.clone()?;
+        let already_loaded = self.compositions_project_id.as_deref() == Some(project_id.as_str())
+            && !self.compositions_loading
+            && self.compositions_error.is_none();
+        if already_loaded || !can_load_compositions {
+            return None;
+        }
         Some(self.begin_compositions_load(&project_id))
     }
 
@@ -161,17 +240,27 @@ impl DelegateAfState {
         self.clear_focus();
     }
 
-    pub fn select_project(&mut self, project_id: String) -> Option<(String, u64)> {
+    pub fn select_project(
+        &mut self,
+        project_id: String,
+        can_load_compositions: bool,
+    ) -> Option<(String, u64)> {
         if !self.projects.iter().any(|p| p.id == project_id) {
             return None;
         }
-        if self.chosen_project_id.as_deref() == Some(project_id.as_str()) {
+        let same_project = self.chosen_project_id.as_deref() == Some(project_id.as_str());
+        let already_loaded = self.compositions_project_id.as_deref() == Some(project_id.as_str())
+            && !self.compositions_loading
+            && self.compositions_error.is_none();
+        if same_project && already_loaded {
             return None;
         }
         self.chosen_project_id = Some(project_id.clone());
         self.chosen_composition = None;
-        self.compositions.clear();
-        self.compositions_error = None;
+        self.reset_compositions();
+        if !can_load_compositions {
+            return None;
+        }
         Some(self.begin_compositions_load(&project_id))
     }
 
@@ -200,6 +289,8 @@ impl DelegateAfState {
         match result {
             Ok(list) => {
                 if list.project != project_id {
+                    self.compositions.clear();
+                    self.chosen_composition = None;
                     self.compositions_error = Some(format!(
                         "Unexpected composition list project: {}",
                         list.project
@@ -247,20 +338,28 @@ impl DelegateAfState {
         }
     }
 
-    pub fn select_room_bot(&mut self, bot_id: Option<String>, member_ids: &[String]) {
+    pub fn select_room_bot(&mut self, bot_id: Option<String>, eligible_member_ids: &[String]) {
         match bot_id {
             None => self.chosen_room_bot_id = None,
-            Some(id) if member_ids.iter().any(|m| m == &id) => {
+            Some(id) if eligible_member_ids.iter().any(|m| m == &id) => {
                 self.chosen_room_bot_id = Some(id);
             }
             Some(_) => {}
         }
     }
 
-    pub fn effective_room_bot_id(&self, member_ids: &[String]) -> Option<String> {
+    pub fn prune_room_bot_selection(&mut self, eligible_member_ids: &[String]) {
+        if let Some(selected) = self.chosen_room_bot_id.as_deref()
+            && !eligible_member_ids.iter().any(|m| m == selected)
+        {
+            self.chosen_room_bot_id = None;
+        }
+    }
+
+    pub fn effective_room_bot_id(&self, eligible_member_ids: &[String]) -> Option<String> {
         self.chosen_room_bot_id
             .as_deref()
-            .filter(|id| member_ids.iter().any(|m| m.as_str() == *id))
+            .filter(|id| eligible_member_ids.iter().any(|m| m.as_str() == *id))
             .map(ToOwned::to_owned)
     }
 
@@ -338,8 +437,12 @@ impl DelegateAfState {
         })
     }
 
-    pub fn build_room_request(&self, member_ids: &[String]) -> Option<RoomDelegateAfRequest> {
+    pub fn build_room_request(
+        &self,
+        eligible_member_ids: &[String],
+    ) -> Option<RoomDelegateAfRequest> {
         let project_id = self.effective_project_id(None)?;
+        let bot_id = self.effective_room_bot_id(eligible_member_ids)?;
         let task = self.task_input.text().trim();
         if task.is_empty() {
             return None;
@@ -348,7 +451,7 @@ impl DelegateAfState {
             task: task.to_string(),
             project_id,
             composition: self.chosen_composition.clone(),
-            bot_id: self.effective_room_bot_id(member_ids),
+            bot_id: Some(bot_id),
         })
     }
 
@@ -356,14 +459,7 @@ impl DelegateAfState {
         if let Some(err) = self.error_message.as_deref()
             && self.error_target_key == self.target_key
         {
-            return Some((
-                DelegateAfTone::Error,
-                if english {
-                    format!("Delegation failed: {err}")
-                } else {
-                    format!("코딩 맡기기 실패: {err}")
-                },
-            ));
+            return Some(localize_delegate_error(err, english));
         }
         if self.result_target_key != self.target_key {
             return None;
@@ -430,7 +526,21 @@ pub fn format_delegate_outcome(
                     if english {
                         "This bot is not active.".to_string()
                     } else {
-                        "봇이 꺼져 있거나 멈춘 상태예요.".to_string()
+                        "봇이 활성 상태가 아니에요.".to_string()
+                    }
+                }
+                Some("scope_paused") => {
+                    if english {
+                        "This bot scope is paused.".to_string()
+                    } else {
+                        "이 봇의 실행 범위가 멈춤 상태예요.".to_string()
+                    }
+                }
+                Some("host_boot_hold") => {
+                    if english {
+                        "Host is holding new runs until resumed.".to_string()
+                    } else {
+                        "호스트가 재개 대기 중이라 새 작업을 시작할 수 없어요.".to_string()
                     }
                 }
                 Some("room_archived") => {
@@ -440,21 +550,42 @@ pub fn format_delegate_outcome(
                         "보관된 방에서는 코딩을 맡길 수 없어요.".to_string()
                     }
                 }
-                Some("room_tainted") | Some("tainted_room_confirmation_required") => {
+                Some("tainted_room_confirmation_required") => {
                     if english {
-                        "This room is tainted and requires owner confirmation.".to_string()
+                        "This room has external input and requires owner confirmation.".to_string()
                     } else {
                         "외부 입력이 섞인 방이라 소유자 확인이 필요해요.".to_string()
                     }
                 }
-                Some("policy_denied") => {
+                Some("owner_confirmation_forbidden") => {
                     if english {
-                        format!("Denied by policy: {message}")
+                        "Only the room owner can confirm tainted room delegation.".to_string()
                     } else {
-                        format!("정책상 맡길 수 없어요: {message}")
+                        "방 소유자만 외부 입력이 섞인 방의 위임을 확인할 수 있어요.".to_string()
                     }
                 }
-                Some("estop") => {
+                Some("bot_not_room_member") => {
+                    if english {
+                        "Selected bot is not an invited member of this room.".to_string()
+                    } else {
+                        "선택한 봇이 이 방의 초대된 멤버가 아니에요.".to_string()
+                    }
+                }
+                Some("bot_id_required") => {
+                    if english {
+                        "Select an eligible member bot first.".to_string()
+                    } else {
+                        "먼저 위임 가능한 담당 봇을 선택해 주세요.".to_string()
+                    }
+                }
+                Some("af_delegate_denied") => {
+                    if english {
+                        format!("Denied by delegation guard: {message}")
+                    } else {
+                        format!("위임 정책에서 거절됐어요: {message}")
+                    }
+                }
+                Some("estop_active") => {
                     if english {
                         "Emergency stop is active.".to_string()
                     } else {
@@ -523,16 +654,26 @@ fn common_disabled_reason(gate: &DelegateAfGate) -> Option<&'static str> {
     None
 }
 
-pub fn disabled_reason_for_bot(gate: &DelegateAfGate, bot_state: &str) -> Option<&'static str> {
+pub fn disabled_reason_for_bot(
+    gate: &DelegateAfGate,
+    bot_state: &str,
+    autonomy_level: u8,
+) -> Option<&'static str> {
     if let Some(reason) = common_disabled_reason(gate) {
         return Some(reason);
     }
-    let normalized = bot_state.trim().to_ascii_lowercase();
-    if normalized != "active" && !normalized.is_empty() && normalized != "idle" {
+    if !bot_state.trim().eq_ignore_ascii_case("active") {
         return Some(if gate.english {
-            "Bot is paused or archived."
+            "Bot is not active."
         } else {
-            "봇이 멈춤 또는 보관 상태예요."
+            "봇이 활성 상태가 아니에요."
+        });
+    }
+    if autonomy_level != 3 {
+        return Some(if gate.english {
+            "Only L3 autonomy bots can delegate coding runs without approval."
+        } else {
+            "L3 자율 권한 봇만 승인 없이 코딩을 맡길 수 있어요."
         });
     }
     if !gate.has_projects {
@@ -548,7 +689,8 @@ pub fn disabled_reason_for_bot(gate: &DelegateAfGate, bot_state: &str) -> Option
 pub fn disabled_reason_for_room(
     gate: &DelegateAfGate,
     room_state: &str,
-    has_members: bool,
+    room_taint: u32,
+    eligible_member_count: usize,
 ) -> Option<&'static str> {
     if let Some(reason) = common_disabled_reason(gate) {
         return Some(reason);
@@ -560,11 +702,18 @@ pub fn disabled_reason_for_room(
             "보관된 방에서는 코딩을 맡길 수 없어요."
         });
     }
-    if !has_members {
+    if room_taint != 0 {
         return Some(if gate.english {
-            "Invite at least one bot member first."
+            "Rooms with external input require owner confirmation before delegating."
         } else {
-            "먼저 참여할 봇을 초대해 주세요."
+            "외부 입력이 섞인 방이라 소유자 확인 전에는 코딩을 맡길 수 없어요."
+        });
+    }
+    if eligible_member_count == 0 {
+        return Some(if gate.english {
+            "Invite an active L3 bot member first."
+        } else {
+            "먼저 활성 상태의 L3 봇 멤버를 초대해 주세요."
         });
     }
     if !gate.has_projects {
@@ -593,6 +742,10 @@ mod tests {
                 id: "proj-b".to_string(),
                 name: "Beta".to_string(),
             },
+            DelegateAfProjectOption {
+                id: "proj-c".to_string(),
+                name: "Gamma".to_string(),
+            },
         ]
     }
 
@@ -619,7 +772,7 @@ mod tests {
             has_active_run: None,
             pinned: false,
             selectable,
-            blocked_reason: None,
+            blocked_reason: (selectable == Some(false)).then(|| "Blocked by policy".to_string()),
             team_pin_conflict: None,
         }
     }
@@ -637,20 +790,17 @@ mod tests {
     }
 
     #[test]
-    fn default_project_prefers_bot_binding_and_project_switch_resets_composition() {
+    fn default_project_prefers_bot_binding_and_resets_across_target_switches() {
         let mut state = DelegateAfState::default();
         state.sync_projects(sample_projects());
         let first_load = state
             .toggle_open(
-                DelegateAfTargetKey::Bot("bot-1".to_string()),
+                DelegateAfTargetKey::Bot("bot-a".to_string()),
                 Some("proj-b"),
+                true,
             )
-            .expect("should load compositions");
+            .expect("should load compositions for bot-a");
         assert_eq!(first_load.0, "proj-b");
-        assert_eq!(
-            state.effective_project_id(Some("proj-b")).as_deref(),
-            Some("proj-b")
-        );
 
         let applied = state.apply_compositions_result(
             0,
@@ -673,9 +823,21 @@ mod tests {
         assert_eq!(state.chosen_composition.as_deref(), Some("builtin:ok"));
 
         let next_load = state
-            .select_project("proj-a".to_string())
+            .select_project("proj-a".to_string(), true)
             .expect("project switch reloads compositions");
         assert_eq!(next_load.0, "proj-a");
+        assert_eq!(state.chosen_composition, None);
+        assert!(state.compositions.is_empty());
+
+        let bot_c_load = state
+            .toggle_open(
+                DelegateAfTargetKey::Bot("bot-c".to_string()),
+                Some("proj-c"),
+                true,
+            )
+            .expect("bot-c switch loads bot-c default project");
+        assert_eq!(bot_c_load.0, "proj-c");
+        assert_eq!(state.chosen_project_id.as_deref(), Some("proj-c"));
         assert_eq!(state.chosen_composition, None);
         assert!(state.compositions.is_empty());
 
@@ -689,6 +851,33 @@ mod tests {
             )),
         );
         assert!(!stale);
+
+        state.sync_connection_generation(1);
+        assert_eq!(state.chosen_project_id, None);
+        assert_eq!(state.compositions_project_id, None);
+        let reload = state
+            .toggle_open(
+                DelegateAfTargetKey::Bot("bot-c".to_string()),
+                Some("proj-c"),
+                true,
+            )
+            .expect("reopen after reconnect reloads compositions");
+        assert_eq!(reload.0, "proj-c");
+    }
+
+    #[test]
+    fn unavailable_loader_never_strands_compositions_loading() {
+        let mut state = DelegateAfState::default();
+        state.sync_projects(sample_projects());
+        let load = state.toggle_open(
+            DelegateAfTargetKey::Bot("bot-1".to_string()),
+            Some("proj-a"),
+            false,
+        );
+        assert!(load.is_none());
+        assert!(!state.compositions_loading);
+        assert!(state.select_project("proj-b".to_string(), false).is_none());
+        assert!(!state.compositions_loading);
     }
 
     #[test]
@@ -697,13 +886,14 @@ mod tests {
         state.sync_projects(sample_projects());
         let bot_a = DelegateAfTargetKey::Bot("bot-a".to_string());
         let bot_b = DelegateAfTargetKey::Bot("bot-b".to_string());
-        state.toggle_open(bot_a.clone(), None);
+        state.toggle_open(bot_a.clone(), None, true);
         state.task_input.replace_text_in_range(None, "Fix bug");
         let (conn_1, sub_1) = state.begin_submit(bot_a.clone());
         assert!(state.submitting);
 
         state.on_target_switched(Some(bot_b.clone()));
         assert!(!state.submitting);
+        assert_eq!(state.task_input.text(), "");
         assert!(!state.apply_submit_result(
             conn_1,
             sub_1,
@@ -715,7 +905,7 @@ mod tests {
         ));
         assert!(state.result.is_none());
 
-        state.toggle_open(bot_b.clone(), None);
+        state.toggle_open(bot_b.clone(), None, true);
         state.task_input.replace_text_in_range(None, "Ship fix");
         let (conn_2, sub_2) = state.begin_submit(bot_b.clone());
         assert!(state.sync_connection_generation(conn_2 + 1));
@@ -752,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_reasons_and_outcome_messages_cover_ko_and_en() {
+    fn eligibility_room_explicit_bot_and_real_error_codes_hold() {
         let gate = |connected, read_only, english| DelegateAfGate {
             connected,
             read_only,
@@ -762,37 +952,69 @@ mod tests {
             has_projects: true,
             english,
         };
-        assert!(disabled_reason_for_bot(&gate(false, false, false), "active").is_some());
-        assert!(disabled_reason_for_bot(&gate(true, true, true), "active").is_some());
-        assert!(disabled_reason_for_bot(&gate(true, false, false), "paused").is_some());
+        assert!(disabled_reason_for_bot(&gate(false, false, false), "active", 3).is_some());
+        assert!(disabled_reason_for_bot(&gate(true, true, true), "active", 3).is_some());
+        assert!(disabled_reason_for_bot(&gate(true, false, false), "idle", 3).is_some());
+        assert!(disabled_reason_for_bot(&gate(true, false, false), "paused", 3).is_some());
+        assert!(disabled_reason_for_bot(&gate(true, false, false), "active", 2).is_some());
         assert_eq!(
-            disabled_reason_for_bot(&gate(true, false, false), "active"),
-            None
-        );
-        assert!(disabled_reason_for_room(&gate(true, false, true), "ARCHIVED", true).is_some());
-        assert!(disabled_reason_for_room(&gate(true, false, false), "OPEN", false).is_some());
-        assert_eq!(
-            disabled_reason_for_room(&gate(true, false, false), "OPEN", true),
+            disabled_reason_for_bot(&gate(true, false, false), "active", 3),
             None
         );
 
-        let (tone_ko, msg_ko) = format_delegate_outcome(
-            &DelegateAfOutcome::Delegated {
-                af_run_id: Some("r1".to_string()),
-                branch: "feat/x".to_string(),
-            },
-            false,
+        assert!(disabled_reason_for_room(&gate(true, false, true), "ARCHIVED", 0, 1).is_some());
+        assert!(disabled_reason_for_room(&gate(true, false, false), "OPEN", 1, 1).is_some());
+        assert!(disabled_reason_for_room(&gate(true, false, false), "OPEN", 0, 0).is_some());
+        assert_eq!(
+            disabled_reason_for_room(&gate(true, false, false), "OPEN", 0, 1),
+            None
         );
-        assert_eq!(tone_ko, DelegateAfTone::Success);
-        assert!(msg_ko.contains("feat/x") && msg_ko.contains("r1"));
 
-        let (tone_en, msg_en) = format_delegate_outcome(
-            &DelegateAfOutcome::NotDelegated {
-                reason: "needs review".to_string(),
-            },
-            true,
-        );
-        assert_eq!(tone_en, DelegateAfTone::Warning);
-        assert!(msg_en.contains("needs review"));
+        let mut state = DelegateAfState::default();
+        state.sync_projects(sample_projects());
+        state.task_input.replace_text_in_range(None, "Ship fix");
+        let eligible = vec!["bot-l3".to_string()];
+        assert!(state.build_room_request(&eligible).is_none());
+        state.select_room_bot(Some("bot-l3".to_string()), &eligible);
+        let req = state
+            .build_room_request(&eligible)
+            .expect("explicit member bot_id request");
+        assert_eq!(req.bot_id.as_deref(), Some("bot-l3"));
+        state.prune_room_bot_selection(&[]);
+        assert!(state.chosen_room_bot_id.is_none());
+
+        for code in [
+            "estop_active",
+            "af_delegate_denied",
+            "scope_paused",
+            "approval_required",
+            "tainted_room_confirmation_required",
+            "bot_not_active",
+            "room_archived",
+            "bot_not_room_member",
+            "bot_id_required",
+            "host_boot_hold",
+            "owner_confirmation_forbidden",
+        ] {
+            let (tone, msg) = format_delegate_outcome(
+                &DelegateAfOutcome::Refused {
+                    status: 409,
+                    code: Some(code.to_string()),
+                    message: "server detail".to_string(),
+                },
+                false,
+            );
+            assert_eq!(tone, DelegateAfTone::Error);
+            assert!(!msg.is_empty());
+        }
+
+        let (timeout_tone, timeout_msg) = localize_delegate_error("request timed out", false);
+        assert_eq!(timeout_tone, DelegateAfTone::Warning);
+        assert!(timeout_msg.contains("프로젝트 보드"));
+        let (_, disc_msg) = localize_delegate_error("Not connected to server", false);
+        assert!(disc_msg.contains("연결"));
+        let (_, proj_msg) =
+            localize_delegate_error("Unexpected composition list project: p-other", false);
+        assert!(proj_msg.contains("p-other"));
     }
 }

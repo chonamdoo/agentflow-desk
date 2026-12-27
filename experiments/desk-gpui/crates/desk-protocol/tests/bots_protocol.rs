@@ -2218,8 +2218,8 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
             403u16,
             json!({
                 "error": {
-                    "code": "policy_denied",
-                    "message": "Denied by policy"
+                    "code": "af_delegate_denied",
+                    "message": "Denied by delegation guard"
                 }
             }),
         ),
@@ -2227,7 +2227,7 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
             409u16,
             json!({
                 "error": {
-                    "code": "estop",
+                    "code": "estop_active",
                     "message": "Emergency stop active"
                 }
             }),
@@ -2254,8 +2254,17 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
             409u16,
             json!({
                 "error": {
-                    "code": "room_tainted",
-                    "message": "Room is tainted"
+                    "code": "tainted_room_confirmation_required",
+                    "message": "Owner confirmation required for tainted room"
+                }
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "scope_paused",
+                    "message": "Bot scope is paused"
                 }
             }),
         ),
@@ -2266,7 +2275,7 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
     let seen_srv = seen.clone();
     let replies_srv = replies.clone();
     let server = tokio::spawn(async move {
-        for _ in 0..9 {
+        for _ in 0..10 {
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(stream);
             let mut req_line = String::new();
@@ -2377,8 +2386,8 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
     for (expected_status, expected_code) in [
         (409, "approval_required"),
         (409, "bot_not_active"),
-        (403, "policy_denied"),
-        (409, "estop"),
+        (403, "af_delegate_denied"),
+        (409, "estop_active"),
     ] {
         let refused = client
             .delegate_bot_af(
@@ -2421,7 +2430,11 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
         }
     );
 
-    for expected_code in ["room_archived", "room_tainted"] {
+    for expected_code in [
+        "room_archived",
+        "tainted_room_confirmation_required",
+        "scope_paused",
+    ] {
         let refused = client
             .delegate_room_af(
                 "room-9",
@@ -2445,7 +2458,7 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
 
     server.await.unwrap();
     let recorded = seen.lock().await;
-    assert_eq!(recorded.len(), 9);
+    assert_eq!(recorded.len(), 10);
     assert_eq!(recorded[0].0, "POST");
     assert_eq!(recorded[0].1, "/api/bots/bot%2F1/delegate-af");
     assert_eq!(

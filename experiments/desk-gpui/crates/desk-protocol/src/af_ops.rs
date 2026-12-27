@@ -13,7 +13,7 @@ use crate::error::DeskError;
 use crate::types::{AfAttachBlocked, AfAttachState};
 
 const AF_PROJECT_ADD_TIMEOUT: Duration = Duration::from_secs(60);
-const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const PROJECT_CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const V1_KIT_MARKER: &str = "a v1 installation (.agent-flow/kit.json) is present";
