@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode,
+    HostMode, StartSessionOutcome,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
@@ -530,7 +530,7 @@ fn post_json(base_url: &str, token: &str, path: &str, body: &Value) -> (String, 
 }
 
 fn create_project_chat(base_url: &str, token: &str, title: String) -> String {
-    let (_, created) = post_json(
+    let (status_line, created) = post_json(
         base_url,
         token,
         "/api/sessions",
@@ -542,12 +542,16 @@ fn create_project_chat(base_url: &str, token: &str, title: String) -> String {
             "createWorktree": false
         }),
     );
-    created["sessionId"]
-        .as_str()
-        .or_else(|| created["session"]["id"].as_str())
-        .or_else(|| created["id"].as_str())
-        .unwrap_or_else(|| panic!("project chat was not created: {created}"))
-        .to_string()
+    assert!(
+        status_line.contains(" 201 ") || status_line.contains(" 200 "),
+        "create project chat failed: {status_line}: {created}"
+    );
+    let outcome: StartSessionOutcome = serde_json::from_value(created.clone())
+        .unwrap_or_else(|err| panic!("invalid StartSessionOutcome: {err}: {created}"));
+    let StartSessionOutcome::Started { session_id, .. } = outcome else {
+        panic!("project chat was not created: {outcome:?}");
+    };
+    session_id
 }
 
 async fn seed_project_archive(client: &DeskClient, base_url: &str, token: &str) -> String {
