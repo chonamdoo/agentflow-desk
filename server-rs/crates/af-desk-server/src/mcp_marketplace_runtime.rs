@@ -2975,10 +2975,7 @@ fn has_crlf_or_nul(raw: &str) -> bool {
     raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
 }
 
-fn validate_http_header_inputs(url: &Url, headers: &[(String, String)]) -> Result<(), String> {
-    if has_crlf_or_nul(url.as_str()) {
-        return Err("MCP URL contains forbidden control characters".to_string());
-    }
+fn validate_http_header_pairs(headers: &[(String, String)]) -> Result<(), String> {
     for (k, v) in headers {
         if k.is_empty()
             || has_crlf_or_nul(k)
@@ -2992,6 +2989,13 @@ fn validate_http_header_inputs(url: &Url, headers: &[(String, String)]) -> Resul
         }
     }
     Ok(())
+}
+
+fn validate_http_header_inputs(url: &Url, headers: &[(String, String)]) -> Result<(), String> {
+    if has_crlf_or_nul(url.as_str()) {
+        return Err("MCP URL contains forbidden control characters".to_string());
+    }
+    validate_http_header_pairs(headers)
 }
 
 fn escape_curl_config_value(raw: &str) -> Result<String, String> {
@@ -4778,6 +4782,24 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
             }
         }
         validate_spec_string_map(obj, "env", "invalid_env")?;
+        if let Some(cwd_val) = obj.get("cwd")
+            && !cwd_val.is_null()
+        {
+            let Some(cwd) = cwd_val.as_str() else {
+                return Err((
+                    400,
+                    "invalid_spec",
+                    "MCP stdio cwd must be a string".to_string(),
+                ));
+            };
+            if cwd.trim().is_empty() || cwd.bytes().any(|b| b.is_ascii_control()) {
+                return Err((
+                    400,
+                    "invalid_spec",
+                    "MCP stdio cwd must be a non-empty path without control characters".to_string(),
+                ));
+            }
+        }
     } else if matches!(kind, "http" | "streamable-http" | "sse") {
         for forbidden in ["env", "command", "args"] {
             if obj.get(forbidden).is_some_and(|v| !v.is_null()) {
@@ -4799,6 +4821,14 @@ fn validate_spec_safety(spec: &Value) -> Result<(), (u16, &'static str, String)>
             validate_mcp_http_url(url).map_err(|msg| (400, "invalid_url", msg))?;
         }
         validate_spec_string_map(obj, "headers", "invalid_headers")?;
+        if let Some(headers_map) = obj.get("headers").and_then(Value::as_object) {
+            let header_pairs: Vec<(String, String)> = headers_map
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+            validate_http_header_pairs(&header_pairs)
+                .map_err(|msg| (400, "invalid_headers", msg))?;
+        }
     } else {
         return Err((
             400,
@@ -4913,6 +4943,16 @@ fn store_mcp_secrets_in_vault(
                 "invalid_secret_name",
                 format!("Invalid MCP secret key '{name}'"),
             ));
+        }
+        if target == "header"
+            && let Err(msg) = validate_http_header_pairs(&[(name.clone(), val.clone())])
+        {
+            for key in written_keys {
+                if let Err(err) = vault.delete_secret(&key) {
+                    eprintln!("warning: failed to rollback MCP vault secret '{key}': {err}");
+                }
+            }
+            return Err((400, "invalid_headers", msg));
         }
         let trimmed = val.trim();
         if trimmed.is_empty() {
@@ -5097,10 +5137,49 @@ fn is_protected_external_env_key(key: &str) -> bool {
         || upper.starts_with("AF_")
 }
 
+pub fn prepare_install_patch_payload(body: &Value) -> Result<Value, RouteErr> {
+    let Some(obj) = body.as_object() else {
+        return Err((
+            400,
+            "invalid_request",
+            "MCP install patch body must be a JSON object".to_string(),
+        ));
+    };
+    let mut out = Map::new();
+    if let Some(enabled_val) = obj.get("enabled") {
+        let Some(enabled) = enabled_val.as_bool() else {
+            return Err((
+                400,
+                "invalid_request",
+                "Field 'enabled' must be a boolean".to_string(),
+            ));
+        };
+        out.insert("enabled".to_string(), Value::Bool(enabled));
+    }
+    if obj.contains_key("targetProviders") {
+        let providers = parse_target_providers(obj.get("targetProviders"))?;
+        out.insert("targetProviders".to_string(), json!(providers));
+    }
+    if obj.contains_key("targetBotIds") {
+        let bots = parse_string_array(obj.get("targetBotIds"), "targetBotIds")?;
+        out.insert("targetBotIds".to_string(), json!(bots));
+    }
+    Ok(Value::Object(out))
+}
+
 fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
-        "afdesk" | "afdesk_ro" | "afdesk_work_items" | "af_skills" | crate::qa_mcp::NAME
+        lower.as_str(),
+        "afdesk"
+            | "afdesk_pm"
+            | crate::readonly_brief_mcp::READONLY_BRIEF_SERVER_NAME
+            | crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME
+            | crate::mcp_contract::INLINE_REPORT_MCP_SERVER_NAME
+            | crate::lsp_manager::bridge::LSP_BRIDGE_SERVER_NAME
+            | crate::skill_mcp::SKILL_MCP_SERVER_NAME
+            | crate::qa_mcp::NAME
+            | "agentflow-desk-mcp"
     )
 }
 
@@ -9239,5 +9318,156 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         task.abort();
+    }
+
+    #[test]
+    fn reserved_internal_mcp_names_all_get_prefixed_case_insensitively() {
+        let reserved = [
+            "afdesk",
+            "AFDESK",
+            "afdesk_pm",
+            "AFDESK_PM",
+            crate::readonly_brief_mcp::READONLY_BRIEF_SERVER_NAME,
+            "Afdesk_Ro",
+            crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+            crate::mcp_contract::INLINE_REPORT_MCP_SERVER_NAME,
+            "AFDESK_REPORT",
+            crate::lsp_manager::bridge::LSP_BRIDGE_SERVER_NAME,
+            "AFDESK_LSP",
+            crate::skill_mcp::SKILL_MCP_SERVER_NAME,
+            crate::qa_mcp::NAME,
+            "agentflow-desk-mcp",
+            "AGENTFLOW-DESK-MCP",
+        ];
+        for name in reserved {
+            let mut seen = BTreeSet::new();
+            let derived = derive_safe_external_server_name(name, &mut seen).expect("derived");
+            assert_eq!(derived, format!("ext_{name}"), "name={name}");
+        }
+        let mut seen = BTreeSet::new();
+        assert_eq!(
+            derive_safe_external_server_name("my-custom-mcp", &mut seen).as_deref(),
+            Some("my-custom-mcp")
+        );
+    }
+
+    #[test]
+    fn custom_spec_rejects_header_injection_invalid_cwd_and_bad_patch() {
+        let vault = ServerVault::new_for_runtime(None);
+        let store = McpInstallIntentStore::default();
+
+        for bad_headers in [
+            json!({ "X-Custom": "ok\r\nX-Injected: evil" }),
+            json!({ "X-Custom": "bad\0val" }),
+            json!({ "X Bad": "val" }),
+            json!({ "X:Bad": "val" }),
+        ] {
+            let err = prepare_install_payload(
+                &json!({
+                    "installId": "bad-http-hdr",
+                    "catalogId": "custom",
+                    "transport": "streamable-http",
+                    "confirmedByOwner": true,
+                    "spec": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                        "headers": bad_headers,
+                    }
+                }),
+                &store,
+                Some(&vault),
+            )
+            .expect_err("bad headers must be rejected");
+            assert_eq!(err.0, 400);
+            assert_eq!(err.1, "invalid_headers");
+        }
+
+        for bad_secret_val in ["token\r\nInjected: 1", "token\n"] {
+            let err = prepare_install_payload(
+                &json!({
+                    "installId": "bad-http-secret",
+                    "catalogId": "custom",
+                    "transport": "streamable-http",
+                    "confirmedByOwner": true,
+                    "spec": {
+                        "type": "http",
+                        "url": "https://mcp.example.com/mcp",
+                    },
+                    "secrets": {
+                        "X-Api-Key": bad_secret_val,
+                    }
+                }),
+                &store,
+                Some(&vault),
+            )
+            .expect_err("header secret injection must be rejected");
+            assert_eq!(err.0, 400);
+            assert_eq!(err.1, "invalid_headers");
+        }
+        assert!(vault.list_entries().is_empty());
+
+        for bad_cwd in [
+            json!(123),
+            json!("  "),
+            json!("/tmp/bad\0dir"),
+            json!("/tmp/a\nb"),
+        ] {
+            let err = prepare_install_payload(
+                &json!({
+                    "installId": "bad-stdio-cwd",
+                    "catalogId": "custom",
+                    "transport": "stdio",
+                    "confirmedByOwner": true,
+                    "spec": {
+                        "type": "stdio",
+                        "command": "/usr/bin/true",
+                        "cwd": bad_cwd,
+                    }
+                }),
+                &store,
+                Some(&vault),
+            )
+            .expect_err("bad cwd must be rejected");
+            assert_eq!(err.0, 400);
+            assert_eq!(err.1, "invalid_spec");
+        }
+
+        let valid_patch = prepare_install_patch_payload(&json!({
+            "enabled": false,
+            "targetProviders": [crate::providers::SupportedProvider::ALL[0].id()],
+            "targetBotIds": ["bot-1"],
+            "ownerConfirmed": false,
+            "spec": { "command": "/bin/false" }
+        }))
+        .expect("valid patch");
+        assert_eq!(valid_patch["enabled"], false);
+        assert_eq!(valid_patch["targetBotIds"], json!(["bot-1"]));
+        assert!(valid_patch.get("ownerConfirmed").is_none());
+        assert!(valid_patch.get("spec").is_none());
+
+        assert_eq!(
+            prepare_install_patch_payload(&json!({ "enabled": "yes" }))
+                .expect_err("non-bool enabled")
+                .0,
+            400
+        );
+        assert_eq!(
+            prepare_install_patch_payload(&json!({ "targetProviders": ["no-such-provider"] }))
+                .expect_err("unknown provider")
+                .1,
+            "invalid_provider"
+        );
+        assert_eq!(
+            prepare_install_patch_payload(&json!({ "targetBotIds": [123] }))
+                .expect_err("non-string bot id")
+                .0,
+            400
+        );
+        assert_eq!(
+            prepare_install_patch_payload(&json!(["not-an-object"]))
+                .expect_err("non-object patch")
+                .0,
+            400
+        );
     }
 }

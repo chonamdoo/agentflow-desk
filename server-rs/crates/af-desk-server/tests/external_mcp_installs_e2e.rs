@@ -3587,3 +3587,219 @@ async fn remote_http_mcp_oauth_routes_refresh_rotate_fail_closed_and_cleanup_vau
     mock_task.abort();
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn custom_mcp_patch_validation_disable_delete_and_reserved_id_isolation() {
+    let srv = TestServer::start("custom-patch-delete-reserved").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let vault = Arc::clone(&srv.state.vault);
+    let script = write_executable_script(
+        &srv.root_dir,
+        "reserved-custom-mcp.sh",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"reserved-test","version":"1.0.0"}}}\n' ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo_ok","description":"Echo","inputSchema":{"type":"object","properties":{}}}]}}\n'
+      exit 0 ;;
+  esac
+done
+"#,
+    );
+    let install_id = af_desk_server::features::realtime::mcp_endpoint::MCP_SERVER_NAME;
+    assert_eq!(install_id, "agentflow-desk-mcp");
+    let (st_create, created) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": install_id,
+                "catalogId": "custom",
+                "name": "Reserved Name Custom",
+                "transport": "stdio",
+                "confirmedByOwner": true,
+                "spec": {
+                    "type": "stdio",
+                    "command": script.display().to_string(),
+                },
+                "secrets": { "CUSTOM_ENV_SECRET": "synthetic-reserved-secret-1" }
+            })),
+        )
+        .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{created}");
+    let vault_key = created["install"]["vaultRefs"]["CUSTOM_ENV_SECRET"]
+        .as_str()
+        .expect("vaultRef")
+        .strip_prefix("vault:")
+        .expect("vault: prefix")
+        .to_string();
+    assert!(vault.get_secret(&vault_key).is_some());
+
+    for bad_patch in [
+        json!({ "enabled": "false" }),
+        json!({ "targetProviders": "not-an-array" }),
+        json!({ "targetProviders": ["nonexistent-provider"] }),
+        json!({ "targetBotIds": [42] }),
+    ] {
+        let (st_bad, bad_resp) = srv
+            .send(
+                Method::PATCH,
+                &format!("/api/mcp-marketplace/installs/{install_id}"),
+                Some(bad_patch),
+            )
+            .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{bad_resp}");
+    }
+
+    let (st_strip, stripped) = srv
+        .send(
+            Method::PATCH,
+            &format!("/api/mcp-marketplace/installs/{install_id}"),
+            Some(json!({
+                "ownerConfirmed": false,
+                "spec": { "type": "stdio", "command": "/bin/false" }
+            })),
+        )
+        .await;
+    assert_eq!(st_strip, StatusCode::OK, "{stripped}");
+    assert_eq!(stripped["install"]["ownerConfirmed"], true);
+    assert_eq!(
+        stripped["install"]["specWithoutSecrets"]["command"],
+        script.display().to_string()
+    );
+
+    let (st_test, tested) = srv
+        .send(
+            Method::POST,
+            &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_test, StatusCode::OK, "{tested}");
+    assert_eq!(tested["install"]["lastTestOk"], true);
+
+    let full_perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    for provider in SupportedProvider::ALL {
+        for (isolation, bot_id) in [
+            (IsolationScope::Session, None),
+            (IsolationScope::Bot, Some("bot-reserved")),
+        ] {
+            let active = maybe_prepare_external_mcp_installs_with_class_b_off(
+                &db,
+                &srv.data_dir,
+                Some(Arc::clone(&vault)),
+                ExternalMcpScope {
+                    provider,
+                    isolation,
+                    permission: full_perm,
+                    bot_id,
+                },
+                false,
+            )
+            .await
+            .unwrap_or_else(|| panic!("expected attachment for {}", provider.id()));
+            assert_eq!(active.attachment.servers.len(), 1);
+            assert_eq!(
+                active.attachment.servers[0].server_name,
+                "ext_agentflow-desk-mcp"
+            );
+        }
+    }
+
+    let (st_off, off_resp) = srv
+        .send(
+            Method::PATCH,
+            &format!("/api/mcp-marketplace/installs/{install_id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st_off, StatusCode::OK, "{off_resp}");
+    assert_eq!(off_resp["install"]["enabled"], false);
+    for provider in SupportedProvider::ALL {
+        for (isolation, bot_id) in [
+            (IsolationScope::Session, None),
+            (IsolationScope::Bot, Some("bot-reserved")),
+        ] {
+            let active = maybe_prepare_external_mcp_installs_with_class_b_off(
+                &db,
+                &srv.data_dir,
+                Some(Arc::clone(&vault)),
+                ExternalMcpScope {
+                    provider,
+                    isolation,
+                    permission: full_perm,
+                    bot_id,
+                },
+                false,
+            )
+            .await;
+            assert!(active.is_none(), "disabled install must detach");
+        }
+    }
+
+    let (st_on, on_resp) = srv
+        .send(
+            Method::PATCH,
+            &format!("/api/mcp-marketplace/installs/{install_id}"),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st_on, StatusCode::OK, "{on_resp}");
+    let reattached = maybe_prepare_external_mcp_installs_with_class_b_off(
+        &db,
+        &srv.data_dir,
+        Some(Arc::clone(&vault)),
+        ExternalMcpScope {
+            provider: SupportedProvider::ALL[0],
+            isolation: IsolationScope::Session,
+            permission: full_perm,
+            bot_id: None,
+        },
+        false,
+    )
+    .await;
+    assert!(reattached.is_some());
+
+    let (st_del, del_resp) = srv
+        .send(
+            Method::DELETE,
+            &format!("/api/mcp-marketplace/installs/{install_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK, "{del_resp}");
+    assert!(vault.get_secret(&vault_key).is_none());
+    let (st_list, list_resp) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_resp}");
+    assert!(
+        list_resp["installs"]
+            .as_array()
+            .expect("installs")
+            .iter()
+            .all(|row| row["installId"] != install_id)
+    );
+    let after_del = maybe_prepare_external_mcp_installs_with_class_b_off(
+        &db,
+        &srv.data_dir,
+        Some(Arc::clone(&vault)),
+        ExternalMcpScope {
+            provider: SupportedProvider::ALL[0],
+            isolation: IsolationScope::Session,
+            permission: full_perm,
+            bot_id: None,
+        },
+        false,
+    )
+    .await;
+    assert!(after_del.is_none());
+
+    srv.shutdown();
+}
