@@ -468,7 +468,44 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     );
     assert_eq!(
         owner_opt_in["providers"]["accountFailover"]["claude"]["backupAccountIds"],
-        json!(["acc-c2"])
+        json!(["missing-orphan", "acc-arch", "acc-c2"])
+    );
+    let turned_off_stale = fx
+        .patch_settings(json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "ownerAutoRotate": false,
+                        "backupAccountIds": ["missing-orphan"]
+                    }
+                }
+            }
+        }))
+        .await;
+    assert_eq!(
+        turned_off_stale["providers"]["accountFailover"]["claude"]["ownerAutoRotate"],
+        json!(false)
+    );
+    assert_eq!(
+        turned_off_stale["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!([])
+    );
+    let re_enabled = fx
+        .patch_settings(json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 20,
+                        "backupAccountIds": ["missing-orphan", "acc-arch", "acc-c2"]
+                    }
+                }
+            }
+        }))
+        .await;
+    assert_eq!(
+        re_enabled["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!(["missing-orphan", "acc-arch", "acc-c2"])
     );
     let (st, read_back) = fx.api(Method::GET, "/api/settings", None).await;
     assert_eq!(st, StatusCode::OK);

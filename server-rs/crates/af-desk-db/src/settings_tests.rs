@@ -1092,7 +1092,7 @@ fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting
             }),
             SettingsWriter::LocalOwner,
         )
-        .expect("owner opt-in tolerates and strips orphan/archived ids");
+        .expect("owner opt-in preserves explicit backup list with orphan/archived ids");
     assert_eq!(
         saved["providers"]["accountFailover"]["claude"]["ownerAutoRotate"],
         json!(true)
@@ -1103,7 +1103,28 @@ fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting
     );
     assert_eq!(
         saved["providers"]["accountFailover"]["claude"]["backupAccountIds"],
-        json!(["acc-c2"])
+        json!(["missing-orphan", "acc-arch", "acc-c2"])
+    );
+
+    let orphan_only_saved = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "ownerAutoRotate": true,
+                            "backupAccountIds": ["deleted-orphan"]
+                        }
+                    }
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("orphan-only list stays intact without silently widening to []");
+    assert_eq!(
+        orphan_only_saved["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!(["deleted-orphan"])
     );
 
     let non_owner_backup_tamper = db
@@ -1128,6 +1149,31 @@ fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting
             ..
         }
     ));
+
+    let turned_off_with_stale = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "ownerAutoRotate": false,
+                            "backupAccountIds": ["deleted-orphan"]
+                        }
+                    }
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("turning ownerAutoRotate off with stale backupAccountIds must succeed");
+    assert_eq!(
+        turned_off_with_stale["providers"]["accountFailover"]["claude"]["ownerAutoRotate"],
+        json!(false)
+    );
+    assert_eq!(
+        turned_off_with_stale["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!([])
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -527,23 +527,26 @@ pub fn classify_cli_failure(
         });
     }
 
-    let billing_inactive = (status_code == Some(402)
-        && contains_any_ci(&combined, HTTP_402_BILLING_WORDING_SIGNALS))
-        || tags.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "billing_inactive"
-                    | "subscription_inactive"
-                    | "subscription_expired"
-                    | "subscription_canceled"
-                    | "subscription_cancelled"
-                    | "plan_expired"
-                    | "payment_required"
-                    | "account_deactivated"
-                    | "account_suspended"
-            )
-        })
-        || is_permanent_account_exclusion_error(&combined);
+    let soft_billing_downgrade = is_soft_billing_downgrade_error(&combined)
+        || tags.iter().any(|t| is_soft_billing_downgrade_error(t));
+    let permanent_billing_inactive = tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "billing_inactive"
+                | "subscription_inactive"
+                | "subscription_expired"
+                | "subscription_canceled"
+                | "subscription_cancelled"
+                | "plan_expired"
+                | "payment_required"
+                | "account_deactivated"
+                | "account_suspended"
+        )
+    }) || is_permanent_account_exclusion_error(&combined);
+    let billing_inactive = permanent_billing_inactive
+        || (!soft_billing_downgrade
+            && status_code == Some(402)
+            && contains_any_ci(&combined, HTTP_402_BILLING_WORDING_SIGNALS));
     if billing_inactive {
         return Some(ClassifiedCliFailure {
             code: "billing_inactive",
@@ -1493,6 +1496,17 @@ mod tests {
         assert!(
             classify_cli_failure(Some(402), &[], Some("upstream glitch"), None, false).is_none()
         );
+        for soft_402 in [
+            "billing_past_due",
+            "payment_past_due",
+            "subscription_grace_period",
+            "plan_downgraded: billing tier changed",
+        ] {
+            assert!(
+                classify_cli_failure(Some(402), &[], Some(soft_402), None, false).is_none(),
+                "{soft_402}"
+            );
+        }
         let http_402 =
             classify_cli_failure(Some(402), &[], Some("billing payment overdue"), None, false)
                 .expect("402 with billing wording classified");

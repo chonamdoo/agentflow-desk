@@ -4947,18 +4947,18 @@ fn append_providers_updated_on_conn(
     append_event_on_conn(tx, None, "providers.updated", &Value::Object(payload))
 }
 
-fn validate_and_sanitize_account_failover_accounts_on_conn(
+fn validate_account_failover_accounts_on_conn(
     tx: &rusqlite::Connection,
     patch: &Value,
     base: &Value,
-) -> Result<Value, DbError> {
+) -> Result<(), DbError> {
     let Some(map) = patch
         .get("providers")
         .and_then(Value::as_object)
         .and_then(|p| p.get("accountFailover"))
         .and_then(Value::as_object)
     else {
-        return Ok(patch.clone());
+        return Ok(());
     };
     let base_section = base
         .get("providers")
@@ -4969,7 +4969,6 @@ fn validate_and_sanitize_account_failover_accounts_on_conn(
         code: "invalid_settings_patch",
         message,
     };
-    let mut sanitized_patch = patch.clone();
     for (provider, entry_val) in map {
         let Some(entry_obj) = entry_val.as_object() else {
             continue;
@@ -4977,19 +4976,18 @@ fn validate_and_sanitize_account_failover_accounts_on_conn(
         let Some(arr) = entry_obj.get("backupAccountIds").and_then(Value::as_array) else {
             continue;
         };
-        let owner_auto_rotate_effective = entry_obj
+        let base_owner_auto_rotate = base_section
+            .and_then(|bmap| bmap.get(provider))
+            .and_then(Value::as_object)
+            .and_then(|bobj| bobj.get("ownerAutoRotate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let owner_opt_in_context = entry_obj
             .get("ownerAutoRotate")
             .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                base_section
-                    .and_then(|bmap| bmap.get(provider))
-                    .and_then(Value::as_object)
-                    .and_then(|bobj| bobj.get("ownerAutoRotate"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            });
+            .is_some()
+            || base_owner_auto_rotate;
         let mut seen: Vec<&str> = Vec::with_capacity(arr.len());
-        let mut kept: Vec<Value> = Vec::with_capacity(arr.len());
         for account_id in arr
             .iter()
             .filter_map(|v| v.as_str().map(str::trim))
@@ -5007,42 +5005,27 @@ fn validate_and_sanitize_account_failover_accounts_on_conn(
                 )
                 .optional()?;
             let Some((provider_kind, archived_at)) = row else {
-                if owner_auto_rotate_effective {
+                if owner_opt_in_context {
                     continue;
                 }
                 return Err(bad(format!(
                     "Unknown backup account '{account_id}' for '{provider}'"
                 )));
             };
-            if archived_at.is_some() {
-                if owner_auto_rotate_effective {
-                    continue;
-                }
-                return Err(bad(format!(
-                    "Archived backup account '{account_id}' for '{provider}'"
-                )));
-            }
             let lower = provider_kind.trim().to_ascii_lowercase();
             if crate::settings::normalize_provider_id(&lower) != provider.as_str() {
                 return Err(bad(format!(
                     "Backup account '{account_id}' belongs to '{provider_kind}', not '{provider}'"
                 )));
             }
-            kept.push(Value::String(account_id.to_string()));
-        }
-        if owner_auto_rotate_effective
-            && let Some(target_entry) = sanitized_patch
-                .get_mut("providers")
-                .and_then(Value::as_object_mut)
-                .and_then(|p| p.get_mut("accountFailover"))
-                .and_then(Value::as_object_mut)
-                .and_then(|m| m.get_mut(provider))
-                .and_then(Value::as_object_mut)
-        {
-            target_entry.insert("backupAccountIds".to_string(), Value::Array(kept));
+            if archived_at.is_some() && !owner_opt_in_context {
+                return Err(bad(format!(
+                    "Archived backup account '{account_id}' for '{provider}'"
+                )));
+            }
         }
     }
-    Ok(sanitized_patch)
+    Ok(())
 }
 
 fn collect_existing_source_models_for_provider(
@@ -5531,9 +5514,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
-    let effective_patch =
-        validate_and_sanitize_account_failover_accounts_on_conn(tx, patch, &base)?;
-    let patch = &effective_patch;
+    validate_account_failover_accounts_on_conn(tx, patch, &base)?;
     crate::settings_names::validate_changed_settings(
         patch,
         &base,

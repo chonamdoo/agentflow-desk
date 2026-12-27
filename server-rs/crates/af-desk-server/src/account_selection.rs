@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock};
 
 use af_desk_db::normalize_provider_id;
 use af_desk_db::write::new_uuid;
+use af_protocol::provider_login::ProviderAccountCapabilities;
 use serde_json::Value;
 
 pub use crate::provider_secrets_store::{
@@ -107,6 +108,10 @@ fn account_is_fallback_eligible_subscription(account: &Value, norm_provider: &st
     {
         return false;
     }
+    if af_protocol::providers::account_source_is_host(account.get("source").and_then(Value::as_str))
+    {
+        return false;
+    }
     let is_subscription = account
         .get("authMode")
         .or_else(|| account.get("auth_mode"))
@@ -115,24 +120,20 @@ fn account_is_fallback_eligible_subscription(account: &Value, norm_provider: &st
     if !is_subscription {
         return false;
     }
-    if let Some(verification) = account
+    let verified = account
         .get("verificationState")
         .or_else(|| account.get("verification_state"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !verification.eq_ignore_ascii_case("verified")
-    {
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("verified"));
+    if !verified {
         return false;
     }
-    if let Some(isolation) = account
+    let isolated_verified = account
         .get("isolationStatus")
         .or_else(|| account.get("isolation_status"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !isolation.eq_ignore_ascii_case("isolated_verified")
-    {
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("isolated_verified"));
+    if !isolated_verified {
         return false;
     }
     if account
@@ -151,13 +152,18 @@ pub fn select_active_account_for_provider_with_fallback(
     provider: &str,
     requested_account_id: Option<&str>,
     allow_unavailable_fallback: bool,
+    provider_capabilities: ProviderAccountCapabilities,
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
     if let Some(req_id) = requested_account_id {
         match lookup_requested_account_for_provider(accounts, provider, Some(req_id)) {
             AccountLookup::Registered(exact) => return Some(exact),
             AccountLookup::RegisteredUnavailable(_) => {
-                if !allow_unavailable_fallback {
+                if !allow_unavailable_fallback
+                    || !(provider_capabilities.official_login
+                        && provider_capabilities.identity_verification
+                        && provider_capabilities.isolated_multi_profile)
+                {
                     return None;
                 }
                 return accounts
@@ -192,6 +198,7 @@ pub fn select_active_account_for_provider(
         provider,
         requested_account_id,
         false,
+        crate::providers::account_capabilities_for_provider_id(provider),
     )
 }
 
@@ -321,12 +328,32 @@ mod tests {
             "isolationStatus": "isolated_verified",
             "enabled": true,
         });
+        let isolated_caps = crate::providers::account_capabilities_for_provider_id("codex");
+        let agy_caps = crate::providers::account_capabilities_for_provider_id("agy");
+        let missing_verification = json!({
+            "id": "acc-missing-vs",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "isolationStatus": "isolated_verified",
+            "enabled": true,
+        });
+        let missing_isolation = json!({
+            "id": "acc-missing-iso",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "verificationState": "verified",
+            "enabled": true,
+        });
         let accounts = vec![
             disabled.clone(),
             billing_inactive.clone(),
             api_key_account.clone(),
             unverified_sub,
             host_shared_sub,
+            missing_verification.clone(),
+            missing_isolation.clone(),
             healthy,
         ];
 
@@ -338,6 +365,7 @@ mod tests {
             "codex",
             Some("acc-1"),
             true,
+            isolated_caps,
         )
         .expect("2->1 fallback for disabled account");
         assert_eq!(fallback_disabled["id"], "acc-3");
@@ -347,6 +375,7 @@ mod tests {
             "codex",
             Some("acc-2"),
             true,
+            isolated_caps,
         )
         .expect("2->1 fallback for billing_inactive account");
         assert_eq!(fallback_billing["id"], "acc-3");
@@ -357,24 +386,59 @@ mod tests {
                 &sub_disabled_and_api_key,
                 "codex",
                 Some("acc-1"),
-                true
+                true,
+                isolated_caps,
             )
             .is_none()
         );
 
-        let agy_accounts = vec![json!({
-            "id": "acc-agy-1",
-            "providerKind": "agy",
-            "source": af_protocol::providers::AccountSource::Registered.as_str(),
-            "authMode": "subscription_cli",
-            "enabled": true,
-        })];
+        let missing_fields_only = vec![disabled.clone(), missing_verification, missing_isolation];
+        assert!(
+            select_active_account_for_provider_with_fallback(
+                &missing_fields_only,
+                "codex",
+                Some("acc-1"),
+                true,
+                isolated_caps,
+            )
+            .is_none()
+        );
+
+        let agy_accounts = vec![
+            json!({
+                "id": "acc-agy-disabled",
+                "providerKind": "agy",
+                "source": af_protocol::providers::AccountSource::Registered.as_str(),
+                "authMode": "subscription_cli",
+                "enabled": false,
+            }),
+            json!({
+                "id": "acc-agy-1",
+                "providerKind": "agy",
+                "source": af_protocol::providers::AccountSource::Registered.as_str(),
+                "authMode": "subscription_cli",
+                "verificationState": "verified",
+                "isolationStatus": "isolated_verified",
+                "enabled": true,
+            }),
+        ];
+        assert!(
+            select_active_account_for_provider_with_fallback(
+                &agy_accounts,
+                "agy",
+                Some("acc-agy-disabled"),
+                true,
+                agy_caps,
+            )
+            .is_none()
+        );
         assert!(
             select_active_account_for_provider_with_fallback(
                 &agy_accounts,
                 "agy",
                 Some("legacy:agy"),
-                true
+                true,
+                agy_caps,
             )
             .is_none()
         );
@@ -385,7 +449,8 @@ mod tests {
                 &none_healthy,
                 "codex",
                 Some("acc-1"),
-                true
+                true,
+                isolated_caps,
             )
             .is_none()
         );

@@ -921,14 +921,12 @@ pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSel
         .unwrap_or(&[]);
     let full_eligible = configured_or_sorted_eligible_pool(&pool, configured_backups);
     let cur_id = non_empty(req.current_account_id);
-    let has_any_sibling = full_eligible.iter().any(|c| cur_id != Some(c.id.as_str()));
-    if !has_any_sibling {
-        return BackupSelectionOutcome::NoBackupsConfigured;
-    }
 
     let mut earliest_resets_at: Option<String> = None;
+    let mut any_limited = false;
     let mut consider_limit = |id: &str| {
         if is_account_rate_limited(req.windows, &norm, Some(id), req.now_ms) {
+            any_limited = true;
             let cand_reset = account_rate_limit_resets_at(req.windows, &norm, Some(id), req.now_ms);
             earliest_resets_at =
                 earliest_rfc3339(earliest_resets_at.as_deref(), cand_reset.as_deref());
@@ -945,6 +943,16 @@ pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSel
     }
     for cand in &full_eligible {
         consider_limit(&cand.id);
+    }
+
+    let has_any_sibling = full_eligible.iter().any(|c| cur_id != Some(c.id.as_str()));
+    let has_attempted_sibling = req
+        .attempted_account_ids
+        .iter()
+        .map(|id| id.trim())
+        .any(|id| !id.is_empty() && cur_id != Some(id));
+    if !has_any_sibling && !(has_attempted_sibling && any_limited) {
+        return BackupSelectionOutcome::NoBackupsConfigured;
     }
 
     let candidates = ordered_rotation_candidates(
@@ -1050,6 +1058,11 @@ fn merge_probe_snapshots_into_accounts(
         let Some(snap) = probes.get(&id) else {
             continue;
         };
+        let acc_gen = acc.get("authGeneration").and_then(Value::as_i64);
+        let probe_gen = snap.auth_generation;
+        if !matches!((acc_gen, probe_gen), (Some(a), Some(p)) if a == p) {
+            continue;
+        }
         let Some(obj) = acc.as_object_mut() else {
             continue;
         };
@@ -2199,6 +2212,75 @@ mod tests {
             })
         );
 
+        let explicit_orphan_only = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
+                owner_auto_rotate: true,
+                backup_account_ids: vec!["deleted-orphan".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
+            },
+        );
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                provider_capabilities: isolated_caps,
+                settings: &explicit_orphan_only,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                attempted_account_ids: &[],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::NoBackupsConfigured
+        );
+
+        let explicit_single_b = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
+                owner_auto_rotate: true,
+                backup_account_ids: vec!["acc-b".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
+            },
+        );
+        let explicit_b_limited_windows = vec![
+            mk_window(
+                "claude",
+                "acc-a",
+                "5h",
+                "limited",
+                Some("2026-12-27T12:45:00Z"),
+                "2026-12-27T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-b",
+                "5h",
+                "limited",
+                Some("2026-12-27T13:30:00Z"),
+                "2026-12-27T11:55:00Z",
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                provider_capabilities: isolated_caps,
+                settings: &explicit_single_b,
+                accounts: &accounts,
+                windows: &explicit_b_limited_windows,
+                current_account_id: Some("acc-b"),
+                attempted_account_ids: &["acc-a".to_string()],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::AllBackupsLimited {
+                attempted_account_ids: vec!["acc-a".to_string(), "acc-b".to_string()],
+                earliest_resets_at: Some("2026-12-27T12:45:00Z".to_string()),
+            }
+        );
+
         let all_limited_windows = vec![
             mk_window(
                 "claude",
@@ -2573,11 +2655,64 @@ mod tests {
         );
 
         let mut billing_snap = crate::account_selection::AccountProbeSnapshot::ready(None);
+        billing_snap.auth_generation = Some(1);
         billing_snap.isolation_status = Some("isolated_verified".to_string());
         billing_snap.failure_class = Some("billing_inactive".to_string());
         crate::account_selection::persist_probe_entry(&dir, "acc-p2", &billing_snap);
 
+        let mut missing_gen_snap = crate::account_selection::AccountProbeSnapshot::ready(None);
+        missing_gen_snap.auth_generation = None;
+        missing_gen_snap.isolation_status = Some("isolated_verified".to_string());
+        crate::account_selection::persist_probe_entry(&dir, "acc-p3", &missing_gen_snap);
+
+        let missing_gen_plan = plan_session_failover_on_db_with_scope(
+            &db,
+            &SessionFailoverPlanInput {
+                data_dir: &dir,
+                provider: "claude",
+                failed_account_id: Some("acc-p1"),
+                failed_account_auth_generation: Some(1),
+                resets_at: Some("2099-01-01T00:00:00Z"),
+                session_id: "sess-p1",
+                attempted: &[],
+                scope: &RateLimitScope::AccountWide,
+            },
+        );
+        assert_eq!(
+            missing_gen_plan.selection,
+            BackupSelectionOutcome::NoBackupsConfigured
+        );
+
+        let bumped_p3_gen = db
+            .bump_provider_account_auth_generation("acc-p3")
+            .expect("bump acc-p3 generation");
+        assert_eq!(bumped_p3_gen, 2);
+
+        let mut stale_gen_snap = crate::account_selection::AccountProbeSnapshot::ready(None);
+        stale_gen_snap.auth_generation = Some(1);
+        stale_gen_snap.isolation_status = Some("isolated_verified".to_string());
+        crate::account_selection::persist_probe_entry(&dir, "acc-p3", &stale_gen_snap);
+
+        let stale_gen_plan = plan_session_failover_on_db_with_scope(
+            &db,
+            &SessionFailoverPlanInput {
+                data_dir: &dir,
+                provider: "claude",
+                failed_account_id: Some("acc-p1"),
+                failed_account_auth_generation: Some(1),
+                resets_at: Some("2099-01-01T00:00:00Z"),
+                session_id: "sess-p1",
+                attempted: &[],
+                scope: &RateLimitScope::AccountWide,
+            },
+        );
+        assert_eq!(
+            stale_gen_plan.selection,
+            BackupSelectionOutcome::NoBackupsConfigured
+        );
+
         let mut healthy_snap = crate::account_selection::AccountProbeSnapshot::ready(None);
+        healthy_snap.auth_generation = Some(bumped_p3_gen);
         healthy_snap.isolation_status = Some("isolated_verified".to_string());
         crate::account_selection::persist_probe_entry(&dir, "acc-p3", &healthy_snap);
 
