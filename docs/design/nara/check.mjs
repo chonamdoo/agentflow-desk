@@ -36,7 +36,7 @@ const open = async (errors, width = 1440) => {
   const page = await newPage(width);
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(page0);
-  await page.addStyleTag({ content: "*{transition:none!important;animation:none!important}" });
+  await page.addStyleTag({ content: "*{transition:none!important;animation-name:none!important}" });
   return page;
 };
 
@@ -57,6 +57,7 @@ const shards = 3;
 const screens = async ([device, light, shard]) => {
   const errors = [];
   const page = await open(errors);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const result = await page.evaluate(([d, l, source, shard, shards]) => {
     const check = eval(`(${source})`);
     const bad = [];
@@ -90,6 +91,17 @@ const screens = async ([device, light, shard]) => {
       if (last && S.at === "chat" && !S.pan && last.getBoundingClientRect().bottom > log.getBoundingClientRect().bottom) bad.push(`${where} 입력창에 가린 버튼 ${last.textContent}`);
       if (frame.querySelector('path[d="undefined"]')) bad.push(`${where} 없는 아이콘`);
       if (frame.querySelectorAll("[role=dialog],[role=alertdialog]").length > 1) bad.push(`${where} 창 겹침`);
+      for (const e of frame.querySelectorAll(".run time")) if (/^\d+(초|분|시간)(?!.*남음)/.test(e.textContent) && !/^(\d+초|\d+분 \d+초|\d+시간 \d+분)( · |$)/.test(e.textContent)) bad.push(`${where} 경과 시간 표기 ${e.textContent}`);
+      if (/\d% 사용|채워짐|에 풀림/.test(frame.innerText)) bad.push(`${where} 한도가 남음 기준이 아님`);
+      for (const e of frame.querySelectorAll(".nums > div")) {
+        const left = e.querySelector("b").textContent.match(/^(\d+)% 남음$/);
+        if (!left) continue;
+        if (e.querySelector(".br i").style.width !== `${left[1]}%` || !/뒤 초기화\d\d:\d\d에 잼$/.test(e.textContent)) bad.push(`${where} 한도 막대나 시각이 다름 ${e.textContent}`);
+        if (!!e.querySelector("b.wn") !== (left[1] === "0")) bad.push(`${where} 한도 색이 다름 ${e.textContent}`);
+      }
+      const lines = frame.querySelectorAll(".mid > .cnl").length;
+      if (lines !== +(dis() && !X[S.at].st)) bad.push(`${where} 끊김 한 줄이 ${lines}개`);
+      for (const e of frame.querySelectorAll(".spin")) if ((getComputedStyle(e).animationPlayState === "paused") !== (dis() && !e.closest(".cnl, .mst"))) bad.push(`${where} 끊김과 도는 표시가 다름 ${e.parentElement.className}`);
       dead(where);
     };
     S.x0 = 1;
@@ -118,7 +130,7 @@ const screens = async ([device, light, shard]) => {
       targets.forEach(([where, go], n) => { if (n % shards === shard) { press(where, go); pressed += 1; } });
       if (shard) return { count: 0, pressed, bad: [...new Set(bad)] };
     }
-    for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off"]) {
+    for (const id of Object.keys(X)) for (const state of X[id].sh ? [""] : ["", "empty", "load", "fail", "off", "lost"]) {
       start(); S.cd = state; HD.view(id); draw(); inspect(`${id}/${state}`);
     }
     SIT.forEach((x, n) => { HD.sxgo(n); S.dev = d; S.light = l; draw(); inspect(x.t); });
@@ -416,6 +428,21 @@ const hostStatus = async ([device, width, light]) => {
       if (!ph()) { show(label, { pan: "diff" }); look(`${label} 옆 칸`); expect($$(".hbn").length === 1, `${label} 옆 칸을 열면 알림이 사라짐`); }
       show(label, { cd: "off" }); expect(!$$(".hno, .hbn").length && !text(".dks").includes(words[0]), `${label} 끊겨도 남은 알림`);
     }
+    const seen = () => $$(".hno, .hbn").length + +/바빠요|부족해요|다 찼어요/.test(text(".dks"));
+    for (const how of ["clear", "1h"]) {
+      show("CPU 과부하"); click("open:hmn"); look("숨기기 메뉴");
+      expect($$(".hmn .lk").map(e => e.textContent).join() === "풀릴 때까지,1시간", "숨기기 선택지가 다름");
+      click(`hide:${how}`); look(`${how} 숨김`); expect(!seen(), `${how} 숨겨도 알림이 남음`);
+      Object.assign(S, closed); draw(); look(`${how} 숨기고 닫음`); expect(!seen(), `${how} 숨기고 닫으면 알림이 남음`);
+      S.hx = { diskLow: true, diskFreeBytes: 4.2e9 }; draw(); expect(text(ph() ? ".dks" : ".hbn").includes("저장 공간이 부족해요"), `${how} 디스크 부족까지 숨김`);
+      S.hx = null; S.hk = "memory"; draw(); expect(seen() && !S.hq, `${how} 종류가 바뀌어도 숨김`);
+    }
+    show("디스크 부족"); expect(!$$('[data-a="open:hmn"]').length, "디스크 부족을 숨길 수 있음");
+    const after = (q, ...samples) => samples.reduce((x, [k, now]) => hstep(x, k, now), q);
+    const [clear, hour] = ["clear", "1h"].map(m => ({ k: "cpu", m, at: 0, ok: null }));
+    expect(after(clear, ["", 5e3], ["cpu", 1e4], ["", 15e3], ["cpu", 2e5]), "5초 표본이 흔들리자 숨김이 풀림");
+    expect(after(clear, ["", 5e3], ["", 5e3 + CALM - 1]) && !after(clear, ["", 5e3], ["", 5e3 + CALM]), "정상이 이어진 시간과 숨김이 다름");
+    expect(after(hour, ["", 5e3], ["cpu", HOUR - 1]) && !after(hour, ["cpu", HOUR]), "1시간 숨김 길이가 다름");
     show("서버 없음"); look("서버 없음"); says(".hsec", "실행 중인 서버", "없음");
     expect(!$$(".hno, .hbn, .hsec .ovi").length, "평상시 알림이나 줄이 보임");
     show("서버 없음", closed); expect(!$$(".hbar").length, "평상시 한 줄 알림이 보임");
@@ -511,7 +538,7 @@ const uxPatterns = async ([device, width, height, light]) => {
         if (p.bottom > frame.bottom + .5 || p.top < frame.top - .5) out.push(`${where} ${a} 화면 밖`);
         for (const [b, q] of seen.slice(n + 1)) if (Math.min(p.right, q.right) - Math.max(p.left, q.left) > .5 && Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > .5) out.push(`${where} ${a}와 ${b}가 겹침`);
       });
-      for (const root of $$(".flt, .wq, .ofl, .dks")) {
+      for (const root of $$(".flt, .wq, .wqr, .ofl, .dks")) {
         if (drawer && !drawer.contains(root)) continue;
         const outer = root.getBoundingClientRect();
         if (root.scrollWidth > root.clientWidth) out.push(`${where} ${root.className} 옆으로 넘침 ${root.scrollWidth - root.clientWidth}`);
@@ -572,6 +599,17 @@ const uxPatterns = async ([device, width, height, light]) => {
       show("대기 말 3버튼", { ls }); click('[data-a="wqx:0"]'); expect(!waiting() && document.querySelector("#msg").value === words, "취소하면 쓴 글이 사라짐");
       show("대기 말 3버튼", { ls, wq: {}, wqo: null }); document.querySelector("#msg").value = "하나"; HD.send(); draw(); document.querySelector("#msg").value = "둘"; HD.send(); draw(); look("말 둘");
       expect(waiting() === 1 && $$(".wq")[0].innerText.includes("둘") && $$(".qd")[0].innerText.includes("기다리는 말 3"), "앞의 말이 접히지 않음");
+      const queued = () => $$(".wqr p").map(e => e.textContent);
+      const sheet = () => show("대기 말 3버튼", { ls, wqo: null, sheet: "n_c_queue" });
+      sheet(); look("대기열 시트");
+      expect($$(".sheet")[0].innerText.split("지금 보내면 하던 답을 멈춰요").length === 2 && queued().length === 2, "멈춘다는 말이 한 번이 아님");
+      expect($$(".wqr").every(e => [...e.querySelectorAll(".lk")].map(b => b.textContent).join() === (ph() ? "지금 보내기,취소" : "지금 보내기,취소,고치기")), "대기열 버튼이 다름");
+      expect($$(".wqr p").every(e => e.clientHeight <= parseFloat(getComputedStyle(e).lineHeight) * 2 + 1), "대기열 글이 두 줄을 넘음");
+      const [first, second] = queued();
+      click('[data-a="wqs:0"]'); expect($$(".log")[0].innerText.includes(first) && !S.sheet, "대기열에서 지금 보내기가 안 됨");
+      S.sheet = "n_c_queue"; draw(); expect(queued().join() === second, "보낸 말이 대기열에 남음");
+      click('[data-a="wqc:0"]'); expect(!WQL().length && document.querySelector("#msg").value === second, "대기열에서 취소하면 글이 사라짐");
+      sheet(); S.cd = "off"; draw(); expect($$(".wqr button").every(e => e.disabled), "끊겼는데 대기열을 바꿀 수 있음");
       show("대기 말 3버튼", { ls, cd: "off" }); expect(waiting() === 1 && $$(".wqa button").every(e => e.disabled), "끊겼는데 대기 말을 바꿀 수 있음");
 
       show("결과 파일과 실행 가드", { ls });
@@ -600,10 +638,10 @@ const uxPatterns = async ([device, width, height, light]) => {
       if (ph()) {
         show("카드 덱 접음", { ls }); expect($$(".dkc").length === 1 && $$(".dks")[0].innerText.includes("외 2"), "접은 덱이 한 장이 아님");
         const before = $$(".log")[0].clientHeight;
-        click(".dkc"); look("덱 펼침"); expect($$(".dkc").length === 3 && $$(".log")[0].clientHeight < before && $$(".log")[0].clientHeight >= 40, `펼친 덱 ${$$(".dkc").length}장, 대화 높이 ${$$(".log")[0].clientHeight}`);
+        click(".dkc"); look("덱 펼침"); expect($$(".dkc")[1].innerText.includes("5시간 47분 · 하위 작업 4"), "진행 카드의 덧말이 다름"); expect($$(".dkc").length === 3 && $$(".log")[0].clientHeight < before && $$(".log")[0].clientHeight >= 40, `펼친 덱 ${$$(".dkc").length}장, 대화 높이 ${$$(".log")[0].clientHeight}`);
         press("Escape", { isComposing: true }); expect(S.open.dk, "한글 조합 중 Esc가 덱을 접음");
         press("Escape"); expect(!S.open.dk && $$(".dkc").length === 1, "Esc로 덱이 안 접힘");
-        for (const [n, done] of [[0, () => S.sheet === "pan"], [1, () => S.pan === "flow"], [2, () => S.pan === "todo"]]) { show("카드 덱 펼침", { ls }); $$(".dkc")[n].click(); expect(done(), `덱 카드 ${n + 1}이 안 열림`); }
+        for (const [n, done] of [[0, () => S.sheet === "pan"], [1, () => S.sheet === "n_c_sub" && $$(".sheet .rw").length === 4], [2, () => S.pan === "todo"]]) { show("카드 덱 펼침", { ls }); $$(".dkc")[n].click(); expect(done(), `덱 카드 ${n + 1}이 안 열림`); }
         S.sx = null; reset(); S.dev = d; S.ls = ls; S.job = "J05"; S.mo = 1; S.hk = "cpu"; draw(); expect($$(".dkc").length === 1 && $$(".foot .ask").length === 1, "묻는 카드가 있을 때 덱이 여러 장"); look("묻는 카드와 덱");
         S.hk = ""; draw(); expect(!$$(".dks").length, "알릴 것이 없는데 덱이 보임");
       } else expect(!$$(".dks").length, "컴퓨터에 덱이 보임");
@@ -794,7 +832,7 @@ const mirror = async ([device, width, height, light]) => {
       click('.mst [data-a="mrc"]'); expect(!home()[0].disabled && !$$(".lost").length, "다시 연결이 안 됨");
       if (ph()) {
         show("끊김", { ls, mir: 0 }); look("끊긴 칩"); expect(chip().innerText.includes("실행 화면 끊김"), "끊긴 칩 글이 다름");
-        show("크게 · Pixel 10", { ls, cd: "off" }); look("서버와 끊김"); expect(home()[0].disabled && $$(".mst")[0].innerText.includes("연결이 끊겼어요"), "서버와 끊겨도 조작됨");
+        show("크게 · Pixel 10", { ls, cd: "off" }); look("서버와 끊김"); expect(home()[0].disabled && $$(".mst")[0].innerText.includes("다시 연결하는 중"), "서버와 끊겨도 조작됨"); S.cd = "lost"; draw(); expect($$(".mst")[0].innerText.includes("연결이 끊겼어요"), "다시 연결하지 못했다는 말이 없음");
         click('.mir [aria-label="닫기"]'); expect(!$$(".mir").length, "서버와 끊기면 닫을 수 없음");
       }
     }
