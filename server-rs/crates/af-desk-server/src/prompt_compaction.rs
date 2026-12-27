@@ -23,6 +23,7 @@ pub const SECTION_FILE_IDENTIFIER_ANCHORS: &str = "## File & Identifier Anchor L
 pub const SECTION_EARLIER_SUMMARY: &str = "## Earlier Summary";
 /// Heading for live DB-authoritative approval and delegation references rendered at handoff time.
 pub const OPEN_ITEMS_HEADER: &str = "[Open Items]";
+pub const COMPACT_FOCUS_HEADER: &str = "Compaction Focus:";
 
 const MAX_LIVE_OPEN_ITEM_REFS: usize = 32;
 const MAX_STORED_FAILURES: usize = 8;
@@ -546,12 +547,46 @@ impl StructuredCheckpoint {
 }
 
 /// Renders the user-side `[Conversation Summary]` handoff block combining live `[Open Items]` with an optional redacted structured checkpoint.
+pub fn sanitize_compact_focus_for_handoff(raw: &str) -> Option<String> {
+    let cleaned = af_desk_db::write_sessions::sanitize_compact_focus(raw)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            let truncated = truncate_utf8_bytes(
+                raw.trim(),
+                af_desk_db::write_sessions::COMPACT_FOCUS_MAX_BYTES,
+            );
+            af_desk_db::write_sessions::sanitize_compact_focus(truncated)
+                .ok()
+                .flatten()
+        })?;
+    let neutralized = neutralize_prose_tokens(&cleaned);
+    let safe = sanitize_inline_text(
+        &neutralized,
+        af_desk_db::write_sessions::COMPACT_FOCUS_MAX_BYTES,
+    );
+    let redacted = RedactedText::redact(&safe).into_inner();
+    let trimmed = redacted.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn render_handoff_summary_block(
     open_items: &[LiveOpenItemRef],
     checkpoint_summary: &str,
 ) -> String {
+    render_handoff_summary_block_with_focus(open_items, checkpoint_summary, None)
+}
+
+pub fn render_handoff_summary_block_with_focus(
+    open_items: &[LiveOpenItemRef],
+    checkpoint_summary: &str,
+    compact_focus: Option<&str>,
+) -> String {
     let safe_checkpoint = RedactedText::redact(checkpoint_summary);
     let mut parts: Vec<String> = Vec::new();
+    if let Some(focus) = compact_focus.and_then(sanitize_compact_focus_for_handoff) {
+        parts.push(format!("{COMPACT_FOCUS_HEADER} {focus}"));
+    }
     if !open_items.is_empty() {
         let mut block = String::from(OPEN_ITEMS_HEADER);
         for item in open_items {
@@ -570,20 +605,29 @@ pub fn render_handoff_summary_block(
 pub(crate) async fn render_handoff_summary_block_with_executor(
     open_items: &[LiveOpenItemRef],
     checkpoint_summary: &str,
+    compact_focus: Option<&str>,
     settings: &serde_json::Value,
     dedup_key: &str,
     executor: Option<&std::sync::Arc<dyn crate::utility_model::UtilityModelExecutor>>,
     dedup: Option<&crate::utility_model::UtilityDedupCache>,
 ) -> String {
-    let routed = crate::utility_model::resolve_handoff_summary_with_executor(
-        settings,
-        dedup_key,
-        checkpoint_summary,
-        dedup,
-        executor,
+    let routed = if checkpoint_summary.trim().is_empty() {
+        None
+    } else {
+        crate::utility_model::resolve_handoff_summary_with_executor(
+            settings,
+            dedup_key,
+            checkpoint_summary,
+            dedup,
+            executor,
+        )
+        .await
+    };
+    render_handoff_summary_block_with_focus(
+        open_items,
+        routed.as_deref().unwrap_or(checkpoint_summary),
+        compact_focus,
     )
-    .await;
-    render_handoff_summary_block(open_items, routed.as_deref().unwrap_or(checkpoint_summary))
 }
 
 /// Single clean DB seam called by `bot_chat_runner` to persist a DC1-safe, watermarked `af-checkpoint/2` checkpoint.

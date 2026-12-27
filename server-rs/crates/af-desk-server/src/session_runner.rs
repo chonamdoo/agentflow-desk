@@ -57,7 +57,7 @@ use crate::http_primitives::run_db;
 use crate::project_materials::{TurnMaterial, prepend_turn_references};
 use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
-    render_handoff_summary_block, render_handoff_summary_block_with_executor,
+    render_handoff_summary_block_with_executor, render_handoff_summary_block_with_focus,
 };
 pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
@@ -1497,8 +1497,9 @@ pub(crate) fn build_structured_reseed_handoff_context(
     exclude_turn_id: &str,
 ) -> Option<String> {
     let parts = build_structured_reseed_parts(items, turns, exclude_turn_id, "local")?;
-    let summary_block = (!parts.rendered_summary.trim().is_empty())
-        .then(|| render_handoff_summary_block(&[], &parts.rendered_summary));
+    let summary_block = (!parts.rendered_summary.trim().is_empty()).then(|| {
+        crate::prompt_compaction::render_handoff_summary_block(&[], &parts.rendered_summary)
+    });
     match (summary_block, parts.recent_handoff) {
         (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
         (Some(summary), None) => Some(summary),
@@ -5266,7 +5267,7 @@ async fn load_session_handoff_context_with_floor_and_runtime(
 ) -> Result<(Option<String>, i64), DbError> {
     let session_id_owned = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
-    let (reseed_parts, plain_context, covered_floor) = run_db(db, move |d| {
+    let (reseed_parts, plain_context, covered_floor, manual_compact_focus) = run_db(db, move |d| {
         let turns: Vec<_> = d
             .list_turns(&session_id_owned)?
             .into_iter()
@@ -5281,13 +5282,14 @@ async fn load_session_handoff_context_with_floor_and_runtime(
             .collect();
         let covered_floor = prior_covered_max_position(&all_items, &turns, &exclude_turn_id);
         if structured_reseed {
+            let compact_focus = d.get_session_manual_compact_focus(&session_id_owned)?;
             let parts = build_structured_reseed_parts(
                 &all_items,
                 &turns,
                 &exclude_turn_id,
                 &session_id_owned,
             );
-            Ok((parts, None, covered_floor))
+            Ok((parts, None, covered_floor, compact_focus))
         } else {
             let context = build_conversation_handoff_context_with_paths(
                 &all_items,
@@ -5295,14 +5297,27 @@ async fn load_session_handoff_context_with_floor_and_runtime(
                 &exclude_turn_id,
                 include_attachment_paths,
             );
-            Ok((None, context, covered_floor))
+            Ok((None, context, covered_floor, None))
         }
     })
     .await?;
+    let sanitized_focus = manual_compact_focus
+        .as_deref()
+        .and_then(crate::prompt_compaction::sanitize_compact_focus_for_handoff);
     let Some(parts) = reseed_parts else {
+        if let Some(focus) = sanitized_focus.as_deref() {
+            return Ok((
+                Some(render_handoff_summary_block_with_focus(
+                    &[],
+                    "",
+                    Some(focus),
+                )),
+                covered_floor,
+            ));
+        }
         return Ok((plain_context, covered_floor));
     };
-    let summary_block = if parts.rendered_summary.trim().is_empty() {
+    let summary_block = if parts.rendered_summary.trim().is_empty() && sanitized_focus.is_none() {
         None
     } else if let Some((state, data_dir)) = runtime {
         let settings = read_settings_json(data_dir);
@@ -5311,19 +5326,32 @@ async fn load_session_handoff_context_with_floor_and_runtime(
             Arc::clone(state),
             data_dir.to_path_buf(),
         );
+        let dedup_key = match sanitized_focus.as_deref() {
+            Some(focus) => format!(
+                "{}:focus:{}",
+                parts.dedup_key,
+                crate::utility_model::digest_hex(focus)
+            ),
+            None => parts.dedup_key.clone(),
+        };
         Some(
             render_handoff_summary_block_with_executor(
                 &[],
                 &parts.rendered_summary,
+                sanitized_focus.as_deref(),
                 &settings,
-                &parts.dedup_key,
+                &dedup_key,
                 Some(&exec),
                 Some(crate::utility_model::global_handoff_dedup()),
             )
             .await,
         )
     } else {
-        Some(render_handoff_summary_block(&[], &parts.rendered_summary))
+        Some(render_handoff_summary_block_with_focus(
+            &[],
+            &parts.rendered_summary,
+            sanitized_focus.as_deref(),
+        ))
     };
     let context = match (summary_block, parts.recent_handoff) {
         (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
@@ -18352,6 +18380,138 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    #[tokio::test]
+    async fn manual_compact_focus_forwards_through_handoff_for_all_providers() {
+        let data_dir =
+            std::env::temp_dir().join(format!("af-compact-focus-all-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let db = super::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let state = super::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        let env = crate::providers::AccountRuntimeEnv::default();
+        let instructions = crate::providers::TurnInstructions::empty();
+
+        for provider in crate::providers::SupportedProvider::ALL {
+            let (sess, _) = db
+                .create_session(
+                    &json!({ "provider": provider.id(), "cwd": "/tmp/ws" }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("create session");
+            let t1 = db
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": "Migrate session auth module" }),
+                    af_desk_db::write_sessions::TurnOrigin::Host,
+                )
+                .expect("append t1");
+            db.complete_session_turn(
+                &sess.id,
+                t1["threadId"].as_str().expect("thid"),
+                t1["turnId"].as_str().expect("trid"),
+                "Mapped auth callers",
+                None,
+                None,
+            )
+            .expect("complete t1");
+            db.append_session_turn_message(
+                &sess.id,
+                "compact",
+                &json!({ "focus": "focus on auth migration" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("compact with focus");
+            let reloaded = db.get_session(&sess.id).expect("reload");
+            let (handoff, _) = super::resolve_handoff_context_for_session(
+                &db, &state, &data_dir, &reloaded, "t-next", true,
+            )
+            .await
+            .expect("resolve handoff");
+            let handoff_text = handoff.expect("handoff text");
+            assert!(
+                handoff_text.contains("Compaction Focus: focus on auth migration"),
+                "{}: {handoff_text}",
+                provider.id()
+            );
+            let transport = provider.launch(&crate::providers::TurnRequest {
+                prompt: "Continue migration",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: Some(&handoff_text),
+                permission: crate::providers::ResolvedPermission::for_bot(
+                    super::ToolProfile::NoTools,
+                ),
+                isolation: crate::providers::IsolationScope::Session,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
+                inline_report_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            });
+            let payload = match transport {
+                crate::providers::TurnTransport::OneShotCli { spawn, .. } => {
+                    format!(
+                        "{}\n{}",
+                        spawn.input.unwrap_or_default(),
+                        spawn.args.join(" ")
+                    )
+                }
+                crate::providers::TurnTransport::AcpSession { plan, .. } => plan.prompt,
+            };
+            assert!(
+                payload.contains("Compaction Focus: focus on auth migration"),
+                "{}: missing focus in launch payload: {payload}",
+                provider.id()
+            );
+        }
+
+        let (empty_sess, _) = db
+            .create_session(
+                &json!({ "provider": crate::providers::SupportedProvider::ALL[0].id(), "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create empty session");
+        db.append_session_turn_message(
+            &empty_sess.id,
+            "compact",
+            &json!({ "focus": "focus on auth migration" }),
+            af_desk_db::write_sessions::TurnOrigin::Host,
+        )
+        .expect("compact empty");
+        let empty_reloaded = db.get_session(&empty_sess.id).expect("reload empty");
+        let (empty_handoff, _) = super::resolve_handoff_context_for_session(
+            &db,
+            &state,
+            &data_dir,
+            &empty_reloaded,
+            "t-first",
+            true,
+        )
+        .await
+        .expect("resolve empty handoff");
+        assert_eq!(
+            empty_handoff.as_deref(),
+            Some("[Conversation Summary]\nCompaction Focus: focus on auth migration")
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[test]
     fn handoff_and_structured_reseed_exclude_cancelled_and_interrupted_turns_while_preserving_completed_and_file_evidence()
      {
@@ -22654,8 +22814,10 @@ sys.stdout.flush()
             &clean_ev,
             &transient_err
         ));
-        let mut after_render_report_ev = TurnExecutionEvidence::default();
-        after_render_report_ev.tool_use_count = 1;
+        let after_render_report_ev = TurnExecutionEvidence {
+            tool_use_count: 1,
+            ..Default::default()
+        };
         assert!(!super::should_auto_retry_transient_turn_error(
             &after_render_report_ev,
             &transient_err

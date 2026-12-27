@@ -903,6 +903,14 @@ async fn dispatch_session_turn_action_locked(
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
     super::prior_work_attempt::reject_if_prior_attempt(env.db, &sid).await?;
 
+    if action == "compact" {
+        let sid_check = sid.clone();
+        let body_check = body.clone();
+        run_db(env.db, move |db| {
+            db.precheck_compact_focus(&sid_check, &body_check)
+        })
+        .await?;
+    }
     let compact_already_pending = if action == "compact" {
         let sid_noop = sid.clone();
         run_db(env.db, move |db| {
@@ -7313,6 +7321,209 @@ mod tests {
                 .len(),
             1
         );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn compact_route_forwards_focus_rejects_overlong_and_preserves_archived_guard() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+
+        use crate::auth::IngressMode;
+        use crate::batch2_state::Batch2State;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+        use crate::runtime_state::ActiveTurnHandle;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("af-compact-focus-route-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data_dir).expect("data_dir");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        macro_rules! make_ctx {
+            ($body:expr) => {
+                Batch3Context {
+                    model_discovery: &model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &data_dir,
+                    host_state: &host_state,
+                    ingress_mode: &ingress,
+                    actor: "owner",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body: $body,
+                }
+            };
+        }
+
+        let (bare_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create bare");
+        let bare_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", bare_sess.id),
+            &make_ctx!(b"{}"),
+        )
+        .await
+        .expect("bare compact route");
+        assert_eq!(bare_resp.status(), StatusCode::OK);
+        assert_eq!(
+            db.get_session_manual_compact_focus(&bare_sess.id)
+                .expect("bare focus"),
+            None
+        );
+
+        let (focus_sess, _) = db
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create focus");
+        let slash_body = serde_json::to_vec(&json!({
+            "text": "/compact focus on auth migration"
+        }))
+        .expect("slash body");
+        let focus_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", focus_sess.id),
+            &make_ctx!(&slash_body),
+        )
+        .await
+        .expect("focus compact route");
+        assert_eq!(focus_resp.status(), StatusCode::OK);
+        assert_eq!(
+            db.get_session_manual_compact_focus(&focus_sess.id)
+                .expect("focus value"),
+            Some("focus on auth migration".to_string())
+        );
+
+        let (run_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create running");
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let (_done_tx, done_rx) = tokio::sync::oneshot::channel();
+        b3.session
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .insert(
+                run_sess.id.clone(),
+                ActiveTurnHandle {
+                    turn_id: "turn-running-focus".to_string(),
+                    cancel_tx,
+                    done_rx: Some(done_rx),
+                    af_bound: false,
+                },
+            );
+        let overlong_body = serde_json::to_vec(&json!({
+            "focus": "x".repeat(af_desk_db::write_sessions::COMPACT_FOCUS_MAX_BYTES + 1)
+        }))
+        .expect("overlong body");
+        let overlong_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", run_sess.id),
+            &make_ctx!(&overlong_body),
+        )
+        .await
+        .expect("overlong compact route");
+        assert_eq!(overlong_resp.status(), StatusCode::BAD_REQUEST);
+        let overlong_bytes = overlong_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let overlong_json: Value = serde_json::from_slice(&overlong_bytes).expect("json");
+        assert_eq!(overlong_json["error"]["code"], "invalid_compact_focus");
+        assert!(matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            !db.has_session_manual_compact_handoff_pending(&run_sess.id)
+                .expect("pending")
+        );
+
+        let (arch_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create archived");
+        db.set_session_archived(&arch_sess.id, true)
+            .expect("archive");
+        let arch_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", arch_sess.id),
+            &make_ctx!(&overlong_body),
+        )
+        .await
+        .expect("archived compact route");
+        assert_eq!(arch_resp.status(), StatusCode::CONFLICT);
+        let arch_bytes = arch_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let arch_json: Value = serde_json::from_slice(&arch_bytes).expect("json");
+        assert_eq!(arch_json["error"]["code"], "session_archived");
+
+        let (pm_arch, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create pm archived");
+        db.set_session_archived(&pm_arch.id, true)
+            .expect("archive pm");
+        let pm_body = serde_json::to_vec(&json!({ "focus": "keep auth" })).expect("pm body");
+        let pm_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", pm_arch.id),
+            &make_ctx!(&pm_body),
+        )
+        .await
+        .expect("pm archived compact route");
+        assert_eq!(pm_resp.status(), StatusCode::CONFLICT);
+        let pm_bytes = pm_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let pm_json: Value = serde_json::from_slice(&pm_bytes).expect("json");
+        assert_eq!(pm_json["error"]["code"], "role_session_archived");
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
