@@ -2835,3 +2835,384 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
     let _ = ts_stop.send(true);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn d21_s3_device_in_use_conflict_anti_oracle_and_profile_port_isolation_e2e() {
+    let h = TestHarness::start("d21-s3-in-use").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+
+    let (status, android_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5554",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{android_a}");
+    let surf_a_id = android_a["surfaceId"].as_str().expect("surf a").to_string();
+
+    let (conflict_status, conflict_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "EMULATOR-5554",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT, "{conflict_body}");
+    assert_eq!(conflict_body["error"]["code"].as_str(), Some("in_use"));
+    let conflict_msg = conflict_body["error"]["message"].as_str().unwrap_or("");
+    assert!(conflict_msg.contains("사용 중"), "{conflict_msg}");
+    assert!(!conflict_msg.contains(&h.allowed_session_id));
+    assert!(!conflict_msg.contains(&surf_a_id));
+    assert!(!conflict_msg.contains(&h.allowed_project_id));
+
+    let (still_ok, got_a) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(still_ok, StatusCode::OK, "{got_a}");
+    assert_eq!(got_a["state"].as_str(), Some("live"));
+
+    let (status_ca, chrome_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "chrome", "url": "http://localhost:5173" })),
+    )
+    .await;
+    assert_eq!(status_ca, StatusCode::CREATED, "{chrome_a}");
+    let chrome_a_id = chrome_a["surfaceId"].as_str().expect("chrome a");
+
+    let (status_cb, chrome_b) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "chrome", "url": "http://localhost:5174" })),
+    )
+    .await;
+    assert_eq!(status_cb, StatusCode::CREATED, "{chrome_b}");
+    let chrome_b_id = chrome_b["surfaceId"].as_str().expect("chrome b");
+
+    let ls_mgr = &h.server.state().batch3_state.live_surfaces;
+    let snap_ca = ls_mgr
+        .surface_isolation_snapshot(chrome_a_id)
+        .expect("snap chrome a");
+    let snap_cb = ls_mgr
+        .surface_isolation_snapshot(chrome_b_id)
+        .expect("snap chrome b");
+    assert_ne!(snap_ca.profile_dir, snap_cb.profile_dir);
+    assert!(snap_ca.profile_dir.as_ref().is_some_and(|p| p.is_dir()));
+    assert!(snap_cb.profile_dir.as_ref().is_some_and(|p| p.is_dir()));
+    assert_ne!(snap_ca.allocated_port, snap_cb.allocated_port);
+    assert!(snap_ca.allocated_port.unwrap_or(0) > 0);
+    assert!(snap_cb.allocated_port.unwrap_or(0) > 0);
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+
+    let (reacquire_status, android_b) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5554",
+            "viewerMode": "docked",
+            "maxFps": 15
+        })),
+    )
+    .await;
+    assert_eq!(reacquire_status, StatusCode::CREATED, "{android_b}");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_s3_archive_and_delete_cleanup_only_target_session_and_block_archived_create_e2e() {
+    let h = TestHarness::start("d21-s3-cleanup").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+
+    let (status_a, surf_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-arch-a",
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::CREATED, "{surf_a}");
+    let surf_a_id = surf_a["surfaceId"].as_str().expect("surf a id").to_string();
+
+    let (status_b, surf_b) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-arch-b",
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::CREATED, "{surf_b}");
+    let surf_b_id = surf_b["surfaceId"].as_str().expect("surf b id").to_string();
+
+    let ls_mgr = Arc::clone(&h.server.state().batch3_state.live_surfaces);
+    let dir_a = ls_mgr
+        .surface_isolation_snapshot(&surf_a_id)
+        .expect("snap a")
+        .profile_dir
+        .expect("dir a");
+    let dir_b = ls_mgr
+        .surface_isolation_snapshot(&surf_b_id)
+        .expect("snap b")
+        .profile_dir
+        .expect("dir b");
+
+    let mut cmd_a = tokio::process::Command::new("sleep");
+    cmd_a.arg("60").kill_on_drop(true);
+    #[cfg(unix)]
+    cmd_a.process_group(0);
+    let mut child_a = cmd_a.spawn().expect("spawn a");
+    let pid_a = child_a.id().expect("pid a");
+
+    let mut cmd_b = tokio::process::Command::new("sleep");
+    cmd_b.arg("60").kill_on_drop(true);
+    #[cfg(unix)]
+    cmd_b.process_group(0);
+    let mut child_b = cmd_b.spawn().expect("spawn b");
+    let pid_b = child_b.id().expect("pid b");
+
+    ls_mgr
+        .register_owned_process(&surf_a_id, pid_a, true)
+        .expect("reg a");
+    ls_mgr
+        .register_owned_process(&surf_b_id, pid_b, true)
+        .expect("reg b");
+
+    let (t_status, ticket_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surf_a_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(t_status, StatusCode::OK, "{ticket_a}");
+    let ticket_a_str = ticket_a["ticket"].as_str().expect("ticket a");
+
+    let (t2_status, spare_ticket_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surf_a_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(t2_status, StatusCode::OK, "{spare_ticket_a}");
+    let spare_ticket_str = spare_ticket_a["ticket"].as_str().expect("spare ticket");
+
+    let mut ws_a = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surf_a_id}&ticket={ticket_a_str}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws a connected");
+    let ready = recv_text_json(&mut ws_a).await;
+    assert_eq!(ready["type"].as_str(), Some("ready"));
+
+    let (arch_status, arch_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/archive", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(arch_status, StatusCode::OK, "{arch_body}");
+
+    let ended = recv_text_json(&mut ws_a).await;
+    assert_eq!(ended["type"].as_str(), Some("ended"));
+    assert_eq!(ended["reasonCode"].as_str(), Some("session_archived"));
+    assert_ws_closed(&mut ws_a).await;
+
+    let exit_a = tokio::time::timeout(Duration::from_secs(2), child_a.wait())
+        .await
+        .expect("child a exit")
+        .expect("wait a");
+    assert!(!exit_a.success());
+    assert!(!dir_a.exists());
+
+    let (get_a_status, _) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_a_status, StatusCode::NOT_FOUND);
+
+    let (spare_status, _) = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surf_a_id}&ticket={spare_ticket_str}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("spare ticket rejected after archive");
+    assert_eq!(spare_status, StatusCode::UNAUTHORIZED);
+
+    let (create_arch_status, create_arch_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "chrome" })),
+    )
+    .await;
+    assert_eq!(
+        create_arch_status,
+        StatusCode::CONFLICT,
+        "{create_arch_body}"
+    );
+    assert_eq!(
+        create_arch_body["error"]["code"].as_str(),
+        Some("session_archived")
+    );
+
+    assert!(child_b.try_wait().expect("try_wait b").is_none());
+    assert!(dir_b.exists());
+    let (get_b_status, got_b) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_b_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_b_status, StatusCode::OK, "{got_b}");
+    assert_eq!(got_b["state"].as_str(), Some("live"));
+
+    let (reacq_status, reacq_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-arch-a",
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(reacq_status, StatusCode::CREATED, "{reacq_body}");
+
+    let (del_sess_status, del_sess_body) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/sessions/{}", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_sess_status, StatusCode::OK, "{del_sess_body}");
+
+    let exit_b = tokio::time::timeout(Duration::from_secs(2), child_b.wait())
+        .await
+        .expect("child b exit after delete")
+        .expect("wait b");
+    assert!(!exit_b.success());
+    assert!(!dir_b.exists());
+
+    let (get_b_after_del, _) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_b_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_b_after_del, StatusCode::NOT_FOUND);
+    assert!(!ls_mgr.is_device_in_use(
+        af_protocol::live_surface::LiveSurfaceKind::Android,
+        "avd-arch-a"
+    ));
+    assert!(!ls_mgr.is_device_in_use(
+        af_protocol::live_surface::LiveSurfaceKind::Android,
+        "avd-arch-b"
+    ));
+
+    h.shutdown().await;
+}

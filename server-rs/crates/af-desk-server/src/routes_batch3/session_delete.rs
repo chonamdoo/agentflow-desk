@@ -79,6 +79,17 @@ pub(super) async fn handle_delete_session(
     match deleted {
         Ok(deleted) => {
             ctx.state.clear_queued_turn_wakes(&session_id);
+            ctx.state
+                .live_surfaces
+                .cleanup_session_async(
+                    &session_id,
+                    "session_deleted",
+                    "Session deleted; live surface closed.",
+                )
+                .await;
+            if let Some(browser) = ctx.state.live_browser() {
+                browser.cleanup_workbench_session_if_open(&session_id).await;
+            }
             remove_deleted_session_files(ctx.data_dir, &session_id);
             let mut repo_candidates = Vec::new();
             if let Some(ref wt) = deleted.worktree_path {

@@ -1206,6 +1206,24 @@ impl LiveBrowserManager {
         Ok(())
     }
 
+    pub(crate) async fn cleanup_workbench_session_if_open(&self, session_id: &str) {
+        let slot = self.workbench_sessions.lock().await.remove(session_id);
+        if let Some(slot) = slot {
+            let inner = slot.running.lock().await.take();
+            if let Some(inner) = inner {
+                inner.relay_task.abort();
+                inner.cdp.close().await;
+                inner.process.stop().await;
+            }
+            slot.clear_latest_frame().await;
+            let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
+            let _ = slot.broadcast.send(WorkbenchBroadcast::State {
+                open: false,
+                tabs: Vec::new(),
+            });
+        }
+    }
+
     async fn workbench_cdp(&self, session_id: &str) -> LiveBrowserResult<Arc<LiveCdpClient>> {
         let slot = self.workbench_slot(session_id).await;
         slot.active_cdp().await.ok_or_else(|| {

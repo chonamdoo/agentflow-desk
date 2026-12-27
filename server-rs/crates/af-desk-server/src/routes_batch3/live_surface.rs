@@ -87,28 +87,38 @@ fn live_surface_error_response(
     )
 }
 
+enum SessionAccess {
+    Missing,
+    Archived,
+    Allowed,
+}
+
 async fn check_session_accessible(
     session_id: &str,
     ctx: &Batch3Context<'_>,
-) -> Result<bool, Box<Response<Full<Bytes>>>> {
+) -> Result<SessionAccess, Box<Response<Full<Bytes>>>> {
     let scope = request_read_scope(ctx);
     let sid = session_id.to_string();
     let db_res = run_db(ctx.db, move |db: &DeskDb| {
-        match db.get_session(&sid) {
-            Ok(_) => {}
-            Err(DbError::NotFound { .. }) => return Ok(false),
+        let session = match db.get_session(&sid) {
+            Ok(session) => session,
+            Err(DbError::NotFound { .. }) => return Ok(SessionAccess::Missing),
             Err(err) => return Err(err),
-        }
+        };
         if scope.is_restricted() {
             let aliases = Registry::aliases(db)?;
-            session_in_scope(db, &aliases, &scope, &sid)
-        } else {
-            Ok(true)
+            if !session_in_scope(db, &aliases, &scope, &sid)? {
+                return Ok(SessionAccess::Missing);
+            }
         }
+        if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+            return Ok(SessionAccess::Archived);
+        }
+        Ok(SessionAccess::Allowed)
     })
     .await;
     match db_res {
-        Ok(allowed) => Ok(allowed),
+        Ok(access) => Ok(access),
         Err(err) => {
             let b1 = ctx.as_batch1();
             Err(Box::new(db_error_response(err, &b1)))
@@ -147,8 +157,8 @@ async fn handle_list(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full
         );
     }
     match check_session_accessible(session_id, ctx).await {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(SessionAccess::Allowed | SessionAccess::Archived) => {}
+        Ok(SessionAccess::Missing) => {
             return session_not_found(session_id, ctx);
         }
         Err(resp) => return *resp,
@@ -172,8 +182,15 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         );
     }
     match check_session_accessible(session_id, ctx).await {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(SessionAccess::Allowed) => {}
+        Ok(SessionAccess::Archived) => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "session_archived",
+                "Session is archived; live surface cannot be created.",
+            );
+        }
+        Ok(SessionAccess::Missing) => {
             return session_not_found(session_id, ctx);
         }
         Err(resp) => return *resp,
@@ -251,7 +268,12 @@ async fn handle_delete(surface_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             "Live surface not found",
         );
     }
-    match ctx.state.live_surfaces.delete_surface(surface_id) {
+    match ctx
+        .state
+        .live_surfaces
+        .delete_surface_async(surface_id)
+        .await
+    {
         Ok(()) => json_response_opts(
             StatusCode::OK,
             &json!({ "deleted": true, "surfaceId": surface_id }),

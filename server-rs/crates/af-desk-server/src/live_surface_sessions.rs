@@ -1,5 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -29,6 +34,15 @@ use uuid::Uuid;
 
 pub const LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE: &str =
     "Read-only mobile sessions cannot control live surfaces.";
+pub const LIVE_SURFACE_ERROR_IN_USE: &str = "in_use";
+pub const LIVE_SURFACE_ERROR_PORT_IN_USE: &str = "port_in_use";
+pub const LIVE_SURFACE_ERROR_PROFILE_IN_USE: &str = "profile_dir_in_use";
+pub const LIVE_SURFACE_IN_USE_MESSAGE: &str =
+    "Target device is already in use by another session (사용 중).";
+pub const LIVE_SURFACE_PORT_IN_USE_MESSAGE: &str =
+    "Requested port is already in use by another live surface.";
+pub const LIVE_SURFACE_PROFILE_IN_USE_MESSAGE: &str =
+    "Requested profile directory is already in use by another live surface.";
 pub const LIVE_SURFACE_TICKET_PREFIX: &str = "lst_";
 pub const LIVE_SURFACE_DEFAULT_IDLE_STOP: Duration =
     Duration::from_millis(LIVE_SURFACE_IDLE_CAPTURE_STOP_MS);
@@ -38,6 +52,117 @@ pub const LIVE_SURFACE_MAX_SURFACES_PER_SESSION: usize = 16;
 pub const LIVE_SURFACE_MAX_SURFACES_TOTAL: usize = 128;
 const CONTROL_BROADCAST_CAPACITY: usize = 64;
 const MAX_STORED_TICKETS: usize = 2048;
+const MAX_PORT_ALLOC_ATTEMPTS: usize = 16;
+const PROCESS_TERM_WAIT: Duration = Duration::from_millis(200);
+const PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceClaimKey {
+    pub kind: LiveSurfaceKind,
+    pub target_id: String,
+}
+
+impl PartialOrd for DeviceClaimKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DeviceClaimKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.kind.as_str(), &self.target_id).cmp(&(other.kind.as_str(), &other.target_id))
+    }
+}
+
+impl DeviceClaimKey {
+    pub fn new(kind: LiveSurfaceKind, raw_target_id: &str) -> Option<Self> {
+        if kind == LiveSurfaceKind::Unknown {
+            return None;
+        }
+        let trimmed = raw_target_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kind,
+            target_id: trimmed.to_ascii_lowercase(),
+        })
+    }
+
+    pub fn from_request(req: &CreateLiveSurfaceRequest) -> Option<Self> {
+        let raw = req.target_id.as_deref()?;
+        Self::new(req.kind, raw)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedChildProcess {
+    pub pid: u32,
+    pub is_process_group_leader: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SlotResources {
+    device_key: Option<DeviceClaimKey>,
+    profile_dir: Option<PathBuf>,
+    profile_dir_owned: bool,
+    allocated_port: Option<u16>,
+    owned_processes: Vec<OwnedChildProcess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSurfaceIsolationSnapshot {
+    pub profile_dir: Option<PathBuf>,
+    pub allocated_port: Option<u16>,
+    pub device_target: Option<String>,
+    pub owned_pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSurfaceCleanupReport {
+    pub closed_surfaces: usize,
+    pub revoked_tickets: usize,
+    pub released_devices: usize,
+    pub released_ports: usize,
+    pub removed_profiles: usize,
+    pub terminated_pids: Vec<u32>,
+}
+
+#[derive(Default)]
+struct IsolationRegistry {
+    device_claims: BTreeMap<DeviceClaimKey, String>,
+    port_claims: BTreeMap<u16, String>,
+    profile_dir_claims: BTreeMap<PathBuf, String>,
+}
+
+impl IsolationRegistry {
+    fn release_for_surface(
+        &mut self,
+        surface_id: &str,
+        resources: &SlotResources,
+    ) -> (usize, usize) {
+        let mut released_devices = 0usize;
+        let mut released_ports = 0usize;
+        if let Some(ref key) = resources.device_key
+            && self.device_claims.get(key).map(String::as_str) == Some(surface_id)
+        {
+            self.device_claims.remove(key);
+            released_devices = 1;
+        }
+        if let Some(port) = resources.allocated_port
+            && self.port_claims.get(&port).map(String::as_str) == Some(surface_id)
+        {
+            self.port_claims.remove(&port);
+            released_ports = 1;
+        }
+        if let Some(ref dir) = resources.profile_dir
+            && self.profile_dir_claims.get(dir).map(String::as_str) == Some(surface_id)
+        {
+            self.profile_dir_claims.remove(dir);
+        }
+        (released_devices, released_ports)
+    }
+}
 
 pub type LiveSurfaceResult<T> = Result<T, LiveSurfaceError>;
 
@@ -359,6 +484,7 @@ struct SurfaceInner {
     next_frame_seq: u64,
     idle_gen: u64,
     shutdown_flag: bool,
+    resources: SlotResources,
 }
 
 #[derive(Clone)]
@@ -414,6 +540,7 @@ impl LiveSurfaceSlot {
                 next_frame_seq: 1,
                 idle_gen: 0,
                 shutdown_flag: false,
+                resources: SlotResources::default(),
             }),
             idle_task: Mutex::new(None),
             control_tx,
@@ -1074,6 +1201,8 @@ impl LiveSurfaceSlot {
 
 pub struct LiveSurfaceSessionManager {
     surfaces: RwLock<BTreeMap<String, Arc<LiveSurfaceSlot>>>,
+    resources: Mutex<IsolationRegistry>,
+    profiles_root: RwLock<Option<PathBuf>>,
     tickets: Mutex<Vec<StoredTicket>>,
     mobile_active_leases: Mutex<BTreeMap<String, (String, String)>>,
     input_sink: RwLock<Option<Arc<dyn LiveSurfaceInputSink>>>,
@@ -1094,6 +1223,8 @@ impl LiveSurfaceSessionManager {
     pub fn new() -> Self {
         Self {
             surfaces: RwLock::new(BTreeMap::new()),
+            resources: Mutex::new(IsolationRegistry::default()),
+            profiles_root: RwLock::new(None),
             tickets: Mutex::new(Vec::new()),
             mobile_active_leases: Mutex::new(BTreeMap::new()),
             input_sink: RwLock::new(None),
@@ -1103,6 +1234,178 @@ impl LiveSurfaceSessionManager {
             max_per_session: LIVE_SURFACE_MAX_SURFACES_PER_SESSION,
             max_total: LIVE_SURFACE_MAX_SURFACES_TOTAL,
         }
+    }
+
+    pub fn set_profiles_root(&self, root: PathBuf) -> io::Result<PathBuf> {
+        create_private_dir_no_symlink(&root)?;
+        let canonical = fs::canonicalize(&root)?;
+        *write_lock(&self.profiles_root) = Some(canonical.clone());
+        Ok(canonical)
+    }
+
+    pub fn profiles_root(&self) -> Option<PathBuf> {
+        read_lock(&self.profiles_root).clone()
+    }
+
+    pub fn is_device_in_use(&self, kind: LiveSurfaceKind, target_id: &str) -> bool {
+        let Some(key) = DeviceClaimKey::new(kind, target_id) else {
+            return false;
+        };
+        mutex_lock(&self.resources).device_claims.contains_key(&key)
+    }
+
+    pub fn surface_isolation_snapshot(
+        &self,
+        surface_id: &str,
+    ) -> Option<LiveSurfaceIsolationSnapshot> {
+        let slot = self.get_slot(surface_id)?;
+        let inner = read_lock(&slot.inner);
+        Some(LiveSurfaceIsolationSnapshot {
+            profile_dir: inner.resources.profile_dir.clone(),
+            allocated_port: inner.resources.allocated_port,
+            device_target: inner
+                .resources
+                .device_key
+                .as_ref()
+                .map(|k| k.target_id.clone()),
+            owned_pids: inner
+                .resources
+                .owned_processes
+                .iter()
+                .map(|p| p.pid)
+                .collect(),
+        })
+    }
+
+    pub fn claim_port(&self, surface_id: &str, port: u16) -> LiveSurfaceResult<()> {
+        if port == 0 {
+            return Err(LiveSurfaceError::bad_request(
+                LIVE_SURFACE_ERROR_INVALID_INPUT,
+                "Port must be between 1 and 65535.",
+            ));
+        }
+        let surfaces = read_lock(&self.surfaces);
+        let slot = surfaces.get(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        let mut registry = mutex_lock(&self.resources);
+        let mut inner = write_lock(&slot.inner);
+        if inner.state.is_terminal() || inner.shutdown_flag {
+            return Err(LiveSurfaceError::conflict(
+                "live_surface_closed",
+                "Live surface is closed",
+            ));
+        }
+        if let Some(owner) = registry.port_claims.get(&port)
+            && owner != surface_id
+        {
+            return Err(LiveSurfaceError::conflict(
+                LIVE_SURFACE_ERROR_PORT_IN_USE,
+                LIVE_SURFACE_PORT_IN_USE_MESSAGE,
+            ));
+        }
+        if let Some(prev) = inner.resources.allocated_port
+            && prev != port
+            && registry.port_claims.get(&prev).map(String::as_str) == Some(surface_id)
+        {
+            registry.port_claims.remove(&prev);
+        }
+        registry.port_claims.insert(port, surface_id.to_owned());
+        inner.resources.allocated_port = Some(port);
+        Ok(())
+    }
+
+    pub fn register_profile_dir(
+        &self,
+        surface_id: &str,
+        dir: PathBuf,
+        owned: bool,
+    ) -> LiveSurfaceResult<PathBuf> {
+        let normalized = normalize_and_validate_profile_dir(&dir)?;
+        if owned {
+            let root = self.profiles_root().ok_or_else(|| {
+                LiveSurfaceError::service_unavailable(
+                    "profiles_root_unavailable",
+                    "Live surface profiles root is not configured.",
+                )
+            })?;
+            if !is_strictly_inside_root(&root, &normalized) {
+                return Err(LiveSurfaceError::bad_request(
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    "Owned profile directory must reside under profiles root.",
+                ));
+            }
+        }
+        let surfaces = read_lock(&self.surfaces);
+        let slot = surfaces.get(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        let mut registry = mutex_lock(&self.resources);
+        let mut inner = write_lock(&slot.inner);
+        if inner.state.is_terminal() || inner.shutdown_flag {
+            return Err(LiveSurfaceError::conflict(
+                "live_surface_closed",
+                "Live surface is closed",
+            ));
+        }
+        if let Some(owner) = registry.profile_dir_claims.get(&normalized)
+            && owner != surface_id
+        {
+            return Err(LiveSurfaceError::conflict(
+                LIVE_SURFACE_ERROR_PROFILE_IN_USE,
+                LIVE_SURFACE_PROFILE_IN_USE_MESSAGE,
+            ));
+        }
+        if let Some(ref prev) = inner.resources.profile_dir
+            && prev != &normalized
+            && registry.profile_dir_claims.get(prev).map(String::as_str) == Some(surface_id)
+        {
+            registry.profile_dir_claims.remove(prev);
+        }
+        registry
+            .profile_dir_claims
+            .insert(normalized.clone(), surface_id.to_owned());
+        inner.resources.profile_dir = Some(normalized.clone());
+        inner.resources.profile_dir_owned = owned;
+        Ok(normalized)
+    }
+
+    pub fn register_owned_process(
+        &self,
+        surface_id: &str,
+        pid: u32,
+        is_process_group_leader: bool,
+    ) -> LiveSurfaceResult<()> {
+        if !is_safe_child_pid(pid) {
+            return Err(LiveSurfaceError::bad_request(
+                LIVE_SURFACE_ERROR_INVALID_INPUT,
+                "Invalid child process identifier.",
+            ));
+        }
+        let surfaces = read_lock(&self.surfaces);
+        let slot = surfaces.get(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        let mut inner = write_lock(&slot.inner);
+        if inner.state.is_terminal() || inner.shutdown_flag {
+            return Err(LiveSurfaceError::conflict(
+                "live_surface_closed",
+                "Live surface is closed",
+            ));
+        }
+        let proc_entry = OwnedChildProcess {
+            pid,
+            is_process_group_leader,
+        };
+        if !inner
+            .resources
+            .owned_processes
+            .iter()
+            .any(|existing| existing.pid == pid)
+        {
+            inner.resources.owned_processes.push(proc_entry);
+        }
+        Ok(())
     }
 
     pub fn with_timeouts(idle_stop_timeout: Duration, ticket_ttl: Duration) -> Self {
@@ -1143,14 +1446,9 @@ impl LiveSurfaceSessionManager {
         }
         req.validate()
             .map_err(|msg| LiveSurfaceError::bad_request(LIVE_SURFACE_ERROR_INVALID_INPUT, msg))?;
-        let surface_id = format!("surf-{}-{}", req.kind.as_str(), Uuid::new_v4().simple());
-        let slot = Arc::new(LiveSurfaceSlot::new(
-            surface_id.clone(),
-            session_id.to_owned(),
-            &req,
-        ));
-        let to_pause: Vec<Arc<LiveSurfaceSlot>> = {
-            let mut map = write_lock(&self.surfaces);
+        let device_key = DeviceClaimKey::from_request(&req);
+        {
+            let map = read_lock(&self.surfaces);
             if map.len() >= self.max_total {
                 return Err(LiveSurfaceError::too_many_requests(
                     "live_surface_limit_exceeded",
@@ -1167,24 +1465,193 @@ impl LiveSurfaceSessionManager {
                     "Maximum live surfaces for this session reached.",
                 ));
             }
-            let previous_mobile = if req.viewer_mode == Some(LiveSurfaceViewerMode::MobileSingle) {
-                map.values()
-                    .filter(|existing| {
-                        existing.session_id == session_id
-                            && existing.viewer_mode == LiveSurfaceViewerMode::MobileSingle
-                    })
-                    .cloned()
-                    .collect()
+            if let Some(ref key) = device_key
+                && mutex_lock(&self.resources).device_claims.contains_key(key)
+            {
+                return Err(LiveSurfaceError::conflict(
+                    LIVE_SURFACE_ERROR_IN_USE,
+                    LIVE_SURFACE_IN_USE_MESSAGE,
+                ));
+            }
+        }
+
+        let surface_id = format!("surf-{}-{}", req.kind.as_str(), Uuid::new_v4().simple());
+        let profiles_root = self.profiles_root();
+        let created_profile_dir = match profiles_root.as_deref() {
+            Some(root) => {
+                let dir = build_session_surface_profile_dir(root, session_id, &surface_id);
+                create_private_dir_no_symlink(&dir).map_err(|_| {
+                    LiveSurfaceError::service_unavailable(
+                        "profile_dir_unavailable",
+                        "Could not create isolated live surface profile directory.",
+                    )
+                })?;
+                let canonical = fs::canonicalize(&dir).map_err(|_| {
+                    let _ = fs::remove_dir_all(&dir);
+                    LiveSurfaceError::service_unavailable(
+                        "profile_dir_unavailable",
+                        "Could not resolve isolated live surface profile directory.",
+                    )
+                })?;
+                if !is_strictly_inside_root(root, &canonical) {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(LiveSurfaceError::service_unavailable(
+                        "profile_dir_unavailable",
+                        "Isolated profile directory escaped profiles root.",
+                    ));
+                }
+                Some(canonical)
+            }
+            None => None,
+        };
+
+        let allocated_port = if req.kind == LiveSurfaceKind::Chrome {
+            match self.allocate_unique_loopback_port() {
+                Ok(port) => Some(port),
+                Err(err) => {
+                    if let Some(ref dir) = created_profile_dir {
+                        let _ = remove_owned_profile_dir(profiles_root.as_deref(), dir);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let slot = Arc::new(LiveSurfaceSlot::new(
+            surface_id.clone(),
+            session_id.to_owned(),
+            &req,
+        ));
+        let commit: LiveSurfaceResult<Vec<Arc<LiveSurfaceSlot>>> = {
+            let mut map = write_lock(&self.surfaces);
+            if self.shutting_down.load(Ordering::Acquire) {
+                Err(LiveSurfaceError::service_unavailable(
+                    "server_shutting_down",
+                    "Server is shutting down",
+                ))
+            } else if map.len() >= self.max_total {
+                Err(LiveSurfaceError::too_many_requests(
+                    "live_surface_limit_exceeded",
+                    "Maximum live surfaces limit reached.",
+                ))
+            } else if map
+                .values()
+                .filter(|existing| existing.session_id == session_id)
+                .count()
+                >= self.max_per_session
+            {
+                Err(LiveSurfaceError::too_many_requests(
+                    "live_surface_limit_exceeded",
+                    "Maximum live surfaces for this session reached.",
+                ))
             } else {
-                Vec::new()
-            };
-            map.insert(surface_id, Arc::clone(&slot));
-            previous_mobile
+                let mut registry = mutex_lock(&self.resources);
+                if let Some(ref key) = device_key
+                    && registry.device_claims.contains_key(key)
+                {
+                    Err(LiveSurfaceError::conflict(
+                        LIVE_SURFACE_ERROR_IN_USE,
+                        LIVE_SURFACE_IN_USE_MESSAGE,
+                    ))
+                } else if let Some(port) = allocated_port
+                    && registry.port_claims.contains_key(&port)
+                {
+                    Err(LiveSurfaceError::conflict(
+                        LIVE_SURFACE_ERROR_PORT_IN_USE,
+                        LIVE_SURFACE_PORT_IN_USE_MESSAGE,
+                    ))
+                } else if let Some(ref dir) = created_profile_dir
+                    && registry.profile_dir_claims.contains_key(dir)
+                {
+                    Err(LiveSurfaceError::conflict(
+                        LIVE_SURFACE_ERROR_PROFILE_IN_USE,
+                        LIVE_SURFACE_PROFILE_IN_USE_MESSAGE,
+                    ))
+                } else {
+                    if let Some(ref key) = device_key {
+                        registry
+                            .device_claims
+                            .insert(key.clone(), surface_id.clone());
+                    }
+                    if let Some(port) = allocated_port {
+                        registry.port_claims.insert(port, surface_id.clone());
+                    }
+                    if let Some(ref dir) = created_profile_dir {
+                        registry
+                            .profile_dir_claims
+                            .insert(dir.clone(), surface_id.clone());
+                    }
+                    {
+                        let mut inner = write_lock(&slot.inner);
+                        inner.resources = SlotResources {
+                            device_key,
+                            profile_dir: created_profile_dir.clone(),
+                            profile_dir_owned: created_profile_dir.is_some(),
+                            allocated_port,
+                            owned_processes: Vec::new(),
+                        };
+                    }
+                    let previous_mobile = if req.viewer_mode
+                        == Some(LiveSurfaceViewerMode::MobileSingle)
+                    {
+                        map.values()
+                            .filter(|existing| {
+                                existing.session_id == session_id
+                                    && existing.viewer_mode == LiveSurfaceViewerMode::MobileSingle
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    map.insert(surface_id, Arc::clone(&slot));
+                    Ok(previous_mobile)
+                }
+            }
+        };
+        let to_pause = match commit {
+            Ok(list) => list,
+            Err(err) => {
+                if let Some(ref dir) = created_profile_dir {
+                    let _ = remove_owned_profile_dir(profiles_root.as_deref(), dir);
+                }
+                return Err(err);
+            }
         };
         for prev in to_pause {
             prev.pause_for_mobile_replacement(None);
         }
         Ok(slot.summary(caller_can_control))
+    }
+
+    fn allocate_unique_loopback_port(&self) -> LiveSurfaceResult<u16> {
+        for _ in 0..MAX_PORT_ALLOC_ATTEMPTS {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| {
+                LiveSurfaceError::service_unavailable(
+                    "port_allocation_failed",
+                    "Could not allocate an isolated loopback port.",
+                )
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|_| {
+                    LiveSurfaceError::service_unavailable(
+                        "port_allocation_failed",
+                        "Could not read allocated loopback port.",
+                    )
+                })?
+                .port();
+            drop(listener);
+            if port != 0 && !mutex_lock(&self.resources).port_claims.contains_key(&port) {
+                return Ok(port);
+            }
+        }
+        Err(LiveSurfaceError::service_unavailable(
+            "port_allocation_failed",
+            "Could not allocate a unique loopback port.",
+        ))
     }
 
     pub fn list_surfaces(
@@ -1212,14 +1679,130 @@ impl LiveSurfaceSessionManager {
     }
 
     pub fn delete_surface(&self, surface_id: &str) -> LiveSurfaceResult<()> {
-        let slot = write_lock(&self.surfaces)
-            .remove(surface_id)
-            .ok_or_else(|| {
+        let (slot, detached) = {
+            let mut map = write_lock(&self.surfaces);
+            let slot = map.remove(surface_id).ok_or_else(|| {
                 LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
             })?;
+            let mut registry = mutex_lock(&self.resources);
+            let detached = {
+                let mut inner = write_lock(&slot.inner);
+                std::mem::take(&mut inner.resources)
+            };
+            registry.release_for_surface(surface_id, &detached);
+            (slot, detached)
+        };
+        self.release_mobile_leases_for_surfaces(&[surface_id.to_owned()]);
         self.revoke_tickets_for_surface(surface_id);
         slot.close_and_broadcast("surface_deleted", "Live surface closed.");
+        let profiles_root = self.profiles_root();
+        terminate_owned_processes_sync(&detached.owned_processes);
+        if detached.profile_dir_owned
+            && let Some(ref dir) = detached.profile_dir
+        {
+            let _ = remove_owned_profile_dir(profiles_root.as_deref(), dir);
+        }
         Ok(())
+    }
+
+    pub async fn delete_surface_async(&self, surface_id: &str) -> LiveSurfaceResult<()> {
+        let (slot, detached) = {
+            let mut map = write_lock(&self.surfaces);
+            let slot = map.remove(surface_id).ok_or_else(|| {
+                LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+            })?;
+            let mut registry = mutex_lock(&self.resources);
+            let detached = {
+                let mut inner = write_lock(&slot.inner);
+                std::mem::take(&mut inner.resources)
+            };
+            registry.release_for_surface(surface_id, &detached);
+            (slot, detached)
+        };
+        self.release_mobile_leases_for_surfaces(&[surface_id.to_owned()]);
+        self.revoke_tickets_for_surface(surface_id);
+        slot.close_and_broadcast("surface_deleted", "Live surface closed.");
+        let profiles_root = self.profiles_root();
+        self.finalize_resources_async(detached, profiles_root).await;
+        Ok(())
+    }
+
+    pub async fn cleanup_session_async(
+        &self,
+        session_id: &str,
+        reason_code: &str,
+        message: &str,
+    ) -> LiveSurfaceCleanupReport {
+        let removed: Vec<(Arc<LiveSurfaceSlot>, SlotResources, usize, usize)> = {
+            let mut map = write_lock(&self.surfaces);
+            let target_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, slot)| slot.session_id == session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut registry = mutex_lock(&self.resources);
+            let mut out = Vec::with_capacity(target_ids.len());
+            for id in target_ids {
+                if let Some(slot) = map.remove(&id) {
+                    let detached = {
+                        let mut inner = write_lock(&slot.inner);
+                        std::mem::take(&mut inner.resources)
+                    };
+                    let (rel_dev, rel_port) = registry.release_for_surface(&id, &detached);
+                    out.push((slot, detached, rel_dev, rel_port));
+                }
+            }
+            out
+        };
+        let removed_ids: Vec<String> = removed
+            .iter()
+            .map(|(slot, _, _, _)| slot.surface_id.clone())
+            .collect();
+        self.release_mobile_leases_for_surfaces(&removed_ids);
+        let revoked_tickets = self.revoke_tickets_for_session(session_id);
+        let mut report = LiveSurfaceCleanupReport {
+            closed_surfaces: removed.len(),
+            revoked_tickets,
+            ..Default::default()
+        };
+        let profiles_root = self.profiles_root();
+        for (slot, detached, rel_dev, rel_port) in removed {
+            report.released_devices += rel_dev;
+            report.released_ports += rel_port;
+            slot.close_and_broadcast(reason_code, message);
+            let (pids, removed_profile) = self
+                .finalize_resources_async(detached, profiles_root.clone())
+                .await;
+            report.terminated_pids.extend(pids);
+            if removed_profile {
+                report.removed_profiles += 1;
+            }
+        }
+        report
+    }
+
+    async fn finalize_resources_async(
+        &self,
+        detached: SlotResources,
+        profiles_root: Option<PathBuf>,
+    ) -> (Vec<u32>, bool) {
+        let terminated = terminate_owned_processes_async(&detached.owned_processes).await;
+        let removed_profile = if detached.profile_dir_owned
+            && let Some(ref dir) = detached.profile_dir
+        {
+            remove_owned_profile_dir(profiles_root.as_deref(), dir)
+        } else {
+            false
+        };
+        (terminated, removed_profile)
+    }
+
+    fn release_mobile_leases_for_surfaces(&self, surface_ids: &[String]) {
+        if surface_ids.is_empty() {
+            return;
+        }
+        let mut leases = mutex_lock(&self.mobile_active_leases);
+        leases.retain(|_, (sid, _)| !surface_ids.iter().any(|target| target == sid));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1370,6 +1953,13 @@ impl LiveSurfaceSessionManager {
 
     pub fn revoke_tickets_for_surface(&self, surface_id: &str) {
         mutex_lock(&self.tickets).retain(|entry| entry.verified.surface_id != surface_id);
+    }
+
+    pub fn revoke_tickets_for_session(&self, session_id: &str) -> usize {
+        let mut tickets = mutex_lock(&self.tickets);
+        let before = tickets.len();
+        tickets.retain(|entry| entry.verified.session_id != session_id);
+        before.saturating_sub(tickets.len())
     }
 
     pub fn revoke_tickets_for_mobile_session(&self, mobile_session_id: Option<&str>) {
@@ -1759,8 +2349,9 @@ impl LiveSurfaceSessionManager {
             if manager.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            let shutdown_gen = {
+            let (shutdown_gen, detached) = {
                 let mut surfaces = write_lock(&manager.surfaces);
+                let mut registry = mutex_lock(&manager.resources);
                 let mut inner = write_lock(&target_slot.inner);
                 if inner.idle_gen != expected_gen
                     || count_active_viewers(&inner.viewers) > 0
@@ -1780,8 +2371,12 @@ impl LiveSurfaceSessionManager {
                 inner.message = Some("Live surface closed after zero active viewers.".to_owned());
                 target_slot.frame_tx.send_replace(None);
                 surfaces.remove(&target_slot.surface_id);
-                inner.generation
+                let detached = std::mem::take(&mut inner.resources);
+                registry.release_for_surface(&target_slot.surface_id, &detached);
+                (inner.generation, detached)
             };
+            manager
+                .release_mobile_leases_for_surfaces(std::slice::from_ref(&target_slot.surface_id));
             manager.revoke_tickets_for_surface(&target_slot.surface_id);
             let _ = target_slot.control_tx.send(LiveSurfaceBroadcast::Shutdown {
                 surface_id: target_slot.surface_id.clone(),
@@ -1789,6 +2384,10 @@ impl LiveSurfaceSessionManager {
                 reason_code: "idle_timeout".to_owned(),
                 message: "Live surface closed after zero active viewers.".to_owned(),
             });
+            let profiles_root = manager.profiles_root();
+            manager
+                .finalize_resources_async(detached, profiles_root)
+                .await;
         });
         slot.set_idle_task(handle);
     }
@@ -1797,11 +2396,29 @@ impl LiveSurfaceSessionManager {
         self.shutting_down.store(true, Ordering::Release);
         mutex_lock(&self.tickets).clear();
         mutex_lock(&self.mobile_active_leases).clear();
-        let slots: Vec<Arc<LiveSurfaceSlot>> = std::mem::take(&mut *write_lock(&self.surfaces))
-            .into_values()
-            .collect();
-        for slot in slots {
+        let removed: Vec<(Arc<LiveSurfaceSlot>, SlotResources)> = {
+            let mut map = write_lock(&self.surfaces);
+            let mut registry = mutex_lock(&self.resources);
+            let slots: Vec<Arc<LiveSurfaceSlot>> =
+                std::mem::take(&mut *map).into_values().collect();
+            let mut out = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let detached = {
+                    let mut inner = write_lock(&slot.inner);
+                    std::mem::take(&mut inner.resources)
+                };
+                out.push((slot, detached));
+            }
+            registry.device_claims.clear();
+            registry.port_claims.clear();
+            registry.profile_dir_claims.clear();
+            out
+        };
+        let profiles_root = self.profiles_root();
+        for (slot, detached) in removed {
             slot.close_and_broadcast("server_shutdown", "Server is shutting down.");
+            self.finalize_resources_async(detached, profiles_root.clone())
+                .await;
         }
     }
 }
@@ -1935,6 +2552,229 @@ fn normalize_tailnet_host(raw: &str) -> String {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn is_safe_child_pid(pid: u32) -> bool {
+    pid > 1 && pid != std::process::id()
+}
+
+fn session_dir_hash(session_id: &str) -> String {
+    let digest = sha256_bytes(session_id.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn build_session_surface_profile_dir(root: &Path, session_id: &str, surface_id: &str) -> PathBuf {
+    root.join(session_dir_hash(session_id)).join(surface_id)
+}
+
+fn create_private_dir_no_symlink(path: &Path) -> io::Result<()> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "parent directory traversal is not allowed",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink directory",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "profile path exists and is not a directory",
+            ));
+        }
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn normalize_and_validate_profile_dir(dir: &Path) -> LiveSurfaceResult<PathBuf> {
+    if dir.as_os_str().is_empty()
+        || !dir.is_absolute()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(LiveSurfaceError::bad_request(
+            LIVE_SURFACE_ERROR_INVALID_INPUT,
+            "Profile directory must be an absolute normalized path.",
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(LiveSurfaceError::bad_request(
+            LIVE_SURFACE_ERROR_INVALID_INPUT,
+            "Profile directory must not be a symlink.",
+        )),
+        Ok(_) => fs::canonicalize(dir).map_err(|_| {
+            LiveSurfaceError::bad_request(
+                LIVE_SURFACE_ERROR_INVALID_INPUT,
+                "Could not resolve profile directory.",
+            )
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let parent = dir.parent().ok_or_else(|| {
+                LiveSurfaceError::bad_request(
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    "Profile directory must have a parent.",
+                )
+            })?;
+            let name = dir.file_name().ok_or_else(|| {
+                LiveSurfaceError::bad_request(
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    "Profile directory must have a leaf name.",
+                )
+            })?;
+            let parent_canon = fs::canonicalize(parent).map_err(|_| {
+                LiveSurfaceError::bad_request(
+                    LIVE_SURFACE_ERROR_INVALID_INPUT,
+                    "Profile directory parent does not exist.",
+                )
+            })?;
+            Ok(parent_canon.join(name))
+        }
+        Err(_) => Err(LiveSurfaceError::bad_request(
+            LIVE_SURFACE_ERROR_INVALID_INPUT,
+            "Could not inspect profile directory.",
+        )),
+    }
+}
+
+fn is_strictly_inside_root(root: &Path, candidate: &Path) -> bool {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    candidate != root && candidate.starts_with(root)
+}
+
+fn remove_owned_profile_dir(profiles_root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = profiles_root else {
+        return false;
+    };
+    if !is_strictly_inside_root(root, path) {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => return false,
+        Ok(meta) if !meta.is_dir() => return false,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    let removed = fs::remove_dir_all(path).is_ok();
+    if removed
+        && let Some(parent) = path.parent()
+        && is_strictly_inside_root(root, parent)
+    {
+        let _ = fs::remove_dir(parent);
+    }
+    removed
+}
+
+fn kill_target_arg(proc_entry: OwnedChildProcess) -> String {
+    if proc_entry.is_process_group_leader {
+        format!("-{}", proc_entry.pid)
+    } else {
+        proc_entry.pid.to_string()
+    }
+}
+
+#[cfg(unix)]
+async fn kill_signal_async(signal: &str, target: &str) -> bool {
+    let mut cmd = tokio::process::Command::new("/bin/kill");
+    cmd.args([signal, "--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(PROCESS_KILL_TIMEOUT, cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn kill_signal_sync(signal: &str, target: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args([signal, "--", target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn terminate_owned_processes_async(processes: &[OwnedChildProcess]) -> Vec<u32> {
+    let mut seen = Vec::new();
+    for &proc_entry in processes {
+        if !is_safe_child_pid(proc_entry.pid) || seen.contains(&proc_entry.pid) {
+            continue;
+        }
+        seen.push(proc_entry.pid);
+        #[cfg(unix)]
+        {
+            let target = kill_target_arg(proc_entry);
+            let _ = kill_signal_async("-TERM", &target).await;
+            let deadline = Instant::now() + PROCESS_TERM_WAIT;
+            let mut still_alive = kill_signal_async("-0", &target).await;
+            while still_alive && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                still_alive = kill_signal_async("-0", &target).await;
+            }
+            if still_alive {
+                let _ = kill_signal_async("-KILL", &target).await;
+            }
+        }
+    }
+    seen
+}
+
+fn terminate_owned_processes_sync(processes: &[OwnedChildProcess]) -> Vec<u32> {
+    let mut seen = Vec::new();
+    for &proc_entry in processes {
+        if !is_safe_child_pid(proc_entry.pid) || seen.contains(&proc_entry.pid) {
+            continue;
+        }
+        seen.push(proc_entry.pid);
+        #[cfg(unix)]
+        {
+            let target = kill_target_arg(proc_entry);
+            let _ = kill_signal_sync("-TERM", &target);
+            let deadline = Instant::now() + PROCESS_TERM_WAIT;
+            let mut still_alive = kill_signal_sync("-0", &target);
+            while still_alive && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                still_alive = kill_signal_sync("-0", &target);
+            }
+            if still_alive {
+                let _ = kill_signal_sync("-KILL", &target);
+            }
+        }
+    }
+    seen
 }
 
 #[cfg(test)]
@@ -2220,5 +3060,395 @@ mod tests {
             .create_surface("s2", req, true)
             .expect_err("total limit");
         assert_eq!(total_cap_err.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn per_session_profile_dir_and_port_isolation_and_conflict_rejection() {
+        let root = std::env::temp_dir().join(format!("af-ls-iso-{}", Uuid::new_v4().simple()));
+        let mgr = LiveSurfaceSessionManager::new();
+        let canonical_root = mgr.set_profiles_root(root.clone()).expect("profiles root");
+        let chrome_req = CreateLiveSurfaceRequest {
+            kind: LiveSurfaceKind::Chrome,
+            target_id: None,
+            viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+            max_fps: Some(15),
+            url: Some("http://localhost:5173".to_owned()),
+        };
+        let a = mgr
+            .create_surface("sess-iso-a", chrome_req.clone(), true)
+            .expect("create a");
+        let b = mgr
+            .create_surface("sess-iso-b", chrome_req, true)
+            .expect("create b");
+
+        let snap_a = mgr
+            .surface_isolation_snapshot(&a.surface_id)
+            .expect("snap a");
+        let snap_b = mgr
+            .surface_isolation_snapshot(&b.surface_id)
+            .expect("snap b");
+        let dir_a = snap_a.profile_dir.expect("dir a");
+        let dir_b = snap_b.profile_dir.expect("dir b");
+        let port_a = snap_a.allocated_port.expect("port a");
+        let port_b = snap_b.allocated_port.expect("port b");
+
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.starts_with(&canonical_root));
+        assert!(dir_b.starts_with(&canonical_root));
+        assert!(dir_a.is_dir());
+        assert!(dir_b.is_dir());
+        assert!(port_a > 0);
+        assert!(port_b > 0);
+        assert_ne!(port_a, port_b);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_a = fs::metadata(&dir_a).expect("meta a").permissions().mode() & 0o777;
+            let mode_b = fs::metadata(&dir_b).expect("meta b").permissions().mode() & 0o777;
+            assert_eq!(mode_a, 0o700);
+            assert_eq!(mode_b, 0o700);
+        }
+
+        let port_err = mgr
+            .claim_port(&b.surface_id, port_a)
+            .expect_err("port collision");
+        assert_eq!(port_err.status, StatusCode::CONFLICT);
+        assert_eq!(port_err.code, LIVE_SURFACE_ERROR_PORT_IN_USE);
+
+        let dir_err = mgr
+            .register_profile_dir(&b.surface_id, dir_a.clone(), true)
+            .expect_err("profile collision");
+        assert_eq!(dir_err.status, StatusCode::CONFLICT);
+        assert_eq!(dir_err.code, LIVE_SURFACE_ERROR_PROFILE_IN_USE);
+
+        let outside = std::env::temp_dir().join(format!("af-ls-out-{}", Uuid::new_v4().simple()));
+        let outside_err = mgr
+            .register_profile_dir(&b.surface_id, outside, true)
+            .expect_err("owned outside root rejected");
+        assert_eq!(outside_err.status, StatusCode::BAD_REQUEST);
+
+        mgr.delete_surface(&a.surface_id).expect("delete a");
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
+        mgr.claim_port(&b.surface_id, port_a)
+            .expect("released port reusable");
+
+        mgr.delete_surface(&b.surface_id).expect("delete b");
+        assert!(!dir_b.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn device_exclusive_occupancy_returns_in_use_and_releases_on_close() {
+        let mgr = LiveSurfaceSessionManager::new();
+        let android_a = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::MobileSingle),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("android a");
+        assert!(mgr.is_device_in_use(LiveSurfaceKind::Android, "emulator-5554"));
+        assert!(mgr.is_device_in_use(LiveSurfaceKind::Android, "EMULATOR-5554"));
+
+        let conflict = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("EMULATOR-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("must reject duplicate device");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        assert!(conflict.message.contains("사용 중"));
+        assert!(!conflict.message.contains("sess-dev-a"));
+        assert!(!conflict.message.contains(&android_a.surface_id));
+
+        let same_session_conflict = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::MobileSingle),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("same session duplicate rejected");
+        assert_eq!(same_session_conflict.status, StatusCode::CONFLICT);
+        assert_eq!(same_session_conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        let slot_a = mgr.get_slot(&android_a.surface_id).expect("slot a");
+        assert_eq!(slot_a.current_state(), LiveSurfaceState::Live);
+
+        let ios_b = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Ios,
+                    target_id: Some("Sim-17-UUID".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("ios b");
+        let ios_conflict = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Ios,
+                    target_id: Some("sim-17-uuid".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("ios conflict");
+        assert_eq!(ios_conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+
+        let pid1_err = mgr
+            .register_owned_process(&android_a.surface_id, 1, true)
+            .expect_err("pid 1 refused");
+        assert_eq!(pid1_err.status, StatusCode::BAD_REQUEST);
+        let self_err = mgr
+            .register_owned_process(&android_a.surface_id, std::process::id(), false)
+            .expect_err("self pid refused");
+        assert_eq!(self_err.status, StatusCode::BAD_REQUEST);
+
+        mgr.delete_surface(&android_a.surface_id).expect("delete a");
+        assert!(!mgr.is_device_in_use(LiveSurfaceKind::Android, "emulator-5554"));
+        let android_b = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("reacquire after release");
+        assert_eq!(android_b.session_id, "sess-dev-b");
+        mgr.delete_surface(&ios_b.surface_id).expect("delete ios b");
+        mgr.delete_surface(&android_b.surface_id)
+            .expect("delete android b");
+    }
+
+    #[tokio::test]
+    async fn cleanup_session_terminates_only_target_process_group_and_preserves_other_session() {
+        let root = std::env::temp_dir().join(format!("af-ls-clean-{}", Uuid::new_v4().simple()));
+        let mgr = Arc::new(LiveSurfaceSessionManager::new());
+        mgr.set_profiles_root(root.clone()).expect("profiles root");
+
+        let surf_a = mgr
+            .create_surface(
+                "sess-clean-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-a".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("surf a");
+        let surf_b = mgr
+            .create_surface(
+                "sess-clean-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-b".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("surf b");
+
+        let dir_a = mgr
+            .surface_isolation_snapshot(&surf_a.surface_id)
+            .expect("snap a")
+            .profile_dir
+            .expect("dir a");
+        let dir_b = mgr
+            .surface_isolation_snapshot(&surf_b.surface_id)
+            .expect("snap b")
+            .profile_dir
+            .expect("dir b");
+
+        let ticket_a = mgr
+            .issue_ticket(
+                &surf_a.surface_id,
+                "desktop_owner",
+                true,
+                None,
+                None,
+                TicketBinding::Local,
+            )
+            .expect("ticket a");
+        let ticket_b = mgr
+            .issue_ticket(
+                &surf_b.surface_id,
+                "desktop_owner",
+                true,
+                None,
+                None,
+                TicketBinding::Local,
+            )
+            .expect("ticket b");
+
+        let mut cmd_a = tokio::process::Command::new("sleep");
+        cmd_a.arg("60").kill_on_drop(true);
+        #[cfg(unix)]
+        cmd_a.process_group(0);
+        let mut child_a = cmd_a.spawn().expect("spawn child a");
+        let pid_a = child_a.id().expect("pid a");
+
+        let mut cmd_b = tokio::process::Command::new("sleep");
+        cmd_b.arg("60").kill_on_drop(true);
+        #[cfg(unix)]
+        cmd_b.process_group(0);
+        let mut child_b = cmd_b.spawn().expect("spawn child b");
+        let pid_b = child_b.id().expect("pid b");
+
+        mgr.register_owned_process(&surf_a.surface_id, pid_a, true)
+            .expect("reg a");
+        mgr.register_owned_process(&surf_b.surface_id, pid_b, true)
+            .expect("reg b");
+
+        let report = mgr
+            .cleanup_session_async("sess-clean-a", "session_archived", "archived")
+            .await;
+        assert_eq!(report.closed_surfaces, 1);
+        assert_eq!(report.revoked_tickets, 1);
+        assert_eq!(report.released_devices, 1);
+        assert_eq!(report.removed_profiles, 1);
+        assert_eq!(report.terminated_pids, vec![pid_a]);
+
+        let wait_a = tokio::time::timeout(Duration::from_secs(2), child_a.wait())
+            .await
+            .expect("child a exit timeout")
+            .expect("child a wait");
+        assert!(!wait_a.success());
+        assert!(!dir_a.exists());
+        assert!(mgr.get_slot(&surf_a.surface_id).is_none());
+        assert!(!mgr.is_device_in_use(LiveSurfaceKind::Android, "avd-clean-a"));
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &ticket_a.ticket,
+                &surf_a.surface_id,
+                &TicketBinding::Local,
+                None,
+                |_| true,
+            )
+            .is_none()
+        );
+
+        assert!(child_b.try_wait().expect("try_wait b").is_none());
+        assert!(dir_b.exists());
+        assert!(mgr.get_slot(&surf_b.surface_id).is_some());
+        assert!(mgr.is_device_in_use(LiveSurfaceKind::Android, "avd-clean-b"));
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &ticket_b.ticket,
+                &surf_b.surface_id,
+                &TicketBinding::Local,
+                None,
+                |_| true,
+            )
+            .is_some()
+        );
+
+        mgr.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child_b.wait()).await;
+        assert!(!dir_b.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_releases_device_port_and_profile_dir() {
+        let root = std::env::temp_dir().join(format!("af-ls-idle-{}", Uuid::new_v4().simple()));
+        let mgr = Arc::new(LiveSurfaceSessionManager::with_timeouts(
+            Duration::from_millis(60),
+            Duration::from_secs(30),
+        ));
+        mgr.set_profiles_root(root.clone()).expect("profiles root");
+        let surf = mgr
+            .create_surface(
+                "sess-idle",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Chrome,
+                    target_id: Some("chrome-idle-1".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: Some("http://localhost:4173".to_owned()),
+                },
+                true,
+            )
+            .expect("create idle surf");
+        let snap = mgr
+            .surface_isolation_snapshot(&surf.surface_id)
+            .expect("snap");
+        let dir = snap.profile_dir.expect("dir");
+        let port = snap.allocated_port.expect("port");
+        let slot = mgr.get_slot(&surf.surface_id).expect("slot");
+        let viewer = mgr
+            .register_viewer(
+                &slot,
+                "desktop_owner",
+                true,
+                LiveSurfaceViewerMode::Pip,
+                Some(15),
+                None,
+            )
+            .expect("viewer");
+        mgr.unregister_viewer(&slot, &viewer.viewer_id);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.get_slot(&surf.surface_id).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mgr.get_slot(&surf.surface_id).is_none());
+        assert!(!mgr.is_device_in_use(LiveSurfaceKind::Chrome, "chrome-idle-1"));
+        assert!(!dir.exists());
+
+        let next = mgr
+            .create_surface(
+                "sess-idle-2",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Chrome,
+                    target_id: Some("chrome-idle-1".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("reacquire after idle timeout");
+        mgr.claim_port(&next.surface_id, port)
+            .expect("port released on idle timeout");
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
     }
 }
