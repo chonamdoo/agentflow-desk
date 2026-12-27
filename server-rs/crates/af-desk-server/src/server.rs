@@ -2244,6 +2244,7 @@ impl RunningServer {
     }
 
     /// Returns the number of currently active turns tracked by the server.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn active_turn_count(&self) -> usize {
         self.state
             .batch3_state

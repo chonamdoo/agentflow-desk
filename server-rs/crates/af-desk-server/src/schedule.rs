@@ -2666,6 +2666,7 @@ pub fn collect_due_routine_slots(
 }
 
 /// Evaluates all enabled bot routines for a single scheduler tick, creating DB run rows synchronously for unit tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn run_scheduler_tick_sync(
     db: &DeskDb,
     state: &mut RoutineSchedulerState,

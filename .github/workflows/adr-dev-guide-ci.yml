@@ -374,6 +374,7 @@ jobs:
             const testTargets = new Set();
             const binTargets = new Set();
             let includeLib = false;
+            let includeFullLib = false;
             const libFilters = [];
 
             const stage8Line = lines.find((l) => l.startsWith("STAGE|8|"));
@@ -396,7 +397,13 @@ jobs:
                 if (flags.includes("pinned_af_capability_contract")) continue;
                 if (flags.includes("g1_wiring_gate")) continue;
                 if (flags.includes("fourth_provider_e2e")) continue;
-                if (flags.includes("--lib")) continue;
+                if (flags.includes("skills_sync_e2e")) continue;
+                if (flags.includes("--lib") && !flags.includes("--")) {
+                  includeLib = true;
+                  includeFullLib = true;
+                } else if (flags.includes("--lib")) {
+                  continue;
+                }
                 if (stage8Tests.length > 0 && flags.includes(stage8Tests[0])) continue;
                 for (let i = 0; i < flags.length; i++) {
                   if (flags[i] === "--test" && flags[i + 1]) testTargets.add(flags[i + 1]);
@@ -436,7 +443,9 @@ jobs:
             }
 
             const clauses = [];
-            if (includeLib && libFilters.length > 0) {
+            if (includeFullLib) {
+              clauses.push(`(kind(=lib) & package(=af-desk-server))`);
+            } else if (includeLib && libFilters.length > 0) {
               const fExpr = libFilters.map((f) => `test(~${esc(f)})`).join(" | ");
               clauses.push(`(kind(=lib) & package(=af-desk-server) & (${fExpr}))`);
             }
@@ -455,6 +464,10 @@ jobs:
 
           if [ "$RUN_STAGE8" = "true" ]; then
             cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,synthetic-provider --test fourth_provider_e2e
+          fi
+
+          if [ "$RUN_STAGE10_E2E" = "true" ]; then
+            cargo nextest run --locked --manifest-path server-rs/Cargo.toml --config-file server-rs/.config/nextest.toml -p af-desk-server --features test-support,skills-sync --test skills_sync_e2e
           fi
 
           if [ "$SERVER_CHANGED" = "true" ]; then
