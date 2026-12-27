@@ -938,3 +938,638 @@ async fn routine_failure_notice_reaches_the_inbox_once_after_three_real_failures
     }
     assert!(checked.len() > 1, "{checked:?}");
 }
+
+async fn create_bot_for_precheck(port: u16, slug: &str, provider: SupportedProvider) -> String {
+    let (status, bot) = send_request(
+        port,
+        "POST",
+        "/api/bots",
+        Some(&json!({
+            "slug": slug,
+            "displayName": "사전확인 봇",
+            "agentHarness": provider.id()
+        })),
+    )
+    .await;
+    assert!(status.is_success(), "{bot}");
+    bot.pointer("/bot/botId")
+        .or_else(|| bot.get("botId"))
+        .and_then(Value::as_str)
+        .expect("botId")
+        .to_string()
+}
+
+async fn wait_for_runs_count(
+    port: u16,
+    bot_id: &str,
+    expected_total: usize,
+    predicate: impl Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, runs_body) =
+            send_request(port, "GET", &format!("/api/bots/{bot_id}/runs"), None).await;
+        let runs = runs_body["runs"].as_array().cloned().unwrap_or_default();
+        if runs.len() == expected_total && runs.iter().all(&predicate) {
+            return runs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected_total} runs: {runs_body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn find_routine(port: u16, bot_id: &str, suffix: &str) -> Value {
+    let (status, body) =
+        send_request(port, "GET", &format!("/api/bots/{bot_id}/routines"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["routines"]
+        .as_array()
+        .expect("routines array")
+        .iter()
+        .find(|r| {
+            r["routineId"]
+                .as_str()
+                .is_some_and(|id| id == suffix || id.ends_with(&format!(":{suffix}")))
+        })
+        .cloned()
+        .expect("routine present")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let out = std::process::Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.take().expect("stdin").write_all(bytes)?;
+            child.wait_with_output()
+        })
+        .expect("shasum");
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    let hex = text.split_whitespace().next().expect("digest");
+    let mut owned = String::with_capacity(hex.len());
+    let _ = write!(&mut owned, "{hex}");
+    owned
+}
+
+#[cfg(unix)]
+fn write_ok_fake_cli(path: &Path, llm_log: &Path) {
+    let script = format!(
+        r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+set -eu
+if [ "${{1:-}}" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id" ;;
+      *'"method":"session/new"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-precheck"}}}}\n' "$id" ;;
+      *'"method":"session/prompt"'*)
+        echo call >> '{}'
+        printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-precheck","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"precheck ok"}}}}}}}}\n'
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+      *'"method":"session/close"'*)
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+        exit 0 ;;
+    esac
+  done
+  exit 0
+fi
+echo call >> '{}'
+if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
+  printf '%s\n' '{{"type":"thread.started","thread_id":"th-precheck"}}'
+  printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"precheck ok"}}}}'
+  exit 0
+fi
+printf '%s\n' '{{"type":"result","result":"precheck ok","session_id":"s-precheck"}}'
+"#,
+        llm_log.display(),
+        llm_log.display()
+    );
+    write_fake_cli(path, &script);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_precheck_quiet_skip_and_changed_sha_work_across_providers() {
+    let mut checked = Vec::new();
+    for provider in SupportedProvider::ALL {
+        let root = temp_dir("precheck-quiet-skip");
+        let llm_log = root.join("llm_calls.log");
+        let state_file = root.join("state.txt");
+        fs::write(&state_file, "alpha").expect("write initial state");
+        let fake_cli = root.join("fake-provider.sh");
+        write_ok_fake_cli(&fake_cli, &llm_log);
+        let precheck_script = root.join("precheck.sh");
+        write_fake_cli(
+            &precheck_script,
+            &format!(
+                "#!/bin/sh\nif env | grep -Eq '^(AFDESK_|API_KEY=|OPENAI_|ANTHROPIC_)'; then echo leaked_env >&2; exit 9; fi\ncat '{}'\n",
+                state_file.display()
+            ),
+        );
+        let server = spawn_test_server(&root, Some(fake_cli)).await;
+        let port = server.port();
+        let bot_id = create_bot_for_precheck(port, "precheck-bot", provider).await;
+
+        let (bad_status, bad_body) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "bad-precheck",
+                "title": "잘못된 설정",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "precheckArgs": ["--flag"],
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        if bad_status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(
+                bad_body["error"]["code"], "capability_unavailable",
+                "{bad_body}"
+            );
+            server.shutdown().await;
+            let _ = fs::remove_dir_all(&root);
+            continue;
+        }
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+        assert_eq!(
+            bad_body["error"]["code"], "invalid_precheck_config",
+            "{bad_body}"
+        );
+
+        let (bad_to_status, bad_to_body) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "bad-timeout",
+                "title": "잘못된 타임아웃",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "precheckCommand": precheck_script.to_str().unwrap(),
+                "precheckTimeoutSecs": 999,
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        assert_eq!(bad_to_status, StatusCode::BAD_REQUEST, "{bad_to_body}");
+        assert_eq!(
+            bad_to_body["error"]["code"], "invalid_precheck_config",
+            "{bad_to_body}"
+        );
+
+        let (status, routine) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "precheck-watch",
+                "title": "사전확인 점검",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "precheckCommand": precheck_script.to_str().unwrap(),
+                "precheckArgs": ["v1"],
+                "precheckTimeoutSecs": 10,
+                "promptMd": "변경 사항 요약"
+            })),
+        )
+        .await;
+        assert!(status.is_success(), "{routine}");
+
+        let run_path = format!("/api/bots/{bot_id}/routines/precheck-watch/run");
+        let (st1, r1) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st1.is_success(), "{r1}");
+        let runs1 = wait_for_runs_count(port, &bot_id, 1, |r| r["finishedAt"].is_number()).await;
+        assert_eq!(runs1[0]["state"], "DONE", "{runs1:?}");
+        let alpha_sha = sha256_hex(b"alpha");
+        let rt1 = find_routine(port, &bot_id, "precheck-watch").await;
+        assert_eq!(rt1["lastPrecheckSha256"], alpha_sha, "{rt1}");
+        assert_eq!(rt1["consecutivePrecheckFailures"], 0, "{rt1}");
+        let calls1 = fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls1, 1);
+
+        let (patch_status, patched) = send_request(
+            port,
+            "PATCH",
+            &format!("/api/bots/{bot_id}/routines/precheck-watch"),
+            Some(&json!({ "title": "사전확인 점검 (이름 변경)" })),
+        )
+        .await;
+        assert_eq!(patch_status, StatusCode::OK, "{patched}");
+        assert_eq!(
+            patched["routine"]["lastPrecheckSha256"], alpha_sha,
+            "{patched}"
+        );
+
+        let (st2, r2) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st2.is_success(), "{r2}");
+        let run2_id = r2["runId"].as_str().expect("run2 id").to_string();
+        let runs2 = wait_for_runs_count(port, &bot_id, 2, |r| r["finishedAt"].is_number()).await;
+        let run2 = runs2.iter().find(|r| r["runId"] == run2_id).expect("run2");
+        assert_eq!(run2["state"], "QUIET_SKIP", "{run2}");
+        assert_eq!(run2["tokensUsed"], 0, "{run2}");
+        let calls2 = fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls2, 1, "QUIET_SKIP must invoke LLM 0 times");
+
+        let db = DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let quiet_ticks: i64 = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM bot_occurrence_ticks WHERE bot_id = ?1 AND result = 'quiet_skip'",
+                        [&bot_id],
+                        |r| r.get(0),
+                    )
+                    .expect("count quiet_skip ticks"))
+            })
+            .expect("query ticks");
+        assert_eq!(quiet_ticks, 1);
+
+        fs::write(&state_file, "beta").expect("write changed state");
+        let (st3, r3) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st3.is_success(), "{r3}");
+        let run3_id = r3["runId"].as_str().expect("run3 id").to_string();
+        let runs3 = wait_for_runs_count(port, &bot_id, 3, |r| r["finishedAt"].is_number()).await;
+        let run3 = runs3.iter().find(|r| r["runId"] == run3_id).expect("run3");
+        assert_eq!(run3["state"], "DONE", "{run3}");
+        let beta_sha = sha256_hex(b"beta");
+        let rt3 = find_routine(port, &bot_id, "precheck-watch").await;
+        assert_eq!(rt3["lastPrecheckSha256"], beta_sha, "{rt3}");
+        let calls3 = fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls3, 2);
+
+        let (chg_status, chg_body) = send_request(
+            port,
+            "PATCH",
+            &format!("/api/bots/{bot_id}/routines/precheck-watch"),
+            Some(&json!({ "precheckArgs": ["v2"] })),
+        )
+        .await;
+        assert_eq!(chg_status, StatusCode::OK, "{chg_body}");
+        assert!(
+            chg_body["routine"]["lastPrecheckSha256"].is_null(),
+            "{chg_body}"
+        );
+        assert_eq!(
+            chg_body["routine"]["consecutivePrecheckFailures"], 0,
+            "{chg_body}"
+        );
+
+        let (st4, r4) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st4.is_success(), "{r4}");
+        let run4_id = r4["runId"].as_str().expect("run4 id").to_string();
+        let runs4 = wait_for_runs_count(port, &bot_id, 4, |r| r["finishedAt"].is_number()).await;
+        let run4 = runs4.iter().find(|r| r["runId"] == run4_id).expect("run4");
+        assert_eq!(run4["state"], "DONE", "{run4}");
+        let calls4 = fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(calls4, 3);
+        let rt4 = find_routine(port, &bot_id, "precheck-watch").await;
+        assert_eq!(rt4["lastPrecheckSha256"], beta_sha, "{rt4}");
+
+        checked.push(provider.id());
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+    assert!(checked.len() > 1, "{checked:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_precheck_three_failures_enter_needs_you_and_notify_once_and_success_resets() {
+    let mut checked = Vec::new();
+    for provider in SupportedProvider::ALL {
+        let root = temp_dir("precheck-failures");
+        let llm_log = root.join("llm_calls.log");
+        let fail_flag = root.join("fail.flag");
+        let fake_cli = root.join("fake-provider.sh");
+        write_ok_fake_cli(&fake_cli, &llm_log);
+        let precheck_script = root.join("precheck.sh");
+        write_fake_cli(
+            &precheck_script,
+            &format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then echo 'precheck boom' >&2; exit 5; fi\nprintf 'stable'\n",
+                fail_flag.display()
+            ),
+        );
+        let server = spawn_test_server(&root, Some(fake_cli)).await;
+        let port = server.port();
+        let bot_id = create_bot_for_precheck(port, "precheck-fail-bot", provider).await;
+        let (status, routine) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "pc-fail",
+                "title": "사전확인 실패 점검",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "precheckCommand": precheck_script.to_str().unwrap(),
+                "precheckTimeoutSecs": 10,
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(
+                routine["error"]["code"], "capability_unavailable",
+                "{routine}"
+            );
+            server.shutdown().await;
+            let _ = fs::remove_dir_all(&root);
+            continue;
+        }
+        assert!(status.is_success(), "{routine}");
+
+        let run_path = format!("/api/bots/{bot_id}/routines/pc-fail/run");
+        let (st0, _) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st0.is_success());
+        let runs0 = wait_for_runs_count(port, &bot_id, 1, |r| r["finishedAt"].is_number()).await;
+        assert_eq!(runs0[0]["state"], "DONE", "{runs0:?}");
+        let stable_sha = sha256_hex(b"stable");
+        assert_eq!(
+            fs::read_to_string(&llm_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        fs::write(&fail_flag, "1").expect("write fail flag");
+        for (idx, expected_state, expected_notices) in [
+            (2usize, "FAILED", 0usize),
+            (3, "FAILED", 0),
+            (4, "NEEDS_YOU", 1),
+            (5, "NEEDS_YOU", 1),
+        ] {
+            let (st, r) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+            assert!(st.is_success(), "{r}");
+            let rid = r["runId"].as_str().expect("runId").to_string();
+            let runs = wait_for_runs_count(port, &bot_id, idx, |row| {
+                row["finishedAt"].is_number() || row["state"] == "NEEDS_YOU"
+            })
+            .await;
+            let cur = runs.iter().find(|row| row["runId"] == rid).expect("run");
+            assert_eq!(cur["state"], expected_state, "attempt {idx}: {cur}");
+            let rt = find_routine(port, &bot_id, "pc-fail").await;
+            assert_eq!(rt["lastPrecheckSha256"], stable_sha, "{rt}");
+            assert_eq!(rt["consecutivePrecheckFailures"], (idx - 1) as i64, "{rt}");
+            if expected_state == "NEEDS_YOU" {
+                assert_eq!(rt["state"], "needs_you", "{rt}");
+            }
+            let (inb_st, inbox) = send_request(port, "GET", "/api/inbox", None).await;
+            assert_eq!(inb_st, StatusCode::OK, "{inbox}");
+            let items = inbox
+                .get("items")
+                .unwrap_or(&inbox)
+                .as_array()
+                .expect("items");
+            let notices: Vec<_> = items
+                .iter()
+                .filter(|item| {
+                    item["kind"] == "run_failed"
+                        && item["resolution"]["reason"] == "precheck_failed"
+                })
+                .collect();
+            assert_eq!(notices.len(), expected_notices, "attempt {idx}: {inbox}");
+            if let Some(notice) = notices.first() {
+                assert_eq!(notice["status"], "open");
+                assert_eq!(notice["priority"], "high");
+                assert_eq!(
+                    notice["title"],
+                    "사전 확인이 3번 연달아 실패했어요: 사전확인 실패 점검"
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(&llm_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .count(),
+                1,
+                "failed precheck must not invoke LLM"
+            );
+        }
+
+        let db = DeskDb::open(
+            &root.join("data").join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let mut sched = RoutineSchedulerState::default();
+        let due = collect_due_routine_slots(&db, &mut sched, 1_767_225_600_000)
+            .expect("collect due slots");
+        assert!(
+            due.is_empty(),
+            "needs_you routine must not be scheduled: {due:?}"
+        );
+
+        fs::remove_file(&fail_flag).expect("remove fail flag");
+        let (st_ok, r_ok) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
+        assert!(st_ok.is_success(), "{r_ok}");
+        let ok_id = r_ok["runId"].as_str().expect("ok runId").to_string();
+        let runs_ok = wait_for_runs_count(port, &bot_id, 6, |row| {
+            row["finishedAt"].is_number() || row["state"] == "NEEDS_YOU"
+        })
+        .await;
+        let ok_run = runs_ok
+            .iter()
+            .find(|row| row["runId"] == ok_id)
+            .expect("ok run");
+        assert_eq!(ok_run["state"], "QUIET_SKIP", "{ok_run}");
+        assert_eq!(ok_run["tokensUsed"], 0, "{ok_run}");
+        let rt_ok = find_routine(port, &bot_id, "pc-fail").await;
+        assert_eq!(rt_ok["consecutivePrecheckFailures"], 0, "{rt_ok}");
+        assert_eq!(rt_ok["state"], "enabled", "{rt_ok}");
+        assert_eq!(
+            fs::read_to_string(&llm_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+
+        checked.push(provider.id());
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+    assert!(checked.len() > 1, "{checked:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_precheck_timeout_overflow_and_no_precheck_behavior() {
+    let root = temp_dir("precheck-bounds");
+    let llm_log = root.join("llm_calls.log");
+    let fake_cli = root.join("fake-provider.sh");
+    write_ok_fake_cli(&fake_cli, &llm_log);
+    let slow_script = root.join("slow.sh");
+    write_fake_cli(&slow_script, "#!/bin/sh\nsleep 5\necho late\n");
+    let big_script = root.join("big.sh");
+    write_fake_cli(
+        &big_script,
+        "#!/bin/sh\ndd if=/dev/zero bs=1024 count=1050 2>/dev/null | tr '\\000' 'a'\n",
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+    let mut selected_bot = None;
+    for provider in SupportedProvider::ALL {
+        let bot_id = create_bot_for_precheck(
+            port,
+            &format!("precheck-bounds-{}", provider.id()),
+            provider,
+        )
+        .await;
+        let (st, r) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "timeout-rt",
+                "title": "타임아웃 테스트",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "precheckCommand": slow_script.to_str().unwrap(),
+                "precheckTimeoutSecs": 1,
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        if st == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(r["error"]["code"], "capability_unavailable", "{r}");
+            continue;
+        }
+        assert!(st.is_success(), "{r}");
+        selected_bot = Some(bot_id);
+        break;
+    }
+    let bot_id = selected_bot.expect("at least one available provider");
+    let (st, r) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "overflow-rt",
+            "title": "용량 초과 테스트",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "precheckCommand": big_script.to_str().unwrap(),
+            "precheckTimeoutSecs": 10,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "{r}");
+    let (st, r) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "plain-rt",
+            "title": "일반 루틴",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(st.is_success(), "{r}");
+
+    let (_, run_to) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/timeout-rt/run"),
+        Some(&json!({})),
+    )
+    .await;
+    let to_id = run_to["runId"].as_str().expect("to id").to_string();
+    let runs_to = wait_for_runs_count(port, &bot_id, 1, |row| row["finishedAt"].is_number()).await;
+    assert_eq!(
+        runs_to.iter().find(|r| r["runId"] == to_id).unwrap()["state"],
+        "FAILED"
+    );
+
+    let (_, run_ov) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/overflow-rt/run"),
+        Some(&json!({})),
+    )
+    .await;
+    let ov_id = run_ov["runId"].as_str().expect("ov id").to_string();
+    let runs_ov = wait_for_runs_count(port, &bot_id, 2, |row| row["finishedAt"].is_number()).await;
+    assert_eq!(
+        runs_ov.iter().find(|r| r["runId"] == ov_id).unwrap()["state"],
+        "FAILED"
+    );
+    assert_eq!(
+        fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        0,
+        "timeout and overflow must fail closed with 0 LLM calls"
+    );
+
+    let (_, run_p1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/plain-rt/run"),
+        Some(&json!({})),
+    )
+    .await;
+    let p1_id = run_p1["runId"].as_str().expect("p1 id").to_string();
+    let runs_p1 = wait_for_runs_count(port, &bot_id, 3, |row| row["finishedAt"].is_number()).await;
+    assert_eq!(
+        runs_p1.iter().find(|r| r["runId"] == p1_id).unwrap()["state"],
+        "DONE"
+    );
+    assert_eq!(
+        fs::read_to_string(&llm_log)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

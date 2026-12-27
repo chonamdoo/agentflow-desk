@@ -710,6 +710,51 @@ impl DeskDb {
         self.bots().reconcile_orphaned_bot_routine_runs_on_boot()
     }
 
+    pub fn read_routine_precheck_state(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<Option<(RoutinePrecheckConfig, Option<String>)>, DbError> {
+        self.bots().read_routine_precheck_state(bot_id, routine_id)
+    }
+
+    pub fn mark_bot_run_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+        self.bots().mark_bot_run_precheck(run_id)
+    }
+
+    pub fn record_routine_precheck_quiet_skip(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        sha256: &str,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .record_routine_precheck_quiet_skip(bot_id, routine_id, run_id, sha256)
+    }
+
+    pub fn record_routine_precheck_changed(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        sha256: &str,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .record_routine_precheck_changed(bot_id, routine_id, run_id, sha256)
+    }
+
+    pub fn record_routine_precheck_failure(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        error_summary: &str,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .record_routine_precheck_failure(bot_id, routine_id, run_id, error_summary)
+    }
+
     pub fn try_promote_queued_bot_run(
         &self,
         bot_id: &str,
