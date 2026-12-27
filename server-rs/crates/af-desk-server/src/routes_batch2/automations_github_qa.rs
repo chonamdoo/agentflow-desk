@@ -2893,6 +2893,10 @@ async fn handle_github(
                 .await
                 {
                     Ok(mut pr_val) => {
+                        if let Some(srv) = ctx.server_state.as_ref() {
+                            crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
+                                .await;
+                        }
                         public_github_record(&aliases, &mut pr_val);
                         gh_json(
                             StatusCode::OK,
@@ -3063,6 +3067,10 @@ async fn handle_github(
             .await;
             return Some(match res {
                 Ok((mut saved_issues, mut saved_prs, sync_status)) => {
+                    if let Some(srv) = ctx.server_state.as_ref() {
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
+                            .await;
+                    }
                     for record in saved_issues.iter_mut().chain(&mut saved_prs) {
                         public_github_record(&aliases, record);
                     }
@@ -3133,11 +3141,18 @@ async fn handle_github(
                     };
                     Some(
                         match run_db(ctx.db, move |db| {
-                            db.upsert_github_issue(&project_id, &created)
+                            db.record_created_github_issue(&project_id, &created)
                         })
                         .await
                         {
                             Ok(mut issue) => {
+                                if let Some(srv) = ctx.server_state.as_ref() {
+                                    crate::event_hub::sync_db_events_and_notify(
+                                        ctx.db,
+                                        &srv.batch4_state,
+                                    )
+                                    .await;
+                                }
                                 public_project_id(&aliases, &mut issue);
                                 gh_json(StatusCode::CREATED, &issue, ctx)
                             }

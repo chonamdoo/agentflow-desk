@@ -183,7 +183,10 @@ pub async fn handle_bot_dashboard_route(
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(v) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -203,7 +206,10 @@ pub async fn handle_bot_dashboard_route(
         })
         .await;
         return Some(match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(v) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }

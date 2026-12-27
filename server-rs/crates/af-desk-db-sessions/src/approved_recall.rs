@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::SessionsDb;
 use crate::conversation_recall::{
@@ -11,7 +12,7 @@ use crate::conversation_recall::{
 };
 use crate::memory_scope::canonical_unit_version;
 use af_desk_db_core::DbError;
-use af_desk_db_core::{new_uuid, now_iso, now_millis};
+use af_desk_db_core::{append_event_on_conn, new_uuid, now_iso, now_millis};
 
 pub const APPROVED_RECALL_TOMBSTONE_NAMESPACE: &str = "recall:approved";
 pub const MAX_APPROVED_RECALL_ITEMS: usize = 8;
@@ -656,6 +657,17 @@ pub fn approve_recall_memory_on_conn(
             memory.updated_at,
         ],
     )?;
+    append_event_on_conn(
+        conn,
+        None,
+        "recall.memory.approved",
+        &json!({
+            "memoryId": memory.memory_id,
+            "projectId": memory.project_id,
+            "status": memory.status,
+            "updatedAt": memory.updated_at,
+        }),
+    )?;
     Ok(ApproveRecallMemoryOutcome {
         memory,
         duplicate: false,
@@ -687,6 +699,19 @@ pub fn revoke_recall_memory_on_conn(
         code: ERR_RECALL_MEMORY_NOT_FOUND,
         message: "Memory was not found.".to_string(),
     })?;
+    if !already_revoked {
+        append_event_on_conn(
+            conn,
+            None,
+            "recall.memory.revoked",
+            &json!({
+                "memoryId": memory.memory_id,
+                "projectId": memory.project_id,
+                "status": memory.status,
+                "updatedAt": memory.updated_at,
+            }),
+        )?;
+    }
     Ok(RevokeRecallMemoryOutcome {
         memory,
         already_revoked,

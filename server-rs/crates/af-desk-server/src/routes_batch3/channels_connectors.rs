@@ -757,18 +757,21 @@ async fn handle_channels(
             };
             let res = run_db(ctx.db, move |db| db.create_channel_pairing_request(&input)).await;
             return Some(match res {
-                Ok(pending) => with_no_store(json_response_opts(
-                    StatusCode::CREATED,
-                    &json!({
-                        "id": pending.pairing_id,
-                        "pairingId": pending.pairing_id,
-                        "status": "pending",
-                        "confirmationCode": confirmation_code,
-                        "pending": pending
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )),
+                Ok(pending) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    with_no_store(json_response_opts(
+                        StatusCode::CREATED,
+                        &json!({
+                            "id": pending.pairing_id,
+                            "pairingId": pending.pairing_id,
+                            "status": "pending",
+                            "confirmationCode": confirmation_code,
+                            "pending": pending
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ))
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -880,18 +883,21 @@ async fn handle_channels(
             };
             let res = run_db(ctx.db, move |db| db.confirm_channel_pairing(&input)).await;
             return Some(match res {
-                Ok(record) => with_no_store(json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "id": record.id,
-                        "status": "confirmed",
-                        "token": token,
-                        "record": record
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )),
+                Ok(record) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    with_no_store(json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "id": record.id,
+                            "status": "confirmed",
+                            "token": token,
+                            "record": record
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ))
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -920,16 +926,20 @@ async fn handle_channels(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let pair_lock = ctx.state.card_commit_lock("pairing_lifecycle", &lock_id);
-        let _pair_guard = pair_lock.lock().await;
+        let pair_guard = pair_lock.lock().await;
         let pid_owned = pid.to_string();
         let res = run_db(ctx.db, move |db| db.revoke_channel_pairing(&pid_owned)).await;
+        drop(pair_guard);
         return Some(match res {
-            Ok(true) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "id": pid }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(true) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "id": pid }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Ok(false) => ctx.err(
                 StatusCode::NOT_FOUND,
                 "pairing_not_found",
@@ -1495,7 +1505,7 @@ async fn handle_connectors(
             };
             let owner_only = explicit_owner_only.or(allowlist_owner_only).unwrap_or(true);
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
-            let _conn_guard = conn_lock.lock().await;
+            let conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -1503,9 +1513,11 @@ async fn handle_connectors(
                 db.upsert_bot_channel_binding_atomic(&bid, &cid, &mode, owner_only, &allowlist)
             })
             .await;
+            drop(conn_guard);
             return Some(match res {
                 Ok(v) => {
                     ctx.state.telegram_receive_notify.notify_one();
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     let mut resp = v.clone();
                     if let Some(obj) = resp.as_object_mut() {
                         obj.insert("binding".to_string(), v);

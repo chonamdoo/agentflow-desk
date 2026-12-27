@@ -1424,6 +1424,7 @@ pub fn can_run_post_turn_pr_reconcile(
 pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
     db: Arc<DeskDb>,
     state: Arc<SessionRuntimeState>,
+    realtime: Arc<Batch4State>,
     data_dir: PathBuf,
     session_id: String,
     project_id: Option<String>,
@@ -1522,7 +1523,7 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
             }
             Err(_) => return,
         };
-        let has_matching = prs.iter().any(|pr| {
+        let matching = prs.iter().find(|pr| {
             pr.get("state")
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case("open"))
@@ -1532,19 +1533,24 @@ pub(crate) fn spawn_post_turn_pr_ownership_reconcile(
                     .and_then(Value::as_str)
                     .is_some_and(|sha| sha.eq_ignore_ascii_case(&wt_state.head_sha))
         });
-        if !has_matching {
+        let Some(matching_pr) = matching else {
             return;
-        }
+        };
+        let matching_pr_number = matching_pr.get("number").and_then(Value::as_i64);
         if discover_verified_project_pr_owners(&db, &project_id, &repo, &mut prs)
             .await
             .is_ok()
         {
+            let db_save = Arc::clone(&db);
             let pid_bind = project_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                bind_verified_synced_project_prs(&db, &pid_bind, &prs)?;
-                db.upsert_github_prs(&pid_bind, &prs)
+            let saved = tokio::task::spawn_blocking(move || {
+                bind_verified_synced_project_prs(&db_save, &pid_bind, &prs)?;
+                db_save.upsert_github_prs_reconciled(&pid_bind, &prs, matching_pr_number)
             })
             .await;
+            if matches!(saved, Ok(Ok(()))) {
+                sync_db_events_and_notify(&db, &realtime).await;
+            }
         }
     });
 }

@@ -1346,6 +1346,17 @@ impl BotsDb<'_> {
                     )?;
                 }
 
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.dashboard.updated",
+                    &json!({
+                        "botId": canonical_id,
+                        "section": "metrics",
+                        "updatedAt": now_ms,
+                    }),
+                )?;
+
                 let evaluated: Vec<Value> = metrics_vec
                     .iter()
                     .map(|m| evaluate_metric_freshness(m, default_stale, now_ms))
@@ -1408,6 +1419,16 @@ impl BotsDb<'_> {
                         ],
                     )?;
                 }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.dashboard.updated",
+                    &json!({
+                        "botId": canonical_id,
+                        "section": "decisions",
+                        "updatedAt": now,
+                    }),
+                )?;
                 Ok(json!({
                     "botId": canonical_id,
                     "decisionItems": normalized,

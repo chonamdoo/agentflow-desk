@@ -295,6 +295,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        publish_network_devices_updated(ctx, "revoked_all", None);
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -3502,6 +3503,7 @@ async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
             if switched_or_enabled {
                 ctx.state.revoke_non_loopback_pair_codes();
             }
+            publish_network_tailscale_updated(ctx, status.enabled);
             json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => {
@@ -3535,6 +3537,7 @@ async fn handle_tailscale_disable(ctx: &Batch2Context<'_>) -> Response<Full<Byte
     match manager.disable(paired_count).await {
         Ok(status) => {
             ctx.state.revoke_non_loopback_pair_codes();
+            publish_network_tailscale_updated(ctx, status.enabled);
             json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => {
@@ -3915,19 +3918,49 @@ fn find_conflicting_key_session_ids(
     conflicting
 }
 
+fn publish_network_devices_updated(ctx: &Batch2Context<'_>, action: &str, device_id: Option<&str>) {
+    if let Some(srv) = ctx.server_state.as_ref() {
+        srv.batch4_state.publish_ephemeral_event(
+            "network.devices.updated",
+            None,
+            None,
+            json!({
+                "action": action,
+                "deviceId": device_id,
+            }),
+        );
+    }
+}
+
+fn publish_network_tailscale_updated(ctx: &Batch2Context<'_>, enabled: bool) {
+    if let Some(srv) = ctx.server_state.as_ref() {
+        srv.batch4_state.publish_ephemeral_event(
+            "network.tailscale.updated",
+            None,
+            None,
+            json!({
+                "enabled": enabled,
+            }),
+        );
+    }
+}
+
 fn revoke_conflicting_sessions(
     session_ids: &[String],
     ctx: &Batch2Context<'_>,
 ) -> Result<Vec<String>, String> {
     let mut revoked = Vec::with_capacity(session_ids.len());
     for sid in session_ids {
-        ctx.state.revoke_device_with_persist(sid, || {
+        let removed = ctx.state.revoke_device_with_persist(sid, || {
             let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
             if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
                 arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
             }
             persist_network_json(ctx.data_dir, &net)
         })?;
+        if removed {
+            publish_network_devices_updated(ctx, "revoked", Some(sid));
+        }
         revoked.push(sid.clone());
     }
     Ok(revoked)
@@ -4506,6 +4539,8 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
     }
 
+    publish_network_devices_updated(ctx, "paired", Some(&output.session_id));
+
     let mut payload = json!({
         "sessionId": output.session_id,
         "sessionToken": output.session_token,
@@ -4617,6 +4652,9 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
         );
     }
     let revoked = mobile_revoked || attach_revoked;
+    if revoked {
+        publish_network_devices_updated(ctx, "revoked", Some(did));
+    }
     json_response_opts(
         StatusCode::OK,
         &json!({ "ok": true, "revoked": revoked, "id": did }),
@@ -4767,6 +4805,7 @@ fn handle_device_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         peer_key: peer_key_owned.as_deref(),
     }) {
         Ok(success) => {
+            publish_network_devices_updated(ctx, "paired", Some(&success.response.session_id));
             let mut resp = with_no_store(json_response_opts(
                 StatusCode::OK,
                 &success.response,
@@ -4806,8 +4845,12 @@ async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     if let Some(session) = ctx.attach_session
         && let Some(manager) = ctx.ssh_attach
     {
-        ctx.state
+        let revoked = ctx
+            .state
             .with_remote_access_lock(|| manager.revoke_session(&session.session_id));
+        if revoked {
+            publish_network_devices_updated(ctx, "signed_out", Some(&session.session_id));
+        }
         if let Some(clear_cookie) = manager.format_clear_cookie()
             && let Ok(val) = HeaderValue::from_str(&clear_cookie)
         {
@@ -4827,23 +4870,29 @@ async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         };
         if host_matches {
             let sid = verified.session_id;
-            if let Err(err) = ctx.state.revoke_device_with_persist(&sid, || {
+            let revoked = match ctx.state.revoke_device_with_persist(&sid, || {
                 let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
                 if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
                     arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
                 }
                 persist_network_json(ctx.data_dir, &net)
             }) {
-                return with_no_store(json_error_opts(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "storage_write_failed",
-                    &err,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            let sid_push = sid;
+                Ok(revoked) => revoked,
+                Err(err) => {
+                    return with_no_store(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "storage_write_failed",
+                        &err,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let sid_push = sid.clone();
             let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
+            if revoked {
+                publish_network_devices_updated(ctx, "signed_out", Some(&sid));
+            }
         }
     }
     resp
