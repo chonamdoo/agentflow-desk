@@ -207,9 +207,7 @@ impl NormalizedTodoPlanChange {
                 }
                 let mut used_ids = HashSet::with_capacity(native_ids.len());
                 let mut entries = Vec::with_capacity(self.entries.len());
-                for (index, (entry, native_id)) in
-                    self.entries.iter().zip(native_ids.into_iter()).enumerate()
-                {
+                for (index, (entry, native_id)) in self.entries.iter().zip(native_ids).enumerate() {
                     let entry_id = match native_id.as_deref() {
                         Some(id) if used_ids.insert(id.to_string()) => id.to_string(),
                         Some(id) => {
@@ -1796,13 +1794,10 @@ fn resolve_tool_use_result<'a>(
             if let Some(scoped) = map.get(tool_use_id).filter(|v| v.is_object()) {
                 return Some(scoped);
             }
-            let matches_self = map
-                .get("tool_use_id")
-                .or_else(|| map.get("toolUseId"))
-                .and_then(value_to_id)
-                .is_some_and(|id| id == tool_use_id);
-            if matches_self {
-                return Some(top);
+            if let Some(id_val) = map.get("tool_use_id").or_else(|| map.get("toolUseId")) {
+                return value_to_id(id_val)
+                    .filter(|id| id == tool_use_id)
+                    .map(|_| top);
             }
             (tool_result_count <= 1).then_some(top)
         }
@@ -2900,7 +2895,11 @@ mod tests {
                 summary: Some(s),
                 ..
             } => (d, s),
-            _ => panic!("expected subagent with description and summary"),
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent with description and summary")
+            }
         };
         let (desc_b, sum_b) = match &events[1] {
             NormalizedProgressEvent::Subagent {
@@ -2908,7 +2907,11 @@ mod tests {
                 summary: Some(s),
                 ..
             } => (d, s),
-            _ => panic!("expected subagent with description and summary"),
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected subagent with description and summary")
+            }
         };
         assert_eq!(desc_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
         assert_eq!(sum_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
@@ -3600,24 +3603,107 @@ mod tests {
     }
 
     #[test]
+    fn r3_single_tool_result_rejects_mismatched_tool_use_id() {
+        let block = json!({ "type": "tool_result", "tool_use_id": "tu-1", "content": "ok" });
+        for mismatched in [
+            json!({ "tool_use_id": "tu-2", "taskId": "existing" }),
+            json!({ "toolUseId": "tu-2", "taskId": "existing" }),
+            json!({ "tool_use_id": 123, "taskId": "existing" }),
+        ] {
+            assert!(
+                resolve_tool_use_result(Some(&mismatched), &block, "tu-1", 1).is_none(),
+                "{mismatched}"
+            );
+        }
+        let matching = json!({ "tool_use_id": "tu-1", "taskId": "matched" });
+        assert_eq!(
+            resolve_tool_use_result(Some(&matching), &block, "tu-1", 1),
+            Some(&matching)
+        );
+
+        let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-seed-existing",
+                "name": "TodoWrite",
+                "input": { "todos": [{ "id": "existing", "content": "Original task", "status": "pending" }] }
+            }] }
+        }));
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-seed-existing",
+                "is_error": false,
+                "content": "ok"
+            }] }
+        }));
+
+        let _ = parser.observe_value_with_plan_changes(&json!({
+            "type": "assistant",
+            "message": { "content": [{
+                "type": "tool_use",
+                "id": "tu-1",
+                "name": "TaskCreate",
+                "input": { "subject": "New task", "status": "pending" }
+            }] }
+        }));
+        let (_, changes) = parser.observe_value_with_plan_changes(&json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu-1",
+                "is_error": false,
+                "content": "created"
+            }] },
+            "tool_use_result": { "tool_use_id": "tu-2", "taskId": "existing" }
+        }));
+
+        assert_eq!(changes.len(), 1);
+        assert_ne!(changes[0].entries[0].id.as_deref(), Some("existing"));
+        let existing = parser
+            .claude_todos
+            .iter()
+            .find(|item| item.id.as_deref() == Some("existing"))
+            .expect("existing task retained");
+        assert_eq!(existing.text, "Original task");
+        assert_eq!(parser.claude_todos.len(), 2);
+    }
+
+    #[test]
     fn r3_generated_aliases_are_domain_separated_and_idempotent_in_to_envelope() {
         let long_raw = format!("{}-end", "x".repeat(MAX_TODO_ID_CHARS + 16));
         let long_alias = sanitize_todo_native_id(&long_raw).expect("long alias");
         assert!(long_alias.starts_with("alias-"));
 
+        let long_cursor_raw = format!("{}-end", "c".repeat(SESSION_TODO_MAX_CURSOR_CHARS + 16));
+        let long_cursor_alias =
+            sanitize_todo_source_cursor(&long_cursor_raw).expect("long cursor alias");
+        assert!(long_cursor_alias.starts_with("alias-"));
+
         let secret_raw = ["ghp", "_0123456789abcdef0123456789abcdef0123"].concat();
         let secret_alias = sanitize_todo_native_id(&secret_raw).expect("secret alias");
         assert!(secret_alias.starts_with("redacted-"));
+        let secret_cursor_alias =
+            sanitize_todo_source_cursor(&secret_raw).expect("secret cursor alias");
+        assert!(secret_cursor_alias.starts_with("redacted-"));
 
         let mut parser = LiveProgressParser::new(StreamDialect::ClaudeStreamJson);
         let mut created_ids = Vec::new();
         for (tu_id, raw_id, subject, raw_cursor) in [
-            ("tu-long", long_raw.as_str(), "Long task", long_raw.as_str()),
+            (
+                "tu-long",
+                long_raw.as_str(),
+                "Long task",
+                long_cursor_raw.as_str(),
+            ),
             (
                 "tu-lit-long",
                 long_alias.as_str(),
                 "Literal alias task",
-                long_alias.as_str(),
+                long_cursor_alias.as_str(),
             ),
             (
                 "tu-sec",
@@ -3629,7 +3715,7 @@ mod tests {
                 "tu-lit-sec",
                 secret_alias.as_str(),
                 "Literal redacted task",
-                secret_alias.as_str(),
+                secret_cursor_alias.as_str(),
             ),
         ] {
             let _ = parser.observe_value_with_plan_changes(&json!({
@@ -3665,9 +3751,13 @@ mod tests {
         }
 
         assert_eq!(created_ids[0].0, long_alias);
+        assert_eq!(created_ids[0].1, long_cursor_alias);
+        assert!(created_ids[0].1.chars().count() <= SESSION_TODO_MAX_CURSOR_CHARS);
+        assert!(created_ids[1].1.chars().count() <= SESSION_TODO_MAX_CURSOR_CHARS);
         assert_ne!(created_ids[0].0, created_ids[1].0);
         assert_ne!(created_ids[0].1, created_ids[1].1);
         assert_eq!(created_ids[2].0, secret_alias);
+        assert_eq!(created_ids[2].1, secret_cursor_alias);
         assert_ne!(created_ids[2].0, created_ids[3].0);
         assert_ne!(created_ids[2].1, created_ids[3].1);
         assert_eq!(parser.claude_todos.len(), 4);
