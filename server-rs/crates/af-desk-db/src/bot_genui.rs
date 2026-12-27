@@ -10,6 +10,16 @@ impl DeskDb {
         self.bots().create_bot_genui_block(bot_id, block)
     }
 
+    pub fn create_bot_genui_block_with_estop_epoch(
+        &self,
+        bot_id: &str,
+        block: &Value,
+        expected_estop_epoch: i64,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .create_bot_genui_block_with_estop_epoch(bot_id, block, expected_estop_epoch)
+    }
+
     pub fn get_bot_genui_block(
         &self,
         bot_id: &str,

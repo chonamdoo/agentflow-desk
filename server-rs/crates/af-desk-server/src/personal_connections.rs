@@ -73,6 +73,7 @@ pub fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
                 && matches!(
                     path,
                     READ | slack::LINK
+                        | imap::LINK
                         | WEB_READ
                         | HANDOFF_START
                         | HANDOFF_CLAIM

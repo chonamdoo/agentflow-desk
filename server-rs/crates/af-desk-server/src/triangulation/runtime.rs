@@ -489,16 +489,7 @@ fn candidate_project_id(card: &Value) -> Option<String> {
     found
 }
 
-pub fn genui_block_project_id(block: &Value) -> Option<String> {
-    [
-        "/projectId",
-        "/content/projectId",
-        "/content/payload/projectId",
-        "/payload/projectId",
-    ]
-    .into_iter()
-    .find_map(|p| non_empty(block.pointer(p)))
-}
+pub use crate::session_genui::genui_block_project_id;
 
 pub use crate::registered_repo::registered_repo_root;
 
@@ -765,30 +756,7 @@ pub async fn handle_room_card_triangulate(
     }
 }
 
-pub fn build_genui_ws_content(merged: &Value) -> Value {
-    let content_obj = merged.get("content").filter(|v| v.is_object());
-    let payload_obj = merged.get("payload").filter(|v| v.is_object());
-    let mut ws_c = content_obj
-        .or(payload_obj)
-        .cloned()
-        .unwrap_or_else(|| merged.clone());
-    if let Some(obj) = ws_c.as_object_mut() {
-        if content_obj.is_some()
-            && !obj.contains_key("payload")
-            && let Some(p) = payload_obj
-        {
-            obj.insert("payload".into(), p.clone());
-        }
-        for k in ["kind", "componentType", "title", "subtitle"] {
-            if !obj.contains_key(k)
-                && let Some(v) = merged.get(k).filter(|v| !v.is_null())
-            {
-                obj.insert(k.into(), v.clone());
-            }
-        }
-    }
-    ws_c
-}
+pub use crate::session_genui::build_genui_ws_content;
 
 pub async fn handle_bot_genui_triangulate(
     bot_id: &str,

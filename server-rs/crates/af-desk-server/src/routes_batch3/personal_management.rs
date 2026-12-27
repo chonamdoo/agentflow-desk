@@ -93,6 +93,12 @@ pub(super) async fn handle(ctx: &Batch3Context<'_>, path: &str) -> Response<Full
                             link,
                             ext_meta,
                         )
+                    } else if link.kind == "imap_smtp" {
+                        crate::personal_connections::imap::management_status(
+                            vault.as_deref(),
+                            link,
+                            ext_meta,
+                        )
                     } else {
                         personal_oauth::connection_status(
                             &state.personal_oauth,
