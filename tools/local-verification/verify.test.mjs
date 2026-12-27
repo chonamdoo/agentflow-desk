@@ -1094,7 +1094,10 @@ if (role!=='tools') {
   if (!args.includes('--managed')) { process.stderr.write('verify-change: missing_managed_flag\n'); process.exit(1) }
   const managed=JSON.parse(readFileSync(0,'utf8'))
   const round=Number(args[args.indexOf('--round')+1])
-  if (managed.schema!=='af-local-review-execution/1' || managed.round!==round || managed.head!==head_sha || managed.mergeBase!==base_sha) {
+  if (managed.schema!=='af-local-review-execution/1' || managed.round!==round || managed.head!==head_sha || managed.mergeBase!==base_sha ||
+    !Number.isInteger(managed.generation) || managed.generation<1 ||
+    typeof managed.manifest!=='string' || !/^[0-9a-f]{64}$/.test(managed.manifest) ||
+    !Array.isArray(managed.reviewers) || managed.reviewers.length!==2) {
     process.stderr.write('verify-change: invalid_managed_execution\n'); process.exit(1)
   }
   const actualHistory=readFileSync(managed.historyPath)
@@ -1105,7 +1108,11 @@ if (role!=='tools') {
   const [project,run,left,right]=pos.slice(2,6)
   const files=[left,right]
   for (const rv of managed.reviewers) {
-    if (sha(readFileSync(files[rv.slot]))!==rv.submissionDigest) {
+    if (!Number.isInteger(rv.slot) || (rv.slot!==0 && rv.slot!==1) ||
+      !Number.isInteger(rv.attempt) || rv.attempt<1 || rv.attempt>2 ||
+      typeof rv.session!=='string' || rv.session.length===0 ||
+      typeof rv.submissionDigest!=='string' ||
+      sha(readFileSync(files[rv.slot]))!==rv.submissionDigest) {
       process.stderr.write('verify-change: managed_submission_mismatch\n'); process.exit(1)
     }
   }
@@ -1389,7 +1396,13 @@ test('execute invokes verify-change with --managed binding and propagates invari
   assert.equal(call.managed.head, head1)
   assert.equal(call.managed.mergeBase, baseSha)
   assert.equal(call.managed.historyPath, historyPath)
+  assert.ok(Number.isInteger(call.managed.generation) && call.managed.generation >= 1)
+  assert.equal(call.managed.manifest, 'a'.repeat(64))
   assert.equal(call.managed.reviewers.length, 2)
+  for (const rv of call.managed.reviewers) {
+    assert.ok(Number.isInteger(rv.attempt) && rv.attempt >= 1 && rv.attempt <= 2)
+    assert.ok(typeof rv.session === 'string' && rv.session.length > 0)
+  }
   assert.match(call.managed.historyDigest, /^[0-9a-f]{64}$/)
   const envBytes = readFileSync(historyPath)
   const envPayload = JSON.parse(JSON.parse(envBytes.toString('utf8')).payload)

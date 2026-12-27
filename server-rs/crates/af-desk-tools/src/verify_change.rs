@@ -781,6 +781,84 @@ struct VerifyParams<'a> {
     target_dir: Option<PathBuf>,
 }
 
+fn verify_current_approvals_match_history(
+    payload: &Value,
+    binding: &ManagedExecution,
+    manifest: &ReviewManifest,
+    current_head: &str,
+) -> Result<(), String> {
+    let last_round = payload
+        .get("rounds")
+        .and_then(Value::as_array)
+        .and_then(|rounds| rounds.last())
+        .ok_or("invalid_history")?;
+    if last_round.get("legacyApproved").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let reviewers = last_round
+        .get("reviewers")
+        .and_then(Value::as_array)
+        .filter(|r| r.len() == 2)
+        .ok_or("invalid_history")?;
+    let current_head_lower = current_head.to_ascii_lowercase();
+    let current_base_lower = manifest.base_sha.to_ascii_lowercase();
+
+    for rv_binding in &binding.reviewers {
+        let reviewer = reviewers
+            .iter()
+            .find(|rv| rv.get("slot").and_then(Value::as_u64) == Some(u64::from(rv_binding.slot)))
+            .ok_or("managed_submission_mismatch")?;
+        let attempts = reviewer
+            .get("attempts")
+            .and_then(Value::as_array)
+            .ok_or("invalid_history")?;
+        let matched = attempts.iter().any(|attempt| {
+            if attempt.get("state").and_then(Value::as_str) != Some("responded") {
+                return false;
+            }
+            if attempt.get("attempt").and_then(Value::as_u64) != Some(u64::from(rv_binding.attempt))
+            {
+                return false;
+            }
+            if attempt.get("session").and_then(Value::as_str) != Some(rv_binding.session.as_str()) {
+                return false;
+            }
+            if attempt.get("generation").and_then(Value::as_u64) != Some(binding.generation) {
+                return false;
+            }
+            let head_ok = attempt
+                .get("head")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.eq_ignore_ascii_case(&current_head_lower));
+            let base_ok = attempt
+                .get("mergeBase")
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&current_base_lower));
+            if !head_ok || !base_ok {
+                return false;
+            }
+            if attempt.get("verdict").and_then(Value::as_str) != Some("approve") {
+                return false;
+            }
+            attempt
+                .get("findings")
+                .and_then(Value::as_array)
+                .is_some_and(|findings| {
+                    findings.iter().all(|f| {
+                        !matches!(
+                            f.get("severity").and_then(Value::as_str),
+                            Some("blocking" | "major")
+                        )
+                    })
+                })
+        });
+        if !matched {
+            return Err("managed_submission_mismatch".into());
+        }
+    }
+    Ok(())
+}
+
 fn verify_with_managed(
     params: VerifyParams<'_>,
     runner: &mut dyn CommandRunner,
@@ -814,7 +892,7 @@ fn verify_with_managed(
     let m = manifest(root, base, &head, round)?;
     let left_raw = submission(root, left)?;
     let right_raw = submission(root, right)?;
-    let (round_state, has_changes_seen) = if let Some(binding) = managed {
+    let (history_payload, round_state, has_changes_seen) = if let Some(binding) = managed {
         validate_managed_execution(
             binding,
             round,
@@ -830,13 +908,18 @@ fn verify_with_managed(
             binding.reviewers[0].session.as_str(),
             binding.reviewers[1].session.as_str(),
         ];
-        round_state_from_history(&history_payload, &m, &head, Some(current_sessions))?
+        let (round_state, has_changes_seen) =
+            round_state_from_history(&history_payload, &m, &head, Some(current_sessions))?;
+        (Some(history_payload), round_state, has_changes_seen)
     } else {
-        (RoundState::default(), false)
+        (None, RoundState::default(), false)
     };
     let pair = review_pair_with_round_state(&m, [&left_raw, &right_raw], &round_state)?;
     if managed.is_some() && has_changes_seen {
         return Err("review_requires_action".into());
+    }
+    if let (Some(binding), Some(payload)) = (managed, history_payload.as_ref()) {
+        verify_current_approvals_match_history(payload, binding, &m, &head)?;
     }
     let suites = regressions(root, &head)?;
     let count = suites.len();
@@ -1142,19 +1225,57 @@ mod tests {
             (p.to_str().unwrap().to_owned(), sha256_hex(body.as_bytes()))
         }
 
-        fn history_round(&self, round: u8, generation: u64) -> Value {
+        fn history_round_with_attempts(
+            &self,
+            round: u8,
+            generation: u64,
+            attempt_a: u8,
+            attempt_b: u8,
+        ) -> Value {
+            let head = self.head.to_ascii_lowercase();
+            let base = self.base.to_ascii_lowercase();
             json!({
                 "round": round,
                 "generation": generation,
-                "head": self.head.to_ascii_lowercase(),
-                "mergeBase": self.base.to_ascii_lowercase(),
+                "head": head,
+                "mergeBase": base,
                 "paths": ["feature.rs"],
                 "changesSeen": false,
                 "reviewers": [
-                    {"slot": 0, "attempts": []},
-                    {"slot": 1, "attempts": []}
+                    {
+                        "slot": 0,
+                        "attempts": [{
+                            "attempt": attempt_a,
+                            "session": "alpha",
+                            "generation": generation,
+                            "started": 1,
+                            "state": "responded",
+                            "head": head,
+                            "mergeBase": base,
+                            "verdict": "approve",
+                            "findings": []
+                        }]
+                    },
+                    {
+                        "slot": 1,
+                        "attempts": [{
+                            "attempt": attempt_b,
+                            "session": "beta",
+                            "generation": generation,
+                            "started": 1,
+                            "state": "responded",
+                            "head": head,
+                            "mergeBase": base,
+                            "verdict": "approve",
+                            "findings": []
+                        }]
+                    }
                 ]
             })
+        }
+
+        fn history_round(&self, round: u8, generation: u64) -> Value {
+            self.history_round_with_attempts(round, generation, 1, 1)
         }
 
         fn write_history_file(
@@ -1207,8 +1328,11 @@ mod tests {
             digest_a: &str,
             digest_b: &str,
         ) -> ManagedExecution {
-            let (history_path, history_digest) =
-                self.write_history_file("history.json", m.round, 1, 4);
+            let (history_path, history_digest) = self.write_history_payload(
+                "history.json",
+                json!([self.history_round_with_attempts(m.round, 1, attempt_a, attempt_b)]),
+                4,
+            );
             ManagedExecution {
                 schema: MANAGED_EXECUTION_SCHEMA.into(),
                 number: 7,
@@ -1781,12 +1905,9 @@ mod tests {
         assert_eq!(res.unwrap_err(), "round_state_invariant_violation");
         assert_eq!(calls, 0);
 
-        let (res, calls) = run_case(
-            &m1,
-            &a1,
-            &b1,
-            &da1,
-            &db1,
+        let mut infra_exec = h.managed(&m1, 2, 1, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-infra.json",
             json!([{
                 "round": 1,
                 "generation": 1,
@@ -1799,21 +1920,41 @@ mod tests {
                         "slot": 0,
                         "attempts": [
                             {"attempt": 1, "started": 1, "state": "failed", "reason": "timeout"},
-                            {"attempt": 2, "session": "alpha", "started": 2, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                            {"attempt": 2, "session": "alpha", "generation": 1, "started": 2, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
                         ]
                     },
                     {
                         "slot": 1,
                         "attempts": [
-                            {"attempt": 1, "session": "beta", "started": 1, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                            {"attempt": 1, "session": "beta", "generation": 1, "started": 1, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
                         ]
                     }
                 ]
             }]),
-            "history-infra.json",
+            4,
         );
-        assert!(res.is_ok());
-        assert!(calls > 0);
+        infra_exec.history_path = Some(p);
+        infra_exec.history_digest = d;
+        let infra_calls = Cell::new(0);
+        assert!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&infra_exec),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &infra_calls,
+                },
+                &|| Ok(()),
+            )
+            .is_ok()
+        );
+        assert!(infra_calls.get() > 0);
 
         let (res, calls) = run_case(
             &m1,
@@ -1839,7 +1980,116 @@ mod tests {
                     {"slot": 1, "attempts": []}
                 ]
             }]),
-            "history-2-gate-rejects.json",
+            "history-2-gate-rejects-incomplete.json",
+        );
+        assert_eq!(res.unwrap_err(), "managed_submission_mismatch");
+        assert_eq!(calls, 0);
+
+        let mut two_rejects_ok = h.managed(&m1, 2, 2, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-2-gate-rejects-matched.json",
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "head": head,
+                "mergeBase": base,
+                "paths": ["feature.rs"],
+                "changesSeen": false,
+                "reviewers": [
+                    {
+                        "slot": 0,
+                        "attempts": [
+                            {"attempt": 1, "started": 1, "state": "failed", "reason": "malformed_json"},
+                            {"attempt": 2, "session": "alpha", "generation": 1, "started": 2, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                        ]
+                    },
+                    {
+                        "slot": 1,
+                        "attempts": [
+                            {"attempt": 1, "started": 1, "state": "failed", "reason": "head_mismatch"},
+                            {"attempt": 2, "session": "beta", "generation": 1, "started": 2, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                        ]
+                    }
+                ]
+            }]),
+            4,
+        );
+        two_rejects_ok.history_path = Some(p);
+        two_rejects_ok.history_digest = d;
+        let two_calls = Cell::new(0);
+        assert!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&two_rejects_ok),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &two_calls,
+                },
+                &|| Ok(()),
+            )
+            .is_ok()
+        );
+        assert!(two_calls.get() > 0);
+
+        let (res, calls) = run_case(
+            &m1,
+            &a1,
+            &b1,
+            &da1,
+            &db1,
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "head": head,
+                "mergeBase": base,
+                "paths": ["feature.rs"],
+                "changesSeen": false,
+                "reviewers": [
+                    {
+                        "slot": 0,
+                        "attempts": [
+                            {"attempt": 1, "session": "alpha", "generation": 2, "started": 1, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                        ]
+                    },
+                    {
+                        "slot": 1,
+                        "attempts": [
+                            {"attempt": 1, "session": "beta", "generation": 1, "started": 1, "state": "responded", "head": head, "mergeBase": base, "verdict": "approve", "findings": []}
+                        ]
+                    }
+                ]
+            }]),
+            "history-wrong-generation-approval.json",
+        );
+        assert_eq!(res.unwrap_err(), "managed_submission_mismatch");
+        assert_eq!(calls, 0);
+
+        let (res, calls) = run_case(
+            &m1,
+            &a1,
+            &b1,
+            &da1,
+            &db1,
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "head": head,
+                "mergeBase": base,
+                "paths": ["feature.rs"],
+                "changesSeen": false,
+                "legacyApproved": true,
+                "reviewers": [
+                    {"slot": 0, "attempts": []},
+                    {"slot": 1, "attempts": []}
+                ]
+            }]),
+            "history-legacy-approved.json",
         );
         assert!(res.is_ok());
         assert!(calls > 0);
