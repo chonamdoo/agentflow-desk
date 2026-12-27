@@ -13361,15 +13361,26 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.backend.load_bot_templates();
+                let (request_seq, connection_cycle) = self.backend.load_bot_create_options();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal
+                        .state
+                        .begin_create_options_load(request_seq, connection_cycle);
+                    cx.notify();
+                });
                 cx.notify();
             }
             BackendMsg::OpenCreateRoomModal => {
                 self.show_add_bot_modal = true;
                 self.pending_add_bot_focus = true;
                 let snapshot = self.bots_pane.read(cx).picker_snapshot();
+                let (request_seq, connection_cycle) = self.backend.load_bot_create_options();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.reset();
                     modal.state.set_existing_bots(snapshot);
+                    modal
+                        .state
+                        .begin_create_options_load(request_seq, connection_cycle);
                     modal.state.open_create_room();
                     cx.notify();
                 });
@@ -13377,9 +13388,12 @@ impl DeskApp {
             }
             BackendMsg::CloseAddBotModal => {
                 self.show_add_bot_modal = false;
+                self.backend.invalidate_bot_create_options();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.submitting = false;
                     modal.state.error_message = None;
+                    modal.state.hosts_request_seq = 0;
+                    modal.state.hosts_connection_cycle = None;
                     modal.state.import_state.committing = false;
                     modal.state.import_state.error_message = None;
                     cx.notify();
@@ -13459,6 +13473,30 @@ impl DeskApp {
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.import_state.apply_templates_result(result);
                     cx.notify();
+                });
+            }
+            BackendMsg::BotCreateOptionsLoaded {
+                request_seq,
+                connection_cycle,
+                result,
+            } => {
+                if !self.show_add_bot_modal {
+                    return;
+                }
+                let live_cycle = self.backend.current_connection_cycle();
+                if live_cycle != Some(connection_cycle)
+                    && !(live_cycle.is_none() && connection_cycle == 0)
+                {
+                    return;
+                }
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    if modal.state.apply_create_options_result_for(
+                        request_seq,
+                        connection_cycle,
+                        result,
+                    ) {
+                        cx.notify();
+                    }
                 });
             }
             BackendMsg::BotImportPreviewReady(result) => {
