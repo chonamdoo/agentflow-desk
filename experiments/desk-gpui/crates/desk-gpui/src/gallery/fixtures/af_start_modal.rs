@@ -98,6 +98,7 @@ fn sample_list(customs: Vec<AfCompositionItem>) -> AfCompositionListResponse {
         kit: Default::default(),
         has_live_runs: false,
         active_run_count: 0,
+        pinned_composition: None,
         builtins: vec![
             flow_item(
                 "core-stage1",

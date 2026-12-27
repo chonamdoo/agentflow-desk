@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCompositionItem, AfCompositionListResponse, AfCompositionSource, AfStartRunOutcome,
-    AfStartRunRequest, Capabilities, CapabilityId, ProviderRegistry, filter_af_efforts,
-    is_capability_available,
+    AfStartRunRequest, AfTeamCompositionPin, Capabilities, CapabilityId, ProviderRegistry,
+    filter_af_efforts, is_capability_available,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -177,6 +177,7 @@ pub struct AfStartModalState {
     pub workflow_defaults: HashMap<String, AfWorkflowModelDefault>,
     pub builtins: Vec<AfCompositionItem>,
     pub customs: Vec<AfCompositionItem>,
+    pub pinned_composition: Option<AfTeamCompositionPin>,
     pub selected_selector: String,
     pub provider_choice: AfStartProviderChoice,
     pub selected_model: Option<String>,
@@ -260,6 +261,7 @@ impl AfStartModalState {
             .or_else(|| first_coding_delegation_provider(&self.registry))
             .unwrap_or_default();
         self.selected_selector = "core-stage1".to_string();
+        self.pinned_composition = None;
         self.active_field = AfStartInputField::Title;
         self.title_composer.clear();
         self.task_composer.clear();
@@ -400,6 +402,12 @@ impl AfStartModalState {
     }
 
     pub fn select_composition(&mut self, selector: String) {
+        if self
+            .all_flows()
+            .any(|item| item.selector == selector && item.is_blocked_by_team_pin())
+        {
+            return;
+        }
         self.selected_selector = selector;
         self.choice_revision += 1;
         self.clear_composition_detail();
@@ -843,16 +851,29 @@ impl AfStartModalState {
 
     pub fn apply_compositions(&mut self, resp: AfCompositionListResponse) {
         self.loading_compositions = false;
+        self.pinned_composition = resp.pinned_composition;
         self.builtins = resp.builtins;
         self.customs = resp.customs;
-        let still_exists = self
+        let current = self
             .all_flows()
-            .any(|item| item.selector == self.selected_selector);
-        if !still_exists {
-            self.selected_selector = self
-                .builtins
-                .iter()
-                .find(|b| b.id == "core-stage1")
+            .find(|item| item.selector == self.selected_selector);
+        let keep_current = current.is_some_and(|item| {
+            !item.is_blocked_by_team_pin()
+                && (self.pinned_composition.is_none() || item.pinned || item.is_selectable())
+        });
+        if !keep_current {
+            let pinned_choice = self
+                .all_flows()
+                .find(|item| item.pinned && item.is_selectable())
+                .or_else(|| self.all_flows().find(|item| item.pinned))
+                .or_else(|| {
+                    self.pinned_composition
+                        .as_ref()
+                        .and_then(AfTeamCompositionPin::selector)
+                        .and_then(|sel| self.all_flows().find(|item| item.selector == sel))
+                });
+            self.selected_selector = pinned_choice
+                .or_else(|| self.builtins.iter().find(|b| b.id == "core-stage1"))
                 .or_else(|| self.builtins.first())
                 .or_else(|| self.customs.first())
                 .map(|item| item.selector.clone())
@@ -861,6 +882,57 @@ impl AfStartModalState {
         if self.model_source != AfStartModelSource::ManualOverride {
             self.apply_workflow_default_for_selected();
         }
+    }
+
+    pub fn team_pin_block_reason_ko(&self) -> Option<String> {
+        if let Some(pin) = &self.pinned_composition {
+            match pin {
+                AfTeamCompositionPin::Path { path, source, .. } => {
+                    return Some(format!(
+                        "{source}에서 파일 경로 흐름({path})으로 고정해 아직 이 창에서 시작할 수 없습니다. {source}의 composition을 바꾸거나 지워 주세요."
+                    ));
+                }
+                AfTeamCompositionPin::Invalid { reason, source, .. } => {
+                    return Some(
+                        match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(detail) => format!(
+                                "{source}의 composition 고정을 확인할 수 없어 시작할 수 없습니다({detail}). 설정을 고치거나 지워 주세요."
+                            ),
+                            None => format!(
+                                "{source}의 composition 고정을 확인할 수 없어 시작할 수 없습니다. 설정을 고치거나 지워 주세요."
+                            ),
+                        },
+                    );
+                }
+                AfTeamCompositionPin::Unknown => {
+                    return Some(
+                        ".agent-flow/team.yaml의 composition 고정을 해석할 수 없어 시작할 수 없습니다. 앱을 업데이트하거나 설정을 확인해 주세요."
+                            .to_string(),
+                    );
+                }
+                AfTeamCompositionPin::Id { .. } => {}
+            }
+        }
+        let selected = self.selected_flow()?;
+        if !selected.is_blocked_by_team_pin() {
+            return None;
+        }
+        let pinned_label = selected
+            .team_pin_conflict
+            .as_ref()
+            .map(|c| c.pinned_label.as_str())
+            .or_else(|| {
+                self.pinned_composition
+                    .as_ref()
+                    .and_then(AfTeamCompositionPin::label)
+            });
+        Some(match pinned_label {
+            Some(label) => format!(
+                "이 프로젝트는 팀이 {label} 흐름을 쓰도록 고정해 두어 선택한 흐름({id})으로 시작할 수 없습니다. 고정된 흐름을 고르거나 .agent-flow/team.yaml의 composition을 바꿔 주세요.",
+                id = selected.id
+            ),
+            None => "선택한 작업 흐름이 팀 고정 설정과 충돌하여 시작할 수 없습니다. .agent-flow/team.yaml의 composition을 확인해 주세요.".to_string(),
+        })
     }
 
     pub fn all_flows(&self) -> impl Iterator<Item = &AfCompositionItem> {
@@ -924,6 +996,9 @@ impl AfStartModalState {
         } else {
             self.selected_selector.trim().to_string()
         };
+        if let Some(reason) = self.team_pin_block_reason_ko() {
+            return Err(reason);
+        }
         if self.needs_reselection || !self.manual_provider_available() {
             return Err(crate::model_picker::RESELECT_MODEL_KO.to_string());
         }
@@ -1526,7 +1601,9 @@ impl Render for AfStartTaskModal {
             is_focused && !self.state.submitting && window.is_window_active(),
             cx,
         );
-        let (action_bg, action_fg) = primary_action_style(palette, !self.state.submitting);
+        let start_blocked_by_pin = self.state.team_pin_block_reason_ko().is_some();
+        let can_submit = !self.state.submitting && !start_blocked_by_pin;
+        let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.callbacks.on_close.clone();
         let on_close_footer = self.callbacks.on_close.clone();
@@ -1821,8 +1898,113 @@ impl Render for AfStartTaskModal {
                     }),
             );
 
+        if let Some(pin) = &self.state.pinned_composition {
+            let (tone, badge_label, title_ko, raw_reason) = match pin {
+                AfTeamCompositionPin::Id {
+                    label,
+                    routable,
+                    reason,
+                    source,
+                    ..
+                } => {
+                    if *routable {
+                        (
+                            StatusTone::Running,
+                            "팀 고정",
+                            format!("{source}에서 작업 흐름을 {label}로 고정했습니다. 다른 흐름은 선택할 수 없습니다."),
+                            reason.as_deref(),
+                        )
+                    } else {
+                        (
+                            StatusTone::Needs,
+                            "팀 고정 주의",
+                            format!("{source}에서 작업 흐름을 {label}로 고정했습니다. 기본 시작 대상이 아니거나 현재 프로젝트에서 실행할 수 없는지 확인해 주세요."),
+                            reason.as_deref(),
+                        )
+                    }
+                }
+                AfTeamCompositionPin::Path {
+                    path,
+                    reason,
+                    source,
+                    ..
+                } => (
+                    StatusTone::Failed,
+                    "실행 불가",
+                    format!("{source}에서 파일 경로 흐름({path})으로 고정했습니다. 이 창에서는 아직 경로 고정 흐름을 시작할 수 없습니다."),
+                    reason.as_deref(),
+                ),
+                AfTeamCompositionPin::Invalid { reason, source, .. } => (
+                    StatusTone::Failed,
+                    "고정 설정 오류",
+                    format!("{source}의 composition 고정을 확인할 수 없습니다. 설정을 고치거나 지운 뒤 다시 시작해 주세요."),
+                    reason.as_deref(),
+                ),
+                AfTeamCompositionPin::Unknown => (
+                    StatusTone::Needs,
+                    "팀 고정 확인",
+                    ".agent-flow/team.yaml의 composition 고정을 해석할 수 없습니다. 앱을 업데이트하거나 설정을 확인해 주세요.".to_string(),
+                    None,
+                ),
+            };
+            let (pin_fg, pin_bg, pin_border) = match tone {
+                StatusTone::Failed => {
+                    let (fg, bg, border) = danger_pill_colors(palette);
+                    (fg.into(), bg, border)
+                }
+                other => palette.badge_colors(other),
+            };
+            let mut pin_box = div()
+                .id("af-start-team-pin-banner")
+                .w_full()
+                .p(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(pin_bg)
+                .border_1()
+                .border_color(pin_border)
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(status_pill(
+                            palette,
+                            if matches!(tone, StatusTone::Running) {
+                                "◈"
+                            } else {
+                                "!"
+                            },
+                            badge_label,
+                            tone,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pin_fg)
+                                .child(title_ko),
+                        ),
+                );
+            if let Some(detail) = raw_reason.map(str::trim).filter(|s| !s.is_empty()) {
+                pin_box = pin_box.child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(detail.to_string()),
+                );
+            }
+            flow_picker = flow_picker.child(pin_box);
+        }
+
         let stage_models_available = self.state.stage_models_available();
         let mut flow_chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
+        let mut blocked_by_pin_count = 0usize;
         if self.state.builtins.is_empty() && self.state.customs.is_empty() {
             for (idx, id) in ["core-stage1", "bugfix", "refactor"].iter().enumerate() {
                 let active = self.state.selected_selector == *id;
@@ -1864,60 +2046,105 @@ impl Render for AfStartTaskModal {
             }
         } else {
             let items: Vec<AfCompositionItem> = self.state.all_flows().cloned().collect();
+            let running_border = palette.badge_colors(StatusTone::Running).2;
             for (idx, item) in items.into_iter().enumerate() {
                 let active = self.state.selected_selector == item.selector;
                 let selector = item.selector.clone();
                 let is_custom = item.source == AfCompositionSource::Custom;
-                let base_label = if is_custom {
+                let blocked_by_pin = item.is_blocked_by_team_pin();
+                if blocked_by_pin {
+                    blocked_by_pin_count += 1;
+                }
+                let is_pinned = item.pinned;
+                let mut base_label = if is_custom {
                     format!("{} (이 저장소)", item.id)
                 } else {
                     item.label.clone()
                 };
+                if is_pinned {
+                    base_label.push_str(" (팀 고정)");
+                }
                 let model_badge = stage_models_available
                     .then(|| self.state.workflow_badge(&selector))
                     .flatten();
-                let label = match model_badge {
+                let mut label = match model_badge {
                     Some(badge) => format!("{base_label} · {badge}"),
                     None => base_label,
                 };
-                flow_chips = flow_chips.child(
-                    div()
-                        .id(("af-start-flow-chip", idx))
-                        .px(px(space::legacy::PX9))
-                        .py(px(space::S1U))
-                        .rounded(px(radius::MD))
-                        .bg(if active {
-                            rgb(palette.s3)
-                        } else {
-                            rgb(palette.s2)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            palette.active_border()
-                        } else if !item.valid {
-                            danger_border
-                        } else {
-                            rgba(palette.line)
-                        })
-                        .text_size(px(type_scale::XS2))
-                        .text_color(if !item.valid {
-                            danger_fg
-                        } else if active {
-                            rgb(palette.fg)
-                        } else {
-                            rgb(palette.fg2)
-                        })
-                        .cursor_pointer()
+                if blocked_by_pin {
+                    label.push_str(" · 선택 불가");
+                }
+                let chip = div()
+                    .id(("af-start-flow-chip", idx))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(if blocked_by_pin {
+                        rgb(palette.sunk)
+                    } else if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if blocked_by_pin {
+                        rgba(palette.line)
+                    } else if active {
+                        palette.active_border()
+                    } else if is_pinned {
+                        running_border
+                    } else if !item.valid {
+                        danger_border
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .text_color(if blocked_by_pin {
+                        rgb(palette.fg4)
+                    } else if !item.valid {
+                        danger_fg
+                    } else if active || is_pinned {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .child(label);
+                let chip = if blocked_by_pin {
+                    chip.cursor_default()
+                } else {
+                    chip.cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.select_composition(selector.clone());
                             this.request_selected_composition_detail();
                             cx.notify();
                         }))
-                        .child(label),
-                );
+                };
+                flow_chips = flow_chips.child(chip);
             }
         }
         flow_picker = flow_picker.child(flow_chips);
+        if blocked_by_pin_count > 0 {
+            let blocked_note = match self
+                .state
+                .pinned_composition
+                .as_ref()
+                .and_then(AfTeamCompositionPin::label)
+            {
+                Some(label) => format!(
+                    "팀 고정({label})과 다른 흐름 {blocked_by_pin_count}개는 선택할 수 없습니다."
+                ),
+                None => format!(
+                    "팀 고정 설정과 충돌하는 흐름 {blocked_by_pin_count}개는 선택할 수 없습니다."
+                ),
+            };
+            flow_picker = flow_picker.child(
+                div()
+                    .id("af-start-team-pin-blocked-note")
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(blocked_note),
+            );
+        }
 
         if let Some(summary) = self.state.selected_stage_summary_ko() {
             flow_picker = flow_picker.child(
@@ -2604,7 +2831,8 @@ impl Render for AfStartTaskModal {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
-                            .cursor_pointer()
+                            .when(can_submit, |el| el.cursor_pointer())
+                            .when(!can_submit, |el| el.cursor_default())
                             .on_click(move |_, window, cx| submit_click(window, cx))
                             .child(if self.state.submitting {
                                 "시작하는 중…"
@@ -3729,6 +3957,7 @@ mod tests {
             kit: Default::default(),
             has_live_runs: true,
             active_run_count: 1,
+            pinned_composition: None,
             item: make_item(id),
         };
 
@@ -3763,5 +3992,157 @@ mod tests {
         state.select_composition("core-stage2".to_string());
         assert!(state.selected_detail.is_none());
         assert_eq!(state.detail_request_gen, 6);
+    }
+
+    #[test]
+    fn start_modal_respects_team_pin_selection_and_blocks_conflicting_or_invalid_pins() {
+        let make_item = |id: &str, pinned: bool, selectable: bool, conflict: Option<&str>| {
+            let mut val = serde_json::json!({
+                "id": id,
+                "selector": id,
+                "source": "builtin",
+                "readOnly": true,
+                "valid": true,
+                "label": id,
+                "summary": "summary",
+                "pinned": pinned,
+                "selectable": selectable
+            });
+            if let Some(pinned_label) = conflict {
+                val["blockedReason"] = serde_json::json!("blocked by team pin");
+                val["teamPinConflict"] = serde_json::json!({
+                    "code": "composition_conflicts_team_pin",
+                    "message": "blocked by team pin",
+                    "pinnedLabel": pinned_label,
+                    "routable": true
+                });
+            }
+            serde_json::from_value::<AfCompositionItem>(val).unwrap()
+        };
+
+        let mut state = AfStartModalState {
+            project_id: "proj-1".to_string(),
+            default_provider: "claude".to_string(),
+            selected_selector: "core-stage1".to_string(),
+            ..Default::default()
+        };
+        state.set_registry(sample_af_start_registry(false));
+        state
+            .title_composer
+            .replace_text_in_range(None, "팀 고정 테스트");
+
+        let pinned_list = AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Id {
+                id: "bugfix".to_string(),
+                version: 1,
+                selector: Some("bugfix".to_string()),
+                label: "bugfix@1".to_string(),
+                routable: true,
+                reason: None,
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![
+                make_item("core-stage1", false, false, Some("bugfix@1")),
+                make_item("bugfix", true, true, None),
+            ],
+            customs: Vec::new(),
+        };
+        state.apply_compositions(pinned_list);
+        assert_eq!(state.selected_selector, "bugfix");
+        assert_eq!(state.team_pin_block_reason_ko(), None);
+
+        state.select_composition("core-stage1".to_string());
+        assert_eq!(state.selected_selector, "bugfix");
+
+        let req = state.build_request().expect("pinned flow can start");
+        assert_eq!(req.composition.as_deref(), Some("bugfix"));
+
+        let opt_in_list = AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Id {
+                id: "doc-stage1".to_string(),
+                version: 1,
+                selector: Some("doc-stage1".to_string()),
+                label: "doc-stage1@1".to_string(),
+                routable: false,
+                reason: Some("opt-in".to_string()),
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![
+                make_item("core-stage1", false, false, Some("doc-stage1@1")),
+                make_item("doc-stage1", true, true, None),
+            ],
+            customs: Vec::new(),
+        };
+        state.apply_compositions(opt_in_list);
+        assert_eq!(state.selected_selector, "doc-stage1");
+        assert_eq!(state.team_pin_block_reason_ko(), None);
+        assert_eq!(
+            state
+                .build_request()
+                .expect("explicit opt-in pin starts")
+                .composition
+                .as_deref(),
+            Some("doc-stage1")
+        );
+
+        let invalid_list = AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Invalid {
+                label: ".agent-flow/team.yaml".to_string(),
+                routable: false,
+                reason: Some("symlink rejected".to_string()),
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![make_item(
+                "core-stage1",
+                false,
+                false,
+                Some(".agent-flow/team.yaml"),
+            )],
+            customs: Vec::new(),
+        };
+        state.apply_compositions(invalid_list);
+        let invalid_err = state.build_request().expect_err("invalid pin blocks start");
+        assert!(invalid_err.contains(".agent-flow/team.yaml"));
+        assert!(invalid_err.contains("symlink rejected"));
+
+        let path_list = AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Path {
+                path: ".agent-flow/compositions/team.yaml".to_string(),
+                blob_digest: "abc123".to_string(),
+                label: "the graph at .agent-flow/compositions/team.yaml".to_string(),
+                routable: false,
+                reason: Some("path pin unsupported".to_string()),
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![make_item(
+                "core-stage1",
+                false,
+                false,
+                Some("the graph at .agent-flow/compositions/team.yaml"),
+            )],
+            customs: Vec::new(),
+        };
+        state.apply_compositions(path_list);
+        let path_err = state.build_request().expect_err("path pin blocks start");
+        assert!(path_err.contains(".agent-flow/compositions/team.yaml"));
+
+        state.reset_for_project("proj-2".into(), "Proj 2".into(), "claude".into());
+        assert_eq!(state.pinned_composition, None);
     }
 }
