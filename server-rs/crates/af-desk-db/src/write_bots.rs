@@ -722,8 +722,15 @@ impl DeskDb {
         self.bots().mark_bot_run_precheck(run_id)
     }
 
-    pub fn mark_bot_run_running_after_precheck(&self, run_id: &str) -> Result<bool, DbError> {
-        self.bots().mark_bot_run_running_after_precheck(run_id)
+    pub fn mark_bot_run_running_after_precheck(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+    ) -> Result<bool, DbError> {
+        self.bots()
+            .mark_bot_run_running_after_precheck(bot_id, routine_id, run_id, expected_config)
     }
 
     pub fn record_routine_precheck_quiet_skip(

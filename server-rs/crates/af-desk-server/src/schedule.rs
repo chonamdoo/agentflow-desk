@@ -995,7 +995,8 @@ pub fn select_due_slots(
 
 fn map_run_state_to_calendar_status(state: &str) -> &'static str {
     match state.trim().to_ascii_uppercase().as_str() {
-        "RUNNING" | "WAITING_APPROVAL" | "QUEUED" => "running",
+        "PRECHECK" | "RUNNING" | "WAITING_APPROVAL" | "QUEUED" => "running",
+        "NEEDS_YOU" => "needs_you",
         "FAILED" | "CANCELLED" | "ESTOPPED" | "ERROR" => "failed",
         _ => "completed",
     }
@@ -3840,6 +3841,16 @@ async fn wait_for_queued_routine_promotion(
                     "routine_deleted".to_string(),
                 ));
             };
+            if routine
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("needs_you"))
+            {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_needs_you".to_string(),
+                ));
+            }
             let paused = routine
                 .get("paused")
                 .and_then(Value::as_bool)
@@ -4314,6 +4325,25 @@ async fn execute_dispatched_routine_run(
                 return;
             }
             PrecheckExecOutcome::Ok(sha) => {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_m = run_id.clone();
+                let cfg_m = precheck_cfg.clone();
+                if let Err(err) = run_db(&runtime.db, move |db| {
+                    db.mark_bot_run_running_after_precheck(&bid, &rid, &run_id_m, &cfg_m)
+                })
+                .await
+                {
+                    drop(gate);
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
                 pending_precheck_commit = Some((precheck_cfg, sha));
             }
             PrecheckExecOutcome::Cancelled(terminal, reason) => {
@@ -4326,7 +4356,6 @@ async fn execute_dispatched_routine_run(
     let prep_bot_id = bot_id.clone();
     let prep_run_id = run_id.clone();
     let prep_host_mode = runtime.state.current_host_mode();
-    let mark_running_after_precheck = pending_precheck_commit.is_some();
     let prep_body = json!({
         "content": prompt,
         "clientMessageId": format!("routine:{routine_id}:{run_id}"),
@@ -4342,11 +4371,7 @@ async fn execute_dispatched_routine_run(
             prep_host_mode,
             authorized_estop_epoch,
         )?;
-        let out = prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)?;
-        if out.1.is_some() && mark_running_after_precheck {
-            let _ = db.mark_bot_run_running_after_precheck(&prep_run_id)?;
-        }
-        Ok(out)
+        prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)
     })
     .await;
 

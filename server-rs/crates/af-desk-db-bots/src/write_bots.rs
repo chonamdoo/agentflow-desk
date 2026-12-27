@@ -3943,7 +3943,10 @@ impl BotsDb<'_> {
                     "ESTOPPED" => "bot.run.estopped",
                     _ => "bot.run.failed",
                 };
-                let event_payload = json!({
+                let is_precheck_failed = sanitized_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("precheck_record_failed:"));
+                let mut event_payload = json!({
                     "runId": run_id,
                     "botId": row.bot_id,
                     "routineId": row.routine_id,
@@ -3951,6 +3954,9 @@ impl BotsDb<'_> {
                     "finishedAt": now,
                     "error": sanitized_error,
                 });
+                if is_precheck_failed && let Some(obj) = event_payload.as_object_mut() {
+                    obj.insert("precheckFailed".to_string(), json!(true));
+                }
                 append_bot_run_event_on_conn(
                     tx,
                     run_id,
@@ -3979,6 +3985,7 @@ impl BotsDb<'_> {
                     )?;
                 }
                 if target_state == "FAILED"
+                    && !is_precheck_failed
                     && let Some(routine_id) = row.routine_id.as_deref()
                 {
                     crate::routine_failure_notice::notify_on_conn(
@@ -7689,7 +7696,11 @@ impl BotsDb<'_> {
                     }
                 }
                 let next_precheck = validate_routine_precheck_meta(&meta)?;
-                let precheck_changed = next_precheck != prev_precheck;
+                let precheck_changed = !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref());
+                let prev_precheck_rev = wm
+                    .get("precheckConfigRev")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let next_schedule_version =
                     crate::workflow_routine_webhook::routine_schedule_version(&Value::Object(
                         meta.clone(),
@@ -7697,6 +7708,12 @@ impl BotsDb<'_> {
                 let prev_disabled = cur_disabled != 0;
                 if let Some(wm_obj) = wm.as_object_mut() {
                     wm_obj.insert("routineMeta".to_string(), Value::Object(meta));
+                    if precheck_changed {
+                        wm_obj.insert(
+                            "precheckConfigRev".to_string(),
+                            json!(prev_precheck_rev.saturating_add(1)),
+                        );
+                    }
                     if reset_first_chat_state {
                         wm_obj.remove("firstChatObservedAt");
                         wm_obj.remove("firstChatTriggeredAt");
@@ -7806,9 +7823,13 @@ impl BotsDb<'_> {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let Some(config) = validate_routine_precheck_meta(&meta)? else {
+            let Some(mut config) = validate_routine_precheck_meta(&meta)? else {
                 return Ok(None);
             };
+            config.rev = wm
+                .get("precheckConfigRev")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             let last_sha: Option<String> = conn
                 .query_row(
                     "SELECT last_precheck_sha256 FROM trigger_routine_state \
@@ -7836,7 +7857,13 @@ impl BotsDb<'_> {
         })
     }
 
-    pub fn mark_bot_run_running_after_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+    pub fn mark_bot_run_running_after_precheck(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+    ) -> Result<bool, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -7845,7 +7872,28 @@ impl BotsDb<'_> {
                      WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
                     params![run_id, now],
                 )?;
-                Ok(changed > 0)
+                if changed == 0 {
+                    return Ok(false);
+                }
+                if let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                    && routine_meta_matches_precheck_config(&wm, expected_config)
+                {
+                    let fallback_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, 0, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             consecutive_precheck_failures = 0, \
+                             state = CASE WHEN trigger_routine_state.state = 'needs_you' \
+                                          THEN excluded.state \
+                                          ELSE trigger_routine_state.state END",
+                        params![canonical_rid, bot_id, fallback_state],
+                    )?;
+                }
+                Ok(true)
             })
         })
     }
@@ -8287,16 +8335,17 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                    "SELECT run_id, bot_id, routine_id, state FROM bot_runs \
                      WHERE routine_id IS NOT NULL AND finished_at IS NULL \
                        AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
                 )?;
-                let orphaned: Vec<(String, String, String)> = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                let orphaned: Vec<(String, String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 let mut count = 0usize;
-                for (run_id, bot_id, routine_id) in orphaned {
+                for (run_id, bot_id, routine_id, prev_state) in orphaned {
+                    let was_precheck = prev_state == "PRECHECK";
                     let changed = tx.execute(
                         "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
                          WHERE run_id = ?1 AND finished_at IS NULL",
@@ -8327,16 +8376,20 @@ impl BotsDb<'_> {
                                 params![wf_run_id, bot_id, wf_status, wf_seq, now],
                             )?;
                         }
+                        let mut fail_payload = json!({
+                            "runId": run_id,
+                            "botId": bot_id,
+                            "routineId": routine_id,
+                            "reason": "interrupted_by_restart"
+                        });
+                        if was_precheck && let Some(obj) = fail_payload.as_object_mut() {
+                            obj.insert("precheckFailed".to_string(), json!(true));
+                        }
                         append_bot_run_event_on_conn(
                             tx,
                             &run_id,
                             "bot.run.failed",
-                            &json!({
-                                "runId": run_id,
-                                "botId": bot_id,
-                                "routineId": routine_id,
-                                "reason": "interrupted_by_restart"
-                            }),
+                            &fail_payload,
                             Some(now),
                         )?;
                         append_schedule_updated_on_conn(
@@ -8350,13 +8403,15 @@ impl BotsDb<'_> {
                                 estop: None,
                             },
                         )?;
-                        crate::routine_failure_notice::notify_on_conn(
-                            tx,
-                            &bot_id,
-                            &routine_id,
-                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
-                            self.deps.get_inbox_item,
-                        )?;
+                        if !was_precheck {
+                            crate::routine_failure_notice::notify_on_conn(
+                                tx,
+                                &bot_id,
+                                &routine_id,
+                                Some("서버가 다시 켜져서 실행이 끊겼어요."),
+                                self.deps.get_inbox_item,
+                            )?;
+                        }
                     }
                 }
                 Ok(count)
@@ -10997,6 +11052,19 @@ pub struct RoutinePrecheckConfig {
     pub command: String,
     pub args: Vec<String>,
     pub timeout_secs: u64,
+    pub rev: i64,
+}
+
+fn precheck_specs_eq(a: Option<&RoutinePrecheckConfig>, b: Option<&RoutinePrecheckConfig>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.command == rhs.command
+                && lhs.args == rhs.args
+                && lhs.timeout_secs == rhs.timeout_secs
+        }
+        _ => false,
+    }
 }
 
 pub fn routine_body_has_precheck_keys(body: &Value) -> bool {
@@ -11008,7 +11076,17 @@ fn routine_meta_matches_precheck_config(wm: &Value, expected: &RoutinePrecheckCo
     let Some(meta) = wm.get("routineMeta").and_then(Value::as_object) else {
         return false;
     };
-    matches!(validate_routine_precheck_meta(meta), Ok(Some(ref current)) if current == expected)
+    let current_rev = wm
+        .get("precheckConfigRev")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if current_rev != expected.rev {
+        return false;
+    }
+    matches!(
+        validate_routine_precheck_meta(meta),
+        Ok(Some(ref current)) if precheck_specs_eq(Some(current), Some(expected))
+    )
 }
 
 fn validate_routine_precheck_meta(
@@ -11124,6 +11202,7 @@ fn validate_routine_precheck_meta(
         command,
         args,
         timeout_secs,
+        rev: 0,
     }))
 }
 

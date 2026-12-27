@@ -1794,6 +1794,25 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
         start_estop.elapsed() < Duration::from_secs(10),
         "E-Stop must cancel in-flight precheck promptly"
     );
+    let child_pid = fs::read_to_string(&pid_file)
+        .expect("read child pid")
+        .trim()
+        .to_string();
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &child_pid])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < pid_deadline,
+            "precheck child pid {child_pid} still alive after E-Stop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let (rel_st, rel_body) = send_request(
         port,
         "POST",
@@ -1874,6 +1893,7 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
         command: fail_precheck.to_str().unwrap().to_string(),
         args: Vec::new(),
         timeout_secs: 10,
+        rev: 0,
     };
     let race_run = db
         .create_bot_run(
@@ -1914,6 +1934,244 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
         rt_after_stale["lastPrecheckSha256"].is_null(),
         "{rt_after_stale}"
     );
+
+    let (aba_st, aba_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "aba-rt",
+            "title": "ABA 경합 점검",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "precheckCommand": ok_precheck.to_str().unwrap(),
+            "precheckTimeoutSecs": 10,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(aba_st.is_success(), "{aba_rt}");
+    let aba_full_id = format!("{bot_id}:aba-rt");
+    let (cfg_a, _) = db
+        .read_routine_precheck_state(&bot_id, &aba_full_id)
+        .expect("read cfg_a")
+        .expect("cfg_a present");
+    let (st_b, body_b) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/aba-rt"),
+        Some(&json!({ "precheckCommand": fail_precheck.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{body_b}");
+    let (st_a2, body_a2) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/aba-rt"),
+        Some(&json!({ "precheckCommand": ok_precheck.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::OK, "{body_a2}");
+    let (cfg_a2, _) = db
+        .read_routine_precheck_state(&bot_id, &aba_full_id)
+        .expect("read cfg_a2")
+        .expect("cfg_a2 present");
+    assert_ne!(
+        cfg_a.rev, cfg_a2.rev,
+        "A->B->A must advance precheckConfigRev"
+    );
+    let aba_run = db
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom", "routineId": &aba_full_id, "state": "PRECHECK" }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create aba run");
+    let aba_run_id = aba_run["runId"].as_str().expect("aba runId");
+    assert!(
+        !db.record_routine_precheck_changed(
+            &bot_id,
+            &aba_full_id,
+            aba_run_id,
+            &cfg_a,
+            &sha256_hex(b"aba-stale"),
+        )
+        .expect("aba stale changed"),
+        "A->B->A stale revision must not overwrite trigger_routine_state"
+    );
+    let _ = db
+        .record_routine_precheck_failure(
+            &bot_id,
+            &aba_full_id,
+            aba_run_id,
+            &cfg_a,
+            "aba stale failure",
+        )
+        .expect("aba stale failure");
+    let rt_after_aba = find_routine(port, &bot_id, "aba-rt").await;
+    assert_eq!(
+        rt_after_aba["consecutivePrecheckFailures"], 0,
+        "{rt_after_aba}"
+    );
+    assert!(
+        rt_after_aba["lastPrecheckSha256"].is_null(),
+        "{rt_after_aba}"
+    );
+
+    let toggle_flag = root.join("toggle-fail.flag");
+    let toggle_precheck = root.join("toggle-pc.sh");
+    write_fake_cli(
+        &toggle_precheck,
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then echo 'toggle fail' >&2; exit 4; fi\nprintf 'toggle-ok'\n",
+            toggle_flag.display()
+        ),
+    );
+    fs::write(&toggle_flag, "1").expect("write toggle flag");
+    let (rst_st, rst_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "reset-rt",
+            "title": "성공 즉시 초기화 점검",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "precheckCommand": toggle_precheck.to_str().unwrap(),
+            "precheckTimeoutSecs": 10,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(rst_st.is_success(), "{rst_rt}");
+    let rst_path = format!("/api/bots/{bot_id}/routines/reset-rt/run");
+    for expected_total in [7usize, 8] {
+        let (st, r) = send_request(port, "POST", &rst_path, Some(&json!({}))).await;
+        assert!(st.is_success(), "{r}");
+        wait_for_runs_count(port, &bot_id, expected_total, |row| {
+            row["finishedAt"].is_number()
+        })
+        .await;
+    }
+    assert_eq!(
+        find_routine(port, &bot_id, "reset-rt").await["consecutivePrecheckFailures"],
+        2
+    );
+    fs::remove_file(&toggle_flag).expect("remove toggle flag");
+    let (st_mid, r_mid) = send_request(port, "POST", &rst_path, Some(&json!({}))).await;
+    assert!(st_mid.is_success(), "{r_mid}");
+    wait_for_runs_count(port, &bot_id, 9, |row| row["finishedAt"].is_number()).await;
+    let rt_mid = find_routine(port, &bot_id, "reset-rt").await;
+    assert_eq!(
+        rt_mid["consecutivePrecheckFailures"], 0,
+        "precheck OK must reset failure counter even when LLM fails: {rt_mid}"
+    );
+    assert!(
+        rt_mid["lastPrecheckSha256"].is_null(),
+        "failed LLM must still not commit SHA: {rt_mid}"
+    );
+    fs::write(&toggle_flag, "1").expect("restore toggle flag");
+    let (st_after, r_after) = send_request(port, "POST", &rst_path, Some(&json!({}))).await;
+    assert!(st_after.is_success(), "{r_after}");
+    wait_for_runs_count(port, &bot_id, 10, |row| row["finishedAt"].is_number()).await;
+    let rt_after_reset = find_routine(port, &bot_id, "reset-rt").await;
+    assert_eq!(
+        rt_after_reset["consecutivePrecheckFailures"], 1,
+        "{rt_after_reset}"
+    );
+    assert_eq!(rt_after_reset["state"], "enabled", "{rt_after_reset}");
+
+    let (q_st, q_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "q-cancel-rt",
+            "title": "대기열 취소 점검",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "overlapPolicy": "queue",
+            "precheckCommand": slow_precheck.to_str().unwrap(),
+            "precheckTimeoutSecs": 10,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(q_st.is_success(), "{q_rt}");
+    let q_path = format!("/api/bots/{bot_id}/routines/q-cancel-rt/run");
+    let (q1_st, q1) = send_request(port, "POST", &q_path, Some(&json!({}))).await;
+    assert!(q1_st.is_success(), "{q1}");
+    let q1_id = q1["runId"].as_str().expect("q1 id").to_string();
+    let q1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if db.get_bot_run_state(&q1_id).ok().flatten().as_deref() == Some("PRECHECK") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < q1_deadline,
+            "q1 did not enter PRECHECK"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (q2_st, q2) = send_request(port, "POST", &q_path, Some(&json!({}))).await;
+    assert!(q2_st.is_success(), "{q2}");
+    let q2_id = q2["runId"].as_str().expect("q2 id").to_string();
+    assert_eq!(q2["state"], "QUEUED", "{q2}");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO trigger_routine_state (routine_id, bot_id, consecutive_precheck_failures, state) \
+             VALUES (?1, ?2, 3, 'needs_you') \
+             ON CONFLICT(routine_id) DO UPDATE SET state = 'needs_you', consecutive_precheck_failures = 3",
+            [format!("{bot_id}:q-cancel-rt"), bot_id.clone()],
+        )
+        .expect("mark q-cancel-rt needs_you");
+        Ok(())
+    })
+    .expect("set q-cancel-rt needs_you");
+    let q2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if db.get_bot_run_state(&q2_id).ok().flatten().as_deref() == Some("CANCELLED") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < q2_deadline,
+            "queued run must be cancelled promptly on needs_you"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (q_es_st, _) = send_request(
+        port,
+        "POST",
+        "/api/bots/estop",
+        Some(&json!({ "active": true })),
+    )
+    .await;
+    assert!(q_es_st.is_success());
+    let q1_deadline_end = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if db.get_bot_run_state(&q1_id).ok().flatten().as_deref() == Some("ESTOPPED") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < q1_deadline_end,
+            "q1 did not stop"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (q_rel_st, _) = send_request(
+        port,
+        "POST",
+        "/api/bots/estop",
+        Some(&json!({ "active": false })),
+    )
+    .await;
+    assert!(q_rel_st.is_success());
 
     let ny_run = db
         .create_bot_run(
@@ -1960,6 +2218,23 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
     assert_eq!(
         db.get_bot_run_state(orphan_id).expect("state").as_deref(),
         Some("FAILED")
+    );
+    let orphan_flag: Option<i64> = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT json_extract(payload_json, '$.precheckFailed') FROM bot_run_events \
+                     WHERE run_id = ?1 AND type = 'bot.run.failed' LIMIT 1",
+                    [orphan_id],
+                    |r| r.get(0),
+                )
+                .expect("orphan event"))
+        })
+        .expect("query orphan event");
+    assert_eq!(
+        orphan_flag,
+        Some(1),
+        "orphan PRECHECK must set precheckFailed: true"
     );
 
     server.shutdown().await;

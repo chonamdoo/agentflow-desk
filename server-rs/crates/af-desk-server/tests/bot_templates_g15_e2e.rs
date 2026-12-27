@@ -2716,5 +2716,94 @@ async fn bot_template_import_strips_precheck_keys_and_reports_dropped() {
             .any(|v| v == "routines[].precheckTimeoutSecs"),
         "{dropped:?}"
     );
+
+    let intent_id = prev["preview"]["intentId"].as_str().expect("intentId");
+    let preview_sha = prev["preview"]["previewSha256"]
+        .as_str()
+        .expect("previewSha256");
+    let bundle_sha = prev["bundleSha256"].as_str().expect("bundleSha256");
+    let epoch = prev["policyEpoch"].as_i64().expect("policyEpoch");
+    let injected_pack = json!({
+        "packId": "precheck_strip_db",
+        "packVersion": 1,
+        "title": "Precheck Strip DB",
+        "summary": "DB strip test",
+        "instructionsMd": "Test",
+        "skills": [],
+        "routines": [{
+            "routineId": "rt-strip-db",
+            "title": "Strip DB Test",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "check",
+            "precheckCommand": "/bin/sh",
+            "precheckArgs": ["-c", "echo hi"],
+            "precheckTimeoutSecs": 15
+        }],
+        "autonomyLevel": 0,
+        "providerBinding": Value::Null,
+        "enabledCapabilities": []
+    });
+    let committed_bot_id = {
+        let h_db = af_desk_db::DeskDb::open(
+            &h.root.join("data").join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open db");
+        let pack_json = serde_json::to_string(&injected_pack).expect("pack json");
+        let pack_sha = af_desk_db::write::sha256_lower_hex(pack_json.as_bytes());
+        h_db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p45_install_intents SET pack_json = ?1, pack_sha256 = ?2 WHERE intent_id = ?3",
+                [&pack_json, &pack_sha, intent_id],
+            )
+            .expect("inject pack_json");
+            Ok(())
+        })
+        .expect("update intent");
+        let appr = h_db
+            .create_owner_install_approval(intent_id, preview_sha, Some(epoch))
+            .expect("create appr");
+        let appr_id = appr
+            .pointer("/approval/approvalId")
+            .and_then(Value::as_str)
+            .expect("appr id");
+        h_db.approve_owner_install_approval(appr_id, "owner")
+            .expect("approve");
+        let (committed, _) = h_db
+            .commit_owner_install_pack_with_template(
+                &af_desk_db::bot_templates::CommitPackInstallInput {
+                    intent_id: intent_id.to_string(),
+                    preview_sha256: preview_sha.to_string(),
+                    approval_id: appr_id.to_string(),
+                    policy_epoch: epoch,
+                    bundle_sha256: bundle_sha.to_string(),
+                    pack_sha256: pack_sha,
+                    display_name: "Precheck Strip DB".to_string(),
+                    slug: "precheck-strip-db".to_string(),
+                    role: "DB strip test".to_string(),
+                    instructions_md: "Test".to_string(),
+                    origin_template_id: None,
+                },
+            )
+            .expect("commit pack");
+        committed["botId"].as_str().expect("botId").to_string()
+    };
+    let (rt_st, rt_body) = req_json(
+        p,
+        "GET",
+        &format!("/api/bots/{committed_bot_id}/routines"),
+        None,
+    )
+    .await;
+    assert_eq!(rt_st, StatusCode::OK, "{rt_body}");
+    let db_rt = &rt_body["routines"][0];
+    let db_rt_meta = db_rt["meta"].as_object().expect("meta object");
+    assert!(!db_rt_meta.contains_key("precheckCommand"), "{db_rt}");
+    assert!(!db_rt_meta.contains_key("precheckArgs"), "{db_rt}");
+    assert!(!db_rt_meta.contains_key("precheckTimeoutSecs"), "{db_rt}");
+    assert_eq!(db_rt["paused"], true, "{db_rt}");
     h.shutdown().await;
 }
