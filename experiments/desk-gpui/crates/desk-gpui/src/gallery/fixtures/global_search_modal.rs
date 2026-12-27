@@ -8,6 +8,7 @@ use desk_protocol::{
 use gpui::{AppContext, Context, IntoElement, ParentElement, ScrollHandle, Styled, div};
 
 use super::{gallery_entries, sv};
+use crate::backend::{UnarchiveQueueState, UnarchiveQueueSummary};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::global_search_modal::{
     DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchRenderSnapshot,
@@ -232,7 +233,12 @@ fn archive_restored(fx: &mut FixtureCx) -> GalleryView {
     archive_view(fx, &kept_conversations(), |modal, cx| {
         modal.restore_entry("s-1", cx);
         modal.restore_entry("s-2", cx);
-        modal.finish_restore("s-1", Ok(true), cx);
+        modal.finish_restore(
+            "s-1",
+            Ok(true),
+            UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
+            cx,
+        );
     })
 }
 
@@ -242,6 +248,7 @@ fn archive_refused(fx: &mut FixtureCx) -> GalleryView {
         modal.finish_restore(
             "s-2",
             Err("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."),
+            UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
             cx,
         );
     })
