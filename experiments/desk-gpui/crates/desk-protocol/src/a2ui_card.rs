@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::a2ui::{
     A2UI_SPEC_VERSION, A2UiComponentNode, A2UiRejectionCode, A2UiSurface, A2UiValidatedBlock,
     breakdown_of, coerce_a2ui_string, evaluate_a2ui_checks, evaluate_a2ui_expression,
-    is_a2ui_path_binding, sanitize_a2ui_live_text, set_json_pointer,
+    is_a2ui_path_binding, resolve_bound_value, sanitize_a2ui_live_text, set_json_pointer,
     validate_and_classify_a2ui_surface,
 };
 use crate::genui::{
@@ -51,6 +51,7 @@ const SURFACE_FIELDS: [&str; 6] = [
     "components",
     "dataModel",
 ];
+const MULTIPLE_SELECTION: &str = "multipleSelection";
 const REQUIRED_MESSAGE: &str = "필수 입력 항목입니다.";
 const CHECK_FALLBACK_MESSAGE: &str = "입력값을 확인해 주세요.";
 const DATE_MESSAGE: &str = "날짜를 2026-12-30처럼 적어 주세요.";
@@ -66,7 +67,7 @@ pub enum A2UiCardView {
 
 impl A2UiCardView {
     pub fn resolve(raw: &Value) -> Option<Self> {
-        let resolution = resolve_surface(raw)?;
+        let mut resolution = resolve_surface(raw)?;
         if resolution.kind == A2UiFallbackKind::Refused {
             return Some(Self::Refused);
         }
@@ -78,6 +79,14 @@ impl A2UiCardView {
             Err(err) if A2UI_REFUSED_CODES.contains(&err.code) => return Some(Self::Refused),
             Ok((surface, block)) if !legacy_would_drop(surface, block) => return None,
             _ => {}
+        }
+        let is_choice = legacy.is_ok_and(|(_, block)| block.kind == GenUiKind::ChoiceList);
+        if let Some(surface) = resolution.surface.as_mut().filter(|_| is_choice) {
+            for node in &mut surface.components {
+                if node.component == "ChoicePicker" {
+                    node.props.insert("required".to_string(), json!(true));
+                }
+            }
         }
         Some(Self::from_resolution(resolution))
     }
@@ -268,7 +277,14 @@ fn legacy_would_drop(surface: &A2UiSurface, block: &A2UiValidatedBlock) -> bool 
     };
     let buttons = count(|name| name == "Button");
     match block.kind {
-        GenUiKind::ChoiceList => is_decision_title(&block.title),
+        GenUiKind::ChoiceList => {
+            is_decision_title(&block.title)
+                || (buttons > 0
+                    && surface
+                        .components
+                        .iter()
+                        .any(|node| outgrows_choice_list(node, &surface.data_model)))
+        }
         GenUiKind::ToggleGroup => buttons > 0,
         GenUiKind::PreviewCard => {
             buttons > 0
@@ -281,6 +297,32 @@ fn legacy_would_drop(surface: &A2UiSurface, block: &A2UiValidatedBlock) -> bool 
         _ => false,
     }
 }
+
+fn outgrows_choice_list(node: &A2UiComponentNode, model: &Value) -> bool {
+    let resolve = |raw: Option<&Value>| raw.and_then(|raw| resolve_bound_value(raw, model));
+    let has_checks = ["checks", "@checks"]
+        .iter()
+        .any(|key| node.props.contains_key(*key));
+    match node.component.as_str() {
+        "Button" => has_checks,
+        "ChoicePicker" => {
+            has_checks
+                || resolve(node.props.get("variant")) == Some(json!(MULTIPLE_SELECTION))
+                || resolve(bound_value(node)).is_some_and(|value| value.is_array())
+        }
+        _ => false,
+    }
+}
+
+fn bound_value(node: &A2UiComponentNode) -> Option<&Value> {
+    let selected = || {
+        node.props
+            .get("selected")
+            .filter(|_| node.component == "ChoicePicker")
+    };
+    node.props.get("value").or_else(selected)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum A2UiMediaKind {
     Image,
@@ -481,8 +523,7 @@ impl A2UiComposedCard {
         pages
     }
     pub fn draft_key(node: &A2UiComponentNode) -> &str {
-        node.props
-            .get("value")
+        bound_value(node)
             .and_then(is_a2ui_path_binding)
             .filter(|pointer| !pointer.is_empty())
             .unwrap_or(&node.id)
@@ -669,7 +710,7 @@ impl<'a> A2UiCardState<'a> {
     pub fn value(&self, node: &A2UiComponentNode) -> Value {
         match self.drafts.get(&node.id) {
             Some(raw) if A2UiComposedCard::draft_key(node) == node.id => decode_draft(node, raw),
-            _ => self.resolve(node.props.get("value")),
+            _ => self.resolve(bound_value(node)),
         }
     }
 
@@ -708,7 +749,7 @@ impl<'a> A2UiCardState<'a> {
     }
 
     pub fn is_multiple(&self, node: &A2UiComponentNode) -> bool {
-        self.prop_text(node, "variant") == "multipleSelection" || self.value(node).is_array()
+        self.prop_text(node, "variant") == MULTIPLE_SELECTION || self.value(node).is_array()
     }
 
     pub fn picked(&self, node: &A2UiComponentNode) -> Vec<String> {
@@ -851,6 +892,10 @@ impl<'a> A2UiCardState<'a> {
         if self.prop_bool(node, "required").unwrap_or(false) {
             let missing = match node.component.as_str() {
                 "CheckBox" => !self.is_checked(node),
+                "ChoicePicker" => {
+                    let picked = self.picked(node);
+                    !self.options(node).iter().any(|(id, _)| picked.contains(id))
+                }
                 _ => self.value_text(node).trim().is_empty(),
             };
             if missing {

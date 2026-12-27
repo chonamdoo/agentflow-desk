@@ -641,9 +641,7 @@ fn parts_outside_the_root_never_block_or_join_the_answer() {
         { "id": "go", "component": "Button", "label": "계속", "action": { "event": { "name": "card.reply" } } },
         { "id": "lost", "component": "TextField", "label": "숨은 칸", "required": true, "value": "" },
     ]))]));
-    let Some(A2UiCardView::Composed(card)) = &block.card else {
-        return assert!(!block.is_policy_allowed());
-    };
+    let card = composed(&block);
     let drafts = HashMap::from([draft(card, "TextField", 0, "좋아요")]);
     let state = card.state(&drafts);
     assert!(state.unanswered().is_empty());
@@ -671,6 +669,83 @@ root = Card(Column([Text("확인할 환경을 골라 주세요", "h2"), ChoicePi
     let card = composed(&block);
     let drafts = HashMap::from([draft(card, "ChoicePicker", 0, "b")]);
     assert!(card.state(&drafts).reply(node(card, "Button", 0)).is_some());
+}
+
+#[test]
+fn a_lone_multiple_choice_card_sends_every_pick_and_never_an_empty_one() {
+    let options =
+        r#"[{ id: "s", label: "작게" }, { id: "m", label: "보통" }, { id: "l", label: "크게" }]"#;
+    for (initial, variant) in [(r#""""#, r#", variant="multipleSelection""#), ("[]", "")] {
+        let block = express_block(&format!(
+            r#"<a2ui>
+$/sizes = {initial}
+root = Card(Column([Text("대상"), ChoicePicker({options}, $/sizes{variant}), Button(Text("보내기"), action=Event("choice.submit"))]))
+</a2ui>"#
+        ));
+        let card = composed(&block);
+        let (picker, button) = (node(card, "ChoicePicker", 0), node(card, "Button", 0));
+        let send = |raw: &str| {
+            let drafts = HashMap::from([draft(card, "ChoicePicker", 0, raw)]);
+            card.state(&drafts).reply(button)
+        };
+        let untouched = HashMap::new();
+        let first = card.state(&untouched).pick(picker, "s");
+        let one = HashMap::from([draft(card, "ChoicePicker", 0, &first)]);
+        let reply = send(&card.state(&one).pick(picker, "l")).expect("two picks");
+        assert_eq!(reply.text, "대상\n작게, 크게");
+        assert_eq!(reply.values["sizes"], "s, l");
+        assert_eq!(card.state(&untouched).reply(button), None);
+        assert_eq!(send(&card.state(&one).pick(picker, "s")), None);
+        assert_eq!(send(r#"["gone"]"#), None);
+    }
+}
+
+#[test]
+fn a_choice_card_opens_composed_only_when_the_fixed_list_would_lose_something() {
+    let choice = |picker: Value| {
+        let mut picker = picker;
+        picker["id"] = json!("p");
+        picker["component"] = json!("ChoicePicker");
+        picker["options"] = json!([{ "id": "a", "label": "가" }, { "id": "b", "label": "나" }]);
+        let mut message = bundled(json!([
+            { "id": "root", "component": "Card", "child": "col" },
+            { "id": "col", "component": "Column", "children": ["t", "p", "go"] },
+            { "id": "t", "component": "Text", "text": "대상" },
+            picker,
+            { "id": "go", "component": "Button", "label": "보내기", "action": { "event": { "name": "choice.submit" } } },
+        ]));
+        message["createSurface"]["dataModel"] = json!({ "one": "", "many": ["a"] });
+        wire_block(&json!([message]))
+    };
+    let single = choice(json!({ "value": { "@path": "/one" } }));
+    assert_eq!(
+        (single.card.as_ref(), &single.kind),
+        (None, &GenUiKind::ChoiceList)
+    );
+
+    let bound = choice(json!({ "selected": { "@path": "/many" } }));
+    let card = composed(&bound);
+    let drafts = HashMap::from([draft(card, "ChoicePicker", 0, r#"["a","b"]"#)]);
+    let untouched = HashMap::new();
+    let reply = |drafts| card.state(drafts).reply(node(card, "Button", 0));
+    assert_eq!(reply(&untouched).expect("initial").text, "대상\n가");
+    assert_eq!(reply(&drafts).expect("both").text, "대상\n가, 나");
+
+    let rule = json!([{
+        "condition": { "@call": "eq", "args": { "a": { "@path": "/one" }, "b": "b" } },
+        "message": "나를 골라 주세요",
+    }]);
+    for key in ["checks", "@checks"] {
+        let mut picker = json!({ "value": { "@path": "/one" } });
+        picker[key] = rule.clone();
+        let checked = choice(picker);
+        let card = composed(&checked);
+        let sends = |id: &str| {
+            let drafts = HashMap::from([draft(card, "ChoicePicker", 0, id)]);
+            card.state(&drafts).reply(node(card, "Button", 0)).is_some()
+        };
+        assert_eq!((sends("a"), sends("b")), (false, true), "{key}");
+    }
 }
 
 #[test]
