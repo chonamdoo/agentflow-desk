@@ -17,36 +17,6 @@ public enum UnicodeSafeText {
         return String(text.prefix(bodyCount)) + suffix
     }
 
-    /// Truncates `text` so its UTF-8 byte count never exceeds `maxBytes`, stopping on `Character` boundaries.
-    public static func truncateUTF8Bytes(
-        _ text: String,
-        maxBytes: Int,
-        suffix: String = ""
-    ) -> String {
-        guard maxBytes > 0 else { return "" }
-        if text.utf8.count <= maxBytes {
-            return text
-        }
-        let suffixBytes = suffix.utf8.count
-        let budget = suffixBytes < maxBytes ? (maxBytes - suffixBytes) : maxBytes
-        var usedBytes = 0
-        var endIndex = text.startIndex
-        for index in text.indices {
-            let nextIndex = text.index(after: index)
-            let charBytes = text[index..<nextIndex].utf8.count
-            if usedBytes + charBytes > budget {
-                break
-            }
-            usedBytes += charBytes
-            endIndex = nextIndex
-        }
-        let head = String(text[..<endIndex])
-        if suffixBytes < maxBytes, !suffix.isEmpty, head.utf8.count + suffixBytes <= maxBytes {
-            return head + suffix
-        }
-        return head
-    }
-
     /// Decodes a UTF-8 preview from raw bytes without failing if `maxBytes` lands mid-codepoint.
     public static func decodeUTF8Preview(
         _ data: Data,
@@ -159,79 +129,6 @@ public enum CalendarDateTimeValidator {
         components.year = year
         components.month = month
         components.day = day
-        return .success(components)
-    }
-
-    /// Strictly validates an ISO-8601 date-time string (`YYYY-MM-DDTHH:MM[:SS[.sss]][Z|±HH:MM]`).
-    public static func validateISODateTime(_ raw: String) -> Result<DateComponents, CalendarValidationError> {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let separatorIndex = trimmed.firstIndex(where: { $0 == "T" || $0 == "t" }) else {
-            return .failure(.invalidFormat)
-        }
-        let datePart = String(trimmed[..<separatorIndex])
-        let restStart = trimmed.index(after: separatorIndex)
-        let timeAndZone = String(trimmed[restStart...])
-        guard case .success(var components) = validateISODate(datePart) else {
-            if case .failure(let dateErr) = validateISODate(datePart) {
-                return .failure(dateErr)
-            }
-            return .failure(.invalidFormat)
-        }
-
-        let timeSlice: String
-        let tzOffsetSeconds: Int?
-        if timeAndZone.hasSuffix("Z") || timeAndZone.hasSuffix("z") {
-            timeSlice = String(timeAndZone.dropLast())
-            tzOffsetSeconds = 0
-        } else if let tzIndex = timeAndZone.lastIndex(where: { $0 == "+" || $0 == "-" }) {
-            timeSlice = String(timeAndZone[..<tzIndex])
-            let sign = timeAndZone[tzIndex] == "-" ? -1 : 1
-            let offsetPart = String(timeAndZone[timeAndZone.index(after: tzIndex)...])
-            let offsetPieces = offsetPart.split(separator: ":", omittingEmptySubsequences: false)
-            guard offsetPieces.count == 2,
-                  offsetPieces[0].count == 2, offsetPieces[1].count == 2,
-                  offsetPieces.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
-                  let tzHour = Int(offsetPieces[0]),
-                  let tzMinute = Int(offsetPieces[1]) else {
-                return .failure(.invalidFormat)
-            }
-            guard (0...23).contains(tzHour), (0...59).contains(tzMinute) else {
-                return .failure(.impossibleTimezoneOffset(hour: tzHour, minute: tzMinute))
-            }
-            tzOffsetSeconds = sign * ((tzHour * 3600) + (tzMinute * 60))
-        } else {
-            timeSlice = timeAndZone
-            tzOffsetSeconds = nil
-        }
-
-        let mainAndFraction = timeSlice.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
-        let clockStr = String(mainAndFraction[0])
-        if mainAndFraction.count == 2 {
-            let frac = mainAndFraction[1]
-            guard !frac.isEmpty, frac.allSatisfy({ $0.isASCII && $0.isNumber }) else {
-                return .failure(.invalidFormat)
-            }
-        }
-        let clockParts = clockStr.split(separator: ":", omittingEmptySubsequences: false)
-        guard clockParts.count == 2 || clockParts.count == 3,
-              clockParts[0].count == 2, clockParts[1].count == 2,
-              (clockParts.count == 2 || clockParts[2].count == 2),
-              clockParts.allSatisfy({ $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }),
-              let hour = Int(clockParts[0]),
-              let minute = Int(clockParts[1]) else {
-            return .failure(.invalidFormat)
-        }
-        let second = clockParts.count == 3 ? (Int(clockParts[2]) ?? -1) : 0
-        if case .failure(let error) = validateTime(hour: hour, minute: minute, second: second) {
-            return .failure(error)
-        }
-
-        components.hour = hour
-        components.minute = minute
-        components.second = second
-        if let tzOffsetSeconds {
-            components.timeZone = TimeZone(secondsFromGMT: tzOffsetSeconds)
-        }
         return .success(components)
     }
 }

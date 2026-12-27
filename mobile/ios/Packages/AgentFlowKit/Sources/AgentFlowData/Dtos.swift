@@ -1574,11 +1574,6 @@ public struct PatchRoutineResponseDTO: Decodable, Sendable {
     public let paused: Bool?
 }
 
-public struct DeleteRoutineResponseDTO: Decodable, Sendable {
-    public let ok: Bool?
-    public let deleted: Bool?
-}
-
 public struct RunRoutineRequestDTO: Encodable, Sendable {
     public let prompt: String?
     public init(prompt: String? = nil) {
@@ -3275,13 +3270,6 @@ public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accountCapabilitiesByProvider: [String: ProviderAccountCapabilities]?
     public let providerDisplayNames: [String: String]?
     public let mobileAllowAccountManagement: Bool?
-}
-
-public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {
-    public let providers: ProvidersSettingsDTO
-    public init(provider: String, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) {
-        self.providers = ProvidersSettingsDTO(accountFailover: [provider: ProviderAccountFailoverPolicyDTO(autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)])
-    }
 }
 
 public struct ProjectMaterialItemDTO: Decodable, Sendable {

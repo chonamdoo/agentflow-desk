@@ -210,68 +210,6 @@ public struct OfficialReleaseMetadata: Sendable, Equatable {
     }
 }
 
-public enum AppUpdateFeedDecoder {
-    private struct WirePayload: Decodable {
-        let productId: String?
-        let platform: String?
-        let channel: String?
-        let latestVersion: String?
-        let latestBuild: String?
-        let summary: String?
-        let releaseNotes: [String]?
-        let storeAvailability: String?
-    }
-
-    public static func decodeOfficialRelease(
-        from data: Data,
-        installed: InstalledAppIdentity,
-        now: Date = Date()
-    ) -> Result<OfficialReleaseMetadata, AppUpdateFailure> {
-        guard let payload = try? JSONDecoder().decode(WirePayload.self, from: data) else {
-            return .failure(.requestFailed("배포 정보 형식을 해석하지 못했어요."))
-        }
-        guard let rawProduct = payload.productId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawProduct.isEmpty,
-              let rawPlatform = payload.platform?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawPlatform.isEmpty,
-              let rawChannel = payload.channel?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let channel = AppDistributionChannel(rawValue: rawChannel) else {
-            return .failure(
-                .targetMismatch(
-                    expected: "\(installed.productId)/\(installed.platform)/\(installed.channel.rawValue)",
-                    actual: "\(payload.productId ?? "unknown")/\(payload.platform ?? "unknown")/\(payload.channel ?? "unknown")"
-                )
-            )
-        }
-        guard let latestVersion = payload.latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !latestVersion.isEmpty else {
-            return .failure(.unconfiguredFeed)
-        }
-        let availability = payload.storeAvailability
-            .flatMap(StoreAvailabilityStatus.init(rawValue:)) ?? .unverified
-        let metadata = OfficialReleaseMetadata(
-            productId: rawProduct,
-            platform: rawPlatform,
-            channel: channel,
-            latestVersion: latestVersion,
-            latestBuild: payload.latestBuild,
-            summary: payload.summary ?? "",
-            releaseNotes: payload.releaseNotes ?? [],
-            storeAvailability: availability,
-            checkedAt: now
-        )
-        guard metadata.matches(installed: installed) else {
-            return .failure(
-                .targetMismatch(
-                    expected: "\(installed.productId)/\(installed.platform)/\(installed.channel.rawValue)",
-                    actual: "\(metadata.productId)/\(metadata.platform)/\(metadata.channel.rawValue)"
-                )
-            )
-        }
-        return .success(metadata)
-    }
-}
-
 public enum SemanticVersionComparator {
     public enum PrereleaseIdentifier: Sendable, Equatable {
         case numeric(Int)
@@ -352,10 +290,6 @@ public enum SemanticVersionComparator {
         }
 
         return ParsedVersion(core: coreNumbers, prerelease: prereleaseIds)
-    }
-
-    public static func parseCore(_ raw: String) -> [Int]? {
-        parse(raw)?.core
     }
 
     public static func compare(

@@ -97,10 +97,6 @@ public enum DeskRealtimeFrameParser {
         )
     }
 
-    public static func helloSequence(from data: Data) -> Int64? {
-        helloFrame(from: data)?.seq
-    }
-
     private struct WsResyncEnvelope: Decodable {
         let type: String?
         let reason: String?

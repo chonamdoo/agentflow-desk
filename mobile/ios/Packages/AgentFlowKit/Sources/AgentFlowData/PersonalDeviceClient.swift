@@ -108,16 +108,6 @@ private struct DevicePresenceResponseDTO: Decodable, Sendable {
 }
 
 private struct PendingDeviceQueriesResponseDTO: Decodable, Sendable {
-    struct CalendarScopeDTO: Decodable, Sendable {
-        let timeZone: String
-        let start: String
-        let end: String
-    }
-
-    struct ContactScopeDTO: Decodable, Sendable {
-        let allowedFields: [String]
-    }
-
     struct ItemDTO: Decodable, Sendable {
         let requestId: String
         let deviceId: String
