@@ -2495,6 +2495,41 @@ impl FollowupSuggestionState {
     }
 }
 
+#[derive(Debug, Default)]
+struct SessionFailoverNotices {
+    by_session: HashMap<String, (String, bool)>,
+}
+
+impl SessionFailoverNotices {
+    fn record(&mut self, event: &desk_protocol::ProviderFailoverEvent) -> bool {
+        let Some(target_sid) = event.session_target_id() else {
+            return false;
+        };
+        let Some(line) = crate::failover_toast::format_failover_timeline_line(event) else {
+            return false;
+        };
+        let is_exhausted = event.reason == "all_exhausted" || event.to.is_none();
+        self.by_session
+            .insert(target_sid.to_string(), (line, is_exhausted));
+        true
+    }
+
+    fn notice_for(&self, session_id: Option<&str>) -> Option<(&str, bool)> {
+        let sid = session_id?;
+        self.by_session
+            .get(sid)
+            .map(|(line, exhausted)| (line.as_str(), *exhausted))
+    }
+
+    fn clear_session(&mut self, session_id: &str) -> bool {
+        self.by_session.remove(session_id).is_some()
+    }
+
+    fn clear_all(&mut self) {
+        self.by_session.clear();
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -2516,6 +2551,7 @@ pub struct ThreadPane {
     pub(crate) own_archive: bool,
     pub(crate) af_bound_session: Option<String>,
     inbox_notice: Option<&'static str>,
+    failover_notices: SessionFailoverNotices,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -2781,6 +2817,7 @@ impl ThreadPane {
             own_archive: false,
             af_bound_session: None,
             inbox_notice: None,
+            failover_notices: SessionFailoverNotices::default(),
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -4929,6 +4966,30 @@ impl ThreadPane {
         }
         cx.notify();
         load
+    }
+
+    pub fn record_provider_failover_event(
+        &mut self,
+        event: &desk_protocol::ProviderFailoverEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let recorded = self.failover_notices.record(event);
+        if recorded && self.session_id.as_deref() == event.session_target_id() {
+            cx.notify();
+        }
+        recorded
+    }
+
+    pub fn active_failover_notice(&self) -> Option<(&str, bool)> {
+        self.failover_notices.notice_for(self.session_id.as_deref())
+    }
+
+    pub fn clear_failover_notice_for_session(&mut self, session_id: &str) -> bool {
+        self.failover_notices.clear_session(session_id)
+    }
+
+    pub fn clear_all_failover_notices(&mut self) {
+        self.failover_notices.clear_all();
     }
 
     pub fn set_inbox_notice(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
@@ -10847,6 +10908,75 @@ impl Render for ThreadPane {
                                     detail_focus,
                                     palette.mode,
                                 )),
+                        ),
+                )
+                .flex_shrink_0(),
+            );
+        }
+
+        if let Some((failover_line, failover_exhausted)) = self.active_failover_notice() {
+            let line = failover_line.to_string();
+            let icon_color = if failover_exhausted {
+                palette.needs
+            } else {
+                palette.fg3
+            };
+            let text_color = if failover_exhausted {
+                palette.fg2
+            } else {
+                palette.fg3
+            };
+            let dismiss_sid = self.session_id.clone();
+            root = root.child(
+                centered_reading_row(
+                    div()
+                        .id("thread-provider-failover-notice")
+                        .mb(px(space::S1_5U))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(icon_svg(IconName::Alert, 13.0, Hsla::from(rgb(icon_color))))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(text_color))
+                                        .child(line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("thread-provider-failover-notice-dismiss")
+                                .flex_shrink_0()
+                                .px(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref sid) = dismiss_sid {
+                                        this.clear_failover_notice_for_session(sid);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
                         ),
                 )
                 .flex_shrink_0(),
@@ -21131,5 +21261,58 @@ mod tests {
             ),
             ("Full access", None)
         );
+    }
+
+    #[test]
+    fn provider_failover_notice_is_strictly_scoped_per_session() {
+        let make_ev = |scope: &str, target_id: &str, from: &str, to: &str| {
+            desk_protocol::ProviderFailoverEvent {
+                scope: scope.to_string(),
+                reason: "usage_limit_reached".to_string(),
+                from: desk_protocol::ProviderFailoverEndpoint {
+                    provider: "claude".to_string(),
+                    account_id: Some("a1".to_string()),
+                    account_label: Some(from.to_string()),
+                    model: None,
+                },
+                to: Some(desk_protocol::ProviderFailoverEndpoint {
+                    provider: "claude".to_string(),
+                    account_id: Some("a2".to_string()),
+                    account_label: Some(to.to_string()),
+                    model: None,
+                }),
+                resets_at: None,
+                target_id: target_id.to_string(),
+                project_id: None,
+            }
+        };
+
+        let mut notices = SessionFailoverNotices::default();
+        assert!(!notices.record(&make_ev("bot", "sess-a", "A", "B")));
+        assert_eq!(notices.notice_for(Some("sess-a")), None);
+
+        assert!(notices.record(&make_ev("session", "sess-b", "X", "Y")));
+        assert_eq!(notices.notice_for(Some("sess-a")), None);
+        assert_eq!(notices.notice_for(None), None);
+
+        assert!(notices.record(&make_ev("session", "sess-a", "A", "B")));
+        assert_eq!(
+            notices.notice_for(Some("sess-a")),
+            Some(("A 한도 도달 → B로 이어서 실행", false))
+        );
+        assert_eq!(
+            notices.notice_for(Some("sess-b")),
+            Some(("X 한도 도달 → Y로 이어서 실행", false))
+        );
+
+        assert!(notices.clear_session("sess-b"));
+        assert_eq!(notices.notice_for(Some("sess-b")), None);
+        assert_eq!(
+            notices.notice_for(Some("sess-a")),
+            Some(("A 한도 도달 → B로 이어서 실행", false))
+        );
+
+        notices.clear_all();
+        assert_eq!(notices.notice_for(Some("sess-a")), None);
     }
 }

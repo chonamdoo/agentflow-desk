@@ -1131,6 +1131,16 @@ pub enum BackendMsg {
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
+    SetProviderOwnerAutoRotate {
+        generation: u64,
+        provider_id: String,
+        enabled: bool,
+    },
+    SetProviderProactiveSwitchPct {
+        generation: u64,
+        provider_id: String,
+        pct: Option<u8>,
+    },
     OpenProviderCliUpdatesTab,
     ProviderAccountImpactStarted(
         u64,
@@ -1582,6 +1592,8 @@ impl BackendMsg {
             | Self::ProviderCliAutoUpdateSaved { generation, .. }
             | Self::ProviderCliReinstallStarted { generation, .. }
             | Self::ProviderCliReinstallResult { generation, .. }
+            | Self::SetProviderOwnerAutoRotate { generation, .. }
+            | Self::SetProviderProactiveSwitchPct { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
             | Self::PersonalAssistChanged {

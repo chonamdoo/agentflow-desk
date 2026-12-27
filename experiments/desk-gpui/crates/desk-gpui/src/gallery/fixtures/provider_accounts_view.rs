@@ -34,6 +34,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "subscription-rail", Dense, subscription_rail, || sv(&["73%", "0%", "—"]), None;
     "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
     "cli-update-tab", Typical, cli_update_tab, || sv(&["제공자 CLI 업데이트", "자동 업데이트", "설치 후 기능 확인 (버전 판정과 분리)"]), None;
+    "billing-inactive", Typical, billing_inactive, || sv(&["결제 중단", "결제 중단 · 자동 전환에서 제외됨 · 남은 계정으로 실행", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다", "15% 남음"]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -274,6 +275,43 @@ fn auth_expired(fx: &mut FixtureCx) -> GalleryView {
         ..Default::default()
     };
     state.mark_provider_auth_expired("claude");
+    view_from_state(fx, state, "")
+}
+
+fn billing_inactive(fx: &mut FixtureCx) -> GalleryView {
+    let mut inactive = acct(
+        "a-bill",
+        "claude",
+        "Claude 결제중단",
+        AccountAuthState::Ready,
+        true,
+        None,
+    );
+    inactive.status.failure_class = Some("billing_inactive".into());
+    let usable = acct(
+        "a-ok",
+        "claude",
+        "Claude 활성",
+        AccountAuthState::Ready,
+        true,
+        None,
+    );
+    let mut state = ProviderAccountsViewState {
+        registry: sample_registry(),
+        installed_providers: installed(),
+        accounts: vec![inactive, usable],
+        ..Default::default()
+    };
+    state.sync_from_settings(&serde_json::json!({
+        "providers": {
+            "accountFailover": {
+                "claude": {
+                    "ownerAutoRotate": true,
+                    "proactiveSwitchRemainingPct": 15
+                }
+            }
+        }
+    }));
     view_from_state(fx, state, "")
 }
 

@@ -604,6 +604,13 @@ fn is_forbidden_failover_probe_tag(tag: &str) -> bool {
 const ALLOWED_NO_AUTO_SWITCH_GUIDE: &str = "다른 계정으로 자동 전환하지 않습니다";
 
 #[cfg(feature = "gallery-observe")]
+const ALLOWED_OWNER_ROTATE_TERMS_NOTICE: &str =
+    "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다";
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_BILLING_INACTIVE_DETAIL: &str = "자동 전환에서 제외됨 · 남은 계정으로 실행";
+
+#[cfg(feature = "gallery-observe")]
 fn contains_raw_forbidden_failover_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     text.contains("자동 전환")
@@ -626,8 +633,11 @@ fn contains_raw_forbidden_failover_text(text: &str) -> bool {
 
 #[cfg(feature = "gallery-observe")]
 fn is_forbidden_failover_text(text: &str) -> bool {
-    text.split(ALLOWED_NO_AUTO_SWITCH_GUIDE)
-        .any(contains_raw_forbidden_failover_text)
+    let scrubbed = text
+        .replace(ALLOWED_NO_AUTO_SWITCH_GUIDE, "")
+        .replace(ALLOWED_OWNER_ROTATE_TERMS_NOTICE, "")
+        .replace(ALLOWED_BILLING_INACTIVE_DETAIL, "");
+    contains_raw_forbidden_failover_text(&scrubbed)
 }
 
 #[cfg(feature = "gallery-observe")]

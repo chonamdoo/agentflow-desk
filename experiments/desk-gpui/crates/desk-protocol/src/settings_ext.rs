@@ -240,6 +240,223 @@ pub struct ModelPickerSettings {
     pub custom: BTreeMap<String, Vec<CustomModelEntry>>,
 }
 
+pub const ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT: u8 = 1;
+pub const ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT: u8 = 50;
+pub const PROACTIVE_SWITCH_PRESET_PCTS: &[Option<u8>] = &[None, Some(10), Some(15), Some(20)];
+
+pub fn is_valid_proactive_switch_remaining_pct(pct: u8) -> bool {
+    (ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT..=ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT).contains(&pct)
+}
+
+pub fn is_valid_account_failover_provider_key(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 64 || raw != raw.trim() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return false;
+    }
+    af_protocol::normalize_provider_key(raw) == raw
+}
+
+fn parse_fail_closed_proactive_pct(value: &Value) -> Option<u8> {
+    value
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|&pct| is_valid_proactive_switch_remaining_pct(pct))
+}
+
+fn deserialize_fail_closed_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+fn deserialize_proactive_switch_remaining_pct<'de, D>(
+    deserializer: D,
+) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(parse_fail_closed_proactive_pct(&value))
+}
+
+fn is_legacy_account_failover_key(key: &str) -> bool {
+    matches!(
+        key,
+        "autoSwitchOnLimit" | "autoDowngradeModelOnLimit" | "fallbackModels"
+    )
+}
+
+fn parse_account_failover_policy(value: &Value) -> Option<ProviderAccountFailoverPolicy> {
+    let obj = value.as_object()?;
+    let owner_auto_rotate = obj
+        .get("ownerAutoRotate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let proactive_switch_remaining_pct = obj
+        .get("proactiveSwitchRemainingPct")
+        .and_then(parse_fail_closed_proactive_pct);
+    let backup_account_ids = if owner_auto_rotate {
+        obj.get("backupAccountIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut out = Vec::new();
+                for id in arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !out.iter().any(|existing: &String| existing == id) {
+                        out.push(id.to_string());
+                    }
+                }
+                out
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut extra = BTreeMap::new();
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "ownerAutoRotate" | "proactiveSwitchRemainingPct" | "backupAccountIds"
+        ) || is_legacy_account_failover_key(k)
+        {
+            continue;
+        }
+        extra.insert(k.clone(), v.clone());
+    }
+    let policy = ProviderAccountFailoverPolicy {
+        owner_auto_rotate,
+        proactive_switch_remaining_pct,
+        backup_account_ids,
+        extra,
+    };
+    policy.has_active_content().then_some(policy)
+}
+
+fn deserialize_account_failover_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ProviderAccountFailoverPolicy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let Some(map) = value.as_object() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (raw_key, raw_val) in map {
+        if !is_valid_account_failover_provider_key(raw_key) {
+            continue;
+        }
+        if let Some(policy) = parse_account_failover_policy(raw_val) {
+            out.insert(raw_key.clone(), policy);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountFailoverPolicy {
+    #[serde(default, deserialize_with = "deserialize_fail_closed_bool")]
+    pub owner_auto_rotate: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_proactive_switch_remaining_pct"
+    )]
+    pub proactive_switch_remaining_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_account_ids: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ProviderAccountFailoverPolicy {
+    pub fn has_active_content(&self) -> bool {
+        self.owner_auto_rotate
+            || self.proactive_switch_remaining_pct.is_some()
+            || !self.backup_account_ids.is_empty()
+            || !self.extra.is_empty()
+    }
+}
+
+pub fn build_account_failover_settings_patch(
+    existing_providers: Option<&Value>,
+    provider: &str,
+    owner_auto_rotate: bool,
+    proactive_switch_remaining_pct: Option<u8>,
+) -> Result<Value, String> {
+    if !is_valid_account_failover_provider_key(provider) {
+        return Err(format!("Unsupported provider '{provider}'"));
+    }
+    let canonical = provider.to_string();
+    if let Some(pct) = proactive_switch_remaining_pct
+        && !is_valid_proactive_switch_remaining_pct(pct)
+    {
+        return Err(format!(
+            "proactiveSwitchRemainingPct must be null or {ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT}..={ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT}"
+        ));
+    }
+    let mut entry = serde_json::Map::new();
+    if let Some(existing_entry) = existing_providers
+        .and_then(|p| p.get("accountFailover"))
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.get(&canonical).or_else(|| {
+                m.iter()
+                    .find(|(k, _)| af_protocol::normalize_provider_key(k) == canonical)
+                    .map(|(_, v)| v)
+            })
+        })
+        .and_then(Value::as_object)
+    {
+        for (k, v) in existing_entry {
+            if matches!(
+                k.as_str(),
+                "ownerAutoRotate" | "proactiveSwitchRemainingPct"
+            ) || is_legacy_account_failover_key(k)
+            {
+                continue;
+            }
+            if k == "backupAccountIds" && !owner_auto_rotate {
+                continue;
+            }
+            entry.insert(k.clone(), v.clone());
+        }
+    }
+    entry.insert(
+        "ownerAutoRotate".to_string(),
+        Value::Bool(owner_auto_rotate),
+    );
+    entry.insert(
+        "proactiveSwitchRemainingPct".to_string(),
+        match proactive_switch_remaining_pct {
+            Some(pct) => Value::Number(pct.into()),
+            None => Value::Null,
+        },
+    );
+    let mut failover_map = serde_json::Map::new();
+    failover_map.insert(canonical, Value::Object(entry));
+    let mut providers_map = serde_json::Map::new();
+    providers_map.insert("accountFailover".to_string(), Value::Object(failover_map));
+    Ok(json!({ "providers": Value::Object(providers_map) }))
+}
+
 /// Provider routing, disabled list, and HTTP endpoint allowlist under `settings.providers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,6 +483,12 @@ pub struct ProvidersSettings {
     pub disabled: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub http_endpoint_hosts: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_account_failover_map"
+    )]
+    pub account_failover: BTreeMap<String, ProviderAccountFailoverPolicy>,
 }
 
 impl Default for ProvidersSettings {
@@ -282,6 +505,7 @@ impl Default for ProvidersSettings {
             return_on_reset: false,
             disabled: Vec::new(),
             http_endpoint_hosts: Vec::new(),
+            account_failover: BTreeMap::new(),
         }
     }
 }
@@ -304,6 +528,22 @@ impl ProvidersSettings {
             return legacy.clone();
         }
         primary.clone()
+    }
+
+    pub fn account_failover_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
+        let canonical = af_protocol::normalize_provider_key(provider);
+        self.account_failover.get(&canonical)
+    }
+
+    pub fn owner_auto_rotate_for(&self, provider: &str) -> bool {
+        self.account_failover_for(provider)
+            .is_some_and(|policy| policy.owner_auto_rotate)
+    }
+
+    pub fn proactive_switch_remaining_pct_for(&self, provider: &str) -> Option<u8> {
+        self.account_failover_for(provider)
+            .and_then(|policy| policy.proactive_switch_remaining_pct)
+            .filter(|&pct| is_valid_proactive_switch_remaining_pct(pct))
     }
 }
 
@@ -2190,5 +2430,155 @@ mod tests {
             }
         }));
         assert!(!disabled.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn account_failover_owner_opt_in_roundtrips_and_fails_closed() {
+        let doc = SettingsDocument::from_snapshot_value(&json!({
+            "providers": {
+                "default": "codex",
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["legacy-1"]
+                    },
+                    "codex": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 15,
+                        "backupAccountIds": ["c2", "c2", " c3 ", ""],
+                        "futureFlag": "keep"
+                    },
+                    "fourth_cli": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 20
+                    },
+                    "bad_pct_zero": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 0
+                    },
+                    "bad_pct_high": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 51
+                    },
+                    "bad_pct_neg": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": -5
+                    },
+                    "bad_pct_str": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": "15"
+                    },
+                    "bad_pct_float": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 15.5
+                    },
+                    "bad_bool": {
+                        "ownerAutoRotate": "yes",
+                        "proactiveSwitchRemainingPct": 10
+                    },
+                    "BadKey": {
+                        "ownerAutoRotate": true
+                    }
+                }
+            }
+        }));
+
+        assert!(!doc.providers.owner_auto_rotate_for("claude"));
+        assert_eq!(doc.providers.account_failover_for("claude"), None);
+
+        assert!(doc.providers.owner_auto_rotate_for("codex"));
+        assert_eq!(
+            doc.providers.proactive_switch_remaining_pct_for("codex"),
+            Some(15)
+        );
+        let codex = doc.providers.account_failover_for("codex").unwrap();
+        assert_eq!(codex.backup_account_ids, vec!["c2", "c3"]);
+        assert_eq!(codex.extra.get("futureFlag"), Some(&json!("keep")));
+
+        assert!(doc.providers.owner_auto_rotate_for("fourth_cli"));
+        assert_eq!(
+            doc.providers
+                .proactive_switch_remaining_pct_for("fourth_cli"),
+            Some(20)
+        );
+
+        for key in [
+            "bad_pct_zero",
+            "bad_pct_high",
+            "bad_pct_neg",
+            "bad_pct_str",
+            "bad_pct_float",
+        ] {
+            assert!(doc.providers.owner_auto_rotate_for(key), "{key}");
+            assert_eq!(
+                doc.providers.proactive_switch_remaining_pct_for(key),
+                None,
+                "{key}"
+            );
+        }
+
+        assert!(!doc.providers.owner_auto_rotate_for("bad_bool"));
+        assert_eq!(
+            doc.providers
+                .account_failover_for("bad_bool")
+                .unwrap()
+                .backup_account_ids,
+            Vec::<String>::new()
+        );
+        assert_eq!(doc.providers.account_failover_for("BadKey"), None);
+
+        let serialized = serde_json::to_value(&doc).unwrap();
+        let roundtripped: SettingsDocument = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            roundtripped.providers.account_failover,
+            doc.providers.account_failover
+        );
+    }
+
+    #[test]
+    fn build_account_failover_settings_patch_preserves_unknown_keys_and_validates_inputs() {
+        let existing = json!({
+            "default": "claude",
+            "accountFailover": {
+                "fourth_cli": {
+                    "ownerAutoRotate": true,
+                    "autoSwitchOnLimit": true,
+                    "backupAccountIds": ["b1"],
+                    "futureField": { "v": 1 }
+                },
+                "codex": {
+                    "ownerAutoRotate": true,
+                    "proactiveSwitchRemainingPct": 10
+                }
+            }
+        });
+
+        let patch_on =
+            build_account_failover_settings_patch(Some(&existing), "fourth_cli", true, Some(15))
+                .unwrap();
+        let entry = &patch_on["providers"]["accountFailover"]["fourth_cli"];
+        assert_eq!(entry["ownerAutoRotate"], json!(true));
+        assert_eq!(entry["proactiveSwitchRemainingPct"], json!(15));
+        assert_eq!(entry["backupAccountIds"], json!(["b1"]));
+        assert_eq!(entry["futureField"], json!({ "v": 1 }));
+        assert!(entry.get("autoSwitchOnLimit").is_none());
+        assert!(
+            patch_on["providers"]["accountFailover"]
+                .get("codex")
+                .is_none()
+        );
+
+        let patch_null =
+            build_account_failover_settings_patch(Some(&existing), "fourth_cli", false, None)
+                .unwrap();
+        let off_entry = &patch_null["providers"]["accountFailover"]["fourth_cli"];
+        assert_eq!(off_entry["ownerAutoRotate"], json!(false));
+        assert_eq!(off_entry["proactiveSwitchRemainingPct"], Value::Null);
+        assert!(off_entry.get("backupAccountIds").is_none());
+        assert_eq!(off_entry["futureField"], json!({ "v": 1 }));
+
+        assert!(build_account_failover_settings_patch(None, "BadKey", true, Some(10)).is_err());
+        assert!(build_account_failover_settings_patch(None, "fourth_cli", true, Some(0)).is_err());
+        assert!(build_account_failover_settings_patch(None, "fourth_cli", true, Some(51)).is_err());
     }
 }

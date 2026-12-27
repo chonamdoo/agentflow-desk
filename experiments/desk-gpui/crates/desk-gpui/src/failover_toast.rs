@@ -19,19 +19,27 @@ pub struct FailoverToastState {
     pub timer: HoverPausableTimer,
 }
 
+pub fn format_failover_timeline_line(event: &ProviderFailoverEvent) -> Option<String> {
+    let from_name = event.from.display_label();
+    if event.reason == "all_exhausted" || event.to.is_none() {
+        return Some(format!("{from_name} 한도 도달 · 전환 가능한 계정 없음"));
+    }
+    let to = event.to.as_ref()?;
+    let to_name = to.display_label();
+    Some(format!("{from_name} 한도 도달 → {to_name}로 이어서 실행"))
+}
+
 impl FailoverToastState {
     pub fn from_event(event: ProviderFailoverEvent, now_ms: u64) -> Self {
-        let from_name = event
-            .from
-            .account_label
+        let from_name = event.from.display_label();
+        let clean_reset = event
+            .resets_at
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&event.from.provider);
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let (title, detail, tone) = if event.reason == "all_exhausted" || event.to.is_none() {
-            let reset_part = event
-                .resets_at
-                .as_deref()
+            let reset_part = clean_reset
                 .map(|r| format!(" · 초기화 예상 {r}"))
                 .unwrap_or_default();
             (
@@ -42,14 +50,8 @@ impl FailoverToastState {
                 StatusTone::Needs,
             )
         } else if let Some(to) = &event.to {
-            let to_name = to
-                .account_label
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&to.provider);
-            let reset_part = event
-                .resets_at
-                .as_deref()
+            let to_name = to.display_label();
+            let reset_part = clean_reset
                 .map(|r| format!(" (초기화: {r})"))
                 .unwrap_or_default();
             (
@@ -235,5 +237,62 @@ mod tests {
         hovered.set_hovered(false, 25_000);
         assert!(!hovered.is_expired(29_000));
         assert!(hovered.is_expired(32_000));
+    }
+
+    #[test]
+    fn format_failover_timeline_line_handles_labels_fallbacks_and_exhausted() {
+        let switched = ProviderFailoverEvent {
+            scope: "session".to_string(),
+            reason: "usage_limit_reached".to_string(),
+            from: ProviderFailoverEndpoint {
+                provider: "claude".to_string(),
+                account_id: Some("a1".to_string()),
+                account_label: Some("계정 A".to_string()),
+                model: None,
+            },
+            to: Some(ProviderFailoverEndpoint {
+                provider: "claude".to_string(),
+                account_id: Some("a2".to_string()),
+                account_label: Some("계정 B".to_string()),
+                model: None,
+            }),
+            resets_at: None,
+            target_id: "sess-1".to_string(),
+            project_id: None,
+        };
+        assert_eq!(
+            format_failover_timeline_line(&switched).as_deref(),
+            Some("계정 A 한도 도달 → 계정 B로 이어서 실행")
+        );
+
+        let fallback = ProviderFailoverEvent {
+            from: ProviderFailoverEndpoint {
+                provider: "fourth_cli".to_string(),
+                account_id: Some("id-a".to_string()),
+                account_label: Some("  ".to_string()),
+                model: None,
+            },
+            to: Some(ProviderFailoverEndpoint {
+                provider: "fourth_cli".to_string(),
+                account_id: None,
+                account_label: None,
+                model: None,
+            }),
+            ..switched
+        };
+        assert_eq!(
+            format_failover_timeline_line(&fallback).as_deref(),
+            Some("id-a 한도 도달 → fourth_cli로 이어서 실행")
+        );
+
+        let exhausted = ProviderFailoverEvent {
+            reason: "all_exhausted".to_string(),
+            to: None,
+            ..fallback
+        };
+        assert_eq!(
+            format_failover_timeline_line(&exhausted).as_deref(),
+            Some("id-a 한도 도달 · 전환 가능한 계정 없음")
+        );
     }
 }

@@ -442,6 +442,14 @@ impl Default for AutoFailoverScopes {
     }
 }
 
+pub const BILLING_INACTIVE_FAILURE_CLASS: &str = "billing_inactive";
+
+pub fn is_billing_inactive_failure_class(failure_class: Option<&str>) -> bool {
+    failure_class
+        .map(str::trim)
+        .is_some_and(|fc| fc.eq_ignore_ascii_case(BILLING_INACTIVE_FAILURE_CLASS))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderFailoverEndpoint {
@@ -452,6 +460,26 @@ pub struct ProviderFailoverEndpoint {
     pub account_label: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+}
+
+impl ProviderFailoverEndpoint {
+    pub fn display_label(&self) -> &str {
+        self.account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                let prov = self.provider.trim();
+                (!prov.is_empty()).then_some(prov)
+            })
+            .unwrap_or("계정")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +495,14 @@ pub struct ProviderFailoverEvent {
     pub target_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
+}
+
+impl ProviderFailoverEvent {
+    pub fn session_target_id(&self) -> Option<&str> {
+        (self.scope.trim() == "session")
+            .then_some(self.target_id.trim())
+            .filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -495,11 +531,33 @@ pub fn is_manual_refresh_only_provider(
     registry.is_manual_refresh_only(provider_kind, account_id)
 }
 
+fn sanitize_failover_label(label: &mut Option<String>) {
+    *label = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+}
+
+fn sanitize_failover_resets_at(resets_at: &mut Option<String>) {
+    *resets_at = resets_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+        .map(ToString::to_string);
+}
+
 pub fn parse_provider_failover_event(raw: &RawEventEnvelope) -> Option<ProviderFailoverEvent> {
     if raw.event_type != "provider.failover" {
         return None;
     }
-    serde_json::from_value(raw.payload.clone()).ok()
+    let mut event: ProviderFailoverEvent = serde_json::from_value(raw.payload.clone()).ok()?;
+    sanitize_failover_label(&mut event.from.account_label);
+    if let Some(to) = event.to.as_mut() {
+        sanitize_failover_label(&mut to.account_label);
+    }
+    sanitize_failover_resets_at(&mut event.resets_at);
+    Some(event)
 }
 
 impl DeskClient {
@@ -1063,5 +1121,59 @@ mod tests {
         let parsed_api_key: CreateProviderAccountRequest =
             serde_json::from_value(api_key_json).unwrap();
         assert_eq!(parsed_api_key, api_key);
+    }
+
+    #[test]
+    fn provider_failover_event_sanitizes_labels_resets_at_and_session_scope() {
+        assert!(is_billing_inactive_failure_class(Some("billing_inactive")));
+        assert!(is_billing_inactive_failure_class(Some(
+            " Billing_Inactive "
+        )));
+        assert!(!is_billing_inactive_failure_class(Some(
+            "subscription_limit_exhausted"
+        )));
+        assert!(!is_billing_inactive_failure_class(None));
+
+        let raw = RawEventEnvelope {
+            seq: 42,
+            session_id: Some("sess-1".to_string()),
+            ts: "2026-12-27T01:00:00Z".to_string(),
+            event_type: "provider.failover".to_string(),
+            payload: json!({
+                "scope": "session",
+                "reason": "usage_limit_reached",
+                "from": { "provider": "fourth_cli", "accountId": "a1", "accountLabel": "   " },
+                "to": { "provider": "fourth_cli", "accountId": null, "accountLabel": "" },
+                "resetsAt": "not-a-timestamp",
+                "targetId": "sess-1",
+                "projectId": "p1",
+                "title": "ignored",
+                "body": "ignored"
+            }),
+        };
+        let parsed = parse_provider_failover_event(&raw).unwrap();
+        assert_eq!(parsed.session_target_id(), Some("sess-1"));
+        assert_eq!(parsed.from.account_label, None);
+        assert_eq!(parsed.from.display_label(), "a1");
+        assert_eq!(parsed.to.as_ref().unwrap().display_label(), "fourth_cli");
+        assert_eq!(parsed.resets_at, None);
+
+        let valid_reset = RawEventEnvelope {
+            payload: json!({
+                "scope": "bot",
+                "reason": "usage_limit",
+                "from": { "provider": "claude", "accountLabel": "계정 A" },
+                "to": { "provider": "claude", "accountLabel": "계정 B" },
+                "resetsAt": "2026-12-27T03:00:00Z",
+                "targetId": "bot:main"
+            }),
+            ..raw
+        };
+        let parsed_bot = parse_provider_failover_event(&valid_reset).unwrap();
+        assert_eq!(parsed_bot.session_target_id(), None);
+        assert_eq!(
+            parsed_bot.resets_at.as_deref(),
+            Some("2026-12-27T03:00:00Z")
+        );
     }
 }

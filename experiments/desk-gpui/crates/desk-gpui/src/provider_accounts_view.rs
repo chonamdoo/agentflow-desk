@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AccountVerificationState, CapabilityId,
-    HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountImpactResponse,
-    ProviderAccountWithStatus, ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo,
-    ProviderRegistry, RateLimitWindow, Snapshot, is_capability_available,
+    HostDeploymentKind, PROACTIVE_SWITCH_PRESET_PCTS, ProviderAccountAuthMode,
+    ProviderAccountFailoverPolicy, ProviderAccountImpactResponse, ProviderAccountWithStatus,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry,
+    RateLimitWindow, SettingsDocument, Snapshot, build_account_failover_settings_patch,
+    is_billing_inactive_failure_class, is_capability_available,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
@@ -156,6 +158,12 @@ pub struct AccountImpactDialogState {
     pub error: Option<String>,
 }
 
+pub const OWNER_AUTO_ROTATE_TERMS_NOTICE: &str =
+    "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다";
+pub const BILLING_INACTIVE_BADGE_LABEL: &str = "결제 중단";
+pub const BILLING_INACTIVE_DETAIL: &str = "자동 전환에서 제외됨 · 남은 계정으로 실행";
+pub const NO_USABLE_ACCOUNTS_LABEL: &str = "사용 가능한 계정 없음";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAccountRecoveryKind {
     Transient,
@@ -165,6 +173,7 @@ pub enum ProviderAccountRecoveryKind {
     DeviceRevoked,
     UsageFailed,
     LimitExhausted,
+    BillingInactive,
     Unsupported,
 }
 
@@ -342,6 +351,15 @@ pub fn classify_account_recovery(
         .unwrap_or(0);
     let dedupe_key = format!("{}:{auth_gen}", item.account.id);
     match item.status.failure_class.as_deref() {
+        Some(fc) if is_billing_inactive_failure_class(Some(fc)) => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::BillingInactive,
+                dedupe_key,
+                title: BILLING_INACTIVE_BADGE_LABEL.to_string(),
+                detail: BILLING_INACTIVE_DETAIL.to_string(),
+                allow_cli_relogin: false,
+            });
+        }
         Some("mobile_unpaired") => {
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::DeviceRevoked,
@@ -545,6 +563,14 @@ pub enum ProviderSettingsAction {
         provider_id: String,
         enabled: bool,
     },
+    SetOwnerAutoRotate {
+        provider_id: String,
+        enabled: bool,
+    },
+    SetProactiveSwitchRemainingPct {
+        provider_id: String,
+        pct: Option<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +611,8 @@ pub struct ProviderAccountsViewState {
     pub cli_update_fetched_providers: HashSet<String>,
     pub cli_update_errors: BTreeMap<String, String>,
     pub cli_reinstalling_root: Option<String>,
+    pub account_failover: BTreeMap<String, ProviderAccountFailoverPolicy>,
+    pub raw_providers_settings: Option<Value>,
 }
 
 impl Default for ProviderAccountsViewState {
@@ -626,6 +654,8 @@ impl Default for ProviderAccountsViewState {
             cli_reinstalling_root: None,
             cli_update_fetched_generation: None,
             cli_update_fetched_providers: HashSet::new(),
+            account_failover: BTreeMap::new(),
+            raw_providers_settings: None,
         }
     }
 }
@@ -780,6 +810,9 @@ impl ProviderAccountsViewState {
 
     pub fn sync_from_settings(&mut self, settings: &Value) {
         self.disabled_providers = extract_disabled_providers_from_settings(settings);
+        self.raw_providers_settings = settings.get("providers").cloned();
+        let doc = SettingsDocument::from_snapshot_value(settings);
+        self.account_failover = doc.providers.account_failover;
         self.cli_auto_update_settings = settings
             .get("providers")
             .and_then(|p| p.get("cliAutoUpdate"))
@@ -793,6 +826,79 @@ impl ProviderAccountsViewState {
                     .collect()
             })
             .unwrap_or_default();
+    }
+
+    pub fn sync_account_failover_from_settings_doc(&mut self, doc: &SettingsDocument) {
+        self.account_failover = doc.providers.account_failover.clone();
+    }
+
+    pub fn owner_auto_rotate_for(&self, provider_id: &str) -> bool {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.account_failover
+            .get(&canonical)
+            .is_some_and(|policy| policy.owner_auto_rotate)
+    }
+
+    pub fn proactive_switch_remaining_pct_for(&self, provider_id: &str) -> Option<u8> {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.account_failover
+            .get(&canonical)
+            .and_then(|policy| policy.proactive_switch_remaining_pct)
+    }
+
+    pub fn provider_account_failover_patch(
+        &self,
+        provider_id: &str,
+        owner_auto_rotate: bool,
+        proactive_switch_remaining_pct: Option<u8>,
+    ) -> Result<Value, String> {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        build_account_failover_settings_patch(
+            self.raw_providers_settings.as_ref(),
+            &canonical,
+            owner_auto_rotate,
+            proactive_switch_remaining_pct,
+        )
+    }
+
+    pub fn is_account_usable(item: &ProviderAccountWithStatus) -> bool {
+        if !item.account.enabled || item.account.archived_at.is_some() {
+            return false;
+        }
+        if is_billing_inactive_failure_class(item.status.failure_class.as_deref()) {
+            return false;
+        }
+        matches!(
+            item.status.auth_state,
+            AccountAuthState::Ready | AccountAuthState::Expiring
+        ) || (item.status.auth_state == AccountAuthState::Unknown
+            && item.account.auth_mode == ProviderAccountAuthMode::LocalNone)
+    }
+
+    pub fn usable_account_count_for_provider(&self, provider_id: &str) -> usize {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.accounts
+            .iter()
+            .filter(|item| {
+                self.registry.normalize_or_raw(&item.account.provider_kind) == canonical
+                    && Self::is_account_usable(item)
+            })
+            .count()
+    }
+
+    pub fn has_billing_inactive_account_for_provider(&self, provider_id: &str) -> bool {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.accounts.iter().any(|item| {
+            item.account.enabled
+                && item.account.archived_at.is_none()
+                && self.registry.normalize_or_raw(&item.account.provider_kind) == canonical
+                && is_billing_inactive_failure_class(item.status.failure_class.as_deref())
+        })
+    }
+
+    pub fn should_show_no_usable_accounts_danger(&self, provider_id: &str) -> bool {
+        self.has_billing_inactive_account_for_provider(provider_id)
+            && self.usable_account_count_for_provider(provider_id) == 0
     }
 
     pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
@@ -942,6 +1048,7 @@ impl ProviderAccountsViewState {
             if !item.account.enabled
                 || item.account.archived_at.is_some()
                 || self.is_provider_disabled(&item.account.provider_kind)
+                || is_billing_inactive_failure_class(item.status.failure_class.as_deref())
             {
                 continue;
             }
@@ -1977,7 +2084,13 @@ fn render_provider_accounts_settings_observed_internal(
             let is_active_account = active_ids.contains(acct.id.as_str());
             let is_manual_only =
                 is_manual_refresh_only_provider(&state.registry, &acct.provider_kind);
-            let (badge_label, badge_tone) = auth_state_badge(status.auth_state);
+            let is_billing_inactive =
+                is_billing_inactive_failure_class(status.failure_class.as_deref());
+            let (badge_label, badge_tone) = if is_billing_inactive {
+                (BILLING_INACTIVE_BADGE_LABEL, StatusTone::Idle)
+            } else {
+                auth_state_badge(status.auth_state)
+            };
             let windows =
                 quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
             let quota_copy = account_quota_detail_with_mode(
@@ -2141,9 +2254,8 @@ fn render_provider_accounts_settings_observed_internal(
                                     ProviderAccountRecoveryKind::LimitExhausted
                                     | ProviderAccountRecoveryKind::Transient
                                     | ProviderAccountRecoveryKind::UsageFailed => palette.needs,
-                                    ProviderAccountRecoveryKind::Unsupported => {
-                                        palette.text_tertiary
-                                    }
+                                    ProviderAccountRecoveryKind::BillingInactive
+                                    | ProviderAccountRecoveryKind::Unsupported => palette.fg3,
                                 };
                                 col.child(
                                     div()
@@ -2163,16 +2275,19 @@ fn render_provider_accounts_settings_observed_internal(
                                 .filter(|s| !s.is_empty())
                                 .map(ToString::to_string),
                             |col, err_msg| {
-                                let err_color = match status.auth_state {
-                                    AccountAuthState::Error | AccountAuthState::MissingKey => {
-                                        palette.failed
+                                let err_color = if is_billing_inactive {
+                                    palette.fg3
+                                } else {
+                                    match status.auth_state {
+                                        AccountAuthState::Error | AccountAuthState::MissingKey => {
+                                            palette.failed
+                                        }
+                                        AccountAuthState::NeedsLogin
+                                        | AccountAuthState::Expiring => palette.needs,
+                                        AccountAuthState::Ready
+                                        | AccountAuthState::NotConnected
+                                        | AccountAuthState::Unknown => palette.text_tertiary,
                                     }
-                                    AccountAuthState::NeedsLogin | AccountAuthState::Expiring => {
-                                        palette.needs
-                                    }
-                                    AccountAuthState::Ready
-                                    | AccountAuthState::NotConnected
-                                    | AccountAuthState::Unknown => palette.text_tertiary,
                                 };
                                 col.child(
                                     div()
@@ -2926,6 +3041,138 @@ fn render_provider_accounts_settings_observed_internal(
             );
         }
         providers_card = providers_card.child(row);
+        if state.should_show_no_usable_accounts_danger(&item.id) {
+            providers_card = providers_card.child(
+                div()
+                    .id(("provider-no-usable-accounts", idx))
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(NO_USABLE_ACCOUNTS_LABEL),
+            );
+        }
+        let owner_rotate_enabled = state.owner_auto_rotate_for(&item.id);
+        let proactive_pct = state.proactive_switch_remaining_pct_for(&item.id);
+        let rotate_cb = on_action.clone();
+        let rotate_pid = item.id.clone();
+        let mut rotation_box = div()
+            .id(("provider-owner-rotate-panel", idx))
+            .w_full()
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                render_wrap_row_between()
+                    .child(
+                        div()
+                            .min_w(px(dim::legacy::D160))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child("소유자 본인 계정 자동 순환"),
+                            )
+                            .child(
+                                div()
+                                    .id(("provider-owner-rotate-terms", idx))
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(OWNER_AUTO_ROTATE_TERMS_NOTICE),
+                            ),
+                    )
+                    .child(
+                        crate::ui_components::render_settings_switch(
+                            ("provider-owner-rotate-toggle", idx),
+                            &format!("{} · 소유자 본인 계정 자동 순환", item.display_name),
+                            owner_rotate_enabled,
+                            palette,
+                        )
+                        .on_click(move |_, _, _| {
+                            rotate_cb(ProviderSettingsAction::SetOwnerAutoRotate {
+                                provider_id: rotate_pid.clone(),
+                                enabled: !owner_rotate_enabled,
+                            });
+                        }),
+                    ),
+            );
+        if owner_rotate_enabled {
+            let mut preset_row = render_wrap_row_tight().child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child("전환 시점"),
+            );
+            for &preset in PROACTIVE_SWITCH_PRESET_PCTS {
+                let selected = proactive_pct == preset;
+                let preset_id = match preset {
+                    None => "provider-owner-rotate-pct-0",
+                    Some(10) => "provider-owner-rotate-pct-10",
+                    Some(15) => "provider-owner-rotate-pct-15",
+                    Some(20) => "provider-owner-rotate-pct-20",
+                    Some(_) => "provider-owner-rotate-pct-other",
+                };
+                let label = match preset {
+                    None => "0% 도달 시".to_string(),
+                    Some(v) => format!("{v}% 남음"),
+                };
+                let pct_cb = on_action.clone();
+                let pct_pid = item.id.clone();
+                preset_row = preset_row.child(
+                    div()
+                        .id((preset_id, idx))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::PILL))
+                        .bg(if selected {
+                            palette.tint_bg(palette.running)
+                        } else {
+                            rgb(palette.s3).into()
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            palette.tint_border(palette.running)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if selected { palette.fg } else { palette.fg2 }))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            pct_cb(ProviderSettingsAction::SetProactiveSwitchRemainingPct {
+                                provider_id: pct_pid.clone(),
+                                pct: preset,
+                            });
+                        })
+                        .child(label),
+                );
+            }
+            rotation_box = rotation_box.child(preset_row);
+        }
+        providers_card = providers_card.child(rotation_box);
         if let Some(cli_status) = cli_status.filter(|_| inline_update.is_none()) {
             providers_card = providers_card.child(
                 crate::provider_cli_update_view::render_provider_cli_update_row(
@@ -5149,5 +5396,104 @@ exit 1
                 name: "Next".to_string(),
             });
         assert!(impact_snapshot_changed(&base, &with_extra_project));
+    }
+
+    #[test]
+    fn billing_inactive_is_neutral_when_sibling_usable_and_danger_only_at_zero_usable() {
+        let mut billing = mk_acct(
+            "fc-1",
+            "fourth_cli",
+            "계정 1",
+            AccountAuthState::Ready,
+            true,
+        );
+        billing.status.failure_class = Some("billing_inactive".to_string());
+        let usable = mk_acct(
+            "fc-2",
+            "fourth_cli",
+            "계정 2",
+            AccountAuthState::Ready,
+            true,
+        );
+
+        let guide = classify_account_recovery(&billing, "Fourth CLI", &[&billing, &usable], false)
+            .expect("billing guide");
+        assert_eq!(guide.kind, ProviderAccountRecoveryKind::BillingInactive);
+        assert_eq!(guide.title, BILLING_INACTIVE_BADGE_LABEL);
+        assert_eq!(guide.detail, BILLING_INACTIVE_DETAIL);
+        assert!(!guide.allow_cli_relogin);
+
+        let mut two_accounts = ProviderAccountsViewState {
+            accounts: vec![billing.clone(), usable],
+            ..Default::default()
+        };
+        assert_eq!(
+            two_accounts.usable_account_count_for_provider("fourth_cli"),
+            1
+        );
+        assert!(two_accounts.has_billing_inactive_account_for_provider("fourth_cli"));
+        assert!(!two_accounts.should_show_no_usable_accounts_danger("fourth_cli"));
+        assert_eq!(
+            two_accounts
+                .active_account_ids_by_provider()
+                .get("fourth_cli")
+                .map(String::as_str),
+            Some("fc-2")
+        );
+
+        two_accounts.accounts.pop();
+        assert_eq!(
+            two_accounts.usable_account_count_for_provider("fourth_cli"),
+            0
+        );
+        assert!(two_accounts.should_show_no_usable_accounts_danger("fourth_cli"));
+        assert!(
+            !two_accounts
+                .active_account_ids_by_provider()
+                .contains_key("fourth_cli")
+        );
+    }
+
+    #[test]
+    fn owner_auto_rotate_sync_and_patch_preserve_unknown_keys_for_any_provider() {
+        let mut state = ProviderAccountsViewState::default();
+        state.sync_from_settings(&serde_json::json!({
+            "providers": {
+                "default": "fourth_cli",
+                "accountFailover": {
+                    "fourth_cli": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 15,
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["fc-2"],
+                        "customKey": "preserve-me"
+                    },
+                    "codex": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 20
+                    }
+                }
+            }
+        }));
+        assert!(state.owner_auto_rotate_for("fourth_cli"));
+        assert_eq!(
+            state.proactive_switch_remaining_pct_for("fourth_cli"),
+            Some(15)
+        );
+        assert!(state.owner_auto_rotate_for("codex"));
+
+        let patch = state
+            .provider_account_failover_patch("fourth_cli", true, None)
+            .expect("valid patch");
+        let entry = &patch["providers"]["accountFailover"]["fourth_cli"];
+        assert_eq!(entry["ownerAutoRotate"], serde_json::json!(true));
+        assert_eq!(
+            entry["proactiveSwitchRemainingPct"],
+            serde_json::Value::Null
+        );
+        assert_eq!(entry["customKey"], serde_json::json!("preserve-me"));
+        assert_eq!(entry["backupAccountIds"], serde_json::json!(["fc-2"]));
+        assert!(entry.get("autoSwitchOnLimit").is_none());
+        assert!(patch["providers"]["accountFailover"].get("codex").is_none());
     }
 }
