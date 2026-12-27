@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, SavedChatAttachment,
-    register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
-    rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
+    AttachmentError, PendingUploads, register_saved_attachments_as_artifacts_on_db,
+    rehydrate_saved_attachments, rehydrate_saved_attachments_from_body, stage_session_uploads,
+    validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -1629,33 +1629,39 @@ fn find_last_user_prompt(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,
-) -> (
-    String,
-    Vec<SavedChatAttachment>,
-    crate::policy_shadow::TurnProvenance,
-) {
-    if let Ok(mut messages) = db.list_items(session_id) {
-        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
-        let received_last = messages.iter().map(|rec| &rec.created_at).max();
-        for rec in messages.iter().rev() {
-            let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
-            if let Some(prompt) = extract_prompt_text(&rec.item) {
-                let sender = crate::policy_shadow::message_sender_db(
-                    db,
-                    session_id,
-                    &rec.turn_id,
-                    received_last == Some(&rec.created_at),
-                );
-                return (prompt, attachments, sender);
-            }
+) -> Result<(crate::restart_resume::ResumeInput, Option<String>), DbError> {
+    let mut messages = db.list_items(session_id)?;
+    let leftovers = db.archived_leftover_turn_ids(session_id)?;
+    let received_last = messages
+        .iter()
+        .filter(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"))
+        .map(|rec| rec.created_at.clone())
+        .max();
+    messages.retain(|rec| {
+        rec.item.get("kind").and_then(Value::as_str) == Some("user_message")
+            && !leftovers.contains(&rec.turn_id)
+    });
+    for rec in messages.iter().rev() {
+        let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
+        if let Some(prompt) = extract_prompt_text(&rec.item) {
+            let sender = crate::policy_shadow::message_sender_db(
+                db,
+                session_id,
+                &rec.turn_id,
+                received_last.as_ref() == Some(&rec.created_at),
+            );
+            return Ok(((prompt, attachments, sender), Some(rec.turn_id.clone())));
         }
     }
-    (
-        "Continue the previous task.".to_string(),
-        Vec::new(),
-        crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
-            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
-    )
+    Ok((
+        (
+            "Continue the previous task.".to_string(),
+            Vec::new(),
+            crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
+                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
+        ),
+        None,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -4074,12 +4080,14 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let (fallback_prompt, fallback_turn_id) =
+                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec)?;
                     let ((last_prompt, last_attachments, last_sender), recovery_source) =
                         crate::restart_resume::input_after_restart(
                             db,
                             &sid_c,
                             &data_dir_for_rec,
-                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec),
+                            fallback_prompt,
                             extract_prompt_text,
                         )?;
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
@@ -4164,9 +4172,11 @@ pub async fn handle(
                         current.project_id.as_deref(),
                     )?;
                     let val = match recovery_source {
-                        crate::restart_resume::RecoverySource::Unchanged => {
-                            db.resume_session_recovery(&sid_c)?
-                        }
+                        crate::restart_resume::RecoverySource::Unchanged => db
+                            .resume_session_recovery_for_turn(
+                                &sid_c,
+                                fallback_turn_id.as_deref(),
+                            )?,
                         crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
                             db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
                         }
