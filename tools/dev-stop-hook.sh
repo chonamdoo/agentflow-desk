@@ -603,9 +603,33 @@ if [ "${AF_DESK_DEV_HOOKS:-0}" = "1" ]; then
     mark_unfixable "cannot read the working tree status"
   elif [ -n "$PORCELAIN" ]; then
     run_fast_diff_lint
+    TOUCH_SERVER=0
+    TOUCH_APP=0
+    TOUCH_GPUI=0
+    TOUCH_MOBILE=0
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      rest="${line#???}"
+      case "$rest" in
+        server-rs/*|\"server-rs/*|*" -> server-rs/"*|*" -> \"server-rs/"*) TOUCH_SERVER=1 ;;
+      esac
+      case "$rest" in
+        app/*|\"app/*|*" -> app/"*|*" -> \"app/"*) TOUCH_APP=1 ;;
+      esac
+      case "$rest" in
+        experiments/desk-gpui/*|\"experiments/desk-gpui/*|*" -> experiments/desk-gpui/"*|*" -> \"experiments/desk-gpui/"*) TOUCH_GPUI=1 ;;
+      esac
+      case "$rest" in
+        mobile/*|\"mobile/*|*" -> mobile/"*|*" -> \"mobile/"*) TOUCH_MOBILE=1 ;;
+      esac
+    done <<EOF
+$PORCELAIN
+EOF
     CHECKED=""
-    for area in server-rs app experiments/desk-gpui mobile; do
-      if printf '%s\n' "$PORCELAIN" | grep -q -E "^.. (\"?${area}/|.* -> \"?${area}/)" && [ -f "$REPO_ROOT/$area/AGENTS.md" ]; then
+    for spec in "server-rs:$TOUCH_SERVER" "app:$TOUCH_APP" "experiments/desk-gpui:$TOUCH_GPUI" "mobile:$TOUCH_MOBILE"; do
+      area="${spec%%:*}"
+      touched="${spec#*:}"
+      if [ "$touched" -eq 1 ] && [ -f "$REPO_ROOT/$area/AGENTS.md" ]; then
         if [ -z "$CHECKED" ]; then
           CHECKED="$area/AGENTS.md"
         else
