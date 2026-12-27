@@ -27,6 +27,7 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{SCOPE_MOBILE_STANDARD, run_db};
 use crate::human_checks::ask;
+use crate::human_checks::ask::fail_request_and_notify;
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch3::sessions_inbox_orch::{
     dispatch_session_turn_action, session_turn_error_response,
@@ -315,13 +316,59 @@ async fn finish_send(
     .map_err(|err| session_turn_error_response(ctx, err, &ctx.as_batch1()))
 }
 
+fn parse_human_checks_subpath(rest: &str) -> Option<Vec<&str>> {
+    if rest.is_empty() {
+        return Some(Vec::new());
+    }
+    let after_slash = rest.strip_prefix('/')?;
+    if after_slash.is_empty() {
+        return Some(Vec::new());
+    }
+    let trimmed = after_slash.strip_suffix('/').unwrap_or(after_slash);
+    let split: Vec<&str> = trimmed.split('/').collect();
+    if split.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(split)
+}
+
+fn capability_disabled_reply(ctx: &Batch3Context<'_>, msg: &'static str) -> Reply {
+    unavailable_response_with_message(
+        Capability::SessionsHumanChecks,
+        Reason::Disabled,
+        msg,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 pub async fn handle_human_checks_route(
     method: &Method,
     session_id: &str,
     rest: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Reply> {
-    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let parts = parse_human_checks_subpath(rest)?;
+    let matched = matches!(
+        (method, parts.as_slice()),
+        (&Method::GET, [])
+            | (&Method::POST, [])
+            | (&Method::PUT, [_, "result"])
+            | (&Method::POST, [_, "ask-fix"])
+    );
+    if !matched {
+        return None;
+    }
+    if !ctx
+        .state
+        .human_checks_enabled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Some(capability_disabled_reply(
+            ctx,
+            "직접 확인 기능이 꺼져 있어요",
+        ));
+    }
     match (method, parts.as_slice()) {
         (&Method::GET, []) => Some(handle_get(session_id, ctx).await),
         (&Method::POST, []) => Some(handle_create_list(session_id, ctx).await),
@@ -356,14 +403,13 @@ async fn handle_get(session_id: &str, ctx: &Batch3Context<'_>) -> Reply {
 }
 
 async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply {
-    if is_class_b_off() {
-        return unavailable_response_with_message(
-            Capability::SessionsHumanChecks,
-            Reason::Disabled,
-            "직접 확인 목록 만들기 기능이 꺼져 있어요",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+    if is_class_b_off()
+        || !ctx
+            .state
+            .human_checks_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return capability_disabled_reply(ctx, "직접 확인 목록 만들기 기능이 꺼져 있어요");
     }
     let (session, recall_scope, request_id) = match prepare_send_request(ctx, session_id).await {
         Ok(tuple) => tuple,
@@ -393,7 +439,22 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
     let send_body = json!({ "input": { "text": ask::user_visible_request_message() }, "clientMessageId": req.client_message_id() });
     let turn_val = match finish_send(ctx, recall_scope, &session.id, send_body).await {
         Ok(val) => val,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if !existing
+                && (resp.status().is_client_error()
+                    || resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+            {
+                let _ = fail_request_and_notify(
+                    ctx.db,
+                    ctx.realtime,
+                    &session.id,
+                    &req.id,
+                    "요청을 보내지 못해 확인 목록을 만들지 못했어요.",
+                )
+                .await;
+            }
+            return resp;
+        }
     };
     reply_dispatched(ctx, &req, turn_val, existing)
 }
@@ -508,18 +569,24 @@ async fn load_ask_fix_target(
     let (sid, cid, target_seq) = (session_id.to_string(), check_id.to_string(), req.result_seq);
     run_db(db, move |db| {
         let view = db.get_human_check_item(&sid, &cid)?;
-        let result = match target_seq {
-            Some(seq) => db
-                .list_human_check_results(&sid, &cid)?
-                .into_iter()
-                .find(|r| r.seq == seq),
-            None => view.result,
+        let Some(latest) = view
+            .result
+            .filter(|r| r.result == HumanCheckVerdict::Differs)
+        else {
+            return Err(DbError::Conflict {
+                code: "check_not_differs",
+                message: "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요".to_string(),
+            });
+        };
+        if let Some(seq) = target_seq
+            && latest.seq != seq
+        {
+            return Err(DbError::Conflict {
+                code: "check_not_differs",
+                message: "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요".to_string(),
+            });
         }
-        .ok_or_else(|| DbError::Conflict {
-            code: "check_not_differs",
-            message: "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요".to_string(),
-        })?;
-        Ok((view.item, result))
+        Ok((view.item, latest))
     })
     .await
 }

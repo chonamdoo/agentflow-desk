@@ -122,8 +122,9 @@ fn init_git_repo(dir: &Path) {
     }
 }
 
-async fn http_call(
+async fn http_call_with_token(
     port: u16,
+    token: Option<&str>,
     method: Method,
     path: &str,
     body: Option<Value>,
@@ -140,18 +141,70 @@ async fn http_call(
     let bytes = body
         .map(|v| serde_json::to_vec(&v).expect("json"))
         .unwrap_or_default();
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"))
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    if let Some(tok) = token {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    let req = builder
         .body(Full::new(bytes::Bytes::from(bytes)))
         .expect("req");
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
     let raw = resp.into_body().collect().await.expect("body").to_bytes();
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn http_call(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    http_call_with_token(port, Some(TEST_TOKEN), method, path, body).await
+}
+
+async fn pair_mobile_token(port: u16, scope: &str, project_ids: &[&str], label: &str) -> String {
+    let (st, issued) = http_call(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({
+            "allowLoopback": true,
+            "scope": scope,
+            "projectIds": project_ids
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pair issue ({scope}): {issued}");
+    let code = issued["code"].as_str().expect("code").to_string();
+    let env_id = issued["environmentId"]
+        .as_str()
+        .expect("environmentId")
+        .to_string();
+    let (st, exchanged) = http_call_with_token(
+        port,
+        None,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({
+            "code": code,
+            "deviceName": label,
+            "platform": "android",
+            "env": env_id,
+            "scope": scope,
+            "projectIds": project_ids
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pair exchange ({scope}): {exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("sessionToken")
+        .to_string()
 }
 
 async fn wait_idle(srv: &RunningServer, sid: &str) -> Value {
@@ -461,5 +514,273 @@ async fn human_checks_ask_differs_photo_ask_fix_dedup_and_bot_forbidden() {
         )
         .expect("count");
     assert_eq!(run_done, 0);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn human_checks_disabled_double_slash_mobile_scope_stale_ask_fix_and_tampered_photo() {
+    let root = TempDirGuard::new("sec");
+    let (fake_state, proj_a, proj_b) = (
+        root.path().join("fake-state"),
+        root.path().join("proj-a"),
+        root.path().join("proj-b"),
+    );
+    let fake_cli = install_fake_provider(&root.path().join("bin"), &fake_state);
+    init_git_repo(&proj_a);
+    init_git_repo(&proj_b);
+    for dir in ["lock", "data", "home"] {
+        fs::create_dir_all(root.path().join(dir)).expect("dir");
+    }
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.path().join("lock"),
+        data_dir: Some(root.path().join("data")),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "hc-sec".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(
+        cfg,
+        root.path().join("home"),
+        root.path().join("bin"),
+        true,
+    )
+    .await
+    .expect("srv");
+    srv.set_test_provider_bin(Some(fake_cli));
+    srv.set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            root.path().join("bin"),
+            root.path().join("home"),
+            Duration::from_secs(2),
+        )),
+        Some(Duration::from_secs(60)),
+    );
+    let port = srv.port();
+
+    let (st, pa) = http_call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "PA", "path": proj_a, "kind": "repo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pa}");
+    let pid_a = pa["project"]["id"].as_str().expect("pid_a").to_string();
+
+    let (st, pb) = http_call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "PB", "path": proj_b, "kind": "repo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pb}");
+    let pid_b = pb["project"]["id"].as_str().expect("pid_b").to_string();
+
+    let (st, sa) = http_call(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "provider": "claude", "role": "worker", "projectId": pid_a, "cwd": proj_a, "title": "A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sa}");
+    let sid_a = sa["session"]["id"].as_str().expect("sid_a").to_string();
+
+    let (st, sb) = http_call(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "provider": "claude", "role": "worker", "projectId": pid_b, "cwd": proj_b, "title": "B" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sb}");
+    let sid_b = sb["session"]["id"].as_str().expect("sid_b").to_string();
+
+    let (st, disabled_post) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks"),
+        Some(json!({ "requestId": "off-1" })),
+    )
+    .await;
+    assert_eq!(
+        (st, &disabled_post["error"]["code"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("capability_unavailable")
+        ),
+        "{disabled_post}"
+    );
+    let (st, dbl_slash) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks//"),
+        Some(json!({ "requestId": "off-dbl" })),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE),
+        "double-slash bypassed gate: {st} {dbl_slash}"
+    );
+    assert_eq!(call_count(&fake_state), 0);
+
+    srv.set_test_human_checks_enabled(true);
+    let (st, dbl_slash_on) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks//"),
+        Some(json!({ "requestId": "on-dbl" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{dbl_slash_on}");
+
+    let std_tok = pair_mobile_token(port, "mobile:standard", &[&pid_a], "Std-A").await;
+    let ro_tok = pair_mobile_token(port, "mobile:readonly", &[&pid_a], "Ro-A").await;
+
+    let (st, cross_get) = http_call_with_token(
+        port,
+        Some(&std_tok),
+        Method::GET,
+        &format!("/api/sessions/{sid_b}/human-checks"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (st, &cross_get["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("session_not_found")),
+        "{cross_get}"
+    );
+    let (st, cross_post) = http_call_with_token(
+        port,
+        Some(&std_tok),
+        Method::POST,
+        &format!("/api/sessions/{sid_b}/human-checks"),
+        Some(json!({ "requestId": "cross-1" })),
+    )
+    .await;
+    assert_eq!(
+        (st, &cross_post["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("session_not_found")),
+        "{cross_post}"
+    );
+
+    let (st, ro_post) = http_call_with_token(
+        port,
+        Some(&ro_tok),
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks"),
+        Some(json!({ "requestId": "ro-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_post}");
+    let (st, ro_put) = http_call_with_token(
+        port,
+        Some(&ro_tok),
+        Method::PUT,
+        &format!("/api/sessions/{sid_a}/human-checks/c1/result"),
+        Some(json!({ "result": "matches" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_put}");
+    let (st, ro_fix) = http_call_with_token(
+        port,
+        Some(&ro_tok),
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks/c1/ask-fix"),
+        Some(json!({ "requestId": "ro-fix" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_fix}");
+
+    let db = srv.state().db.clone().expect("db");
+    let data_dir = root.path().join("data");
+    let af_desk_db::human_checks::ReserveHumanCheckListOutcome::Reserved(req) = db
+        .reserve_human_check_list_request(&sid_a, "seed-list")
+        .expect("reserve list")
+    else {
+        panic!("expected reserved");
+    };
+    let af_desk_db::human_checks::StoreHumanCheckListOutcome::Stored { list, .. } = db
+        .store_human_check_list(
+            &sid_a,
+            &req.id,
+            &[af_desk_db::human_checks::NewHumanCheckItem {
+                question: "재시도 검증".into(),
+                how: None,
+                device: None,
+            }],
+        )
+        .expect("store list")
+    else {
+        panic!("expected stored");
+    };
+    let check_id = list.items[0].item.id.clone();
+    let result_path = format!("/api/sessions/{sid_a}/human-checks/{check_id}/result");
+    let (st, saved) = http_call(
+        port,
+        Method::PUT,
+        &result_path,
+        Some(json!({
+            "result": "differs",
+            "note": "사진 변조 테스트",
+            "attachments": [{ "name": "shot.png", "mimeType": "image/png", "dataBase64": PNG_1X1_B64 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    let att_id = saved["result"]["attachmentIds"][0]
+        .as_str()
+        .expect("att_id")
+        .to_string();
+    let art = db.get_artifact(&att_id).expect("artifact");
+    fs::write(data_dir.join(&art.path), b"tampered-bytes-not-original").expect("tamper");
+    let tampered = af_desk_server::human_checks::records::build_ask_fix_attachments_json(
+        &db,
+        &data_dir,
+        &sid_a,
+        &[att_id],
+    );
+    assert!(tampered.is_err(), "tampered attachment must fail closed");
+
+    let af_desk_db::human_checks::ReserveHumanCheckAskFixOutcome::Reserved { .. } = db
+        .reserve_human_check_ask_fix(&sid_a, &check_id, "waiting-fix-1")
+        .expect("reserve waiting fix")
+    else {
+        panic!("expected reserved waiting fix");
+    };
+    let (st, updated_matches) = http_call(
+        port,
+        Method::PUT,
+        &result_path,
+        Some(json!({ "result": "matches", "note": "고쳐짐" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_matches}");
+    let (st, stale_retry) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks/{check_id}/ask-fix"),
+        Some(json!({ "requestId": "waiting-fix-1" })),
+    )
+    .await;
+    assert_eq!(
+        (st, &stale_retry["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("check_not_differs")),
+        "{stale_retry}"
+    );
+    assert_eq!(call_count(&fake_state), 0);
+
     srv.shutdown().await;
 }

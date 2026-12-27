@@ -2248,6 +2248,11 @@ pub fn load_room_turn_attachments(
 }
 
 pub fn sha256_hex_file(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let parent_meta = fs::symlink_metadata(parent).ok()?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return None;
+    }
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink()
         || !meta.file_type().is_file()
@@ -2260,7 +2265,7 @@ pub fn sha256_hex_file(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     let file = options.open(path).ok()?;
     let opened_meta = file.metadata().ok()?;

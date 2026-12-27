@@ -679,7 +679,7 @@ impl DeskDb {
         items: &[NewHumanCheckItem],
     ) -> Result<StoreHumanCheckListOutcome, DbError> {
         self.with_write_tx(|tx| {
-            get_session_on_conn(tx, session_id)?;
+            ensure_session_writable_on_conn(tx, session_id)?;
             let existing = require_request(tx, session_id, request_row_id)?;
             if existing.kind != HumanCheckRequestKind::List {
                 return Err(conflict(ERR_CONFLICT, "목록 만들기 요청이 아니에요"));
@@ -794,6 +794,15 @@ impl DeskDb {
                                 )
                             })
                         {
+                            continue;
+                        }
+                        if completed_at.as_deref().is_some_and(|ts| {
+                            DateTime::parse_from_rfc3339(ts).is_ok_and(|parsed| {
+                                now.signed_duration_since(parsed.with_timezone(&Utc))
+                                    .num_milliseconds()
+                                    < grace_ms
+                            })
+                        }) {
                             continue;
                         }
                         SWEEP_ENDED_REASON
@@ -988,7 +997,8 @@ impl DeskDb {
         })
     }
 
-    pub fn list_human_check_results(
+    #[cfg(test)]
+    fn list_human_check_results(
         &self,
         session_id: &str,
         check_id: &str,
@@ -1309,6 +1319,128 @@ mod tests {
             })
         ));
         assert!(db.get_human_checks("s-arch").is_ok());
+
+        let db2 = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        db2.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at) VALUES ('p-live', 'repo', 'Live', 'live', '/tmp/p-live', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at) VALUES ('s-proj-later', 'p-live', 'worker', 'user', 'p', 'k-pl', 'write', 'prov', 'standard', 'idle', '/tmp/p-live', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at) VALUES ('s-sess-later', 'worker', 'user', 'p', 'k-sl', 'write', 'prov', 'standard', 'idle', '/tmp/sl', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed later archive fixtures");
+        let ReserveHumanCheckListOutcome::Reserved(req_proj) = db2
+            .reserve_human_check_list_request("s-proj-later", "r-pl")
+            .expect("reserve proj")
+        else {
+            panic!("expected reserved");
+        };
+        let ReserveHumanCheckListOutcome::Reserved(req_sess) = db2
+            .reserve_human_check_list_request("s-sess-later", "r-sl")
+            .expect("reserve sess")
+        else {
+            panic!("expected reserved");
+        };
+        db2.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET archived_at = '2026-12-27T01:00:00Z' WHERE id = 'p-live'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET archived_at = '2026-12-27T01:00:00Z', status = 'archived' WHERE id = 's-sess-later'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive after reserve");
+        let items = vec![NewHumanCheckItem {
+            question: "확인 항목".into(),
+            how: None,
+            device: None,
+        }];
+        assert!(matches!(
+            db2.store_human_check_list("s-proj-later", &req_proj.id, &items),
+            Err(DbError::Conflict {
+                code: "project_archived",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db2.store_human_check_list("s-sess-later", &req_sess.id, &items),
+            Err(DbError::Conflict {
+                code: "session_archived",
+                ..
+            })
+        ));
+        assert_eq!(count_rows(&db2, "session_human_checks", "s-proj-later"), 0);
+        assert_eq!(count_rows(&db2, "session_human_checks", "s-sess-later"), 0);
+    }
+
+    #[test]
+    fn sweep_respects_grace_window_for_fresh_completed_at() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        seed_session(&db, "s-grace");
+        let reserve = |rid: &str| match db
+            .reserve_human_check_list_request("s-grace", rid)
+            .expect("reserve")
+        {
+            ReserveHumanCheckListOutcome::Reserved(r) => r,
+            other => panic!("expected reserved, got {other:?}"),
+        };
+        let (r_recent, r_old) = (reserve("recent"), reserve("old"));
+        let recent_ts = Utc::now().to_rfc3339();
+        let old_ts = (Utc::now()
+            - chrono::Duration::milliseconds(HUMAN_CHECK_DISPATCH_GRACE_MS + 5_000))
+        .to_rfc3339();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES ('s-grace', 'th', 't')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES ('s-grace', 't-rec', 'th', 'completed', 't', ?1)",
+                [&recent_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('s-grace', 'i-rec', 'th', 't-rec', 0, 'user_message', 'completed', ?1, 't', 't')",
+                [json!({ "clientMessageId": r_recent.client_message_id() }).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES ('s-grace', 't-old', 'th', 'completed', 't', ?1)",
+                [&old_ts],
+            )?;
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('s-grace', 'i-old', 'th', 't-old', 1, 'user_message', 'completed', ?1, 't', 't')",
+                [json!({ "clientMessageId": r_old.client_message_id() }).to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("seed grace turns");
+        assert!(
+            db.sweep_waiting_human_check_requests("s-grace", HUMAN_CHECK_DISPATCH_GRACE_MS)
+                .expect("sweep")
+                .is_some()
+        );
+        let status_of = |id: &str| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM session_human_check_requests WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .expect("status")
+        };
+        assert_eq!(status_of(&r_recent.id), "waiting");
+        assert_eq!(status_of(&r_old.id), "failed");
     }
 
     #[test]

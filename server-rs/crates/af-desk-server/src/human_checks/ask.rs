@@ -77,7 +77,7 @@ fn is_fence_close(trimmed: &str, open_char: char, open_len: usize) -> bool {
         && trimmed[len..].trim().is_empty()
 }
 
-fn extract_fences(text: &str) -> Vec<String> {
+fn extract_fences(text: &str) -> Result<Vec<String>, &'static str> {
     let mut fences = Vec::new();
     let mut in_fence: Option<(char, usize)> = None;
     let mut matched = false;
@@ -103,7 +103,10 @@ fn extract_fences(text: &str) -> Vec<String> {
             Some(_) => {}
         }
     }
-    fences
+    if in_fence.is_some() && matched {
+        return Err("응답에 닫히지 않은 human-check 블록이 있어요.");
+    }
+    Ok(fences)
 }
 
 fn clean_opt(raw: Option<&str>, max: usize, nl: bool, err: &str) -> Result<Option<String>, String> {
@@ -118,7 +121,7 @@ fn clean_opt(raw: Option<&str>, max: usize, nl: bool, err: &str) -> Result<Optio
 }
 
 pub fn parse_human_check_block(reply_text: &str) -> Result<Vec<ParsedHumanCheckItem>, String> {
-    let fences = extract_fences(reply_text);
+    let fences = extract_fences(reply_text).map_err(str::to_string)?;
     if fences.is_empty() {
         return Err("응답에 human-check 블록이 없어요.".to_string());
     }
@@ -249,33 +252,28 @@ impl AskTurn {
         rt: &Arc<Batch4State>,
         sid: &str,
         tid: &str,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, DbError> {
         if is_class_b_off() {
-            return None;
+            return Ok(None);
         }
-        let request_row_id = match find_waiting_request_for_turn(db, sid, tid).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return None,
-            Err(err) => {
-                eprintln!("human_checks lookup failed for {sid}/{tid}: {err}");
-                return None;
-            }
+        let Some(request_row_id) = find_waiting_request_for_turn(db, sid, tid).await? else {
+            return Ok(None);
         };
-        Some(Self {
+        Ok(Some(Self {
             db: Arc::clone(db),
             realtime: Arc::clone(rt),
             session_id: sid.to_string(),
             request_row_id,
             done: false,
-        })
+        }))
     }
 
-    pub async fn complete(mut self, reply_text: &str) {
+    pub async fn complete(mut self, reply_text: &str) -> Result<bool, DbError> {
         self.done = true;
         if is_class_b_off() {
-            return;
+            return Ok(false);
         }
-        let res = match parse_human_check_block(reply_text) {
+        match parse_human_check_block(reply_text) {
             Ok(items) => {
                 save_list_and_notify(
                     &self.db,
@@ -296,12 +294,6 @@ impl AskTurn {
                 )
                 .await
             }
-        };
-        if let Err(err) = res {
-            eprintln!(
-                "human_checks finalize failed for {}/{}: {err}",
-                self.session_id, self.request_row_id
-            );
         }
     }
 }
@@ -346,6 +338,7 @@ mod tests {
             ("nested_tilde_200", format!("````md\n```human-check\n{{\"items\":[]}}\n```\n````\n~~~HUMAN-CHECK\n{{\"items\":[{{\"question\":\"{q200}\",\"how\":null,\"device\":\" \"}}]}}\n~~~"), true),
             ("missing", "블록이 없는 답변이에요.".to_string(), false),
             ("unclosed", "```human-check\n{\"items\":[{\"question\":\"a\"}]}".to_string(), false),
+            ("valid_then_unclosed", "```human-check\n{\"items\":[{\"question\":\"a\"}]}\n```\n```human-check\n{\"items\":[{\"question\":\"b\"}]}".to_string(), false),
             ("two_blocks", "```human-check\n{\"items\":[{\"question\":\"a\"}]}\n```\n```human-check\n{\"items\":[{\"question\":\"b\"}]}\n```".to_string(), false),
             ("invalid_json", "```human-check\n{bad}\n```".to_string(), false),
             ("empty_items", "```human-check\n{\"items\":[]}\n```".to_string(), false),

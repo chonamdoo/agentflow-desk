@@ -216,13 +216,19 @@ pub fn persist_result_and_artifacts(
                 "human check attachment size overflow",
             ))
         })?;
+        let sha = sha256_hex_file(&att.path).ok_or_else(|| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "failed to compute human check attachment digest",
+            ))
+        })?;
         owned.push((
             att.id.clone(),
             att.name.clone(),
             att.mime_type.clone(),
             rel,
             size,
-            sha256_hex_file(&att.path),
+            sha,
         ));
     }
     let params: Vec<RegisterArtifactParams<'_>> = owned
@@ -234,7 +240,7 @@ pub fn persist_result_and_artifacts(
             media_type: mime,
             rel_path: rel,
             size_bytes: *size,
-            sha256: sha.as_deref(),
+            sha256: Some(sha.as_str()),
             project_id,
             session_id: Some(input.session_id),
             thread_id: None,
@@ -274,6 +280,31 @@ pub fn build_ask_fix_attachments_json(
         };
         if !meta.file_type().is_file() || meta.len() > MAX_SINGLE_ATTACHMENT_BYTES as u64 {
             continue;
+        }
+        let Some(expected_sha) = art.sha256.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "human check attachment digest missing",
+            )));
+        };
+        let expected_size = u64::try_from(art.size_bytes).map_err(|_| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "human check attachment size invalid",
+            ))
+        })?;
+        if meta.len() != expected_size {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "human check attachment size mismatch",
+            )));
+        }
+        let actual_sha = sha256_hex_file(&path);
+        if actual_sha.as_deref() != Some(expected_sha) {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "human check attachment digest mismatch",
+            )));
         }
         out.push(json!({
             "id": art.id, "type": "image", "kind": "image", "name": art.name,

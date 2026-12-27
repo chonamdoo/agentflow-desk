@@ -9853,7 +9853,30 @@ pub fn spawn_session_turn_with_provenance(
             turn_material.as_ref(),
         );
         let mut human_check_turn =
-            crate::human_checks_ask::AskTurn::begin(&db, &realtime, &session.id, &turn_id).await;
+            match crate::human_checks_ask::AskTurn::begin(&db, &realtime, &session.id, &turn_id)
+                .await
+            {
+                Ok(ask_turn) => ask_turn,
+                Err(err) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "human_check_lookup_failed",
+                        &err.to_string(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    return;
+                }
+            };
         if human_check_turn.is_some() {
             effective_prompt =
                 crate::human_checks_ask::append_format_instructions(&effective_prompt);
@@ -11500,6 +11523,15 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                         if committed && identity_matches {
+                            if let (Some(ask_turn), Some(reply)) =
+                                (human_check_turn.take(), human_check_reply.as_deref())
+                                && let Err(err) = ask_turn.complete(reply).await
+                            {
+                                eprintln!(
+                                    "human_checks finalize failed for {}/{}: {err}",
+                                    session.id, turn_id
+                                );
+                            }
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
                                 crate::utility_model::PostTurnRuntime {
@@ -11545,11 +11577,6 @@ pub fn spawn_session_turn_with_provenance(
                                 },
                             )
                             .await;
-                            if let (Some(ask_turn), Some(reply)) =
-                                (human_check_turn.take(), human_check_reply.as_deref())
-                            {
-                                ask_turn.complete(reply).await;
-                            }
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),
