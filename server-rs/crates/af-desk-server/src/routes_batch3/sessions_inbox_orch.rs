@@ -1,5 +1,6 @@
 mod archived_turns;
 mod conflicts;
+mod pr_feedback_fix;
 
 use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
@@ -4512,6 +4513,11 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
+        if let Some(raw_iid) = rest.strip_suffix("/pr-feedback/fix")
+            && *method == Method::POST
+        {
+            return pr_feedback_fix::handle(raw_iid, ctx).await;
+        }
         let scope = crate::routes_batch3::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
