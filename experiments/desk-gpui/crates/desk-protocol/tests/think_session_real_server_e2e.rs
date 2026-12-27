@@ -913,5 +913,58 @@ async fn owner_auto_rotate_and_proactive_pct_roundtrip_real_server() {
         None
     );
 
+    let nth_on =
+        desk_protocol::build_account_failover_settings_patch(None, "fourth_cli", true, Some(20))
+            .expect("nth patch on");
+    let nth_updated_on = client
+        .patch_settings_document(&nth_on)
+        .await
+        .expect("patch fourth_cli ownerAutoRotate on");
+    assert!(nth_updated_on.providers.owner_auto_rotate_for("fourth_cli"));
+    assert_eq!(
+        nth_updated_on
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        Some(20)
+    );
+
+    let nth_pct_only =
+        desk_protocol::build_account_failover_proactive_pct_patch("fourth_cli", Some(10))
+            .expect("nth pct-only patch");
+    let nth_updated_pct = client
+        .patch_settings_document(&nth_pct_only)
+        .await
+        .expect("patch fourth_cli proactiveSwitchRemainingPct only");
+    assert!(
+        nth_updated_pct
+            .providers
+            .owner_auto_rotate_for("fourth_cli")
+    );
+    assert_eq!(
+        nth_updated_pct
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        Some(10)
+    );
+
+    let nth_off =
+        desk_protocol::build_account_failover_settings_patch(None, "fourth_cli", false, None)
+            .expect("nth patch off");
+    let nth_updated_off = client
+        .patch_settings_document(&nth_off)
+        .await
+        .expect("patch fourth_cli ownerAutoRotate off");
+    assert!(
+        !nth_updated_off
+            .providers
+            .owner_auto_rotate_for("fourth_cli")
+    );
+    assert_eq!(
+        nth_updated_off
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        None
+    );
+
     srv.shutdown();
 }

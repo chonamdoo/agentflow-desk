@@ -513,6 +513,8 @@ pub struct StartRequest {
     pub protected_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revise_feedback: Option<ReviseFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<String>,
 }

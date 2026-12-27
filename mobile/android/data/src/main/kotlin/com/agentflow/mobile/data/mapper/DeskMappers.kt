@@ -1,5 +1,7 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.SideChatDelivery
+import com.agentflow.mobile.core.model.SessionToolCall
 import com.agentflow.mobile.core.model.SessionLimitParser
 import com.agentflow.mobile.core.model.TurnTimingHarness
 import com.agentflow.mobile.core.model.ActionClass
@@ -1179,10 +1181,13 @@ object DeskMappers {
         val (queuedUserMessages, regularMessages) = rawMessages.partition {
             it.role == BotChatRole.USER && it.turnState == com.agentflow.mobile.core.model.SessionMessageTurnState.QUEUED
         }
-        val messages = (regularMessages + queuedUserMessages).toImmutableList()
         val threadsById = dto.threads
             .filter { it.id.isNotBlank() && (it.sessionId.isBlank() || it.sessionId == session.sessionId) }
             .associateBy { it.id }
+        val toolCalls = toolCallsByMessageId(sortedItems, messageIdsByIndex, regularMessages, threadsById, session.sessionId)
+        val messages = (regularMessages + queuedUserMessages)
+            .map { message -> toolCalls[message.messageId]?.let { message.copy(toolCalls = it) } ?: message }
+            .toImmutableList()
         val subagentsById = linkedMapOf<String, SubagentItem>()
         for (entry in sortedItems) {
             if (entry.sessionId.isNotBlank() && entry.sessionId != session.sessionId) continue
@@ -1242,6 +1247,28 @@ object DeskMappers {
     }
 
     private val STARTED_TURN_STATUSES = setOf("running", "starting")
+    private val SIDE_CHAT_HEADER = Regex("""^\[From side chat [^\]\n]*]\n\n""")
+
+    private fun toolCallsByMessageId(
+        sortedItems: List<SessionItemDto>,
+        messageIdsByIndex: Map<Int, String>,
+        anchors: List<ProjectSessionMessage>,
+        threadsById: Map<String, SessionThreadDto>,
+        sessionId: String,
+    ): Map<String, ImmutableList<SessionToolCall>> {
+        val anchorIds = anchors.mapTo(mutableSetOf()) { it.messageId }
+        val calls = linkedMapOf<String, LinkedHashMap<String, SessionToolCall>>()
+        var anchor = anchors.firstOrNull()?.messageId ?: return emptyMap()
+        sortedItems.forEachIndexed { index, entry ->
+            messageIdsByIndex[index]?.takeIf { it in anchorIds }?.let { anchor = it }
+            if (entry.sessionId.isNotBlank() && entry.sessionId != sessionId) return@forEachIndexed
+            if (!threadsById[entry.threadId]?.parentThreadId.isNullOrBlank()) return@forEachIndexed
+            val item = entry.item as? JsonObject ?: return@forEachIndexed
+            val call = SessionToolCallMapper.map(item, "${entry.turnId}-${entry.position}") ?: return@forEachIndexed
+            calls.getOrPut(anchor) { linkedMapOf() }[call.id] = call
+        }
+        return calls.mapValues { (_, byId) -> byId.values.toImmutableList() }
+    }
 
     fun mapSessionWindow(
         dto: SessionWindowResponseDto,
@@ -1367,10 +1394,17 @@ object DeskMappers {
         return when (kind) {
             "user_message" -> {
                 val inputObj = obj["input"] as? JsonObject
-                val text = firstNonBlank(
+                val delivery = (obj["sideChatDelivery"] as? JsonObject)?.let { meta ->
+                    SideChatDelivery(
+                        sessionId = meta["sessionId"].primitiveContentOrNull()?.trim().orEmpty(),
+                        title = meta["title"].primitiveContentOrNull()?.trim().orEmpty(),
+                    )
+                }
+                val sentText = firstNonBlank(
                     inputObj?.get("text").primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 )
+                val text = if (delivery == null) sentText else SIDE_CHAT_HEADER.replaceFirst(sentText, "")
                 val attachmentsElem = inputObj?.get("attachments") ?: obj["attachments"]
                 val hasAttachments = (attachmentsElem as? JsonArray)?.isNotEmpty() == true
                 val content = formatSessionMessageContent(
@@ -1391,6 +1425,7 @@ object DeskMappers {
                     turnState = resolvedTurnState,
                     hasAttachments = hasAttachments,
                     rawUserText = text.takeIf { it.isNotBlank() },
+                    sideChatDelivery = delivery,
                 )
             }
             "assistant_message", "agent_message" -> {

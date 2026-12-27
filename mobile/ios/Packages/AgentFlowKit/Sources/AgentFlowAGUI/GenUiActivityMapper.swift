@@ -32,6 +32,11 @@ public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
         return ([block.title] + zip(block.fields, entries).map { "\($0.label): \($1)" }).joined(separator: "\n")
     }
 
+    public var canSubmitCard: Bool {
+        guard !isReplayed, !block.isSubmitted, let card = block.card else { return false }
+        return !A2UiCardDocument.elements(of: card).flatMap(\.buttons).isEmpty
+    }
+
     public func selectableOption(id optionId: String) -> GenUiOption? {
         isSelectable ? block.options.first { $0.id == optionId } : nil
     }
@@ -85,10 +90,16 @@ public enum GenUiActivityMapper {
         guard case .ready(let surface, let replayed) = read, let submissionId,
               let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: session && !replayed)
         else {
+            if let refused = refusal(of: content, blockId: blockId, agentName: agentName) {
+                return (.valid(refused), false)
+            }
             let unreadable = A2UiValidationResult.rejected(
                 code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
             )
             return (unreadable, false)
+        }
+        if case .rejected = result, let refused = refusal(of: content, blockId: blockId, agentName: agentName) {
+            return (.valid(refused), replayed)
         }
         guard !replayed, case .valid(let flat) = result else { return (result, replayed) }
         if session && !flat.isSubmitted { return (result, false) }
@@ -96,6 +107,12 @@ public enum GenUiActivityMapper {
             flat, title: string(content["title"]), submitLabel: string(content["submitLabel"])
         )
         return (labeled, false)
+    }
+
+    private static func refusal(of content: [String: JsonValue], blockId: String, agentName: String) -> GenUiBlock? {
+        A2UiSurfaceReader.refusedSurface(content, blockId: blockId).map {
+            A2UiSurfaceValidator.compiledCard($0, id: blockId, agentName: agentName)
+        }
     }
 
     private static func messageBlockId(_ messageId: String) -> String {
@@ -140,6 +157,12 @@ public enum GenUiActivityMapper {
             guard entry.isAcceptable, var content = stored, isWellFormed(content) else {
                 let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: stored, agentName: agentName)
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
+            if string(content["kind"]) == GenUiBlock.fallbackSourceKind {
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: textBlock(id: blockId, content: content, agentName: agentName), isReplayed: true)
+            }
+            if isCompiledSurface(content) {
+                return compiledBlock(content, fenceIndex: fenceIndex, blockId: blockId, agentName: agentName)
             }
             let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if NaraInlineReportContract.isReportPresentation(presentation) {
@@ -195,6 +218,33 @@ public enum GenUiActivityMapper {
         func isRejected(_ core: CoreGenUiBlock) -> Bool { core.block.rawKind.hasPrefix(rejectedKindPrefix) }
         let usedFences = Set(cores.filter { !isRejected($0) }.map(\.fenceIndex))
         return cores.filter { !isRejected($0) || !usedFences.contains($0.fenceIndex) }
+    }
+
+    private static func textBlock(id: String, content: [String: JsonValue], agentName: String) -> GenUiBlock {
+        let text = string(content["text"]) ?? string(content["fallback"]) ?? "카드를 불러오지 못했어요"
+        return GenUiBlock(
+            id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true
+        )
+    }
+
+    private static func isCompiledSurface(_ content: [String: JsonValue]) -> Bool {
+        content["kind"] == nil && content["components"] != nil && string(content["catalogId"]) == A2UiSpec.catalogId
+    }
+
+    private static func compiledBlock(
+        _ content: [String: JsonValue], fenceIndex: Int, blockId: String, agentName: String
+    ) -> CoreGenUiBlock {
+        guard case .ready(let surface, let replayed) = A2UiSurfaceReader.read(content, blockId: blockId) else {
+            let block = refusal(of: content, blockId: blockId, agentName: agentName)
+                ?? rejectedStoredBlock(id: blockId, code: "invalid_surface", content: content, agentName: agentName)
+            return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+        }
+        let bound = A2UiSurface(
+            surfaceId: blockId, root: surface.root, components: surface.components, dataModel: surface.dataModel
+        )
+        let block = A2UiSurfaceValidator.compiledCard(bound, id: blockId, agentName: agentName)
+        let closed = content["status"] != nil && string(content["status"])?.lowercased() != "open"
+        return CoreGenUiBlock(fenceIndex: fenceIndex, block: block, isReplayed: replayed || closed)
     }
 
     private static func rejectedStoredBlock(

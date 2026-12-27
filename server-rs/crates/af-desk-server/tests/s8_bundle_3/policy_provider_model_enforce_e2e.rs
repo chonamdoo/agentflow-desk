@@ -2158,11 +2158,8 @@ async fn direct_api_accounts_are_never_probed() {
             Some(json!({})),
         )
         .await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
-    assert_eq!(
-        closed["error"]["code"], "capability_unavailable",
-        "{closed}"
-    );
+    assert_eq!(st, StatusCode::OK, "{closed}");
+    assert_eq!(closed["ok"], false, "{closed}");
     let (st, all) = fx
         .req(
             Method::POST,
@@ -2334,7 +2331,12 @@ async fn login_command_for_direct_api_account_is_closed_without_profile_dir() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
     let (st, closed) = fx.req(Method::POST, &uri, Some(json!({}))).await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{closed}");
+    assert_eq!(closed["error"]["code"], "unknown_provider", "{closed}");
+    assert!(
+        !fx.root.join("data").join("profiles").join(&id).exists(),
+        "login-command must not create a profileDir for direct api accounts"
+    );
     fx.shutdown().await;
 }
 

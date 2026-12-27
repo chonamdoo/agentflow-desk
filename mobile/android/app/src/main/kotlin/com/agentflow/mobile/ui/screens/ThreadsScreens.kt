@@ -470,6 +470,8 @@ fun BotThreadScreen(
     onRemoveChatAttachment: (String) -> Unit = {},
     onChatAttachmentError: (String) -> Unit = {},
     onSendChatMessage: () -> Unit = {},
+    answeredCards: ImmutableSet<String> = persistentSetOf(),
+    onCardReply: (String, String) -> Unit = { _, _ -> },
     onToggleDeepDrill: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
@@ -629,6 +631,13 @@ fun BotThreadScreen(
         }.toImmutableList()
     }
     val onOpenFormSheet = remember(bot?.botId) { { id: String -> sheetFormId = id } }
+    val composedReply: (GenUiGateResult.Allowed) -> ((String) -> Unit)? = { card ->
+        if (composerLockReason == null && "${bot?.botId}:${card.id}" !in answeredCards) {
+            { reply -> onCardReply(card.id, reply) }
+        } else {
+            null
+        }
+    }
 
     val onStopWorking: (() -> Unit)? = if (
         canTogglePause &&
@@ -711,6 +720,7 @@ fun BotThreadScreen(
             inlineFormId = inlineForm?.id,
             inlineValues = inlineValues,
             onOpenFormSheet = onOpenFormSheet,
+            composedReply = composedReply,
             onOpenApproval = onOpenApproval,
             mcpInstalls = live.mcpInstalls,
             mcpBusyInstallIds = live.mcpBusyInstallIds,
@@ -876,6 +886,7 @@ private fun BotThreadMessageList(
     inlineFormId: String?,
     inlineValues: SnapshotStateMap<String, String>?,
     onOpenFormSheet: (String) -> Unit,
+    composedReply: (GenUiGateResult.Allowed) -> ((String) -> Unit)?,
     onOpenApproval: (String) -> Unit,
     mcpInstalls: ImmutableList<McpInstallSummary>,
     mcpBusyInstallIds: Set<String>,
@@ -1134,6 +1145,7 @@ private fun BotThreadMessageList(
                     ?.takeIf { it.id == inlineFormId }
                     ?.let { inlineValues },
                 onOpenFormSheet = onOpenFormSheet,
+                onComposedReply = (block as? GenUiGateResult.Allowed)?.let(composedReply),
                 modifier = Modifier.hidesScrollToEnd(
                     block is GenUiGateResult.Allowed && block.kind == GenUiAllowedKind.FORM && block.isOpen,
                 ),

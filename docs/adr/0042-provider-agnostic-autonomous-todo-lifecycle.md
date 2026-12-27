@@ -55,13 +55,13 @@
 | 부류 | 대상 | `AFDESK_B_OFF=1` 동작 |
 |---|---|---|
 | **Class A (영구 코어)** | `session_todos` 저장 계약, `resolve_todo_tracking_mode`, `TodoPlanChangeEnvelope` 검증, `session_work_items` 보호·`expectedRevision` 정책, `run.done` 분리, `af-protocol/src/session_todos.rs` | 상시 유지. 생략하지 않는다 |
-| **Class B (삭제 가능 보완)** | `afdesk_todo` 대체 MCP 도구 노출·실행, 턴당 최대 1회 정체 리마인더(256 B) | 즉시 차단. 공개 와이어 사유는 `host_harness_disabled`만 사용한다(`af-protocol` 내부에 `class_b` 용어를 두지 않는다) |
+| **Class B (삭제 가능 보완)** | `afdesk_todo` 대체 MCP 도구 노출·실행, `[Active AI Plan]` 압축·재개 프롬프트 블록(512 B), 턴당 최대 1회 정체 리마인더(256 B) | 즉시 차단. 공개 와이어 사유는 `host_harness_disabled`만 사용한다(`af-protocol` 내부에 `class_b` 용어를 두지 않는다) |
 
 - **Unship 조건 (`3~6개월` 또는 주요 모델 업그레이드 시 재검토):**
   - 다단계 작업 `>= 200`건에서 네이티브 경로만으로 등록·전이 반영률 `>= 99%`를 달성하고,
   - 단순 질의 `>= 200`건에서 자동 생성 `0`건을 확인하며,
   - 오프라인 압축 보존율 `100%`를 검증하면,
-  - Class B 대체 MCP(`afdesk_todo`)와 정체 리마인더 하네스를 단일 diff로 제거한다.
+  - Class B 대체 MCP(`afdesk_todo`), `[Active AI Plan]` 압축·재개 블록, 정체 리마인더 하네스를 단일 diff로 제거한다.
 
 ## 5. 미확인 사항
 

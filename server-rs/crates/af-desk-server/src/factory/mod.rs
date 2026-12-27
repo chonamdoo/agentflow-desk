@@ -1866,11 +1866,59 @@ async fn handle_factory_item_action(
                     ));
                 }
             };
-            let feedback = body
-                .get("feedback")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let raw_feedback = match body.get("feedback") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    if s.chars().count() > 4_000 {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "feedback must be at most 4000 characters",
+                        ));
+                    }
+                    Some(s.trim())
+                }
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "feedback must be a string",
+                    ));
+                }
+            };
+            let feedback = raw_feedback
+                .filter(|s| !s.is_empty())
+                .map(af_redact::redact_sensitive_text_untruncated);
+            if spec_decision == SpecDecision::ChangesRequested && feedback.is_none() {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "feedback is required when requesting changes",
+                ));
+            }
+            let expected_version_ms = match body.get("version") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    match DateTime::parse_from_rfc3339(trimmed) {
+                        Ok(dt) if !trimmed.is_empty() => Some(dt.timestamp_millis()),
+                        _ => {
+                            return Some(ctx.err(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                "version must be a valid RFC3339 timestamp",
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "version must be a valid RFC3339 timestamp",
+                    ));
+                }
+            };
             let actor = if ctx.actor.trim().is_empty() {
                 "user".to_string()
             } else {
@@ -1878,79 +1926,19 @@ async fn handle_factory_item_action(
             };
             let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
-                ensure_active_project_db(db, &project_id)?;
-                if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
-                    let decided_at = now_iso();
-                    let event = ItemEvent::SpecDecided {
-                        decision: spec_decision,
-                        by: actor,
-                        feedback,
-                        decided_at: decided_at.clone(),
-                    };
-                    if let Err(rejected) = next_factory_item_state(&row.state, event.clone()) {
-                        return Err(match rejected {
-                            Rejected::SpecNotPending
-                            | Rejected::InvalidTransition { .. }
-                            | Rejected::TerminalState { .. } => af_desk_db::DbError::Conflict {
-                                code: "spec_not_pending",
-                                message: format!("Item {item_id} has no spec waiting for approval"),
-                            },
-                            other => af_desk_db::DbError::InvalidInput {
-                                code: "invalid_request",
-                                message: other.to_string(),
-                            },
-                        });
-                    }
-                    let updated = db.apply_item_event_for_active_project(
-                        &project_id,
-                        &row.id,
-                        row.rev,
-                        &event,
-                        &decided_at,
-                    )?;
-                    let max_fix = project_max_fix_attempts(db, &project_id);
-                    return updated.to_api_json_with_max_fix_attempts(max_fix);
-                }
-                let existing = db.get_factory_item(&project_id, &item_id)?;
-                let stage = existing.get("stage").and_then(Value::as_str).unwrap_or("");
-                let existing_spec = existing.get("item").and_then(|i| i.get("specApproval"));
-                let spec_state = existing_spec
-                    .and_then(|s| s.get("state"))
-                    .and_then(Value::as_str);
-                if stage != "building" || spec_state != Some("pending") {
-                    return Err(af_desk_db::DbError::Conflict {
-                        code: "spec_not_pending",
-                        message: format!("Item {item_id} has no spec waiting for approval"),
-                    });
-                }
-                let prev_rounds = existing_spec
-                    .and_then(|s| s.get("rounds"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let requested_at = existing_spec
-                    .and_then(|s| s.get("requestedAt"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let (next_spec_state, next_rounds) = match spec_decision {
-                    SpecDecision::Approve => ("approved", prev_rounds),
-                    SpecDecision::ChangesRequested => {
-                        ("changes_requested", prev_rounds.saturating_add(1))
-                    }
+                let decided_at = now_iso();
+                let event = ItemEvent::SpecDecided {
+                    decision: spec_decision,
+                    by: actor,
+                    feedback,
+                    decided_at: decided_at.clone(),
                 };
-                db.update_factory_item_stage(
+                db.decide_factory_item_spec_for_active_project(
                     &project_id,
                     &item_id,
-                    stage,
-                    &json!({
-                        "specApproval": {
-                            "state": next_spec_state,
-                            "requestedAt": requested_at,
-                            "decidedAt": now_iso(),
-                            "by": actor,
-                            "feedback": feedback,
-                            "rounds": next_rounds
-                        }
-                    }),
+                    expected_version_ms,
+                    &event,
+                    &decided_at,
                 )
             })
             .await;

@@ -448,6 +448,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeFollowupsUpdated(sessionId: sid, followups: followups)).state
             case .disconnected(let sid):
                 state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
+            case .autonomyUpdated(let sid, let autonomy):
+                state = reducer.reduce(state: state, intent: .realtimeAutonomyUpdated(sessionId: sid, autonomy: autonomy)).state
             }
         }
         XCTAssertTrue(state.livenessGuard.isTurnTerminal("turn-A"))

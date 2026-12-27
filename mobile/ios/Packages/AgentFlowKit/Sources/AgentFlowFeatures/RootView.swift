@@ -136,6 +136,7 @@ public struct RootView: View {
             )
         )
         .providerDirectory(from: stores.connection)
+        .worktreeConflictSource(from: stores.connection)
         .modifier(HostLinkTracking(stores: stores))
         .onChange(of: HostDraftScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope {

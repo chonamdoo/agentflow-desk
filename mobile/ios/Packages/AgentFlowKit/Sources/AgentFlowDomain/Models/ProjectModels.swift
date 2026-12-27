@@ -14,6 +14,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let archivedAt: String?
     public let createdAt: String?
     public let isSideChat: Bool
+    public let autonomy: SessionAutonomy?
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -33,8 +34,10 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         linkedCardState: CardState? = nil,
         archivedAt: String? = nil,
         createdAt: String? = nil,
-        isSideChat: Bool = false
+        isSideChat: Bool = false,
+        autonomy: SessionAutonomy? = nil
     ) {
+        self.autonomy = autonomy
         self.id = id
         self.projectId = projectId
         self.title = title
@@ -123,7 +126,27 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             createdAt: createdAt,
-            isSideChat: isSideChat
+            isSideChat: isSideChat,
+            autonomy: autonomy
+        )
+    }
+
+    public func withAutonomy(_ autonomy: SessionAutonomy?) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            model: model,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            createdAt: createdAt,
+            isSideChat: isSideChat,
+            autonomy: autonomy
         )
     }
 
@@ -141,7 +164,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             linkedCardState: linkedCardState,
             archivedAt: archivedAt,
             createdAt: createdAt,
-            isSideChat: isSideChat
+            isSideChat: isSideChat,
+            autonomy: autonomy
         )
     }
 }
@@ -820,6 +844,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let automaticReturns: [AutomaticReturn]
     public let activeTurnStartedAt: Date?
     public let activeTurnId: String?
+    public let supplements: SessionDetailSupplements?
 
     public init(
         session: ProjectSessionSummary,
@@ -834,8 +859,10 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         completionChecks: [CompletionCheck] = [],
         automaticReturns: [AutomaticReturn] = [],
         activeTurnStartedAt: Date? = nil,
-        activeTurnId: String? = nil
+        activeTurnId: String? = nil,
+        supplements: SessionDetailSupplements? = nil
     ) {
+        self.supplements = supplements
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
@@ -865,7 +892,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
             completionChecks: completionChecks,
             automaticReturns: automaticReturns,
             activeTurnStartedAt: activeTurnStartedAt,
-            activeTurnId: activeTurnId
+            activeTurnId: activeTurnId,
+            supplements: supplements
         )
     }
 }

@@ -12,6 +12,8 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
     public let latestVersionCheck: Bool
     public let optInAutoUpdate: Bool
     public let readOnly: Bool?
+    public let liveTodoStream: Bool?
+    public let liveSubagentStream: Bool?
 
     public init(
         officialLogin: Bool = false,
@@ -22,7 +24,9 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         perAccountUsageSource: Bool = false,
         latestVersionCheck: Bool = false,
         optInAutoUpdate: Bool = false,
-        readOnly: Bool? = nil
+        readOnly: Bool? = nil,
+        liveTodoStream: Bool? = nil,
+        liveSubagentStream: Bool? = nil
     ) {
         self.officialLogin = officialLogin
         self.identityVerification = identityVerification
@@ -33,6 +37,8 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         self.latestVersionCheck = latestVersionCheck
         self.optInAutoUpdate = optInAutoUpdate
         self.readOnly = readOnly
+        self.liveTodoStream = liveTodoStream
+        self.liveSubagentStream = liveSubagentStream
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -45,6 +51,8 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         case latestVersionCheck
         case optInAutoUpdate
         case readOnly
+        case liveTodoStream
+        case liveSubagentStream
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +66,8 @@ public struct ProviderAccountCapabilities: Codable, Sendable, Equatable, Hashabl
         self.latestVersionCheck = try container.decodeIfPresent(Bool.self, forKey: .latestVersionCheck) ?? false
         self.optInAutoUpdate = try container.decodeIfPresent(Bool.self, forKey: .optInAutoUpdate) ?? false
         self.readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly)
+        self.liveTodoStream = try container.decodeIfPresent(Bool.self, forKey: .liveTodoStream)
+        self.liveSubagentStream = try container.decodeIfPresent(Bool.self, forKey: .liveSubagentStream)
     }
 
     public var supportsMultiAccount: Bool {

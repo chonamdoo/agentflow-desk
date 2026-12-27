@@ -9,6 +9,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.UseSerializers
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -36,7 +37,8 @@ enum class GenUiAllowedKind(val wireType: String, val labelKo: String) {
     PROGRESS_GROUP("progress_group", "진행 막대 묶음"),
     DATA_TABLE("data_table", "표"),
     PREVIEW_CARD("preview_card", "미리보기 카드"),
-    TOGGLE_GROUP("toggle_group", "토글 묶음");
+    TOGGLE_GROUP("toggle_group", "토글 묶음"),
+    COMPOSED("composed", "카드");
 
     companion object {
         fun fromWire(raw: String): GenUiAllowedKind? {
@@ -44,7 +46,7 @@ enum class GenUiAllowedKind(val wireType: String, val labelKo: String) {
             return when (normalized) {
                 "choice_list" -> SELECT_LIST
                 "table" -> DATA_TABLE
-                else -> entries.firstOrNull { it.wireType == normalized }
+                else -> entries.firstOrNull { it != COMPOSED && it.wireType == normalized }
             }
         }
     }
@@ -146,6 +148,7 @@ data class GenUiPayload(
     val triangulation: DecisionTriangulation? = null,
     val groundingSkipped: Int = 0,
     val sessionInput: Boolean = false,
+    @Transient val composed: ComposedCard? = null,
 ) {
     val blockClaims: DecisionOptionClaims
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
@@ -256,6 +259,7 @@ sealed interface GenUiGateResult {
 }
 
 object GenUiPolicyGate {
+    private const val PLAIN_FALLBACK = "fallback"
     private val forbiddenButtonWords = setOf("승인", "허용", "확인", "approve", "allow", "confirm")
 
     fun evaluate(request: GenUiRequest): GenUiGateResult {
@@ -273,7 +277,21 @@ object GenUiPolicyGate {
             )
         }
 
-        val allowed = GenUiAllowedKind.fromWire(request.componentType)
+        if (request.componentType == PLAIN_FALLBACK) {
+            return GenUiGateResult.DegradedToProse(
+                id = request.id,
+                botDisplayName = request.botDisplayName,
+                requestedType = request.componentType,
+                forbiddenKind = null,
+                reasonKo = "",
+                plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
+                presentation = request.presentation,
+            )
+        }
+
+        val allowed = GenUiAllowedKind.COMPOSED.takeIf { request.payload.composed != null }
+            ?: GenUiAllowedKind.fromWire(request.componentType)
             ?: return GenUiGateResult.DegradedToProse(
                 id = request.id,
                 botDisplayName = request.botDisplayName,
@@ -509,7 +527,7 @@ object A2UiJsonPointer {
 }
 
 object A2UiSurfaceValidator {
-    private val forbiddenWords = setOf("approve", "allow", "confirm", "승인", "허용", "확인")
+    private val forbiddenFieldLabels = setOf("approve", "allow", "confirm", "승인", "허용", "확인")
     private val secretRegex = Regex(
         "password|passcode|passwd|비밀\\s*번호|암호|패스워드|card\\s*(number|no)|카드\\s*번호|cvv|cvc|\\botp\\b|\\bpin\\b|secret|api[\\s_-]*key|token|private\\s*key|seed\\s*phrase|주민\\s*등록|\\bssn\\b|인증\\s*번호|보안\\s*코드",
         RegexOption.IGNORE_CASE,
@@ -580,8 +598,7 @@ object A2UiSurfaceValidator {
             submitLabel = submitLabel?.takeIf { it.isNotBlank() } ?: valid.submitLabel,
         )
         val fallbackText = valid.payload.fallbackText
-        val button = labeled.submitLabel.orEmpty().lowercase()
-        if (forbiddenWords.any { button.contains(it) }) {
+        if (A2UiPolicyText.isApprovalLabel(labeled.submitLabel.orEmpty())) {
             return A2UiValidationResult.Rejected("authority_mimicry", "Button mimics approval", fallbackText)
         }
         return checkTitle(labeled, fallbackText)
@@ -776,7 +793,7 @@ object A2UiSurfaceValidator {
                     if (secretRegex.containsMatchIn(child.id) || secretRegex.containsMatchIn(label) || secretRegex.containsMatchIn(placeholder)) {
                         return A2UiValidationResult.Rejected("secret_field_forbidden", "Secret field forbidden", fallbackText)
                     }
-                    if (forbiddenWords.any { label.trim().lowercase() == it }) {
+                    if (label.trim().lowercase() in forbiddenFieldLabels) {
                         return A2UiValidationResult.Rejected("authority_mimicry", "Forbidden approval label", fallbackText)
                     }
                     fields.add(GenUiFormField(child.id, label, value, placeholder, required))
@@ -790,7 +807,7 @@ object A2UiSurfaceValidator {
                 "Button" -> {
                     val lbl = boundStr(child.props["label"] ?: child.props["text"], model)
                     if (lbl.isNotBlank()) {
-                        if (forbiddenWords.any { lbl.lowercase().contains(it) }) {
+                        if (A2UiPolicyText.isApprovalLabel(lbl)) {
                             return A2UiValidationResult.Rejected("authority_mimicry", "Button mimics approval", fallbackText)
                         }
                         submitLabel = lbl

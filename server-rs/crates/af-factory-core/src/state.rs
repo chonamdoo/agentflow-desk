@@ -238,6 +238,8 @@ pub struct SpecApprovalRecord {
     pub feedback: Option<String>,
     #[serde(default)]
     pub rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,12 +448,16 @@ impl ItemState {
             )
     }
 
+    pub fn has_spec_changes_requested(&self) -> bool {
+        matches!(
+            self.spec_approval.as_ref().map(|s| s.state),
+            Some(SpecApprovalState::ChangesRequested)
+        )
+    }
+
     pub fn is_spec_changes_requested(&self) -> bool {
         matches!(self.data, StageData::Building { run: None, .. })
-            && matches!(
-                self.spec_approval.as_ref().map(|s| s.state),
-                Some(SpecApprovalState::ChangesRequested)
-            )
+            && self.has_spec_changes_requested()
     }
 
     pub fn is_spec_blocking_build(&self) -> bool {

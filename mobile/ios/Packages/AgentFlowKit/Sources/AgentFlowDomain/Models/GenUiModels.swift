@@ -80,6 +80,7 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let decisionEvidence: DecisionCardEvidence
     public let presentation: String?
     public let inlineReport: NaraInlineReport?
+    public let card: A2UiSurface?
 
     public init(
         id: String,
@@ -98,8 +99,10 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
         blockClaims: DecisionOptionClaims = DecisionOptionClaims(),
         decisionEvidence: DecisionCardEvidence = DecisionCardEvidence(),
         presentation: String? = nil,
-        inlineReport: NaraInlineReport? = nil
+        inlineReport: NaraInlineReport? = nil,
+        card: A2UiSurface? = nil
     ) {
+        self.card = card
         self.isSubmitted = isSubmitted
         self.id = id
         self.rawKind = rawKind
@@ -120,21 +123,18 @@ public struct GenUiBlock: Identifiable, Codable, Sendable, Equatable, Hashable {
     }
 }
 
+extension GenUiBlock {
+    public static let cardKind = "a2ui_card"
+    public static let textKind = "a2ui_text"
+    public static let fallbackSourceKind = "fallback"
+}
+
 public enum GenUiRenderDecision: Sendable, Equatable {
     case allowed(GenUiAllowedKind)
     case fallbackToPlainText(reason: String, text: String)
 }
 
 public enum GenUiGateEvaluator {
-    private static let forbiddenSubmitTokens: Set<String> = [
-        "approve",
-        "allow",
-        "confirm",
-        "승인",
-        "허용",
-        "확인"
-    ]
-
     public static func evaluate(_ block: GenUiBlock) -> GenUiRenderDecision {
         let normalized = block.rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
@@ -152,14 +152,8 @@ public enum GenUiGateEvaluator {
             )
         }
 
-        if let submit = block.submitLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           let matchedToken = forbiddenSubmitTokens.first(where: { token in
-               submit == token || submit.contains(token)
-           }) {
-            return .fallbackToPlainText(
-                reason: "forbidden_submit_label:\(matchedToken)",
-                text: block.plainTextFallback
-            )
+        if let submit = block.submitLabel, A2UiButtonCopy.isBlocked(submit) {
+            return .fallbackToPlainText(reason: "forbidden_submit_label:\(A2UiButtonCopy.normalized(submit))", text: block.plainTextFallback)
         }
 
         if allowed == .form, block.fields.isEmpty {
@@ -189,6 +183,7 @@ public struct GenUiSubmission: Sendable, Equatable {
 
 public enum A2UiSpec {
     public static let version = "1.0"
+    public static let catalogId = "agentflow.a2ui.v1"
 
     public static let allowedCatalogComponents: Set<String> = [
         "Row", "Column", "List", "Card",
@@ -244,7 +239,7 @@ public struct A2UiActionPayload: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public enum A2UiValue: Sendable, Equatable, Hashable {
+public enum A2UiValue: Codable, Sendable, Equatable, Hashable {
     case string(String)
     case number(Double)
     case bool(Bool)
@@ -253,7 +248,7 @@ public enum A2UiValue: Sendable, Equatable, Hashable {
     case null
 }
 
-public struct A2UiComponentNode: Sendable, Equatable, Hashable {
+public struct A2UiComponentNode: Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let component: String
     public let child: String?
@@ -281,7 +276,7 @@ public struct A2UiComponentNode: Sendable, Equatable, Hashable {
     }
 }
 
-public struct A2UiSurface: Sendable, Equatable, Hashable {
+public struct A2UiSurface: Codable, Sendable, Equatable, Hashable {
     public let surfaceId: String
     public let root: String
     public let kindHint: String?
@@ -354,13 +349,14 @@ public enum A2UiJsonPointer {
 }
 
 public enum A2UiSurfaceValidator {
-    private static let forbiddenWords: Set<String> = ["approve", "allow", "confirm", "승인", "허용", "확인"]
+    private static let forbiddenFieldLabels: Set<String> = ["approve", "allow", "confirm", "승인", "허용", "확인"]
     private static let secretHints: [String] = [
         "password", "passcode", "passwd", "비밀번호", "비밀 번호", "암호", "패스워드",
         "card number", "card no", "카드번호", "카드 번호", "cvv", "cvc",
-        "secret", "api key", "api_key", "api-key", "token", "private key",
-        "seed phrase", "주민등록", "인증번호", "보안코드", "otp", "pin", "ssn"
+        "secret", "api key", "api_key", "api-key", "token", "private key", "private_key",
+        "seed phrase", "주민등록", "인증번호", "인증 번호", "보안코드", "보안 코드", "otpcode", "pincode"
     ]
+    private static let secretWords: Set<String> = ["otp", "pin", "ssn"]
 
     public static func validate(
         _ surface: A2UiSurface,
@@ -437,8 +433,7 @@ public enum A2UiSurfaceValidator {
             return text
         }
         let button = visible(submitLabel) ?? block.submitLabel
-        let lowered = (button ?? "").lowercased()
-        if forbiddenWords.contains(where: { lowered.contains($0) }) {
+        if A2UiButtonCopy.isBlocked(button ?? "") {
             return .rejected(
                 code: "authority_mimicry", message: "Button mimics approval", fallbackText: block.plainTextFallback
             )
@@ -454,11 +449,40 @@ public enum A2UiSurfaceValidator {
     }
 
     private static func checkTitle(_ block: GenUiBlock, fallback: String) -> A2UiValidationResult {
-        let lower = block.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.contains("nara 검증 요약") || lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor") {
+        if mimicsSummary(block.title) {
             return .rejected(code: "authority_mimicry", message: "Title mimics verification summary", fallbackText: fallback)
         }
         return .valid(block)
+    }
+
+    static func mimicsSummary(_ text: String) -> Bool {
+        let normalized = A2UiButtonCopy.normalized(text)
+        return ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"].contains { normalized.contains($0) }
+    }
+
+    public static func compiledCard(_ surface: A2UiSurface, id: String, agentName: String) -> GenUiBlock {
+        func plain(_ text: String) -> GenUiBlock {
+            GenUiBlock(id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true)
+        }
+        switch A2UiCardPolicy.verdict(surface) {
+        case .refused: return plain(A2UiCardPolicy.refusalText)
+        case .textOnly(let text): return plain(text)
+        case .render: break
+        }
+        let byId = Dictionary(surface.components.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        if let root = byId[surface.root], root.component == "Card" {
+            let inner = children(of: root, byId: byId)
+            if inner.count == 1, inner[0].component == "Column",
+               case .valid(let input)? = sessionInput(
+                column: inner[0], byId: byId, surface: surface, agentName: agentName, fallback: collectFallback(surface)
+               ) {
+                return input
+            }
+        }
+        return GenUiBlock(
+            id: id, rawKind: GenUiBlock.cardKind, agentName: agentName, title: "",
+            plainTextFallback: collectFallback(surface), card: surface
+        )
     }
 
     private static func children(of node: A2UiComponentNode, byId: [String: A2UiComponentNode]) -> [A2UiComponentNode] {
@@ -494,12 +518,12 @@ public enum A2UiSurfaceValidator {
         boundStr(node.props["text"] ?? node.props["label"] ?? node.props["title"], model: model)
     }
 
-    private static func collectFallback(_ surface: A2UiSurface) -> String {
+    static func collectFallback(_ surface: A2UiSurface) -> String {
         let parts = surface.components.map { nodeText($0, model: surface.dataModel) }.filter { !$0.isEmpty }
         return parts.isEmpty ? "허용되지 않은 A2UI 조합을 일반 텍스트로 표시했습니다." : parts.joined(separator: "\n")
     }
 
-    private static func hasCycle(root: String, byId: [String: A2UiComponentNode]) -> Bool {
+    static func hasCycle(root: String, byId: [String: A2UiComponentNode]) -> Bool {
         var visiting: Set<String> = []
         var visited: Set<String> = []
         func walk(_ id: String) -> Bool {
@@ -515,9 +539,15 @@ public enum A2UiSurfaceValidator {
         return walk(root)
     }
 
-    private static func asksSecret(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return secretHints.contains { lower.contains($0) }
+    static func asksSecret(_ text: String) -> Bool {
+        let visible = text.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spaced = visible
+            .replacing(/([A-Z])([A-Z][a-z])/) { "\($0.output.1) \($0.output.2)" }
+            .replacing(/([a-z0-9])([A-Z])/) { "\($0.output.1) \($0.output.2)" }
+            .lowercased()
+        let lower = visible.lowercased()
+        if secretHints.contains(where: { lower.contains($0) || spaced.contains($0) }) { return true }
+        return spaced.split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }.contains { secretWords.contains(String($0)) }
     }
 
     private static func sessionInput(
@@ -676,7 +706,7 @@ public enum A2UiSurfaceValidator {
                 if asksSecret(child.id) || asksSecret(label) || asksSecret(placeholder) {
                     return .rejected(code: "secret_field_forbidden", message: "Secret field forbidden", fallbackText: fallback)
                 }
-                if forbiddenWords.contains(label.lowercased()) {
+                if forbiddenFieldLabels.contains(label.lowercased()) {
                     return .rejected(code: "authority_mimicry", message: "Forbidden approval label", fallbackText: fallback)
                 }
                 fields.append(GenUiField(id: child.id, label: label, value: value, placeholder: placeholder, isRequired: req))
@@ -689,8 +719,7 @@ public enum A2UiSurfaceValidator {
             case "Button":
                 let lbl = boundStr(child.props["label"] ?? child.props["text"], model: surface.dataModel)
                 if !lbl.isEmpty {
-                    let lower = lbl.lowercased()
-                    if forbiddenWords.contains(where: { lower.contains($0) }) {
+                    if A2UiButtonCopy.isBlocked(lbl) {
                         return .rejected(code: "authority_mimicry", message: "Button mimics approval", fallbackText: fallback)
                     }
                     submitLabel = lbl

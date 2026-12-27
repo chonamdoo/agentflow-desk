@@ -3157,6 +3157,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var messages: [ProjectSessionMessage]
     public var reportedTodoLists: [SessionReportedTodoList]
     public var activeTodoPlan: ActiveTodoPlan? = nil
+    public var supplements: SessionDetailSupplements? = nil
     public var observedSubagents: [SessionObservedSubagent]
     public var completionChecks: [CompletionCheck]
     public var automaticReturns: [AutomaticReturn]
@@ -3503,6 +3504,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case realtimeDeleted(sessionId: String)
     case realtimeSubagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
     case realtimeFollowupsUpdated(sessionId: String, followups: SessionFollowups?)
+    case realtimeAutonomyUpdated(sessionId: String, autonomy: SessionAutonomy)
     case cycleFollowupSuggestion(delta: Int)
     case dismissFollowupSuggestion
     case realtimeDisconnected(sessionId: String)
@@ -3606,6 +3608,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
+                next.supplements = nil
                 next.activeTodoPlan = nil
                 next.observedSubagents = []
                 next.completionChecks = []
@@ -3740,6 +3743,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.followups = detail.followups
             next.activeTodoPlan = detail.activeTodoPlan
+            next.supplements = detail.supplements
             next.replaceQuestions(with: detail.userQuestions)
             next.completionChecks = detail.completionChecks
             next.automaticReturns = detail.automaticReturns
@@ -4626,6 +4630,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.followupIndex = 0
             next.errorMessage = "다른 기기에서 이 대화가 삭제되었습니다."
             Self.stripAndExpireSubagentControls(in: &next)
+            return ReduceResult(state: next)
+
+        case .realtimeAutonomyUpdated(let eventSessionId, let autonomy):
+            guard next.sessionId == eventSessionId, !next.isDeleted else { return ReduceResult(state: next) }
+            next.isRealtimeConnected = true
+            next.session = next.session?.withAutonomy(autonomy)
             return ReduceResult(state: next)
 
         case .realtimeFollowupsUpdated(let eventSessionId, let followups):

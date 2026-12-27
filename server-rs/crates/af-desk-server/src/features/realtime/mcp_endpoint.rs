@@ -835,7 +835,22 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
             )
         }
         "ping" => jsonrpc_ok(id, json!({}), ctx),
-        "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload_for_caller(&caller), ctx),
+        "tools/list" => {
+            if crate::session_todos_fallback::is_fallback_todo_caller(&caller) {
+                let raw_tok = bearer_token(ctx.headers).unwrap_or_default();
+                let payload =
+                    crate::session_todos_fallback::tools_list_payload_for_fallback_caller(
+                        ctx.db,
+                        ctx.data_dir,
+                        &raw_tok,
+                        &caller,
+                    )
+                    .await;
+                jsonrpc_ok(id, payload, ctx)
+            } else {
+                jsonrpc_ok(id, mcp_tools_list_payload_for_caller(&caller), ctx)
+            }
+        }
         "tools/call" => handle_tool_call(id, &params, &caller, ctx).await,
         _ => jsonrpc_err(
             id,
@@ -1553,7 +1568,33 @@ async fn handle_tool_call(
         );
     };
 
-    if session_tool_scope(caller).is_some_and(|scope| !scope.tools().contains(&tool)) {
+    let is_fallback_caller = crate::session_todos_fallback::is_fallback_todo_caller(caller);
+    if is_fallback_caller && tool != af_protocol::session_todos::SESSION_TODO_FALLBACK_TOOL_NAME {
+        return db_error_to_jsonrpc(
+            id,
+            DbError::Forbidden {
+                code: crate::session_todos_fallback::ERR_TODO_FALLBACK_SCOPE_MISMATCH,
+                message: format!(
+                    "Fallback todo MCP token is not authorized to invoke tool '{tool}'"
+                ),
+            },
+            ctx,
+        );
+    }
+    if !is_fallback_caller && tool == af_protocol::session_todos::SESSION_TODO_FALLBACK_TOOL_NAME {
+        return db_error_to_jsonrpc(
+            id,
+            DbError::Forbidden {
+                code: crate::session_todos_fallback::ERR_TODO_FALLBACK_SCOPE_MISMATCH,
+                message: format!("MCP token scope is not authorized to invoke tool '{tool}'"),
+            },
+            ctx,
+        );
+    }
+
+    if !is_fallback_caller
+        && session_tool_scope(caller).is_some_and(|scope| !scope.tools().contains(&tool))
+    {
         return db_error_to_jsonrpc(
             id,
             DbError::Forbidden {
@@ -1861,6 +1902,27 @@ async fn handle_tool_call(
                 )
                 .await
                 .map(McpToolOutput::structured)
+            } else if is_fallback_caller
+                && tool == af_protocol::session_todos::SESSION_TODO_FALLBACK_TOOL_NAME
+            {
+                let raw_tok = bearer_token(ctx.headers).unwrap_or_default();
+                match crate::session_todos_fallback::execute_fallback_todo_tool(
+                    &args,
+                    &raw_tok,
+                    caller,
+                    ctx.db,
+                    ctx.data_dir,
+                )
+                .await
+                {
+                    Ok((val, did_mutate)) => {
+                        if did_mutate {
+                            mutated = true;
+                        }
+                        Ok(McpToolOutput::structured(val))
+                    }
+                    Err(err) => Err(err),
+                }
             } else if let Some(work_item_res) =
                 crate::work_items::execute_mcp_work_items_tool(tool, &args, caller, ctx.db).await
             {
@@ -4037,6 +4099,315 @@ mod tests {
         let _ = db.revoke_all_session_work_items_tokens().expect("revoke");
         assert_eq!(db.verify_mcp_token("tok-side-chat").expect("verify"), None);
 
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn mcp_fallback_todo_enforces_scope_isolation_guards_and_six_op_lifecycle() {
+        let temp = unique_temp_dir("fallback-todo-mcp");
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+        let batch3 = crate::routes_batch3::Batch3State::default();
+        batch3
+            .session
+            .set_local_mcp_endpoint(Some("http://127.0.0.1:49998/mcp".to_string()));
+
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "FbTodoProj",
+                "path": temp.join("proj").to_string_lossy()
+            }))
+            .expect("proj");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "autonomy": "full",
+                    "cwd": temp.join("proj").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let thread_id = format!("thr-{}", session.id);
+        let turn_id = "turn-fb-http-1";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-27T00:00:00Z')",
+                [&session.id, &thread_id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, kind, status, started_at)
+                 VALUES (?1, ?2, ?3, 'messages', 'running', '2026-12-27T00:00:00Z')",
+                [&session.id, turn_id, &thread_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn");
+
+        let wi_tok = "tok-wi-cross-check";
+        db.issue_mcp_token(wi_tok, "session_work_items", &session.id, Some(&proj.id))
+            .expect("issue wi token");
+        let rep_tok = "tok-report-cross-check";
+        db.issue_mcp_token(
+            rep_tok,
+            "session_harness_report",
+            &session.id,
+            Some(&proj.id),
+        )
+        .expect("issue report token");
+
+        let fallback_cap = af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::None,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
+        let epoch = db.get_estop_epoch().expect("epoch");
+        let active =
+            crate::session_todos_fallback::maybe_prepare_fallback_todo_mcp_with_capability(
+                crate::session_todos_fallback::PrepareFallbackTodoMcpInput {
+                    db: &db,
+                    data_dir: &temp,
+                    state: &batch3.session,
+                    session: &session,
+                    root_thread_id: &thread_id,
+                    turn_id,
+                    attempt_id: "att-http-1",
+                    authorized_estop_epoch: epoch,
+                    provider: crate::providers::SupportedProvider::Claude,
+                    actor: crate::session_todos::LIVE_SESSION_TODO_ACTOR,
+                },
+                fallback_cap,
+            )
+            .await;
+        if crate::session_todos_fallback::is_class_b_off() {
+            assert!(active.is_none());
+            let (_, deny) = call_mcp_with_data_dir(
+                &db,
+                &realtime,
+                &computer_use,
+                &batch3,
+                &temp,
+                wi_tok,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "afdesk_todo",
+                        "arguments": { "op": "read", "operationId": "r1", "baseRevision": 0 }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                deny["error"]["data"]["code"],
+                "mcp_tool_not_allowed_for_scope"
+            );
+            let _ = fs::remove_dir_all(&temp);
+            return;
+        }
+        let active = active.expect("fallback todo mcp must issue");
+        let fb_tok = active.attachment.token.clone();
+
+        for (label, tok) in [
+            ("host", "mcp-qa-test-token"),
+            ("work_items", wi_tok),
+            ("report", rep_tok),
+        ] {
+            let (_, list_resp) = call_mcp_with_data_dir(
+                &db,
+                &realtime,
+                &computer_use,
+                &batch3,
+                &temp,
+                tok,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .await;
+            let names: Vec<&str> = list_resp["result"]["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert!(
+                !names.contains(&"afdesk_todo"),
+                "{label} leaked afdesk_todo: {names:?}"
+            );
+
+            let (_, call_resp) = call_mcp_with_data_dir(
+                &db,
+                &realtime,
+                &computer_use,
+                &batch3,
+                &temp,
+                tok,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "afdesk_todo",
+                        "arguments": { "op": "read", "operationId": "op-x", "baseRevision": 0 }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(
+                call_resp["error"]["data"]["code"], "mcp_tool_not_allowed_for_scope",
+                "{label}: {call_resp}"
+            );
+        }
+
+        let (_, fb_list) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            &fb_tok,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        )
+        .await;
+        let fb_names: Vec<&str> = fb_list["result"]["tools"]
+            .as_array()
+            .expect("fb tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(fb_names, vec!["afdesk_todo"]);
+
+        for forbidden_tool in [
+            "desk.snapshot",
+            "desk.session.work_items.list",
+            "report_harness_issue",
+        ] {
+            let (_, denied) = call_mcp_with_data_dir(
+                &db,
+                &realtime,
+                &computer_use,
+                &batch3,
+                &temp,
+                &fb_tok,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": { "name": forbidden_tool, "arguments": {} }
+                }),
+            )
+            .await;
+            assert_eq!(
+                denied["error"]["data"]["code"], "mcp_tool_not_allowed_for_scope",
+                "fb token must not call {forbidden_tool}: {denied}"
+            );
+        }
+
+        let (_, rep_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            &fb_tok,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "afdesk_todo",
+                    "arguments": {
+                        "op": "replace",
+                        "operationId": "op-http-1",
+                        "baseRevision": 0,
+                        "entries": [{ "entryId": "a", "text": "Step A", "status": "in_progress" }],
+                        "completeInput": true
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(rep_resp["result"]["isError"], false, "{rep_resp}");
+        assert_eq!(rep_resp["result"]["structuredContent"]["planRevision"], 1);
+        assert_eq!(rep_resp["result"]["structuredContent"]["activeCount"], 1);
+
+        let (_, conflict_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            &fb_tok,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "afdesk_todo",
+                    "arguments": {
+                        "op": "patch",
+                        "operationId": "op-http-stale",
+                        "baseRevision": 0,
+                        "entries": [{ "entryId": "a", "text": "Step A", "status": "completed" }]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            conflict_resp["error"]["data"]["code"],
+            "todo_revision_conflict"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                [&session.id, turn_id],
+            )?;
+            Ok(())
+        })
+        .expect("close turn");
+
+        let (_, closed_list) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            &fb_tok,
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(closed_list["result"]["tools"], json!([]));
+
+        let (_, closed_call) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            &fb_tok,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "afdesk_todo",
+                    "arguments": { "op": "read", "operationId": "op-closed", "baseRevision": 1 }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            closed_call["error"]["data"]["code"],
+            "todo_permission_changed"
+        );
+
+        active.close().await;
         let _ = fs::remove_dir_all(&temp);
     }
 }

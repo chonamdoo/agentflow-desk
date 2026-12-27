@@ -34,6 +34,7 @@ fn sample_item(id: &str, kind: &str, priority: &str, title: &str, body: &str) ->
         project_id: Some("proj-1".to_string()),
         session_id: Some("sess-1".to_string()),
         request_id: Some(format!("req-{id}")),
+        is_factory_paused: false,
     }
 }
 

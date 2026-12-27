@@ -271,6 +271,53 @@ async function withRustSession(
   }
 }
 
+async function proposeRustInstall(artifact: Buffer, toolScript?: (artifactPath: string) => string) {
+  let artifactPath = "";
+  const server = await startE2eServer({
+    useAfStub: true,
+    pinPath: true,
+    env: (base, env) => {
+      const toolDir = join(base, "lsp-tools");
+      mkdirSync(toolDir, { recursive: true });
+      artifactPath = join(base, "rust-analyzer-artifact");
+      writeFileSync(artifactPath, artifact);
+      if (toolScript) {
+        writeFileSync(join(toolDir, "curl"), toolScript(artifactPath), { mode: 0o755 });
+      }
+      const rest = (env.PATH ?? "")
+        .split(delimiter)
+        .filter((dir) => dir && !existsSync(join(dir, "rust-analyzer")));
+      return { ...env, PATH: [toolDir, ...rest].join(delimiter) };
+    },
+  });
+  const sessionId = await setupProject(server, {
+    "Cargo.toml": CARGO_TOML,
+    "src/main.rs": MAIN_RS,
+    "src/util.rs": UTIL_RS,
+  });
+  await enableLsp(server);
+  const previewRes = await fetch(`${server.url}/api/lsp/install/preview`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      language: "rust",
+      version: "2026-03-01",
+      source: {
+        officialProvider: "rust-lang/rust-analyzer",
+        httpsUrl:
+          "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-01/rust-analyzer",
+        sha256: createHash("sha256").update(artifact).digest("hex"),
+        sizeBytes: artifact.length,
+      },
+    }),
+  });
+  const preview = (await previewRes.json()) as { proposal?: { approvalId?: string } };
+  expect(previewRes.status, JSON.stringify(preview)).toBe(200);
+  const approvalId = preview.proposal?.approvalId ?? "";
+  expect(approvalId).not.toBe("");
+  return { server, sessionId, approvalId };
+}
+
 test.describe("LS6 web code analysis on a real Desk server", () => {
   test("real rust-analyzer: keyboard, cancel, duplicate submit and diagnostics at Korean and emoji columns", async ({
     browser,
@@ -379,72 +426,79 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
     });
   });
 
-  test("managed install proposal waits for desktop approval and the browser never approves or installs", async ({
+  test("the owner approves a managed install proposal and the server installs it", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
-    const server = await startE2eServer({
-      useAfStub: true,
-      pinPath: true,
-      env: (base, env) => {
-        const toolDir = join(base, "lsp-tools");
-        mkdirSync(toolDir, { recursive: true });
-        const rest = (env.PATH ?? "")
-          .split(delimiter)
-          .filter((dir) => dir && !existsSync(join(dir, "rust-analyzer")));
-        return { ...env, PATH: [toolDir, ...rest].join(delimiter) };
-      },
-    });
+    const artifact = Buffer.from('#!/bin/sh\necho "rust-analyzer 1.0.0"\n');
+    const { server, sessionId, approvalId } = await proposeRustInstall(
+      artifact,
+      (path) => `#!/bin/sh
+while [ $# -gt 0 ]; do
+  [ "$1" = "--output" ] && out="$2"
+  shift
+done
+/bin/cp '${path}' "$out"
+`,
+    );
     try {
-      const sessionId = await setupProject(server, {
-        "Cargo.toml": CARGO_TOML,
-        "src/main.rs": MAIN_RS,
-        "src/util.rs": UTIL_RS,
+      const allowed = await fetch(`${server.url}/api/settings`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ lsp: { enabled: true, directDownload: true } }),
       });
-      await enableLsp(server);
-      const owner = {
-        authorization: `Bearer ${server.token}`,
-        "content-type": "application/json",
-      };
-      const previewRes = await fetch(`${server.url}/api/lsp/install/preview`, {
-        method: "POST",
-        headers: owner,
-        body: JSON.stringify({
-          language: "rust",
-          version: "2026-03-01",
-          source: {
-            officialProvider: "rust-lang/rust-analyzer",
-            httpsUrl:
-              "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-01/rust-analyzer",
-            sha256: "a".repeat(64),
-            sizeBytes: 128,
-          },
-        }),
+      expect(allowed.status).toBeLessThan(300);
+      const { ctx, page } = await openFile(browser, server, sessionId, "src/main.rs");
+      const region = await openCodeIntel(page);
+      const card = region.getByRole("group", { name: "rust-analyzer 설치 안내" });
+      const approved = page.waitForResponse((res) => res.url().endsWith("/api/lsp/install/action"));
+      await card.getByRole("button", { name: "설치 승인" }).click();
+      const response = await approved;
+      expect(response.request().postDataJSON()).toMatchObject({
+        action: "lsp.install.approve",
+        approvalId,
+        origin: "owner",
       });
-      const preview = (await previewRes.json()) as { proposal?: { approvalId?: string } };
-      expect(previewRes.status, JSON.stringify(preview)).toBe(200);
-      const approvalId = preview.proposal?.approvalId ?? "";
-      expect(approvalId).not.toBe("");
+      expect(response.status(), await response.text()).toBe(200);
+      const installed = join(server.home, "tools", "lsp", "rust-analyzer", "2026-03-01");
+      await expect
+        .poll(() => existsSync(join(installed, "rust-analyzer")), { timeout: 30_000 })
+        .toBe(true);
+      await expect(card.getByTestId("lsp-install-proposal")).toHaveCount(0, { timeout: 15_000 });
+      await shot(page, "ls6-install-approved.png");
+      await ctx.close();
+    } finally {
+      await server.stop();
+    }
+  });
 
+  test("the owner reviews a managed install proposal in the browser and rejects it without installing", async ({
+    browser,
+  }) => {
+    test.setTimeout(150_000);
+    const artifact = Buffer.alloc(128, "a");
+    const { server, sessionId, approvalId } = await proposeRustInstall(artifact);
+    try {
       const { ctx, page } = await openFile(browser, server, sessionId, "src/main.rs");
       const installCalls: string[] = [];
       page.on("request", (req) => {
-        if (req.url().includes("/api/lsp/install")) installCalls.push(req.url());
+        if (req.url().includes("/api/lsp/install")) installCalls.push(req.postData() ?? "");
       });
       const region = await openCodeIntel(page);
       const card = region.getByRole("group", { name: "rust-analyzer 설치 안내" });
       await expect(card).toBeVisible({ timeout: 15_000 });
-      await expect(card.getByText("데스크톱 앱 승인 대기")).toBeVisible();
-      await expect(card.getByRole("status")).toContainText("브라우저에서는 승인할 수 없습니다");
-      await expect(card.getByRole("button", { name: /승인/ })).toHaveCount(0);
+      await expect(card.getByText("설치 승인 대기")).toBeVisible();
+      const proposal = card.getByTestId("lsp-install-proposal");
+      await expect(proposal).toContainText("2026-03-01");
+      await expect(proposal).toContainText(createHash("sha256").update(artifact).digest("hex"));
+      await expect(proposal.getByRole("button", { name: "설치 승인" })).toBeEnabled();
       await shot(page, "ls6-install-pending-approval.png");
 
-      const cancelRes = await fetch(`${server.url}/api/lsp/install/cancel`, {
-        method: "POST",
-        headers: owner,
-        body: JSON.stringify({ approvalId }),
-      });
-      expect(cancelRes.status).toBe(200);
+      await proposal.getByRole("button", { name: "거절" }).click();
+      await expect(card.getByText("설치를 취소함")).toBeVisible({ timeout: 15_000 });
+      expect(installCalls.map((body) => JSON.parse(body))).toEqual([
+        expect.objectContaining({ action: "lsp.install.cancel", approvalId }),
+      ]);
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.keyboard.press("Alt+2");
       await page.getByRole("tab", { name: "폴더", exact: true }).first().click();
@@ -456,12 +510,12 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
       await shot(page, "ls6-install-cancelled.png");
       await cancelledCard.getByRole("button", { name: "다시 확인" }).click();
       await expect(cancelledCard.getByText("설치를 취소함")).toHaveCount(0, { timeout: 15_000 });
-      await expect(cancelledCard.getByText("데스크톱 앱 승인 대기")).toHaveCount(0);
+      await expect(cancelledCard.getByText("설치 승인 대기")).toHaveCount(0);
       await expect(cancelledCard.getByRole("button", { name: "다시 확인" })).toBeEnabled();
 
       const tools = join(server.home, "tools", "lsp", "rust-analyzer");
       expect(existsSync(tools)).toBe(false);
-      expect(installCalls).toEqual([]);
+      expect(installCalls).toHaveLength(1);
       await ctx.close();
     } finally {
       await server.stop();

@@ -608,7 +608,20 @@ const ALLOWED_OWNER_ROTATE_TERMS_NOTICE: &str =
     "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다";
 
 #[cfg(feature = "gallery-observe")]
-const ALLOWED_BILLING_INACTIVE_DETAIL: &str = "자동 전환에서 제외됨 · 남은 계정으로 실행";
+const ALLOWED_BILLING_INACTIVE_DETAIL_ON: &str = "자동 전환에서 제외됨 · 남은 계정으로 실행";
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_BILLING_INACTIVE_DETAIL_OFF: &str = "자동 전환 꺼짐 · 다른 계정을 직접 선택하세요";
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_BILLING_INACTIVE_DETAIL_ZERO: &str = "자동 전환에서 제외됨 · 사용 가능한 계정 없음";
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_LIMIT_EXHAUSTED_DETAIL_ON: &str = "한도 도달 시 남은 계정으로 자동 전환됩니다";
+
+#[cfg(feature = "gallery-observe")]
+const ALLOWED_OWNER_ROTATE_UNSUPPORTED: &str =
+    "이 제공자는 공식 격리 다중 프로필·신원 확인을 아직 지원하지 않습니다";
 
 #[cfg(feature = "gallery-observe")]
 fn contains_raw_forbidden_failover_text(text: &str) -> bool {
@@ -636,7 +649,11 @@ fn is_forbidden_failover_text(text: &str) -> bool {
     let scrubbed = text
         .replace(ALLOWED_NO_AUTO_SWITCH_GUIDE, "")
         .replace(ALLOWED_OWNER_ROTATE_TERMS_NOTICE, "")
-        .replace(ALLOWED_BILLING_INACTIVE_DETAIL, "");
+        .replace(ALLOWED_BILLING_INACTIVE_DETAIL_ON, "")
+        .replace(ALLOWED_BILLING_INACTIVE_DETAIL_OFF, "")
+        .replace(ALLOWED_BILLING_INACTIVE_DETAIL_ZERO, "")
+        .replace(ALLOWED_LIMIT_EXHAUSTED_DETAIL_ON, "")
+        .replace(ALLOWED_OWNER_ROTATE_UNSUPPORTED, "");
     contains_raw_forbidden_failover_text(&scrubbed)
 }
 

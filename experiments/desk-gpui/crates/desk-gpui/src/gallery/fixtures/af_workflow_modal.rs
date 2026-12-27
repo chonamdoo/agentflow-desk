@@ -75,6 +75,7 @@ fn list_response(supports_custom: bool, has_live: bool) -> AfCompositionListResp
         },
         has_live_runs: has_live,
         active_run_count: u32::from(has_live),
+        pinned_composition: None,
         builtins: vec![flow_item(
             "core-stage1",
             "기본 1단계",

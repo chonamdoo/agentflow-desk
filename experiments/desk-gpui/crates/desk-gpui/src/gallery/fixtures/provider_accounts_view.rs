@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use desk_protocol::{
     AccountAuthState, AccountQuotaSnapshot, HostCompatibility, HostDeploymentKind,
-    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,
-    ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus, ProviderCliUpdateOutcome,
-    ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
-    RateLimitWindow,
+    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountCapabilities,
+    ProviderAccountStatus, ProviderAccountWithStatus, ProviderCliAutoUpdateStatus,
+    ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo,
+    ProviderRegistry, RateLimitWindow,
 };
 use gpui::{IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 
@@ -35,6 +35,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
     "cli-update-tab", Typical, cli_update_tab, || sv(&["제공자 CLI 업데이트", "자동 업데이트", "설치 후 기능 확인 (버전 판정과 분리)"]), None;
     "billing-inactive", Typical, billing_inactive, || sv(&["결제 중단", "결제 중단 · 자동 전환에서 제외됨 · 남은 계정으로 실행", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다", "15% 남음"]), None;
+    "billing-inactive-off", Typical, billing_inactive_off, || sv(&["결제 중단", "결제 중단 · 자동 전환 꺼짐 · 다른 계정을 직접 선택하세요", "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다"]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -278,6 +279,22 @@ fn auth_expired(fx: &mut FixtureCx) -> GalleryView {
     view_from_state(fx, state, "")
 }
 
+fn supported_account_caps() -> BTreeMap<String, ProviderAccountCapabilities> {
+    BTreeMap::from([(
+        "claude".to_string(),
+        ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: false,
+            concurrent_multi_account: false,
+            per_account_usage_source: false,
+            latest_version_check: false,
+            opt_in_auto_update: false,
+        },
+    )])
+}
+
 fn billing_inactive(fx: &mut FixtureCx) -> GalleryView {
     let mut inactive = acct(
         "a-bill",
@@ -300,6 +317,7 @@ fn billing_inactive(fx: &mut FixtureCx) -> GalleryView {
         registry: sample_registry(),
         installed_providers: installed(),
         accounts: vec![inactive, usable],
+        account_capabilities_by_provider: supported_account_caps(),
         ..Default::default()
     };
     state.sync_from_settings(&serde_json::json!({
@@ -312,6 +330,34 @@ fn billing_inactive(fx: &mut FixtureCx) -> GalleryView {
             }
         }
     }));
+    view_from_state(fx, state, "")
+}
+
+fn billing_inactive_off(fx: &mut FixtureCx) -> GalleryView {
+    let mut inactive = acct(
+        "a-bill",
+        "claude",
+        "Claude 결제중단",
+        AccountAuthState::Ready,
+        true,
+        None,
+    );
+    inactive.status.failure_class = Some("billing_inactive".into());
+    let usable = acct(
+        "a-ok",
+        "claude",
+        "Claude 활성",
+        AccountAuthState::Ready,
+        true,
+        None,
+    );
+    let state = ProviderAccountsViewState {
+        registry: sample_registry(),
+        installed_providers: installed(),
+        accounts: vec![inactive, usable],
+        account_capabilities_by_provider: supported_account_caps(),
+        ..Default::default()
+    };
     view_from_state(fx, state, "")
 }
 

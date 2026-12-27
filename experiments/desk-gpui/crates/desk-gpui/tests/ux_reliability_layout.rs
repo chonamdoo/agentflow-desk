@@ -321,6 +321,7 @@ fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures:
             project_id: Some("p-1".to_string()),
             session_id: Some("s-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         }]);
         p.set_bot_approvals(vec![bot_card.clone()]);
         p.selected_item_id = Some("apr-1".to_string());
@@ -338,6 +339,7 @@ fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures:
             project_id: Some("p-1".to_string()),
             session_id: Some("s-1".to_string()),
             request_id: Some("req-t1".to_string()),
+            is_factory_paused: false,
         }];
         p
     });
@@ -840,6 +842,7 @@ fn measure_fixed_height_scroll_containers(
         project_id: Some("p-1".to_string()),
         session_id: Some("s-1".to_string()),
         request_id: Some(format!("req-t{ix}")),
+        is_factory_paused: false,
     }
     };
 
@@ -924,6 +927,7 @@ fn measure_fixed_height_scroll_containers(
             project_id: Some("p-1".to_string()),
             session_id: Some("s-1".to_string()),
             request_id: Some("req-long".to_string()),
+            is_factory_paused: false,
         }]);
         p.selected_item_id = Some("apr-long-detail".to_string());
         p

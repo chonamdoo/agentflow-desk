@@ -396,7 +396,7 @@ impl ProviderAccountFailoverPolicy {
 }
 
 pub fn build_account_failover_settings_patch(
-    existing_providers: Option<&Value>,
+    _existing_providers: Option<&Value>,
     provider: &str,
     owner_auto_rotate: bool,
     proactive_switch_remaining_pct: Option<u8>,
@@ -404,7 +404,6 @@ pub fn build_account_failover_settings_patch(
     if !is_valid_account_failover_provider_key(provider) {
         return Err(format!("Unsupported provider '{provider}'"));
     }
-    let canonical = provider.to_string();
     if let Some(pct) = proactive_switch_remaining_pct
         && !is_valid_proactive_switch_remaining_pct(pct)
     {
@@ -413,32 +412,6 @@ pub fn build_account_failover_settings_patch(
         ));
     }
     let mut entry = serde_json::Map::new();
-    if let Some(existing_entry) = existing_providers
-        .and_then(|p| p.get("accountFailover"))
-        .and_then(Value::as_object)
-        .and_then(|m| {
-            m.get(&canonical).or_else(|| {
-                m.iter()
-                    .find(|(k, _)| af_protocol::normalize_provider_key(k) == canonical)
-                    .map(|(_, v)| v)
-            })
-        })
-        .and_then(Value::as_object)
-    {
-        for (k, v) in existing_entry {
-            if matches!(
-                k.as_str(),
-                "ownerAutoRotate" | "proactiveSwitchRemainingPct"
-            ) || is_legacy_account_failover_key(k)
-            {
-                continue;
-            }
-            if k == "backupAccountIds" && !owner_auto_rotate {
-                continue;
-            }
-            entry.insert(k.clone(), v.clone());
-        }
-    }
     entry.insert(
         "ownerAutoRotate".to_string(),
         Value::Bool(owner_auto_rotate),
@@ -451,7 +424,36 @@ pub fn build_account_failover_settings_patch(
         },
     );
     let mut failover_map = serde_json::Map::new();
-    failover_map.insert(canonical, Value::Object(entry));
+    failover_map.insert(provider.to_string(), Value::Object(entry));
+    let mut providers_map = serde_json::Map::new();
+    providers_map.insert("accountFailover".to_string(), Value::Object(failover_map));
+    Ok(json!({ "providers": Value::Object(providers_map) }))
+}
+
+pub fn build_account_failover_proactive_pct_patch(
+    provider: &str,
+    proactive_switch_remaining_pct: Option<u8>,
+) -> Result<Value, String> {
+    if !is_valid_account_failover_provider_key(provider) {
+        return Err(format!("Unsupported provider '{provider}'"));
+    }
+    if let Some(pct) = proactive_switch_remaining_pct
+        && !is_valid_proactive_switch_remaining_pct(pct)
+    {
+        return Err(format!(
+            "proactiveSwitchRemainingPct must be null or {ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT}..={ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT}"
+        ));
+    }
+    let mut entry = serde_json::Map::new();
+    entry.insert(
+        "proactiveSwitchRemainingPct".to_string(),
+        match proactive_switch_remaining_pct {
+            Some(pct) => Value::Number(pct.into()),
+            None => Value::Null,
+        },
+    );
+    let mut failover_map = serde_json::Map::new();
+    failover_map.insert(provider.to_string(), Value::Object(entry));
     let mut providers_map = serde_json::Map::new();
     providers_map.insert("accountFailover".to_string(), Value::Object(failover_map));
     Ok(json!({ "providers": Value::Object(providers_map) }))
@@ -2536,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    fn build_account_failover_settings_patch_preserves_unknown_keys_and_validates_inputs() {
+    fn build_account_failover_settings_patch_omits_unknown_and_legacy_keys_and_validates_inputs() {
         let existing = json!({
             "default": "claude",
             "accountFailover": {
@@ -2559,14 +2561,20 @@ mod tests {
         let entry = &patch_on["providers"]["accountFailover"]["fourth_cli"];
         assert_eq!(entry["ownerAutoRotate"], json!(true));
         assert_eq!(entry["proactiveSwitchRemainingPct"], json!(15));
-        assert_eq!(entry["backupAccountIds"], json!(["b1"]));
-        assert_eq!(entry["futureField"], json!({ "v": 1 }));
+        assert!(entry.get("backupAccountIds").is_none());
+        assert!(entry.get("futureField").is_none());
         assert!(entry.get("autoSwitchOnLimit").is_none());
         assert!(
             patch_on["providers"]["accountFailover"]
                 .get("codex")
                 .is_none()
         );
+
+        let patch_pct_only =
+            build_account_failover_proactive_pct_patch("fourth_cli", Some(20)).unwrap();
+        let pct_entry = &patch_pct_only["providers"]["accountFailover"]["fourth_cli"];
+        assert_eq!(pct_entry["proactiveSwitchRemainingPct"], json!(20));
+        assert!(pct_entry.get("ownerAutoRotate").is_none());
 
         let patch_null =
             build_account_failover_settings_patch(Some(&existing), "fourth_cli", false, None)
@@ -2575,10 +2583,26 @@ mod tests {
         assert_eq!(off_entry["ownerAutoRotate"], json!(false));
         assert_eq!(off_entry["proactiveSwitchRemainingPct"], Value::Null);
         assert!(off_entry.get("backupAccountIds").is_none());
-        assert_eq!(off_entry["futureField"], json!({ "v": 1 }));
+        assert!(off_entry.get("futureField").is_none());
 
         assert!(build_account_failover_settings_patch(None, "BadKey", true, Some(10)).is_err());
         assert!(build_account_failover_settings_patch(None, "fourth_cli", true, Some(0)).is_err());
         assert!(build_account_failover_settings_patch(None, "fourth_cli", true, Some(51)).is_err());
+        assert!(build_account_failover_proactive_pct_patch("BadKey", Some(10)).is_err());
+        assert!(build_account_failover_proactive_pct_patch("fourth_cli", Some(0)).is_err());
+        assert!(build_account_failover_proactive_pct_patch("fourth_cli", Some(51)).is_err());
+    }
+
+    #[test]
+    fn update_status_distinguishes_unconfigured_configured_and_older_servers() {
+        for (wire, expected) in [
+            (json!({ "checkConfigured": false }), Some(false)),
+            (json!({ "checkConfigured": true }), Some(true)),
+            (json!({ "current": "1.2.0", "error": null }), None),
+        ] {
+            let status: UpdateStatusResponse =
+                serde_json::from_value(wire).expect("decode update status");
+            assert_eq!(status.check_configured, expected);
+        }
     }
 }

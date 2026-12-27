@@ -865,6 +865,101 @@ pub struct AfCompositionKitStatus {
     pub differs_from_machine: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AfTeamCompositionPin {
+    #[serde(rename_all = "camelCase")]
+    Id {
+        id: String,
+        version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        label: String,
+        #[serde(default)]
+        routable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        source: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Path {
+        path: String,
+        blob_digest: String,
+        label: String,
+        #[serde(default)]
+        routable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        source: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Invalid {
+        label: String,
+        #[serde(default)]
+        routable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        source: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl AfTeamCompositionPin {
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Id { label, .. } | Self::Path { label, .. } | Self::Invalid { label, .. } => {
+                Some(label.as_str())
+            }
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn selector(&self) -> Option<&str> {
+        match self {
+            Self::Id { selector, .. } => selector.as_deref(),
+            Self::Path { .. } | Self::Invalid { .. } | Self::Unknown => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Id { reason, .. } | Self::Path { reason, .. } | Self::Invalid { reason, .. } => {
+                reason.as_deref()
+            }
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn source(&self) -> &str {
+        match self {
+            Self::Id { source, .. } | Self::Path { source, .. } | Self::Invalid { source, .. } => {
+                source.as_str()
+            }
+            Self::Unknown => ".agent-flow/team.yaml",
+        }
+    }
+
+    pub fn is_routable(&self) -> bool {
+        match self {
+            Self::Id { routable, .. }
+            | Self::Path { routable, .. }
+            | Self::Invalid { routable, .. } => *routable,
+            Self::Unknown => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfTeamPinConflict {
+    pub code: String,
+    pub message: String,
+    pub pinned_label: String,
+    #[serde(default)]
+    pub routable: bool,
+}
+
 /// Single built-in or repository custom v2 composition entry returned by the server API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -902,6 +997,26 @@ pub struct AfCompositionItem {
     pub nodes_summary: Option<Vec<AfCompositionNodeSummary>>,
     #[serde(default)]
     pub has_active_run: Option<bool>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selectable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_pin_conflict: Option<AfTeamPinConflict>,
+}
+
+impl AfCompositionItem {
+    pub fn is_selectable(&self) -> bool {
+        self.selectable.unwrap_or(self.valid)
+    }
+
+    pub fn is_blocked_by_team_pin(&self) -> bool {
+        self.team_pin_conflict
+            .as_ref()
+            .is_some_and(|c| c.code == "composition_conflicts_team_pin")
+    }
 }
 
 /// Response returned by `GET /api/af/compositions?project=<id>`.
@@ -914,6 +1029,8 @@ pub struct AfCompositionListResponse {
     pub has_live_runs: bool,
     #[serde(default)]
     pub active_run_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_composition: Option<AfTeamCompositionPin>,
     #[serde(default)]
     pub builtins: Vec<AfCompositionItem>,
     #[serde(default)]
@@ -930,6 +1047,8 @@ pub struct AfCompositionDetailResponse {
     pub has_live_runs: bool,
     #[serde(default)]
     pub active_run_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_composition: Option<AfTeamCompositionPin>,
     pub item: AfCompositionItem,
 }
 

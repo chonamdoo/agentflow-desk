@@ -203,6 +203,7 @@ export const sampleProject: Project = {
     maxConcurrentSessions: 2,
     maxMergesPerDay: 5,
     maxOpenPrs: 3,
+    maxFixAttempts: 2,
     maxReviewableLines: 500,
     maxReviewableFiles: 20,
     dailyBudget: { usd: 20 },

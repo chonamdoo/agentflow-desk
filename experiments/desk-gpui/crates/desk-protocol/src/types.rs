@@ -760,6 +760,71 @@ impl CompletionCheckItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeState {
+    Scheduled,
+    NotScheduled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitResume {
+    pub state: LimitResumeState,
+    #[serde(default)]
+    pub failed_turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LimitResume {
+    pub fn matches_turn(&self, turn_id: Option<&str>) -> bool {
+        let failed = self.failed_turn_id.trim();
+        !failed.is_empty() && turn_id.is_some_and(|id| id.trim() == failed)
+    }
+
+    pub fn scheduled_resume_at(&self) -> Option<&str> {
+        if self.state != LimitResumeState::Scheduled || self.failed_turn_id.trim().is_empty() {
+            return None;
+        }
+        let raw = self.resume_at.as_deref()?.trim();
+        if raw.is_empty() || chrono::DateTime::parse_from_rfc3339(raw).is_err() {
+            return None;
+        }
+        Some(raw)
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled_resume_at().is_some()
+    }
+
+    pub fn reason_code(&self) -> Option<&str> {
+        match self.state {
+            LimitResumeState::NotScheduled => self
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            LimitResumeState::Scheduled | LimitResumeState::Unknown => None,
+        }
+    }
+}
+
+fn deserialize_opt_limit_resume<'de, D>(deserializer: D) -> Result<Option<LimitResume>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value::<LimitResume>(value).ok())
+}
+
 /// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -793,6 +858,12 @@ pub struct Session {
     pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_autonomy: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_limit_resume",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit_resume: Option<LimitResume>,
     pub status: SessionStatus,
     #[serde(default)]
     pub cwd: String,
@@ -1284,6 +1355,17 @@ pub enum ResyncReason {
     Unknown,
 }
 
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }))
+}
+
 /// Structured error payload inside `/ws` `error` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1293,6 +1375,12 @@ pub struct ServerErrorInfo {
     pub message: String,
     #[serde(default)]
     pub retryable: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resets_at: Option<String>,
 }
 
 /// Client-to-server control messages on `/ws`.

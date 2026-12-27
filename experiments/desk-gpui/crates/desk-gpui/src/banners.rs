@@ -912,6 +912,7 @@ pub fn capability_label_ko(id: CapabilityId) -> &'static str {
         CapabilityId::ConnectorsRuntime => "외부 커넥터 실행",
         CapabilityId::FactorySetType => "팩토리 유형 변경",
         CapabilityId::FactoryFollowUps => "팩토리 후속 작업",
+        CapabilityId::FactoryRegressionWatch => "병합 뒤 배포 감시",
         CapabilityId::BotsBrowser => "봇 내장 브라우저",
         CapabilityId::BotsComputerControl => "봇 컴퓨터 제어",
         CapabilityId::BotsTemplates => "봇 템플릿 갤러리",

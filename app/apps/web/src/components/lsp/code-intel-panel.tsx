@@ -476,6 +476,7 @@ export function CodeIntelPanel({
               worktreeRoot={worktreeRoot}
               checking={checking}
               onRecheck={() => void recheck()}
+              onDecided={() => void statusQuery.refetch()}
               onLater={() => {
                 stopRecheck();
                 setOpen(false);

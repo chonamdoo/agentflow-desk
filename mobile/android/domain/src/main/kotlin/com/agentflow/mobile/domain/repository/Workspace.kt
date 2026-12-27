@@ -108,12 +108,74 @@ sealed interface ProjectRecord {
 
 data class CommandEvent(val time: String?, val exitCode: Int?)
 
+data class CodingFlow(
+    val id: String,
+    val selector: String,
+    val label: String,
+    val summary: String,
+    val readOnly: Boolean,
+    val cloneable: Boolean,
+    val yaml: String,
+    val sha256: String,
+    val valid: Boolean,
+    val selectable: Boolean = true,
+    val blockedReason: String = "",
+)
+
+data class ProjectPullRequest(
+    val id: String,
+    val number: Int,
+    val title: String,
+    val state: String,
+    val headBranch: String,
+    val baseBranch: String,
+    val headSha: String,
+    val checks: String,
+    val mergeable: String,
+)
+
+sealed interface DeliveryAction {
+    data class Commit(val session: String, val message: String) : DeliveryAction
+    data class Push(val session: String) : DeliveryAction
+    data class SyncPullRequests(val project: String) : DeliveryAction
+    data class Merge(val project: String, val pullRequest: String, val headSha: String) : DeliveryAction
+}
+
 sealed interface ProjectQuery {
     data class Note(val text: String? = null, val expected: String? = null) : ProjectQuery
     data class Session(val id: String, val git: Boolean) : ProjectQuery
 }
 
 interface Workspace {
+    suspend fun codingFlows(host: HostProfile, project: String): Result<List<CodingFlow>> =
+        Result.failure(UnsupportedOperationException())
+
+    suspend fun saveCodingFlow(
+        host: HostProfile,
+        project: String,
+        id: String,
+        yaml: String,
+        expectedSha256: String?,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+
+    suspend fun startCodingFlow(
+        host: HostProfile,
+        project: String,
+        title: String,
+        task: String,
+        selector: String,
+        requestId: String,
+    ): Result<Unit> = Result.failure(UnsupportedOperationException())
+
+    suspend fun pullRequests(host: HostProfile, project: String): Result<List<ProjectPullRequest>> =
+        Result.failure(UnsupportedOperationException())
+
+    suspend fun pullRequest(host: HostProfile, project: String, id: String): Result<ProjectPullRequest> =
+        Result.failure(UnsupportedOperationException())
+
+    suspend fun deliver(host: HostProfile, action: DeliveryAction): Result<Unit> =
+        Result.failure(UnsupportedOperationException())
+
     suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord>
     suspend fun catalog(host: HostProfile): Result<List<CatalogTool>>
     suspend fun installs(host: HostProfile): Result<List<InstalledTool>>

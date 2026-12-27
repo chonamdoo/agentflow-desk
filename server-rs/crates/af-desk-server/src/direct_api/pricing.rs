@@ -24,6 +24,42 @@ impl StaticDirectApiPricingCatalog {
     pub fn default_verified() -> Self {
         [
             (
+                DirectApiRuntime::AnthropicMessages,
+                "claude-haiku-4-5".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 1_000_000,
+                    cache_read_micro_usd_per_m: 100_000,
+                    cache_write_micro_usd_per_m: 1_250_000,
+                    output_micro_usd_per_m: 5_000_000,
+                    reasoning_micro_usd_per_m: 5_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::AnthropicMessages,
+                "claude-sonnet-4-6".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 3_000_000,
+                    cache_read_micro_usd_per_m: 300_000,
+                    cache_write_micro_usd_per_m: 3_750_000,
+                    output_micro_usd_per_m: 15_000_000,
+                    reasoning_micro_usd_per_m: 15_000_000,
+                },
+            ),
+            (
+                DirectApiRuntime::AnthropicMessages,
+                "claude-opus-4-6".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 5_000_000,
+                    cache_read_micro_usd_per_m: 500_000,
+                    cache_write_micro_usd_per_m: 6_250_000,
+                    output_micro_usd_per_m: 25_000_000,
+                    reasoning_micro_usd_per_m: 25_000_000,
+                },
+            ),
+            (
                 DirectApiRuntime::OpenaiResponses,
                 "gpt-5".to_string(),
                 DirectApiTokenRates {
@@ -48,8 +84,44 @@ impl StaticDirectApiPricingCatalog {
                 },
             ),
             (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5.4-nano".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 200_000,
+                    cache_read_micro_usd_per_m: 20_000,
+                    cache_write_micro_usd_per_m: 200_000,
+                    output_micro_usd_per_m: 1_250_000,
+                    reasoning_micro_usd_per_m: 1_250_000,
+                },
+            ),
+            (
+                DirectApiRuntime::OpenaiResponses,
+                "gpt-5.4-mini".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 750_000,
+                    cache_read_micro_usd_per_m: 75_000,
+                    cache_write_micro_usd_per_m: 750_000,
+                    output_micro_usd_per_m: 4_500_000,
+                    reasoning_micro_usd_per_m: 4_500_000,
+                },
+            ),
+            (
                 DirectApiRuntime::GoogleGenerateContent,
                 "gemini-2.5-flash".to_string(),
+                DirectApiTokenRates {
+                    rate_revision: 1,
+                    input_micro_usd_per_m: 300_000,
+                    cache_read_micro_usd_per_m: 30_000,
+                    cache_write_micro_usd_per_m: 300_000,
+                    output_micro_usd_per_m: 2_500_000,
+                    reasoning_micro_usd_per_m: 2_500_000,
+                },
+            ),
+            (
+                DirectApiRuntime::GoogleGenerateContent,
+                "gemini-3.5-flash-lite".to_string(),
                 DirectApiTokenRates {
                     rate_revision: 1,
                     input_micro_usd_per_m: 300_000,

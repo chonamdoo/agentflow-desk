@@ -84,7 +84,6 @@ export function McpInstallDrawer({
   const [targetBotIds, setTargetBotIds] = useState<string[]>(
     () => existingInstall?.targetBotIds ?? [],
   );
-  const [syncNativeFiles, setSyncNativeFiles] = useState(true);
   const [preview, setPreview] = useState<McpMarketplacePreviewResponse | null>(null);
   const [testResult, setTestResult] = useState<McpServerTestResult | null>(null);
   const [previewTestErrored, setPreviewTestErrored] = useState(false);
@@ -102,7 +101,6 @@ export function McpInstallDrawer({
     setSecrets({});
     setPickedProviders(existingInstall?.targetProviders ?? null);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
-    setSyncNativeFiles(true);
     setPreview(null);
     setTestResult(null);
     setPreviewTestErrored(false);
@@ -252,7 +250,7 @@ export function McpInstallDrawer({
         expectedIntentHash: preview.intentHash,
         confirmedByOwner: true,
         secrets: trimmedSecrets,
-        syncNativeFiles,
+        syncNativeFiles: false,
         targetProviders,
         targetBotIds,
         configValues: trimmedConfig,
@@ -475,19 +473,6 @@ export function McpInstallDrawer({
                 </div>
               </div>
             ) : null}
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-fg2">
-              <input
-                type="checkbox"
-                data-testid="mcp-sync-native-checkbox"
-                checked={syncNativeFiles}
-                onChange={(e) => {
-                  invalidateApprovalState();
-                  setSyncNativeFiles(e.target.checked);
-                }}
-              />
-              <span>네이티브 설정 파일 동기화 (Claude / Codex / Antigravity)</span>
-            </label>
           </div>
         ) : (
           <div className="flex flex-col gap-4">

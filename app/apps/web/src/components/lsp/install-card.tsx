@@ -1,13 +1,18 @@
 import type {
   LspManagerStatus,
+  LspPendingProposal,
   LspServerAvailability,
   LspServerDiscovery,
 } from "@codeden/contracts";
 import { Copy, ExternalLink } from "lucide-react";
-import { useId } from "react";
+import { useId, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/design-system";
-import { lspUnavailableReasonText, resolveLspServerAvailability } from "./lsp-api";
+import {
+  decideLspInstall,
+  lspUnavailableReasonText,
+  resolveLspServerAvailability,
+} from "./lsp-api";
 
 function stateLabel(server: LspServerDiscovery, availability: LspServerAvailability): string {
   if (!availability.platformSupported || availability.installMode === "unsupported") {
@@ -15,7 +20,7 @@ function stateLabel(server: LspServerDiscovery, availability: LspServerAvailabil
   }
   if (availability.installMode === "disabled") return "코드 분석 비활성화됨";
   if (server.installState === "installing") return "설치 진행 중";
-  if (server.installState === "pending_approval") return "데스크톱 앱 승인 대기";
+  if (server.installState === "pending_approval") return "설치 승인 대기";
   if (server.installState === "cancelled") return "설치를 취소함";
   if (server.compatibility === "incompatible") return "호환되지 않는 버전";
   if (server.compatibility === "unsupported_platform") return "이 기기에서 지원하지 않음";
@@ -36,16 +41,20 @@ export function needsInstallCard(
     !server.installed ||
     server.compatibility !== "compatible" ||
     server.installState === "installing" ||
-    server.installState === "pending_approval"
+    server.installState === "pending_approval" ||
+    server.pendingProposal !== undefined
   );
 }
 
 function approvalNote(server: LspServerDiscovery): string | null {
+  if (server.pendingProposal) {
+    return "아래 내용을 확인하고 설치를 승인하거나 거절하세요.";
+  }
   if (server.installState === "pending_approval") {
-    return "데스크톱 앱에서 설치를 승인하거나 취소하세요. 브라우저에서는 승인할 수 없습니다.";
+    return "설치 승인을 기다리고 있습니다. 서버가 있는 컴퓨터의 소유자만 승인할 수 있습니다.";
   }
   if (server.installState === "installing") {
-    return "데스크톱 앱이 설치하고 있습니다. 끝나면 다시 확인하세요.";
+    return "설치하고 있습니다. 끝나면 다시 확인하세요.";
   }
   return null;
 }
@@ -82,6 +91,76 @@ function formatReason(server: LspServerDiscovery, availability: LspServerAvailab
     : guideReason;
 }
 
+function LspProposalReview({
+  pending,
+  onDecided,
+}: {
+  pending: LspPendingProposal;
+  onDecided: () => void;
+}) {
+  const [deciding, setDeciding] = useState<"approve" | "cancel" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { proposal } = pending;
+  const decide = async (decision: "approve" | "cancel") => {
+    setDeciding(decision);
+    setError(null);
+    const result = await decideLspInstall(pending, decision);
+    setDeciding(null);
+    if (result.kind !== "ready") {
+      setError(result.kind === "error" ? result.message : "요청을 보내지 못했습니다.");
+    }
+    onDecided();
+  };
+  const facts = [
+    ["버전", proposal.version],
+    ["제공처", proposal.source.officialProvider],
+    ["받는 주소", proposal.source.httpsUrl],
+    ["크기", `${proposal.source.sizeBytes.toLocaleString()} 바이트`],
+    ["SHA-256", proposal.source.sha256],
+    ["설치 위치", proposal.targetPath],
+    ["접속 도메인", proposal.requiredPermissions.outboundDomain],
+  ];
+  return (
+    <div
+      data-testid="lsp-install-proposal"
+      className="space-y-[var(--s2u)] rounded-[var(--r-sm)] border border-[var(--line,var(--border))] p-[var(--s2u)]"
+    >
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-[var(--s2u)] gap-y-[var(--s1u)]">
+        {facts.map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt className="text-[var(--fg3,var(--muted-foreground))]">{label}</dt>
+            <dd className="break-all">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {error && (
+        <p role="alert" className="break-words text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-[var(--s1u)]">
+        <Button
+          type="button"
+          size="xs"
+          onClick={() => void decide("approve")}
+          disabled={!!deciding}
+        >
+          {deciding === "approve" ? "설치 중…" : "설치 승인"}
+        </Button>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          onClick={() => void decide("cancel")}
+          disabled={!!deciding}
+        >
+          거절
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function LspInstallCard({
   server,
   availability: availabilityProp,
@@ -90,6 +169,7 @@ export function LspInstallCard({
   onRecheck,
   onLater,
   onContinueWithout,
+  onDecided,
 }: {
   server: LspServerDiscovery;
   availability?: LspServerAvailability;
@@ -98,6 +178,7 @@ export function LspInstallCard({
   onRecheck: () => void;
   onLater: () => void;
   onContinueWithout: () => void;
+  onDecided: () => void;
 }) {
   const titleId = useId();
   const availability = availabilityProp ?? resolveLspServerAvailability(server);
@@ -106,7 +187,8 @@ export function LspInstallCard({
   const officialUrl = safeHttpsUrl(guide.officialUrl);
   const reason = formatReason(server, availability);
   const note = approvalNote(server);
-  const showManualGuide = installMode === "manual" || installMode === "direct";
+  const showManualGuide =
+    !server.pendingProposal && (installMode === "manual" || installMode === "direct");
   const copyCommand = async () => {
     try {
       await navigator.clipboard.writeText(guide.recommendedCommand);
@@ -159,6 +241,13 @@ export function LspInstallCard({
         <p role="status" className="font-medium text-[var(--fg,var(--foreground))]">
           {note}
         </p>
+      )}
+      {server.pendingProposal && (
+        <LspProposalReview
+          key={server.pendingProposal.proposal.approvalId}
+          pending={server.pendingProposal}
+          onDecided={onDecided}
+        />
       )}
       {installMode === "unsupported" && (
         <p

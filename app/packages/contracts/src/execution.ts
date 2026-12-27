@@ -45,6 +45,8 @@ export type BackendStatusCode = z.infer<typeof BackendStatusCode>;
 /** Whether a backend is available on this machine, with the reason and the fix when not. */
 export const BackendStatus = z.object({
   backend: ProjectExecutionBackend,
+  id: ProjectExecutionBackend.optional(),
+  label: z.string().optional(),
   available: z.boolean(),
   code: BackendStatusCode,
   /** The backend's version (Docker Engine's), when known. */

@@ -208,6 +208,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         account_id: None,
         autonomy: Some("auto".to_string()),
         effective_autonomy: None,
+        limit_resume: None,
         status: SessionStatus::Running,
         cwd: "/tmp/agentflow".to_string(),
         worktree_path: None,
@@ -2285,4 +2286,468 @@ fn session_effective_autonomy_deserializes_and_updates_via_domain_event() {
         snap.sessions[0].effective_autonomy.as_deref(),
         Some("read_only")
     );
+}
+
+#[test]
+fn session_limit_resume_and_turn_error_resets_at_round_trip_and_domain_updates() {
+    use desk_protocol::{Item, LimitResumeState, SessionSnapshot, Turn};
+
+    let scheduled: Session = serde_json::from_value(json!({
+        "id": "sess-lr-1",
+        "provider": "claude",
+        "status": "failed",
+        "limitResume": {
+            "state": "scheduled",
+            "failedTurnId": "turn-1",
+            "resumeAt": "2099-01-01T00:01:00Z",
+            "reason": null
+        }
+    }))
+    .expect("scheduled limitResume");
+    let lr = scheduled.limit_resume.as_ref().expect("present");
+    assert_eq!(lr.state, LimitResumeState::Scheduled);
+    assert!(lr.is_scheduled());
+    assert_eq!(lr.scheduled_resume_at(), Some("2099-01-01T00:01:00Z"));
+    assert!(lr.matches_turn(Some("turn-1")));
+    assert!(!lr.matches_turn(Some("turn-2")));
+    assert_eq!(lr.reason_code(), None);
+
+    let not_scheduled: Session = serde_json::from_value(json!({
+        "id": "sess-lr-2",
+        "provider": "codex",
+        "status": "failed",
+        "limitResume": {
+            "state": "not_scheduled",
+            "failedTurnId": "turn-2",
+            "resumeAt": null,
+            "reason": "account_changed"
+        }
+    }))
+    .expect("not_scheduled limitResume");
+    let nlr = not_scheduled.limit_resume.as_ref().expect("present");
+    assert_eq!(nlr.state, LimitResumeState::NotScheduled);
+    assert!(!nlr.is_scheduled());
+    assert_eq!(nlr.scheduled_resume_at(), None);
+    assert_eq!(nlr.reason_code(), Some("account_changed"));
+
+    let missing_resume_at: Session = serde_json::from_value(json!({
+        "id": "sess-lr-3",
+        "provider": "claude",
+        "status": "failed",
+        "limitResume": {
+            "state": "scheduled",
+            "failedTurnId": "turn-3",
+            "resumeAt": null
+        }
+    }))
+    .expect("scheduled without resumeAt");
+    assert!(
+        !missing_resume_at
+            .limit_resume
+            .as_ref()
+            .expect("present")
+            .is_scheduled()
+    );
+
+    let invalid_resume_at: Session = serde_json::from_value(json!({
+        "id": "sess-lr-4",
+        "provider": "claude",
+        "status": "failed",
+        "limitResume": {
+            "state": "scheduled",
+            "failedTurnId": "turn-4",
+            "resumeAt": "not-a-timestamp"
+        }
+    }))
+    .expect("scheduled with invalid resumeAt");
+    assert!(
+        !invalid_resume_at
+            .limit_resume
+            .as_ref()
+            .expect("present")
+            .is_scheduled()
+    );
+
+    let unknown_state: Session = serde_json::from_value(json!({
+        "id": "sess-lr-5",
+        "provider": "claude",
+        "status": "failed",
+        "limitResume": {
+            "state": "future_state",
+            "failedTurnId": "turn-5",
+            "resumeAt": "2099-01-01T00:01:00Z"
+        }
+    }))
+    .expect("unknown state fails closed");
+    let ulr = unknown_state.limit_resume.as_ref().expect("present");
+    assert_eq!(ulr.state, LimitResumeState::Unknown);
+    assert!(!ulr.is_scheduled());
+    assert_eq!(ulr.reason_code(), None);
+
+    let malformed: Session = serde_json::from_value(json!({
+        "id": "sess-lr-6",
+        "provider": "claude",
+        "status": "failed",
+        "limitResume": "unexpected"
+    }))
+    .expect("malformed limitResume fails closed to None");
+    assert_eq!(malformed.limit_resume, None);
+
+    let legacy: Session = serde_json::from_value(json!({
+        "id": "sess-lr-7",
+        "provider": "claude",
+        "status": "idle"
+    }))
+    .expect("legacy session without limitResume");
+    assert_eq!(legacy.limit_resume, None);
+
+    let snap_with_error: SessionSnapshot = serde_json::from_value(json!({
+        "seq": 10,
+        "session": {
+            "id": "sess-lr-snap",
+            "provider": "claude",
+            "status": "failed",
+            "limitResume": {
+                "state": "scheduled",
+                "failedTurnId": "t-1",
+                "resumeAt": "2099-01-01T00:01:00Z",
+                "reason": null
+            }
+        },
+        "turns": [
+            {
+                "id": "t-1",
+                "threadId": "th-1",
+                "sessionId": "sess-lr-snap",
+                "status": "failed",
+                "startedAt": "2026-12-27T09:00:00Z",
+                "error": {
+                    "code": "usage_limit_reached",
+                    "message": "limit reached",
+                    "resetsAt": "2099-01-01T00:00:00Z"
+                }
+            },
+            {
+                "id": "t-0",
+                "threadId": "th-1",
+                "sessionId": "sess-lr-snap",
+                "status": "failed",
+                "startedAt": "2026-12-27T08:00:00Z",
+                "error": {
+                    "code": "usage_limit_reached",
+                    "message": "legacy error"
+                }
+            }
+        ],
+        "items": [
+            {
+                "sessionId": "sess-lr-snap",
+                "threadId": "th-1",
+                "turnId": "t-1",
+                "position": 1,
+                "item": {
+                    "id": "err-1",
+                    "kind": "error",
+                    "status": "failed",
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit reached",
+                        "resetsAt": "2099-01-01T00:00:00Z"
+                    }
+                }
+            }
+        ]
+    }))
+    .expect("session snapshot with limitResume and resetsAt");
+    let first_turn: &Turn = &snap_with_error.turns[0];
+    assert_eq!(
+        first_turn
+            .error
+            .as_ref()
+            .and_then(|e| e.resets_at.as_deref()),
+        Some("2099-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        snap_with_error.turns[1]
+            .error
+            .as_ref()
+            .and_then(|e| e.resets_at.as_deref()),
+        None
+    );
+    assert!(matches!(
+        &snap_with_error.items[0].item,
+        Item::Error(err) if err.error.resets_at.as_deref() == Some("2099-01-01T00:00:00Z")
+    ));
+
+    let mut desk_snap = sample_snapshot(1);
+    let created = RawEventEnvelope {
+        seq: 2,
+        session_id: Some("sess-lr-ev".to_string()),
+        event_type: "session.created".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-lr-ev",
+                "provider": "claude",
+                "status": "failed",
+                "limitResume": {
+                    "state": "scheduled",
+                    "failedTurnId": "t-ev",
+                    "resumeAt": "2099-01-01T00:01:00Z",
+                    "reason": null
+                }
+            }
+        }),
+        ts: "2026-12-27T09:00:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &created),
+        AppliedEvent::Applied
+    );
+    assert!(
+        desk_snap.sessions[0]
+            .limit_resume
+            .as_ref()
+            .expect("scheduled")
+            .is_scheduled()
+    );
+
+    let omitted_update = RawEventEnvelope {
+        seq: 3,
+        session_id: Some("sess-lr-ev".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-lr-ev",
+                "provider": "claude",
+                "status": "failed",
+                "title": "renamed"
+            }
+        }),
+        ts: "2026-12-27T09:01:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &omitted_update),
+        AppliedEvent::Applied
+    );
+    assert!(
+        desk_snap.sessions[0]
+            .limit_resume
+            .as_ref()
+            .expect("preserved when omitted")
+            .is_scheduled()
+    );
+
+    let explicit_clear = RawEventEnvelope {
+        seq: 4,
+        session_id: Some("sess-lr-ev".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-lr-ev",
+                "provider": "claude",
+                "status": "idle",
+                "limitResume": null
+            }
+        }),
+        ts: "2026-12-27T09:02:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &explicit_clear),
+        AppliedEvent::Applied
+    );
+    assert_eq!(desk_snap.sessions[0].limit_resume, None);
+}
+
+#[test]
+fn server_error_resets_at_ignores_non_string_json_values() {
+    use desk_protocol::ServerErrorInfo;
+
+    for raw in [
+        json!(12345),
+        json!(true),
+        json!({"at": "2099-01-01T00:00:00Z"}),
+        json!(["x"]),
+    ] {
+        let info: ServerErrorInfo = serde_json::from_value(json!({
+            "code": "usage_limit_reached",
+            "message": "limit reached",
+            "resetsAt": raw
+        }))
+        .expect("non-string resetsAt must not fail deserialization");
+        assert_eq!(info.resets_at, None);
+    }
+
+    let valid: ServerErrorInfo = serde_json::from_value(json!({
+        "code": "usage_limit_reached",
+        "message": "limit reached",
+        "resetsAt": "2099-01-01T00:00:00Z"
+    }))
+    .expect("string resetsAt");
+    assert_eq!(valid.resets_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+}
+
+#[test]
+fn af_compositions_decode_team_pin_variants_and_stay_backward_compatible() {
+    use desk_protocol::{
+        AfCompositionDetailResponse, AfCompositionListResponse, AfTeamCompositionPin,
+    };
+
+    let legacy_list: AfCompositionListResponse = serde_json::from_value(json!({
+        "project": "proj-legacy",
+        "kit": {},
+        "builtins": [{
+            "id": "core-stage1",
+            "selector": "core-stage1",
+            "source": "builtin",
+            "label": "기본 1단계",
+            "summary": "표준 흐름",
+            "valid": true
+        }],
+        "customs": []
+    }))
+    .expect("legacy list without team pin fields");
+    assert_eq!(legacy_list.pinned_composition, None);
+    let legacy_item = &legacy_list.builtins[0];
+    assert!(!legacy_item.pinned);
+    assert_eq!(legacy_item.selectable, None);
+    assert!(legacy_item.is_selectable());
+    assert!(!legacy_item.is_blocked_by_team_pin());
+    assert_eq!(legacy_item.blocked_reason, None);
+    assert_eq!(legacy_item.team_pin_conflict, None);
+
+    let pinned_list: AfCompositionListResponse = serde_json::from_value(json!({
+        "project": "proj-pin",
+        "kit": {},
+        "hasLiveRuns": false,
+        "activeRunCount": 0,
+        "pinnedComposition": {
+            "kind": "id",
+            "id": "bugfix",
+            "version": 1,
+            "selector": "bugfix",
+            "label": "bugfix@1",
+            "routable": true,
+            "reason": null,
+            "source": ".agent-flow/team.yaml"
+        },
+        "builtins": [
+            {
+                "id": "core-stage1",
+                "selector": "core-stage1",
+                "source": "builtin",
+                "label": "기본 1단계",
+                "summary": "표준 흐름",
+                "valid": true,
+                "pinned": false,
+                "selectable": false,
+                "blockedReason": "the team pins bugfix@1",
+                "teamPinConflict": {
+                    "code": "composition_conflicts_team_pin",
+                    "message": "the team pins bugfix@1",
+                    "pinnedLabel": "bugfix@1",
+                    "routable": true
+                }
+            },
+            {
+                "id": "bugfix",
+                "selector": "bugfix",
+                "source": "builtin",
+                "label": "버그 수정",
+                "summary": "수정 흐름",
+                "valid": true,
+                "pinned": true,
+                "selectable": true
+            }
+        ],
+        "customs": []
+    }))
+    .expect("pinned list");
+    assert!(matches!(
+        pinned_list.pinned_composition,
+        Some(AfTeamCompositionPin::Id {
+            ref id,
+            version: 1,
+            ref selector,
+            routable: true,
+            ..
+        }) if id == "bugfix" && selector.as_deref() == Some("bugfix")
+    ));
+    assert!(!pinned_list.builtins[0].is_selectable());
+    assert!(pinned_list.builtins[0].is_blocked_by_team_pin());
+    assert_eq!(
+        pinned_list.builtins[0]
+            .team_pin_conflict
+            .as_ref()
+            .map(|c| c.pinned_label.as_str()),
+        Some("bugfix@1")
+    );
+    assert!(pinned_list.builtins[1].pinned);
+    assert!(pinned_list.builtins[1].is_selectable());
+    assert!(!pinned_list.builtins[1].is_blocked_by_team_pin());
+
+    let path_detail: AfCompositionDetailResponse = serde_json::from_value(json!({
+        "project": "proj-path",
+        "kit": {},
+        "pinnedComposition": {
+            "kind": "path",
+            "path": ".agent-flow/compositions/team.yaml",
+            "blobDigest": "abc123",
+            "label": "the graph at .agent-flow/compositions/team.yaml",
+            "routable": false,
+            "reason": "path pin unsupported",
+            "source": ".agent-flow/team.yaml"
+        },
+        "item": {
+            "id": "core-stage1",
+            "selector": "core-stage1",
+            "source": "builtin",
+            "label": "기본 1단계",
+            "summary": "표준 흐름",
+            "valid": true,
+            "pinned": false,
+            "selectable": false,
+            "teamPinConflict": {
+                "code": "composition_conflicts_team_pin",
+                "message": "path pin unsupported",
+                "pinnedLabel": "the graph at .agent-flow/compositions/team.yaml",
+                "routable": false
+            }
+        }
+    }))
+    .expect("path pinned detail");
+    assert!(matches!(
+        path_detail.pinned_composition,
+        Some(AfTeamCompositionPin::Path {
+            ref path,
+            ref blob_digest,
+            routable: false,
+            ..
+        }) if path == ".agent-flow/compositions/team.yaml" && blob_digest == "abc123"
+    ));
+    assert!(path_detail.item.is_blocked_by_team_pin());
+
+    let invalid_pin: AfTeamCompositionPin = serde_json::from_value(json!({
+        "kind": "invalid",
+        "label": ".agent-flow/team.yaml",
+        "routable": false,
+        "reason": "symlink rejected",
+        "source": ".agent-flow/team.yaml"
+    }))
+    .expect("invalid pin");
+    assert!(matches!(
+        invalid_pin,
+        AfTeamCompositionPin::Invalid {
+            routable: false,
+            reason: Some(ref reason),
+            ..
+        } if reason == "symlink rejected"
+    ));
+
+    let unknown_pin: AfTeamCompositionPin = serde_json::from_value(json!({
+        "kind": "future_kind",
+        "label": "future",
+        "source": ".agent-flow/team.yaml"
+    }))
+    .expect("unknown pin kind stays forward compatible");
+    assert_eq!(unknown_pin, AfTeamCompositionPin::Unknown);
 }

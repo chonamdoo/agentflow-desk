@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
 import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.DeliveryAction
 import com.agentflow.mobile.domain.repository.SessionArchive
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
@@ -110,6 +111,14 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun channelPairings(host: HostProfile) = repository.channelPairings(host)
 
     suspend fun flowRuns(host: HostProfile) = repository.flowRuns(host)
+    suspend fun codingFlows(host: HostProfile, project: String) = repository.codingFlows(host, project)
+    suspend fun saveCodingFlow(host: HostProfile, project: String, id: String, yaml: String, expectedSha256: String?) =
+        repository.saveCodingFlow(host, project, id, yaml, expectedSha256)
+    suspend fun startCodingFlow(host: HostProfile, project: String, title: String, task: String, selector: String, requestId: String) =
+        repository.startCodingFlow(host, project, title, task, selector, requestId)
+    suspend fun pullRequests(host: HostProfile, project: String) = repository.pullRequests(host, project)
+    suspend fun pullRequest(host: HostProfile, project: String, id: String) = repository.pullRequest(host, project, id)
+    suspend fun deliver(host: HostProfile, action: DeliveryAction) = repository.deliver(host, action)
 
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)
 

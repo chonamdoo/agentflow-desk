@@ -26,7 +26,8 @@ pub use chat_parts::{
     nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_run,
 };
 pub use copy_labels::{
-    NaraAutonomyLevel, NaraSentItem, NaraSentStatus, NaraStalledReason, humanize_stalled_reason,
+    NaraAutonomyLevel, NaraLimitResumeReason, NaraSentItem, NaraSentStatus, NaraStalledReason,
+    humanize_stalled_reason,
 };
 pub use shell_parts::{
     NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,

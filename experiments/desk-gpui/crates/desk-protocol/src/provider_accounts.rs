@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+pub use af_protocol::ProviderAccountCapabilities;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -342,6 +345,8 @@ pub struct ProviderAccountWithStatus {
 pub struct ProviderAccountsListResponse {
     #[serde(default)]
     pub accounts: Vec<ProviderAccountWithStatus>,
+    #[serde(default)]
+    pub account_capabilities_by_provider: BTreeMap<String, ProviderAccountCapabilities>,
     #[serde(default)]
     pub host_kind: HostDeploymentKind,
     #[serde(default)]
@@ -1175,5 +1180,36 @@ mod tests {
             parsed_bot.resets_at.as_deref(),
             Some("2026-12-27T03:00:00Z")
         );
+    }
+
+    #[test]
+    fn provider_accounts_list_decodes_account_capabilities_by_provider() {
+        let parsed: ProviderAccountsListResponse = serde_json::from_value(json!({
+            "accounts": [],
+            "accountCapabilitiesByProvider": {
+                "claude": {
+                    "officialLogin": true,
+                    "identityVerification": true,
+                    "isolatedMultiProfile": true
+                },
+                "agy": {
+                    "officialLogin": true,
+                    "identityVerification": false,
+                    "isolatedMultiProfile": false
+                }
+            },
+            "hostKind": "local_mac",
+            "isBOff": false
+        }))
+        .unwrap();
+        let claude = parsed
+            .account_capabilities_by_provider
+            .get("claude")
+            .unwrap();
+        assert!(
+            claude.official_login && claude.identity_verification && claude.isolated_multi_profile
+        );
+        let agy = parsed.account_capabilities_by_provider.get("agy").unwrap();
+        assert!(agy.official_login && !agy.identity_verification && !agy.isolated_multi_profile);
     }
 }
