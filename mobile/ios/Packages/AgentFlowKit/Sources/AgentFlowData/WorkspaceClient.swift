@@ -383,6 +383,10 @@ package struct WorkspaceClient: Sendable {
         LiveSwarmBatchClient(api: api, profileStore: profiles, boundHost: host)
     }
 
+    package func secretRequestClient() -> LiveSecretRequestClient {
+        LiveSecretRequestClient(api: api, profileStore: profiles, boundHost: host)
+    }
+
     package func liveSurfaceClient() -> LiveSurfaceClient {
         LiveSurfaceClient(api: api, profileStore: profiles, boundHost: host)
     }

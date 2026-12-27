@@ -681,6 +681,7 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case followupsUpdated(sessionId: String, followups: SessionFollowups?)
     case autonomyUpdated(sessionId: String, autonomy: SessionAutonomy)
     case failover(sessionId: String, event: ProviderFailoverNotification)
+    case secretRequestUpdated(SecretRequestUpdate)
     case disconnected(sessionId: String)
 }
 
