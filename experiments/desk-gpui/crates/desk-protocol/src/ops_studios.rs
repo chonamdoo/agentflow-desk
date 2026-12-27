@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use af_protocol::factory::pending_spot_check_sample;
 pub use af_protocol::factory::{SPOT_CHECK_NOTE_MAX, SpotCheckVerdict, normalize_spot_check_note};
+use af_protocol::factory::{
+    filter_known_factory_limit_keys, filter_known_factory_tuning_keys, pending_spot_check_sample,
+};
 pub use af_protocol::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -288,6 +290,111 @@ pub struct FactoryLoopRecord {
     pub updated_at: String,
 }
 
+pub const DEFAULT_MAX_CONCURRENT_BUILDS: u32 = 1;
+pub const MAX_FACTORY_FIX_ATTEMPTS: u32 = 2;
+pub const DEFAULT_MAX_FIX_ATTEMPTS: u32 = MAX_FACTORY_FIX_ATTEMPTS;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryTuningSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_check_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_from_reviews: Option<bool>,
+}
+
+impl FactoryTuningSettings {
+    pub fn from_loop_data(loop_data: &Value) -> Self {
+        let Some(tuning) = loop_data.get("tuning").and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let spot_check_percent = tuning
+            .get("spotCheckPercent")
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= 100)
+            .map(|n| n as u8);
+        let learn_from_reviews = tuning.get("learnFromReviews").and_then(Value::as_bool);
+        Self {
+            spot_check_percent,
+            learn_from_reviews,
+        }
+    }
+
+    pub fn effective_learn_from_reviews(&self) -> bool {
+        self.learn_from_reviews.unwrap_or(true)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spot_check_percent.is_none() && self.learn_from_reviews.is_none()
+    }
+}
+
+pub fn sanitize_factory_limits_payload(raw: &Value) -> Value {
+    let mut filtered = filter_known_factory_limit_keys(raw);
+    if let Some(map) = filtered.as_object_mut() {
+        map.remove("autoMerge");
+    }
+    filtered
+}
+
+pub fn build_factory_autonomy_patch(
+    mode: FactoryAutonomyMode,
+    limits: Option<&Value>,
+    tuning: Option<&FactoryTuningSettings>,
+) -> Result<Value, DeskError> {
+    let mut body = serde_json::Map::new();
+    body.insert("mode".to_string(), Value::String(mode.as_str().to_string()));
+    if let Some(raw_limits) = limits
+        && !raw_limits.is_null()
+    {
+        let Some(raw_map) = raw_limits.as_object() else {
+            return Err(DeskError::InvalidConfig(
+                "limits must be an object".to_string(),
+            ));
+        };
+        if let Some(value) = raw_map.get("maxFixAttempts").filter(|v| !v.is_null())
+            && !value
+                .as_u64()
+                .is_some_and(|n| n <= u64::from(MAX_FACTORY_FIX_ATTEMPTS))
+        {
+            return Err(DeskError::InvalidConfig(format!(
+                "maxFixAttempts must be an integer between 0 and {MAX_FACTORY_FIX_ATTEMPTS}"
+            )));
+        }
+        if let Some(value) = raw_map.get("maxConcurrentBuilds").filter(|v| !v.is_null())
+            && !value
+                .as_u64()
+                .is_some_and(|n| n >= 1 && u32::try_from(n).is_ok())
+        {
+            return Err(DeskError::InvalidConfig(
+                "maxConcurrentBuilds must be a positive integer".to_string(),
+            ));
+        }
+        let sanitized = sanitize_factory_limits_payload(raw_limits);
+        if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
+            body.insert("limits".to_string(), sanitized);
+        }
+    }
+    if let Some(tuning_settings) = tuning
+        && !tuning_settings.is_empty()
+    {
+        if let Some(percent) = tuning_settings.spot_check_percent
+            && percent > 100
+        {
+            return Err(DeskError::InvalidConfig(
+                "tuning.spotCheckPercent must be an integer between 0 and 100".to_string(),
+            ));
+        }
+        let raw_tuning = serde_json::to_value(tuning_settings)
+            .map_err(|err| DeskError::InvalidConfig(err.to_string()))?;
+        let sanitized = filter_known_factory_tuning_keys(&raw_tuning);
+        if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
+            body.insert("tuning".to_string(), sanitized);
+        }
+    }
+    Ok(Value::Object(body))
+}
+
 impl FactoryLoopRecord {
     pub fn spend_today_usd(&self) -> Option<f64> {
         self.loop_data
@@ -303,6 +410,14 @@ impl FactoryLoopRecord {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn limits(&self) -> Option<&Value> {
+        self.loop_data.get("limits").filter(|v| v.is_object())
+    }
+
+    pub fn tuning(&self) -> FactoryTuningSettings {
+        FactoryTuningSettings::from_loop_data(&self.loop_data)
     }
 }
 
@@ -652,6 +767,23 @@ impl FactoryItemRecord {
             return None;
         }
         Some(PostMergeState::from_json_value(raw))
+    }
+
+    pub fn fix_attempts(&self) -> u32 {
+        self.item
+            .get("fixAttempts")
+            .or_else(|| self.item.get("fix_attempts"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0)
+    }
+
+    pub fn max_fix_attempts(&self) -> Option<u32> {
+        self.item
+            .get("maxFixAttempts")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|v| v.min(MAX_FACTORY_FIX_ATTEMPTS))
     }
 }
 
@@ -3479,5 +3611,148 @@ mod tests {
             })
         );
         assert!(without_version_json.get("version").is_none());
+    }
+
+    #[test]
+    fn factory_item_preserves_fix_attempts_without_clobbering_retry_count() {
+        let camel: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "fi-fix-1",
+            "stage": "building",
+            "workKey": "issue:acme/demo#1",
+            "item": {
+                "retry_count": 3,
+                "fixAttempts": 2,
+                "maxFixAttempts": 2
+            }
+        }))
+        .expect("deserialize camelCase fixAttempts");
+        assert_eq!(camel.fix_attempts(), 2);
+        assert_eq!(camel.max_fix_attempts(), Some(2));
+        assert_eq!(camel.item["retry_count"], 3);
+
+        let snake: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "fi-fix-2",
+            "stage": "building",
+            "workKey": "issue:acme/demo#2",
+            "item": {
+                "retry_count": 1,
+                "fix_attempts": 1,
+                "maxFixAttempts": 9
+            }
+        }))
+        .expect("deserialize snake_case fix_attempts");
+        assert_eq!(snake.fix_attempts(), 1);
+        assert_eq!(snake.max_fix_attempts(), Some(MAX_FACTORY_FIX_ATTEMPTS));
+        assert_eq!(snake.item["retry_count"], 1);
+
+        let absent: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "fi-fix-3",
+            "stage": "candidate",
+            "workKey": "issue:acme/demo#3",
+            "item": { "retry_count": 4 }
+        }))
+        .expect("deserialize absent fixAttempts");
+        assert_eq!(absent.fix_attempts(), 0);
+        assert_eq!(absent.max_fix_attempts(), None);
+        assert_eq!(absent.item["retry_count"], 4);
+    }
+
+    #[test]
+    fn factory_tuning_and_autonomy_patch_round_trip_and_strip_legacy_keys() {
+        let rec: FactoryLoopRecord = serde_json::from_value(json!({
+            "projectId": "p1",
+            "state": "idle",
+            "loop": {
+                "mode": "software_factory",
+                "limits": {
+                    "dailyBudgetUsd": 25.0,
+                    "maxConcurrentBuilds": 3,
+                    "maxFixAttempts": 1,
+                    "specApproval": true
+                },
+                "tuning": {
+                    "spotCheckPercent": 20,
+                    "learnFromReviews": false
+                }
+            }
+        }))
+        .expect("deserialize loop record with tuning");
+        let tuning = rec.tuning();
+        assert_eq!(tuning.spot_check_percent, Some(20));
+        assert_eq!(tuning.learn_from_reviews, Some(false));
+        assert!(!tuning.effective_learn_from_reviews());
+        assert_eq!(rec.limits().unwrap()["maxConcurrentBuilds"], 3);
+        assert_eq!(rec.limits().unwrap()["maxFixAttempts"], 1);
+
+        let default_loop: FactoryLoopRecord = serde_json::from_value(json!({
+            "projectId": "p1",
+            "state": "idle",
+            "loop": { "mode": "manual" }
+        }))
+        .expect("deserialize loop record without tuning");
+        assert!(default_loop.tuning().effective_learn_from_reviews());
+        assert_eq!(default_loop.tuning().spot_check_percent, None);
+
+        let patch = build_factory_autonomy_patch(
+            FactoryAutonomyMode::SoftwareFactory,
+            Some(&json!({
+                "dailyBudgetUsd": 25.0,
+                "maxConcurrentBuilds": 2,
+                "maxFixAttempts": 1,
+                "specApproval": true,
+                "maxOpenPrs": 4,
+                "maxReviewableLines": 800,
+                "maxReviewableFiles": 30,
+                "autoMerge": false,
+                "allowDeploy": true,
+                "unknownKey": "drop-me"
+            })),
+            Some(&FactoryTuningSettings {
+                spot_check_percent: Some(15),
+                learn_from_reviews: Some(false),
+            }),
+        )
+        .expect("valid autonomy patch");
+        assert_eq!(patch["mode"], "software_factory");
+        assert_eq!(patch["limits"]["dailyBudgetUsd"], 25.0);
+        assert_eq!(patch["limits"]["maxConcurrentBuilds"], 2);
+        assert_eq!(patch["limits"]["maxFixAttempts"], 1);
+        assert_eq!(patch["limits"]["specApproval"], true);
+        assert_eq!(patch["limits"]["maxOpenPrs"], 4);
+        assert_eq!(patch["limits"]["maxReviewableLines"], 800);
+        assert_eq!(patch["limits"]["maxReviewableFiles"], 30);
+        assert!(patch["limits"].get("autoMerge").is_none());
+        assert!(patch["limits"].get("allowDeploy").is_none());
+        assert!(patch["limits"].get("unknownKey").is_none());
+        assert_eq!(patch["tuning"]["spotCheckPercent"], 15);
+        assert_eq!(patch["tuning"]["learnFromReviews"], false);
+
+        assert!(
+            build_factory_autonomy_patch(
+                FactoryAutonomyMode::SoftwareFactory,
+                Some(&json!({ "maxFixAttempts": 3 })),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_factory_autonomy_patch(
+                FactoryAutonomyMode::SoftwareFactory,
+                Some(&json!({ "maxConcurrentBuilds": 0 })),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_factory_autonomy_patch(
+                FactoryAutonomyMode::SoftwareFactory,
+                None,
+                Some(&FactoryTuningSettings {
+                    spot_check_percent: Some(101),
+                    learn_from_reviews: None,
+                }),
+            )
+            .is_err()
+        );
     }
 }
