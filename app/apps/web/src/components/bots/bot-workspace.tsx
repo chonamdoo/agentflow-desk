@@ -174,7 +174,7 @@ import {
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
-import { BotDelegateAf } from "./bot-delegate-af";
+import { BotDelegateAf, RoomDelegateAf } from "./bot-delegate-af";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -2749,6 +2749,14 @@ export function BotWorkspace({
     return (activeRoom?.members ?? []).flatMap((id) => {
       const bot = botsById.get(id);
       return bot && bot.status !== "paused" ? [{ botId: id, name: bot.name }] : [];
+    });
+  }, [activeRoom?.members, botsById]);
+  const roomDelegateMembers = useMemo(() => {
+    return (activeRoom?.members ?? []).flatMap((id) => {
+      const bot = botsById.get(id);
+      return bot && bot.autonomyLevel === 3 && bot.status !== "paused"
+        ? [{ botId: id, name: bot.name }]
+        : [];
     });
   }, [activeRoom?.members, botsById]);
   const roomAudience = useMemo(
@@ -6137,6 +6145,21 @@ export function BotWorkspace({
                     >
                       {activeRoom.taint ? "외부 입력 감지" : "외부 입력 감지 기록 없음"}
                     </ToneBadge>
+                  )}
+                  {!viewOnly && activeRoom.memberCount > 0 && (
+                    <RoomDelegateAf
+                      key={`room-delegate-af-${activeRoom.roomId}`}
+                      roomId={activeRoom.roomId}
+                      members={roomDelegateMembers}
+                      tainted={Boolean(activeRoom.taint)}
+                      disabled={
+                        changesLocked ||
+                        bootHold ||
+                        roomDelegateMembers.length === 0 ||
+                        activeRoom.activeChainStatus === "archived" ||
+                        activeRoom.state?.trim().toUpperCase() === "ARCHIVED"
+                      }
+                    />
                   )}
                   {onChangeRoom && !viewOnly && (
                     <RoomSettings

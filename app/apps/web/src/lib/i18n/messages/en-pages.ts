@@ -2634,6 +2634,9 @@ export const enPages = {
   "bots.delegate.title": "Hand off coding work",
   "bots.delegate.description":
     "Starts coding work in this bot's name. Check completion and merging on the project page.",
+  "bots.delegate.roomDescription":
+    "Starts coding work in the name of the bot you choose in this group. Check completion and merging on the project page.",
+  "bots.delegate.roomBot": "Assigned bot",
   "bots.delegate.task": "Task",
   "bots.delegate.project": "Project",
   "bots.delegate.composition": "Way of working",
@@ -2645,6 +2648,14 @@ export const enPages = {
   "bots.delegate.notDelegated": "It couldn't be handed off right away: {reason}",
   "bots.delegate.approvalRequired":
     "This bot can't hand work off without an approval. Start a new session in the project yourself.",
+  "bots.delegate.roomTainted":
+    "A group with external input can't hand work off without owner confirmation. Start a new session in the project yourself.",
+  "bots.delegate.roomArchived": "You can't hand off coding work from an archived group.",
+  "bots.delegate.botNotRoomMember": "The selected bot is not a member of this group.",
+  "bots.delegate.botIdRequired": "Choose a bot to hand this work off to.",
+  "bots.delegate.botNotActive": "The selected bot is paused or inactive and can't take this work.",
+  "bots.delegate.afDelegateDenied":
+    "Current policy doesn't allow handing coding work off to this bot.",
   "bots.delegate.failed": "Couldn't hand off: {reason}",
   "bots.delegate.openProject": "Open project",
   "schedules.status.upcoming": "Upcoming",

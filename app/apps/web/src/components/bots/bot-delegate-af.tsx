@@ -27,24 +27,47 @@ type DelegationResult =
   | { readonly kind: "not-delegated"; readonly reason: string }
   | { readonly kind: "refused"; readonly code: string; readonly message: string };
 
+export interface DelegateMemberOption {
+  readonly botId: string;
+  readonly name: string;
+}
+
+export type DelegateTarget =
+  | {
+      readonly kind: "bot";
+      readonly botId: string;
+      readonly conversationId?: string | undefined;
+    }
+  | {
+      readonly kind: "room";
+      readonly roomId: string;
+      readonly members?: readonly DelegateMemberOption[] | undefined;
+      readonly tainted?: boolean | undefined;
+    };
+
 interface DelegationRequest {
   readonly task: string;
   readonly projectId: string;
   readonly composition?: string | undefined;
   readonly conversationId?: string | undefined;
+  readonly botId?: string | undefined;
 }
 
-async function delegateBotToAf(botId: string, body: DelegationRequest): Promise<DelegationResult> {
+async function submitAfDelegation(
+  target: DelegateTarget,
+  body: DelegationRequest,
+): Promise<DelegationResult> {
+  const endpoint =
+    target.kind === "bot"
+      ? `${serverOrigin}/api/bots/${encodeURIComponent(target.botId)}/delegate-af`
+      : `${serverOrigin}/api/bots/rooms/${encodeURIComponent(target.roomId)}/delegate-af`;
   try {
-    const res = await botFetch(
-      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/delegate-af`,
-      {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      },
-    );
+    const res = await botFetch(endpoint, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
     const payload: unknown = await res.json().catch(() => null);
     if (!res.ok) {
       const failure = DelegationFailure.safeParse(payload);
@@ -70,27 +93,64 @@ async function delegateBotToAf(botId: string, body: DelegationRequest): Promise<
   }
 }
 
+function refusalMessage(
+  result: Extract<DelegationResult, { readonly kind: "refused" }>,
+  targetKind: DelegateTarget["kind"],
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (result.code === "approval_required") {
+    return t("bots.delegate.approvalRequired");
+  }
+  if (targetKind === "room") {
+    if (result.code === "tainted_room_confirmation_required") {
+      return t("bots.delegate.roomTainted");
+    }
+    if (result.code === "room_archived") {
+      return t("bots.delegate.roomArchived");
+    }
+    if (result.code === "bot_not_room_member") {
+      return t("bots.delegate.botNotRoomMember");
+    }
+    if (result.code === "bot_id_required") {
+      return t("bots.delegate.botIdRequired");
+    }
+    if (result.code === "bot_not_active") {
+      return t("bots.delegate.botNotActive");
+    }
+    if (result.code === "af_delegate_denied") {
+      return t("bots.delegate.afDelegateDenied");
+    }
+  }
+  return t("bots.delegate.failed", { reason: result.message });
+}
+
 const EMPTY_PROJECTS: readonly Project[] = [];
+const EMPTY_MEMBERS: readonly DelegateMemberOption[] = [];
 
 const FIELD_CLASS =
-  "min-h-9 w-full min-w-0 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 text-xs text-foreground";
+  "min-h-9 pointer-coarse:min-h-11 w-full min-w-0 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 text-xs text-foreground";
 
 interface DelegateDialogProps {
-  readonly botId: string;
-  readonly conversationId?: string | undefined;
+  readonly target: DelegateTarget;
   readonly onClose: () => void;
 }
 
-function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogProps) {
+function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
   const { t } = useI18n();
   const client = useClient();
   const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const taskId = useId();
+  const isRoom = target.kind === "room";
+  const roomTainted = isRoom && Boolean(target.tainted);
+  const members = isRoom ? (target.members ?? EMPTY_MEMBERS) : EMPTY_MEMBERS;
   const [task, setTask] = useState("");
   const [chosenProjectId, setChosenProjectId] = useState("");
+  const [chosenBotId, setChosenBotId] = useState(() => (isRoom ? (members[0]?.botId ?? "") : ""));
   const [composition, setComposition] = useState("");
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<DelegationResult | null>(null);
+  const selectedBotId =
+    chosenBotId && members.some((member) => member.botId === chosenBotId) ? chosenBotId : "";
   const projectId = chosenProjectId || (projects[0]?.id ?? "");
   const compositions = useQuery({
     queryKey: ["af-compositions", projectId],
@@ -102,19 +162,40 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
     ? [...compositions.data.builtins, ...compositions.data.customs].filter((item) => item.valid)
     : [];
   const delegated = result?.kind === "delegated";
+  const canSubmit =
+    !pending &&
+    !delegated &&
+    !roomTainted &&
+    Boolean(task.trim()) &&
+    Boolean(projectId) &&
+    (!isRoom || Boolean(selectedBotId));
+  const showProjectLink =
+    Boolean(projectId) &&
+    (roomTainted ||
+      (result !== null &&
+        (result.kind !== "refused" ||
+          result.code === "approval_required" ||
+          result.code === "tainted_room_confirmation_required")));
 
   const submit = async () => {
-    if (pending || !task.trim() || !projectId) return;
+    if (!canSubmit) return;
     setPending(true);
     setResult(null);
-    setResult(
-      await delegateBotToAf(botId, {
-        task: task.trim(),
-        projectId,
-        composition: composition || undefined,
-        conversationId,
-      }),
-    );
+    const body: DelegationRequest =
+      target.kind === "bot"
+        ? {
+            task: task.trim(),
+            projectId,
+            composition: composition || undefined,
+            conversationId: target.conversationId,
+          }
+        : {
+            task: task.trim(),
+            projectId,
+            composition: composition || undefined,
+            botId: selectedBotId,
+          };
+    setResult(await submitAfDelegation(target, body));
     setPending(false);
   };
 
@@ -125,18 +206,24 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
         if (!open) onClose();
       }}
       title={t("bots.delegate.title")}
-      description={t("bots.delegate.description")}
-      testId="bot-delegate-af-dialog"
+      description={t(isRoom ? "bots.delegate.roomDescription" : "bots.delegate.description")}
+      testId={isRoom ? "room-delegate-af-dialog" : "bot-delegate-af-dialog"}
       footer={
         <>
-          <Button type="button" variant="ghost" onClick={onClose}>
+          <Button
+            type="button"
+            variant="ghost"
+            className="pointer-coarse:min-h-11"
+            onClick={onClose}
+          >
             {t(delegated ? "bots.delegate.close" : "bots.delegate.cancel")}
           </Button>
           {!delegated && (
             <Button
               type="button"
+              className="pointer-coarse:min-h-11"
               data-testid="bot-delegate-af-submit"
-              disabled={pending || !task.trim() || !projectId}
+              disabled={!canSubmit}
               onClick={() => void submit()}
             >
               {t("bots.delegate.submit")}
@@ -146,6 +233,29 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
       }
     >
       <div className="flex min-w-0 flex-col gap-2 text-xs">
+        {isRoom && members.length > 0 && (
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold">{t("bots.delegate.roomBot")}</span>
+            <select
+              data-testid="room-delegate-af-bot"
+              className={FIELD_CLASS}
+              value={selectedBotId}
+              disabled={pending || delegated || roomTainted}
+              onChange={(event) => setChosenBotId(event.target.value)}
+            >
+              {!selectedBotId && (
+                <option value="" disabled>
+                  {t("bots.delegate.botIdRequired")}
+                </option>
+              )}
+              {members.map((member) => (
+                <option key={member.botId} value={member.botId}>
+                  {member.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="flex flex-col gap-1" htmlFor={taskId}>
           <span className="font-semibold">{t("bots.delegate.task")}</span>
           <Textarea
@@ -153,7 +263,7 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
             data-testid="bot-delegate-af-task"
             value={task}
             maxLength={8000}
-            disabled={pending || delegated}
+            disabled={pending || delegated || roomTainted}
             onChange={(event) => setTask(event.target.value)}
           />
         </label>
@@ -182,7 +292,7 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
             data-testid="bot-delegate-af-composition"
             className={FIELD_CLASS}
             value={composition}
-            disabled={pending || delegated}
+            disabled={pending || delegated || roomTainted}
             onChange={(event) => setComposition(event.target.value)}
           >
             <option value="">{t("bots.delegate.compositionDefault")}</option>
@@ -197,18 +307,20 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
             ))}
           </select>
         </label>
-        {result && (
+        {(roomTainted || result) && (
           <p role="status" data-testid="bot-delegate-af-result" className="break-words">
-            {result.kind === "delegated"
+            {result?.kind === "delegated"
               ? t("bots.delegate.done", { branch: result.branch })
-              : result.kind === "not-delegated"
-                ? t("bots.delegate.notDelegated", { reason: result.reason })
-                : result.code === "approval_required"
-                  ? t("bots.delegate.approvalRequired")
-                  : t("bots.delegate.failed", { reason: result.message })}
+              : roomTainted
+                ? t("bots.delegate.roomTainted")
+                : result?.kind === "not-delegated"
+                  ? t("bots.delegate.notDelegated", { reason: result.reason })
+                  : result
+                    ? refusalMessage(result, target.kind, t)
+                    : ""}
           </p>
         )}
-        {result && result.kind !== "refused" && (
+        {showProjectLink && (
           <Link
             to="/projects/$projectId"
             params={{ projectId }}
@@ -247,9 +359,44 @@ export function BotDelegateAf({
         {t("bots.delegate.open")}
       </Button>
       {open && (
-        <BotDelegateAfDialog
-          botId={botId}
-          conversationId={conversationId}
+        <DelegateAfDialog
+          target={{ kind: "bot", botId, conversationId }}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+export function RoomDelegateAf({
+  roomId,
+  members,
+  tainted,
+  disabled,
+}: {
+  readonly roomId: string;
+  readonly members?: readonly DelegateMemberOption[] | undefined;
+  readonly tainted?: boolean | undefined;
+  readonly disabled: boolean;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="w-auto pointer-coarse:min-h-11"
+        data-testid="room-delegate-af-open"
+        disabled={disabled}
+        onClick={() => setOpen(true)}
+      >
+        {t("bots.delegate.open")}
+      </Button>
+      {open && (
+        <DelegateAfDialog
+          target={{ kind: "room", roomId, members, tainted }}
           onClose={() => setOpen(false)}
         />
       )}
