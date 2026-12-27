@@ -96,7 +96,7 @@ fn has_earlier_held_item_for_turn_on_conn(
     Ok(exists)
 }
 
-fn has_earlier_held_item_for_queued_message_on_conn(
+pub(crate) fn has_earlier_held_item_for_queued_message_on_conn(
     conn: &Connection,
     session_id: &str,
     created_at: &str,
@@ -813,7 +813,7 @@ fn collect_unheld_device_targets_on_tx(
     Ok((turns, msgs))
 }
 
-fn hold_turns_and_messages_on_tx(
+pub(crate) fn hold_turns_and_messages_on_tx(
     tx: &Connection,
     turn_targets: Vec<(String, String)>,
     msg_targets: Vec<(String, String)>,

@@ -55,6 +55,12 @@ pub async fn handle_with_headers(
             state: ctx.state.as_ref(),
         };
         let resp = crate::factory::handle_with_headers(method, path, headers, &factory).await;
+        if let Some(ref r) = resp
+            && r.status().is_success()
+            && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        {
+            crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        }
         if let Some(target) = factory_tracked_setting_target(method, path)
             && let Some(ref r) = resp
             && r.status().is_success()

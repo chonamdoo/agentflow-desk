@@ -1597,3 +1597,121 @@ exit 1
         "only the in-flight gh issue create should run: {gh_log}"
     );
 }
+
+#[tokio::test]
+async fn vision_put_emits_single_project_updated_event_only_on_success() {
+    let (root, _dir_guard) = unique_temp_dir("vision-realtime");
+    let log_file = root.join("gh.log");
+    let fake_gh = write_fake_gh(&root, &log_file);
+    let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
+    let repo = setup_repo_dir(&root, "repo-vision-ev", Some("acme/demo"));
+    fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir .agent-flow");
+    fs::write(repo.join(".agent-flow/VISION.md"), "# Seed\n").expect("seed vision");
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Vision Events", "path": repo.to_str().expect("utf8") })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let pid = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, initial) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{pid}/vision"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    let rev0 = initial["rev"].as_str().expect("initial rev").to_string();
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let seq_before_content = db.head_seq().expect("head seq");
+
+    let (st, saved_content) = http_req(
+        port,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Updated Content\n", "expectedRev": rev0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved_content}");
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("read updated vision"),
+        "# Updated Content\n"
+    );
+    let content_events = db
+        .list_events_in_range(seq_before_content, i64::MAX, 50)
+        .expect("list content events");
+    let content_proj_updates: Vec<_> = content_events
+        .iter()
+        .filter(|e| e.event_type == "project.updated")
+        .collect();
+    assert_eq!(content_proj_updates.len(), 1, "{content_events:?}");
+    assert_eq!(content_proj_updates[0].payload["project"]["id"], pid);
+    let rev1 = saved_content["rev"].as_str().expect("rev1").to_string();
+
+    let seq_before_path = db.head_seq().expect("head seq before path");
+    let (st, saved_path) = http_req(
+        port,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({
+            "vision": "# Moved Vision\n",
+            "path": "VISION.md",
+            "expectedRev": rev1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{saved_path}");
+    let path_events = db
+        .list_events_in_range(seq_before_path, i64::MAX, 50)
+        .expect("list path events");
+    let path_proj_updates: Vec<_> = path_events
+        .iter()
+        .filter(|e| e.event_type == "project.updated")
+        .collect();
+    assert_eq!(path_proj_updates.len(), 1, "{path_events:?}");
+    assert_eq!(path_proj_updates[0].payload["project"]["id"], pid);
+    assert_eq!(
+        path_proj_updates[0].payload["project"]["visionPath"],
+        "VISION.md"
+    );
+
+    let seq_before_conflict = db.head_seq().expect("head seq before conflict");
+    let (st, conflict) = http_req(
+        port,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Stale\n", "expectedRev": rev0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "vision_conflict");
+    let conflict_events = db
+        .list_events_in_range(seq_before_conflict, i64::MAX, 50)
+        .expect("list conflict events");
+    assert!(conflict_events.is_empty(), "{conflict_events:?}");
+
+    db.archive_project(&pid).expect("archive project");
+    let seq_before_archived = db.head_seq().expect("head seq before archived");
+    let (st, archived_err) = http_req(
+        port,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Blocked\n" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{archived_err}");
+    assert_eq!(archived_err["error"]["code"], "project_archived");
+    let archived_events = db
+        .list_events_in_range(seq_before_archived, i64::MAX, 50)
+        .expect("list archived events");
+    assert!(archived_events.is_empty(), "{archived_events:?}");
+}

@@ -998,6 +998,60 @@ async fn when_busy_queue_runs_followup_after_first_turn_end_to_end() {
 }
 
 #[tokio::test]
+async fn post_queue_message_auto_drains_after_first_turn_end_to_end() {
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let (st, q_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "input": { "text": "queue-first-slow" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{q_sess}");
+    let q_sid = q_sess["sessionId"].as_str().expect("q sid").to_string();
+
+    let (st, queued) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{q_sid}/queue"),
+            Some(json!({
+                "input": { "text": "queue-second-followup" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{queued}");
+    assert!(queued["message"]["id"].is_string(), "{queued}");
+
+    let q_snap = fx.wait_session_idle(&q_sid, 2).await;
+    assert_eq!(q_snap["turns"][0]["status"], "completed", "{q_snap}");
+    assert_eq!(q_snap["turns"][1]["status"], "completed", "{q_snap}");
+    let texts: Vec<&str> = q_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .filter_map(|rec| rec["item"]["text"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["first queued reply", "second queued reply"]);
+
+    let (st, remaining) = fx
+        .request(Method::GET, &format!("/api/sessions/{q_sid}/queue"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{remaining}");
+    assert_eq!(remaining["messages"].as_array().map(Vec::len), Some(0));
+
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn codex_interrupt_then_resume_records_usage_deltas_end_to_end() {
     let fx = Fixture::start("2026-12-01T00:00:00Z").await;
     let repo_dir = fx.root.join("repo");
