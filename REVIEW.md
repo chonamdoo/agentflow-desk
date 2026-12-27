@@ -110,7 +110,7 @@ Local dual reviews submit structured JSON matching `af-review-gate`'s `ReviewSub
   - `§1`의 `MAX_REVIEW_ROUNDS = 3` 상한과 로컬 리뷰어 실행 예산 안에서만 수행한다(추가 라운드 허용 없음).
   - 유료 모델 호출과 시험 약화·스킵을 금지한다(`AGENTS.md` §3).
   - 반증 명령은 임시·격리 환경에서만 실행하며 원장을 직접 수정하거나 남의 프로세스에 신호를 보내지 않는다.
-- **Unship 조건 ([`ADR-0023`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.5)**: 이 패스는 삭제 가능한 Class B 보완이다. 3~6개월마다 또는 주요 모델·리뷰 프롬프트 교체 시 재평가하고, 정적 듀얼 리뷰의 오탐률이 기준 아래로 떨어지면 제거한다.
+- **Unship 조건 ([`ADR-0023`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.5)**: 이 패스는 삭제 가능한 Class B 보완이다. 3~6개월마다 또는 주요 모델·CLI 출시나 리뷰 프롬프트 변경 시 같은 과제로 비교한다. 지원하는 모든 프로바이더에서 이 패스를 빼도 품질이 떨어지지 않을 때만 제거하며, 한 프로바이더라도 품질이 떨어지면 유지한다. 비교 근거와 결정(유지 포함)은 [`ADR-0023`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.6에 기록한다.
 
 ## 4. Skip Paths
 
