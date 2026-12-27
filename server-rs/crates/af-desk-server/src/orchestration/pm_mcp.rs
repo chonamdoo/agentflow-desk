@@ -299,6 +299,10 @@ pub trait PmMcpBackend: Send + Sync {
         })
     }
 
+    fn check_team_composition_pin(&self) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn notify_swarm_batch<'a>(
         &'a self,
         _action: &'static str,
@@ -1335,6 +1339,8 @@ impl PmShared {
                 .backend
                 .workflow_check(composition, provider.clone())
                 .await?;
+        } else {
+            self.turn.backend.check_team_composition_pin().await?;
         }
 
         let scope = self
@@ -1759,6 +1765,8 @@ impl PmShared {
                     .backend
                     .workflow_check(chosen, slice.provider.clone());
                 slice.composition = Some(check.await?);
+            } else if slice.work.uses_checks() {
+                self.turn.backend.check_team_composition_pin().await?;
             }
         }
 

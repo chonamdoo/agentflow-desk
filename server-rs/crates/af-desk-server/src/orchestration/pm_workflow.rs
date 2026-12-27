@@ -7,6 +7,7 @@ use super::pm_mcp::{PmPlanSlice, PmStatusRow, PmToolError};
 use crate::features::af_cli::cli::{FactoryStageOverrideParams, apply_factory_stage_overrides};
 use crate::features::af_cli::cli_capabilities::AfCliCapabilityProbe;
 use crate::features::af_cli::compositions;
+use crate::features::af_cli::team_pin::TeamCompositionPin;
 
 const ROW_KIND: &str = "workflow";
 const CHANGED: &str = "this workflow was changed or removed after the plan was made; choose it again before approval, or ask the PM for a new plan";
@@ -27,10 +28,11 @@ pub struct PlanComposition {
 enum Usable {
     Ready,
     NeedsManaged,
+    BlockedByTeamPin(String),
     Invalid(String),
 }
 
-fn usable(item: &Value, kit_runs_custom: bool) -> Usable {
+fn usable(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) -> Usable {
     if item["valid"] != true {
         return Usable::Invalid(
             item["errors"][0]["message"]
@@ -38,6 +40,9 @@ fn usable(item: &Value, kit_runs_custom: bool) -> Usable {
                 .unwrap_or("the workflow did not pass validation")
                 .to_string(),
         );
+    }
+    if let Some(conflict) = team_pin.check_item(item, compositions::builtin_pin_catalog()) {
+        return Usable::BlockedByTeamPin(conflict.message);
     }
     let fans_out = item["nodes"]
         .as_array()
@@ -51,23 +56,54 @@ fn usable(item: &Value, kit_runs_custom: bool) -> Usable {
     }
 }
 
-fn row(item: &Value, kit_runs_custom: bool) -> PmStatusRow {
+fn row(item: &Value, kit_runs_custom: bool, team_pin: &TeamCompositionPin) -> PmStatusRow {
     let text = |key: &str| item[key].as_str().unwrap_or("-");
-    let (state, detail) = match usable(item, kit_runs_custom) {
+    let (state, detail) = match usable(item, kit_runs_custom, team_pin) {
         Usable::Ready => ("ready", text("summary").to_string()),
         Usable::NeedsManaged => ("needs_managed", NEEDS_MANAGED.to_string()),
+        Usable::BlockedByTeamPin(reason) => ("blocked_by_team_pin", reason),
         Usable::Invalid(reason) => ("invalid", reason),
+    };
+    let label = if team_pin.matches_item(item) {
+        format!("{} (pinned)", text("label"))
+    } else {
+        text("label").to_string()
     };
     PmStatusRow {
         id: text("selector").to_string(),
         kind: ROW_KIND.to_string(),
         state: state.to_string(),
-        summary: format!("{} | {} | {detail}", text("label"), text("disposition")),
+        summary: format!("{label} | {} | {detail}", text("disposition")),
     }
 }
 
 fn invalid(message: String) -> PmToolError {
     PmToolError::new("composition_invalid", message)
+}
+
+pub(super) fn check_team_pin(root: &Path) -> Result<(), PmToolError> {
+    let team_pin = compositions::read_team_pin(root);
+    if let Some(conflict) = team_pin.check_default_start(compositions::builtin_pin_catalog()) {
+        return Err(PmToolError::new(conflict.code, conflict.message));
+    }
+    Ok(())
+}
+
+pub(super) fn check_team_pin_for_selector(root: &Path, selector: &str) -> Result<(), PmToolError> {
+    let team_pin = compositions::read_team_pin(root);
+    let (source, version) = match compositions::builtin_composition_version(selector) {
+        Some(ver) => ("builtin", Some(ver)),
+        None => ("custom", None),
+    };
+    if let Some(conflict) = team_pin.check_selector(
+        source,
+        selector,
+        version,
+        compositions::builtin_pin_catalog(),
+    ) {
+        return Err(PmToolError::new(conflict.code, conflict.message));
+    }
+    Ok(())
 }
 
 pub(super) fn is_list_filter(filter: Option<&str>) -> bool {
@@ -80,13 +116,14 @@ pub(super) async fn rows(
     only: Option<&str>,
 ) -> Result<Vec<PmStatusRow>, PmToolError> {
     let kit_runs_custom = compositions::supports_custom_workflows(data_dir, project_id, root);
+    let team_pin = compositions::read_team_pin(root);
     let (builtins, customs) = compositions::list_items(data_dir, root, false)
         .await
         .map_err(|(_, message)| invalid(message))?;
     Ok(builtins
         .iter()
         .chain(&customs)
-        .map(|item| row(item, kit_runs_custom))
+        .map(|item| row(item, kit_runs_custom, &team_pin))
         .filter(|row| only.is_none_or(|id| row.id == id))
         .collect())
 }
@@ -105,10 +142,17 @@ async fn check_item(
     worker_provider: &str,
 ) -> Result<(), PmToolError> {
     let kit_runs_custom = compositions::supports_custom_workflows(data_dir, project_id, root);
-    match usable(item, kit_runs_custom) {
+    let team_pin = compositions::read_team_pin(root);
+    match usable(item, kit_runs_custom, &team_pin) {
         Usable::Ready => {}
         Usable::NeedsManaged => {
             return Err(PmToolError::new("composition_needs_managed", NEEDS_MANAGED));
+        }
+        Usable::BlockedByTeamPin(reason) => {
+            return Err(PmToolError::new(
+                crate::features::af_cli::team_pin::CONFLICT_CODE,
+                reason,
+            ));
         }
         Usable::Invalid(reason) => return Err(invalid(reason)),
     }
@@ -254,11 +298,16 @@ mod tests {
     fn a_workflow_that_failed_validation_reports_its_reason() {
         let item = json!({"valid": false, "errors": [{"message": "no done step"}]});
         assert_eq!(
-            usable(&item, true),
+            usable(&item, true, &TeamCompositionPin::None),
             Usable::Invalid("no done step".to_string())
         );
         assert_eq!(
-            row(&json!({"selector": "x", "valid": false}), true).state,
+            row(
+                &json!({"selector": "x", "valid": false}),
+                true,
+                &TeamCompositionPin::None
+            )
+            .state,
             "invalid"
         );
     }
@@ -267,12 +316,68 @@ mod tests {
     fn an_old_kit_refuses_only_workflows_made_in_the_project() {
         let custom = json!({"source": "custom", "valid": true, "nodes": []});
         let builtin = json!({"source": "builtin", "valid": true, "nodes": []});
-        assert_eq!(usable(&custom, true), Usable::Ready);
         assert_eq!(
-            usable(&custom, false),
+            usable(&custom, true, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+        assert_eq!(
+            usable(&custom, false, &TeamCompositionPin::None),
             Usable::Invalid(KIT_TOO_OLD.to_string())
         );
-        assert_eq!(usable(&builtin, false), Usable::Ready);
+        assert_eq!(
+            usable(&builtin, false, &TeamCompositionPin::None),
+            Usable::Ready
+        );
+    }
+
+    #[test]
+    fn team_pin_marks_conflicting_and_path_pinned_workflows_unusable() {
+        let id_pin = TeamCompositionPin::Id {
+            id: "core-stage1".to_string(),
+            version: 1,
+        };
+        let pinned_item = json!({
+            "source": "builtin",
+            "id": "core-stage1",
+            "selector": "core-stage1",
+            "label": "기본 개발 흐름",
+            "disposition": "pr",
+            "summary": "s",
+            "valid": true,
+            "yaml": "version: 1\n",
+            "nodes": [],
+        });
+        let other_item = json!({
+            "source": "builtin",
+            "id": "bugfix",
+            "selector": "bugfix",
+            "label": "버그 수정",
+            "disposition": "pr",
+            "summary": "s",
+            "valid": true,
+            "yaml": "version: 1\n",
+            "nodes": [],
+        });
+        assert_eq!(usable(&pinned_item, true, &id_pin), Usable::Ready);
+        assert!(matches!(
+            usable(&other_item, true, &id_pin),
+            Usable::BlockedByTeamPin(_)
+        ));
+        let pinned_row = row(&pinned_item, true, &id_pin);
+        assert_eq!(pinned_row.state, "ready");
+        assert!(pinned_row.summary.contains("(pinned)"));
+        let other_row = row(&other_item, true, &id_pin);
+        assert_eq!(other_row.state, "blocked_by_team_pin");
+        assert!(other_row.summary.contains("core-stage1@1"));
+
+        let path_pin = TeamCompositionPin::Path {
+            path: ".agent-flow/compositions/team.yaml".to_string(),
+            blob_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+        };
+        let path_row = row(&pinned_item, true, &path_pin);
+        assert_eq!(path_row.state, "blocked_by_team_pin");
+        assert!(path_row.summary.contains("does not run a path-pinned"));
     }
 
     #[test]

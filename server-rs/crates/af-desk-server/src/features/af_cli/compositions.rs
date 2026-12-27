@@ -1403,6 +1403,39 @@ fn custom_compositions_dir(
     Ok(Some(comp_dir))
 }
 
+const OPT_IN_COMPOSITIONS: &[(&str, u64)] =
+    &[("parallel", 1), ("orchestrate", 1), ("doc-stage1", 1)];
+
+pub(crate) fn builtin_composition_version(id: &str) -> Option<u64> {
+    let seed = BUILTIN_SEEDS.iter().find(|seed| seed.id == id)?;
+    Some(
+        seed.yaml
+            .lines()
+            .find_map(|line| line.strip_prefix("version:").map(str::trim))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1),
+    )
+}
+
+pub(crate) fn is_builtin_composition_version(id: &str, version: u64) -> bool {
+    builtin_composition_version(id) == Some(version)
+}
+
+pub(crate) fn is_default_startable_team_pin(id: &str, version: u64) -> bool {
+    is_builtin_composition_version(id, version) && !OPT_IN_COMPOSITIONS.contains(&(id, version))
+}
+
+pub(crate) fn builtin_pin_catalog() -> super::team_pin::BuiltinPinCatalog {
+    super::team_pin::BuiltinPinCatalog {
+        is_builtin: is_builtin_composition_version,
+        is_default_startable: is_default_startable_team_pin,
+    }
+}
+
+pub(crate) fn read_team_pin(project_root: &Path) -> super::team_pin::TeamCompositionPin {
+    super::team_pin::read_team_composition_pin(project_root)
+}
+
 pub(crate) async fn list_items(
     data_dir: &Path,
     real_project_root: &Path,
@@ -1475,10 +1508,17 @@ async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full
     };
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
-    let (builtins, customs) = match list_items(ctx.data_dir, &real_root, has_live_runs).await {
-        Ok(items) => items,
-        Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
-    };
+    let (mut builtins, mut customs) =
+        match list_items(ctx.data_dir, &real_root, has_live_runs).await {
+            Ok(items) => items,
+            Err((code, msg)) => return comp_error(StatusCode::BAD_REQUEST, code, &msg, ctx),
+        };
+    let team_pin = read_team_pin(&real_root);
+    let catalog = builtin_pin_catalog();
+    for item in builtins.iter_mut().chain(customs.iter_mut()) {
+        team_pin.annotate_item(item, catalog);
+    }
+    let pinned_composition = team_pin.to_json(catalog);
 
     json_response_opts(
         StatusCode::OK,
@@ -1487,6 +1527,7 @@ async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full
             "kit": kit,
             "hasLiveRuns": has_live_runs,
             "activeRunCount": active_run_count,
+            "pinnedComposition": pinned_composition,
             "builtins": builtins,
             "customs": customs,
         }),
@@ -1511,7 +1552,13 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
 
+    let team_pin = read_team_pin(&real_root);
+    let catalog = builtin_pin_catalog();
+    let pinned_composition = team_pin.to_json(catalog);
+
     if let Some(seed) = BUILTIN_SEEDS.iter().find(|s| s.id == id) {
+        let mut item = build_builtin_item(seed, has_live_runs);
+        team_pin.annotate_item(&mut item, catalog);
         return json_response_opts(
             StatusCode::OK,
             &json!({
@@ -1519,7 +1566,8 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
                 "kit": kit,
                 "hasLiveRuns": has_live_runs,
                 "activeRunCount": active_run_count,
-                "item": build_builtin_item(seed, has_live_runs),
+                "pinnedComposition": pinned_composition,
+                "item": item,
             }),
             ctx.csp_host,
             ctx.skip_csp,
@@ -1540,18 +1588,22 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
     }
 
     match read_custom_item(ctx.data_dir, &real_root, id, has_live_runs).await {
-        Ok(item) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "project": pid,
-                "kit": kit,
-                "hasLiveRuns": has_live_runs,
-                "activeRunCount": active_run_count,
-                "item": item,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(mut item) => {
+            team_pin.annotate_item(&mut item, catalog);
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "project": pid,
+                    "kit": kit,
+                    "hasLiveRuns": has_live_runs,
+                    "activeRunCount": active_run_count,
+                    "pinnedComposition": pinned_composition,
+                    "item": item,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => comp_error(
             StatusCode::NOT_FOUND,
             "composition_not_found",

@@ -567,10 +567,10 @@ impl WorkSupervisor {
             let started = backend
                 .dispatch_work_run(&task.slice, &work, snapshot.done_checks())
                 .await;
-            if started
-                .as_ref()
-                .is_err_and(|error| error.code == COMPOSITION_CHANGED)
-            {
+            if started.as_ref().is_err_and(|error| {
+                error.code == COMPOSITION_CHANGED
+                    || error.code == crate::features::af_cli::team_pin::CONFLICT_CODE
+            }) {
                 let task_id = task.slice.slice_id.clone();
                 return run_db(&self.db, move |db| db.refuse_pm_slice_start(&task_id))
                     .await
