@@ -51,12 +51,34 @@ impl DeskDb {
         SessionsDb(&self.handle).pm_work_plan_parent(plan_id)
     }
 
-    pub fn live_pm_work_parent_for_run(
+    pub fn pm_work_parent_for_run(
         &self,
         project_id: &str,
         run_or_request_id: &str,
-    ) -> Result<Option<String>, DbError> {
-        SessionsDb(&self.handle).live_pm_work_parent_for_run(project_id, run_or_request_id)
+    ) -> Result<Option<PmWorkParentTarget>, DbError> {
+        SessionsDb(&self.handle).pm_work_parent_for_run(project_id, run_or_request_id)
+    }
+
+    pub fn list_archived_parent_run_failed(
+        &self,
+        board_json: Option<&serde_json::Value>,
+    ) -> Result<Vec<PmWorkRunFailedItem>, DbError> {
+        SessionsDb(&self.handle).list_archived_parent_run_failed(board_json)
+    }
+
+    pub fn set_pm_work_failure_seen(
+        &self,
+        targets: &[WorkRunFailedTarget],
+        dismiss: bool,
+        allowed_project_ids: Option<&[String]>,
+        board_json: Option<&serde_json::Value>,
+    ) -> Result<(usize, Vec<String>), DbError> {
+        SessionsDb(&self.handle).set_pm_work_failure_seen(
+            targets,
+            dismiss,
+            allowed_project_ids,
+            board_json,
+        )
     }
 
     pub fn accepted_pm_work_slices(&self, plan_id: &str) -> Result<HashSet<String>, DbError> {

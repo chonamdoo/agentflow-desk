@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, PmWorkParentTarget};
 use af_factory_core::WaitingKind;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -449,17 +449,18 @@ fn format_recipient_group_summary(group: &RecipientNoticeGroup) -> String {
 fn plan_notice_deliveries(
     wake: CoalescedWake,
     active_pm: &str,
-    parents: &BTreeMap<String, String>,
+    parents: &BTreeMap<String, PmWorkParentTarget>,
 ) -> Vec<(Option<String>, String)> {
     if parents.is_empty() {
         return vec![(None, wake.summary)];
     }
     let mut grouped: BTreeMap<String, RecipientNoticeGroup> = BTreeMap::new();
     for event in wake.latest_events {
-        let recipient = parents
-            .get(&event.run_id)
-            .cloned()
-            .unwrap_or_else(|| active_pm.to_string());
+        let recipient = match parents.get(&event.run_id) {
+            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
+            Some(PmWorkParentTarget::Archived) => continue,
+            None => active_pm.to_string(),
+        };
         let count = wake
             .run_event_counts
             .get(&event.run_id)
@@ -470,17 +471,15 @@ fn plan_notice_deliveries(
         group.events.push(event);
     }
     for run_id in wake.overflow_runs {
-        let recipient = parents
-            .get(&run_id)
-            .cloned()
-            .unwrap_or_else(|| active_pm.to_string());
+        let recipient = match parents.get(&run_id) {
+            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
+            Some(PmWorkParentTarget::Archived) => continue,
+            None => active_pm.to_string(),
+        };
         let count = wake.run_event_counts.get(&run_id).copied().unwrap_or(1);
         let group = grouped.entry(recipient).or_default();
         group.transition_count = group.transition_count.saturating_add(count);
         group.overflow_runs.push(run_id);
-    }
-    if grouped.is_empty() {
-        return vec![(None, wake.summary)];
     }
     grouped
         .into_iter()
@@ -517,7 +516,7 @@ where
             let mut parents = BTreeMap::new();
             if work_tasks_enabled {
                 for run_id in run_ids {
-                    if let Some(parent) = db.live_pm_work_parent_for_run(&project_id, &run_id)? {
+                    if let Some(parent) = db.pm_work_parent_for_run(&project_id, &run_id)? {
                         parents.insert(run_id, parent);
                     }
                 }
@@ -541,9 +540,14 @@ where
             };
             match wake_role(port, db, request).await {
                 Ok(_) => delivered += 1,
-                Err(err) => eprintln!(
-                    "transition notice for project {project_id} was not delivered: {err:?}"
-                ),
+                Err(err) => {
+                    let detail = format!("{err:?}");
+                    if !detail.contains("role_session_archived") {
+                        eprintln!(
+                            "transition notice for project {project_id} was not delivered: {detail}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1237,14 +1241,12 @@ mod tests {
             )],
         )
         .await;
-        assert_eq!(delivered_archived, 1);
+        assert_eq!(delivered_archived, 0);
 
         let deliveries = port.deliveries.lock().unwrap().clone();
-        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].0, pm_new);
         assert!(deliveries[0].3.contains("r-untracked"));
-        assert_eq!(deliveries[1].0, pm_new);
-        assert!(deliveries[1].3.contains("r-owned"));
 
         let err = wake_role(
             &port,
@@ -1448,12 +1450,11 @@ mod tests {
             "{old_text}"
         );
         let new_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(new_text.contains("r-orphan"), "{new_text}");
         assert!(
-            new_text.contains("r-arch") && new_text.contains("r-orphan"),
-            "{new_text}"
-        );
-        assert!(
-            !new_text.contains("r-old-1") && !new_text.contains("r-old-2"),
+            !new_text.contains("r-arch")
+                && !new_text.contains("r-old-1")
+                && !new_text.contains("r-old-2"),
             "{new_text}"
         );
 

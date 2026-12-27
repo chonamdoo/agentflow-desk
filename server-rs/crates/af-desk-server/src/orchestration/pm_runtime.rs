@@ -1027,17 +1027,17 @@ pub async fn read_run_facts(
                     None
                 }
             });
+            let refused = start_was_refused(&board, project_id, slice);
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
                     "failed" => RunStatus::Failed,
-                    "cancelled" if start_was_refused(&board, project_id, slice) => {
-                        RunStatus::Refused
-                    }
+                    "cancelled" if refused => RunStatus::Refused,
                     "cancelled" => RunStatus::Cancelled,
-                    "unknown" => RunStatus::Unknown,
                     _ if is_blocked => RunStatus::Blocked,
                     _ if waits_for_person => RunStatus::NeedsYou,
+                    _ if run.is_none() && refused => RunStatus::Refused,
+                    "unknown" => RunStatus::Unknown,
                     _ => RunStatus::Running,
                 },
                 board_paused,

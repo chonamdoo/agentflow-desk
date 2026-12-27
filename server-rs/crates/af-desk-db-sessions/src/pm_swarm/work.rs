@@ -10,6 +10,7 @@ use af_desk_db_core::append_event_on_conn;
 
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
+pub const WORK_RUN_FAILED_SUFFIX: &str = "run_failed";
 pub const PAUSED_BY_USER: &str = "user";
 pub const PAUSED_BY_RESTART: &str = "server_restarted";
 pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
@@ -178,6 +179,7 @@ pub struct PmWorkTask {
     pub result: Option<Value>,
     pub accepted_at: Option<String>,
     pub failure_code: Option<String>,
+    pub failure_seen: Option<String>,
     pub plan_approved: bool,
     pub started_at: Option<String>,
     pub turn: Option<WorkTurn>,
@@ -268,7 +270,7 @@ fn work_columns() -> String {
         "{slice}, s.completion_kind, s.task_kind, s.title, s.depends_on_json, \
          s.parent_session_id, s.session_id, s.stopped_at, s.stop_reason, s.outbox_json, \
          s.request_json, s.result_json, s.accepted_at, s.failure_code, \
-         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at"
+         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at, s.failure_seen"
     )
 }
 
@@ -309,6 +311,7 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
         failure_code: row.get(30)?,
         plan_approved: row.get(31)?,
         started_at: row.get(32)?,
+        failure_seen: row.get(33)?,
         turn: None,
         owner_message: None,
         slice,
@@ -1078,6 +1081,529 @@ pub type CreateSessionWithDataDirFn =
         UsageInitiatorKind,
     ) -> Result<(af_desk_db_core::models::SessionRecord, i64), DbError>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PmWorkParentTarget {
+    Live(String),
+    Archived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmWorkRunFailedItem {
+    pub project_id: String,
+    pub task_id: String,
+    pub title: String,
+    pub parent_session_id: String,
+    pub run_id: Option<String>,
+    pub reason: String,
+    pub token: String,
+    pub attempt: u32,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkRunFailedTarget {
+    pub raw_id: String,
+    pub project_id: String,
+    pub task_id: String,
+}
+
+pub fn work_run_failed_inbox_id(project_id: &str, task_id: &str) -> String {
+    format!("af:{project_id}:{task_id}:{WORK_RUN_FAILED_SUFFIX}")
+}
+
+pub fn parse_work_run_failed_inbox_id(id: &str) -> Option<(&str, &str)> {
+    let body = id
+        .strip_prefix("af:")?
+        .strip_suffix(&format!(":{WORK_RUN_FAILED_SUFFIX}"))?;
+    let (project_id, task_id) = body.rsplit_once(':')?;
+    (!project_id.is_empty() && !task_id.is_empty()).then_some((project_id, task_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkRunOutcome {
+    Running,
+    NeedsYou,
+    Blocked,
+    Unknown,
+    Failed,
+    Refused,
+    Cancelled,
+    Done,
+}
+
+struct BoardRunFacts {
+    outcome: WorkRunOutcome,
+    run_id: Option<String>,
+    ended_at: Option<String>,
+    paused: bool,
+}
+
+struct PmWorkFailure {
+    reason: String,
+    token: String,
+    run_id: Option<String>,
+    at: String,
+}
+
+fn af_request_id_for_slice(slice: &PmSwarmSlice) -> &str {
+    if Uuid::parse_str(&slice.request_id).is_ok() {
+        &slice.request_id
+    } else {
+        &slice.slice_id
+    }
+}
+
+fn eq_any_ci(value: Option<&str>, names: &[&str]) -> bool {
+    value.is_some_and(|v| names.iter().any(|n| v.eq_ignore_ascii_case(n)))
+}
+
+fn run_is_aborted(run: &Value) -> bool {
+    eq_any_ci(run.get("desired").and_then(Value::as_str), &["aborted"])
+        || eq_any_ci(
+            run.get("card_state").and_then(Value::as_str),
+            &["cancelled", "canceled", "aborted"],
+        )
+}
+
+fn card_is_aborted(card: &Value) -> bool {
+    eq_any_ci(
+        card.get("card_state").and_then(Value::as_str),
+        &["cancelled", "canceled", "aborted"],
+    )
+}
+
+fn run_is_failed(run: &Value) -> bool {
+    !run_is_aborted(run)
+        && eq_any_ci(
+            run.get("card_state").and_then(Value::as_str),
+            &["failed", "error"],
+        )
+}
+
+fn card_is_failed(card: &Value) -> bool {
+    eq_any_ci(
+        card.get("card_state").and_then(Value::as_str),
+        &["failed", "error"],
+    )
+}
+
+fn run_is_done(run: &Value) -> bool {
+    !run_is_aborted(run)
+        && (eq_any_ci(run.get("desired").and_then(Value::as_str), &["done"])
+            || eq_any_ci(run.get("card_state").and_then(Value::as_str), &["done"]))
+}
+
+fn card_is_done(card: &Value) -> bool {
+    eq_any_ci(card.get("card_state").and_then(Value::as_str), &["done"])
+}
+
+fn run_is_merged(run: &Value) -> bool {
+    eq_any_ci(run.get("card_state").and_then(Value::as_str), &["merged"])
+}
+
+fn card_is_merged(card: &Value) -> bool {
+    eq_any_ci(card.get("card_state").and_then(Value::as_str), &["merged"])
+}
+
+fn board_request_refused(project: &Value, slice: &PmSwarmSlice) -> bool {
+    let req_id = af_request_id_for_slice(slice);
+    let origin = format!("card:{}", slice.slice_id);
+    project
+        .get("requests")
+        .and_then(Value::as_array)
+        .is_some_and(|requests| {
+            requests.iter().any(|request| {
+                let matches = match request.get("request_id").and_then(Value::as_str) {
+                    Some(id) => id == req_id,
+                    None => request.get("origin").and_then(Value::as_str) == Some(origin.as_str()),
+                };
+                matches && request.get("refused").is_some_and(|v| !v.is_null())
+            })
+        })
+}
+
+fn board_run_facts_for_slice(board_json: Option<&Value>, slice: &PmSwarmSlice) -> BoardRunFacts {
+    let Some(project) = board_json
+        .and_then(|root| root.get("projects"))
+        .and_then(Value::as_array)
+        .and_then(|projects| {
+            projects
+                .iter()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(slice.project_id.as_str()))
+        })
+    else {
+        return BoardRunFacts {
+            outcome: if slice.state == SliceState::Unknown && slice.af_run_id.is_none() {
+                WorkRunOutcome::Unknown
+            } else {
+                WorkRunOutcome::Running
+            },
+            run_id: slice.af_run_id.clone(),
+            ended_at: None,
+            paused: false,
+        };
+    };
+    let runs = project
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let cards = project
+        .get("cards")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let requests = project
+        .get("requests")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let origin = format!("card:{}", slice.slice_id);
+    let req_id = af_request_id_for_slice(slice);
+
+    let (run_id, run, card, request_cancelled) = if let Some(id) = slice.af_run_id.as_deref() {
+        let run = runs
+            .iter()
+            .find(|r| r.get("run").and_then(Value::as_str) == Some(id));
+        let card = cards.iter().find(|c| {
+            c.get("run").and_then(Value::as_str) == Some(id)
+                || c.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+        });
+        (Some(id.to_string()), run, card, false)
+    } else if let Some(run) = runs
+        .iter()
+        .find(|r| r.get("origin").and_then(Value::as_str) == Some(origin.as_str()))
+    {
+        let id = run
+            .get("run")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let card = cards.iter().find(|c| {
+            (id.is_some() && c.get("run").and_then(Value::as_str) == id.as_deref())
+                || c.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+        });
+        (id, Some(run), card, false)
+    } else if let Some(card) = cards.iter().find(|c| {
+        c.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+            || c.get("key").and_then(Value::as_str) == Some(origin.as_str())
+            || c.get("request_id").and_then(Value::as_str) == Some(req_id)
+    }) {
+        if let Some(id) = card.get("run").and_then(Value::as_str) {
+            let run = runs
+                .iter()
+                .find(|r| r.get("run").and_then(Value::as_str) == Some(id));
+            (Some(id.to_string()), run, Some(card), false)
+        } else {
+            (None, None, Some(card), card_is_aborted(card))
+        }
+    } else if let Some(request) = requests.iter().find(|r| {
+        r.get("request_id").and_then(Value::as_str) == Some(req_id)
+            || r.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+    }) {
+        if let Some(id) = request.get("run").and_then(Value::as_str) {
+            let run = runs
+                .iter()
+                .find(|r| r.get("run").and_then(Value::as_str) == Some(id));
+            let card = cards
+                .iter()
+                .find(|c| c.get("run").and_then(Value::as_str) == Some(id));
+            (Some(id.to_string()), run, card, false)
+        } else {
+            let cancelled = eq_any_ci(
+                request.get("state").and_then(Value::as_str),
+                &["cancelled", "canceled", "aborted"],
+            );
+            (None, None, None, cancelled)
+        }
+    } else {
+        (None, None, None, false)
+    };
+
+    let refused = board_request_refused(project, slice);
+    let paused = run.is_some_and(|r| {
+        eq_any_ci(r.get("desired").and_then(Value::as_str), &["paused"])
+            || eq_any_ci(r.get("card_state").and_then(Value::as_str), &["paused"])
+    });
+    let ended_at = run
+        .and_then(|r| r.get("completed_at").and_then(Value::as_str))
+        .map(ToString::to_string);
+    let is_blocked = run
+        .and_then(|r| r.get("card_state").and_then(Value::as_str))
+        .or_else(|| card.and_then(|c| c.get("card_state").and_then(Value::as_str)))
+        .is_some_and(|s| s.eq_ignore_ascii_case("blocked"));
+    let waits_for_person = run.is_some_and(|r| {
+        r.get("waiting")
+            .and_then(|w| w.get("kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("human"))
+    });
+    let outcome = if request_cancelled
+        || run.is_some_and(run_is_aborted)
+        || card.is_some_and(card_is_aborted)
+    {
+        if refused {
+            WorkRunOutcome::Refused
+        } else {
+            WorkRunOutcome::Cancelled
+        }
+    } else if run.is_some_and(run_is_merged)
+        || card.is_some_and(card_is_merged)
+        || run.is_some_and(run_is_done)
+        || card.is_some_and(card_is_done)
+    {
+        WorkRunOutcome::Done
+    } else if run.is_some_and(run_is_failed) || card.is_some_and(card_is_failed) {
+        WorkRunOutcome::Failed
+    } else if is_blocked {
+        WorkRunOutcome::Blocked
+    } else if waits_for_person {
+        WorkRunOutcome::NeedsYou
+    } else if run.is_none() && refused {
+        WorkRunOutcome::Refused
+    } else if slice.state == SliceState::Unknown && run.is_none() && card.is_none() {
+        WorkRunOutcome::Unknown
+    } else {
+        WorkRunOutcome::Running
+    };
+    BoardRunFacts {
+        outcome,
+        run_id,
+        ended_at,
+        paused,
+    }
+}
+
+fn failure_token_for_run(
+    slice: &PmSwarmSlice,
+    attempt: u32,
+    run_id: Option<&str>,
+    reason: &str,
+) -> String {
+    match run_id {
+        Some(id) => format!("run:{id}:{attempt}:{reason}"),
+        None => format!("req:{}:{attempt}:{reason}", slice.request_id),
+    }
+}
+
+fn compute_pm_work_failure(
+    task: &PmWorkTask,
+    board_json: Option<&Value>,
+    estop: Option<(bool, i64)>,
+) -> Option<PmWorkFailure> {
+    if task.is_accepted() {
+        return None;
+    }
+    if task.slice.state == SliceState::Withdrawn {
+        let (reason, token) = if task.failure_code.as_deref() == Some(COMPOSITION_CHANGED) {
+            (
+                START_FAILED,
+                format!(
+                    "req:{}:{}:{START_FAILED}",
+                    task.slice.request_id, task.attempt
+                ),
+            )
+        } else {
+            (
+                "withdrawn",
+                format!("withdrawn:{}:{}", task.slice.slice_id, task.attempt),
+            )
+        };
+        return Some(PmWorkFailure {
+            reason: reason.to_string(),
+            token,
+            run_id: task.slice.af_run_id.clone(),
+            at: task.slice.updated_at.clone(),
+        });
+    }
+    if !task.runs_in_session() {
+        let facts = board_run_facts_for_slice(board_json, &task.slice);
+        let at = facts
+            .ended_at
+            .or_else(|| task.started_at.clone())
+            .unwrap_or_else(|| task.slice.updated_at.clone());
+        match facts.outcome {
+            WorkRunOutcome::Failed => {
+                let reason = "run_failed";
+                return Some(PmWorkFailure {
+                    reason: reason.to_string(),
+                    token: failure_token_for_run(
+                        &task.slice,
+                        task.attempt,
+                        facts.run_id.as_deref(),
+                        reason,
+                    ),
+                    run_id: facts.run_id,
+                    at,
+                });
+            }
+            WorkRunOutcome::Refused => {
+                return Some(PmWorkFailure {
+                    reason: START_FAILED.to_string(),
+                    token: format!(
+                        "req:{}:{}:{START_FAILED}",
+                        task.slice.request_id, task.attempt
+                    ),
+                    run_id: facts.run_id,
+                    at,
+                });
+            }
+            WorkRunOutcome::Blocked => {
+                if !task.plan_approved || task.open_request().is_some() || facts.paused {
+                    return None;
+                }
+                if task.pause().is_some() {
+                    return None;
+                }
+                if let Some((estop_on, estop_epoch)) = estop
+                    && (estop_on
+                        || (task.slice.state == SliceState::Approved
+                            && task.slice.authorized_estop_epoch != estop_epoch))
+                {
+                    return None;
+                }
+                let reason = "run_blocked";
+                return Some(PmWorkFailure {
+                    reason: reason.to_string(),
+                    token: failure_token_for_run(
+                        &task.slice,
+                        task.attempt,
+                        facts.run_id.as_deref(),
+                        reason,
+                    ),
+                    run_id: facts.run_id,
+                    at,
+                });
+            }
+            WorkRunOutcome::Cancelled
+            | WorkRunOutcome::Done
+            | WorkRunOutcome::NeedsYou
+            | WorkRunOutcome::Unknown
+            | WorkRunOutcome::Running => return None,
+        }
+    }
+    if !task.plan_approved || task.open_request().is_some() || task.pause().is_some() {
+        return None;
+    }
+    if let Some((estop_on, estop_epoch)) = estop
+        && (estop_on
+            || (!task.has_active_turn() && task.slice.authorized_estop_epoch != estop_epoch))
+    {
+        return None;
+    }
+    let sending = task
+        .request
+        .as_ref()
+        .is_some_and(|request| request.phase != WorkRequestPhase::Open);
+    if task.has_active_turn() || sending {
+        return None;
+    }
+    if let (false, Some(code)) = (task.outbox.is_empty(), task.failure_code.as_deref()) {
+        let key = task
+            .outbox
+            .first()
+            .map(|message| message.key.as_str())
+            .unwrap_or("");
+        return Some(PmWorkFailure {
+            reason: code.to_string(),
+            token: format!(
+                "start:{}:{}:{key}:{code}",
+                task.slice.slice_id, task.attempt
+            ),
+            run_id: None,
+            at: task.slice.updated_at.clone(),
+        });
+    }
+    if task.session_id.is_some()
+        && task.outbox.is_empty()
+        && let Some(turn) = task.turn.as_ref()
+        && !matches!(turn.status.as_str(), "completed" | "interrupted")
+    {
+        return Some(PmWorkFailure {
+            reason: "turn_failed".to_string(),
+            token: format!("turn:{}:{}:turn_failed", turn.id, task.attempt),
+            run_id: None,
+            at: turn
+                .completed_at
+                .clone()
+                .unwrap_or_else(|| turn.started_at.clone()),
+        });
+    }
+    None
+}
+
+pub fn has_unfinished_checks_for_parent_on_conn(
+    conn: &Connection,
+    parent_session_id: &str,
+) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pm_swarm_slices \
+         WHERE parent_session_id = ?1 AND accepted_at IS NULL AND completion_kind = 'checks')",
+        [parent_session_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub fn mark_archived_parent_failures_seen_on_conn(
+    conn: &Connection,
+    parent_session_id: &str,
+    board_json: Option<&Value>,
+) -> Result<usize, DbError> {
+    let tasks = list_on_conn(conn, parent_session_id)?;
+    let mut marked = 0usize;
+    for task in &tasks {
+        if let Some(failure) = compute_pm_work_failure(task, board_json, None)
+            && task.failure_seen.as_deref() != Some(failure.token.as_str())
+        {
+            conn.execute(
+                "UPDATE pm_swarm_slices SET failure_seen = ?2 WHERE slice_id = ?1",
+                params![task.slice.slice_id, failure.token],
+            )?;
+            marked += 1;
+        }
+    }
+    Ok(marked)
+}
+
+fn list_archived_parent_tasks_on_conn(conn: &Connection) -> Result<Vec<PmWorkTask>, DbError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} {WORK_FROM} \
+         AND NOT (n.consumed_at IS NOT NULL AND n.approved_at IS NULL) \
+         AND EXISTS(SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id \
+           AND p.deleted_at IS NULL AND (p.archived_at IS NOT NULL OR p.status = 'archived')) \
+         AND EXISTS(SELECT 1 FROM projects pr WHERE pr.id = s.project_id AND pr.archived_at IS NULL) \
+         ORDER BY n.created_at ASC, n.rowid ASC, s.rowid ASC",
+        work_columns()
+    ))?;
+    let rows = stmt
+        .query_map([], row_to_work_task)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tasks: Vec<PmWorkTask> = Vec::with_capacity(rows.len());
+    for row in rows {
+        match tasks.iter_mut().find(|task| {
+            task.parent_session_id == row.parent_session_id
+                && task.slice.plan_id == row.slice.plan_id
+                && task.slice_ref == row.slice_ref
+        }) {
+            Some(earlier) => *earlier = row,
+            None => tasks.push(row),
+        }
+    }
+    for task in &mut tasks {
+        attach_session_facts(conn, task)?;
+    }
+    Ok(tasks)
+}
+
+fn task_is_archived_parent_active(conn: &Connection, task: &PmWorkTask) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions p WHERE p.id = ?1 \
+           AND p.deleted_at IS NULL AND (p.archived_at IS NOT NULL OR p.status = 'archived')) \
+         AND EXISTS(SELECT 1 FROM projects pr WHERE pr.id = ?2 AND pr.archived_at IS NULL)",
+        params![task.parent_session_id, task.slice.project_id],
+        |r| r.get(0),
+    )?)
+}
+
 impl SessionsDb<'_> {
     pub fn create_pm_work_plan(
         &self,
@@ -1228,30 +1754,132 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn live_pm_work_parent_for_run(
+    pub fn pm_work_parent_for_run(
         &self,
         project_id: &str,
         run_or_request_id: &str,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<Option<PmWorkParentTarget>, DbError> {
         self.with_conn(|conn| {
-            Ok(conn
+            let row: Option<(String, i64)> = conn
                 .query_row(
-                    "SELECT s.parent_session_id FROM pm_swarm_slices s \
-                     JOIN sessions p ON p.id = s.parent_session_id \
+                    "SELECT s.parent_session_id, \
+                     CASE WHEN p.id IS NOT NULL \
+                       AND p.project_id = ?1 \
+                       AND p.role = 'pm' \
+                       AND p.deleted_at IS NULL \
+                       AND p.archived_at IS NULL \
+                       AND p.status != 'archived' \
+                     THEN 1 ELSE 0 END \
+                     FROM pm_swarm_slices s \
+                     LEFT JOIN sessions p ON p.id = s.parent_session_id \
                      WHERE s.project_id = ?1 \
                      AND s.parent_session_id IS NOT NULL \
                      AND (s.af_run_id = ?2 OR s.slice_id = ?2 OR s.request_id = ?2) \
-                     AND p.project_id = ?1 \
-                     AND p.role = 'pm' \
-                     AND p.deleted_at IS NULL \
-                     AND p.archived_at IS NULL \
-                     AND p.status != 'archived' \
                      ORDER BY CASE WHEN s.af_run_id = ?2 THEN 0 ELSE 1 END, s.rowid DESC \
                      LIMIT 1",
                     params![project_id, run_or_request_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?)
+                .optional()?;
+            Ok(row.map(|(parent_id, live)| {
+                if live == 1 {
+                    PmWorkParentTarget::Live(parent_id)
+                } else {
+                    PmWorkParentTarget::Archived
+                }
+            }))
+        })
+    }
+
+    pub fn list_archived_parent_run_failed(
+        &self,
+        board_json: Option<&Value>,
+    ) -> Result<Vec<PmWorkRunFailedItem>, DbError> {
+        self.with_conn(|conn| {
+            let estop = (is_estop_on_conn(conn)?, estop_epoch_on_conn(conn)?);
+            let tasks = list_archived_parent_tasks_on_conn(conn)?;
+            let mut items = Vec::new();
+            for task in tasks {
+                let Some(failure) = compute_pm_work_failure(&task, board_json, Some(estop)) else {
+                    continue;
+                };
+                if task.failure_seen.as_deref() == Some(failure.token.as_str()) {
+                    continue;
+                }
+                items.push(PmWorkRunFailedItem {
+                    project_id: task.slice.project_id.clone(),
+                    task_id: task.slice.slice_id.clone(),
+                    title: task.title.unwrap_or_else(|| task.slice_ref.clone()),
+                    parent_session_id: task.parent_session_id,
+                    run_id: failure.run_id,
+                    reason: failure.reason,
+                    token: failure.token,
+                    attempt: task.attempt,
+                    at: failure.at,
+                });
+            }
+            Ok(items)
+        })
+    }
+
+    pub fn set_pm_work_failure_seen(
+        &self,
+        targets: &[WorkRunFailedTarget],
+        dismiss: bool,
+        allowed_project_ids: Option<&[String]>,
+        board_json: Option<&Value>,
+    ) -> Result<(usize, Vec<String>), DbError> {
+        if targets.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        self.with_write_tx(|conn| {
+            let estop = (is_estop_on_conn(conn)?, estop_epoch_on_conn(conn)?);
+            let mut updated = 0usize;
+            let mut skipped = Vec::new();
+            for target in targets {
+                if let Some(allowed) = allowed_project_ids
+                    && !allowed.iter().any(|pid| pid == &target.project_id)
+                {
+                    skipped.push(target.raw_id.clone());
+                    continue;
+                }
+                let Some(task) = load_work_task(conn, "slice_id", &target.task_id)? else {
+                    skipped.push(target.raw_id.clone());
+                    continue;
+                };
+                if task.slice.project_id != target.project_id
+                    || !task_is_archived_parent_active(conn, &task)?
+                {
+                    skipped.push(target.raw_id.clone());
+                    continue;
+                }
+                let Some(failure) = compute_pm_work_failure(&task, board_json, Some(estop)) else {
+                    skipped.push(target.raw_id.clone());
+                    continue;
+                };
+                if dismiss {
+                    if task.failure_seen.as_deref() == Some(failure.token.as_str()) {
+                        skipped.push(target.raw_id.clone());
+                        continue;
+                    }
+                    conn.execute(
+                        "UPDATE pm_swarm_slices SET failure_seen = ?2 WHERE slice_id = ?1",
+                        params![task.slice.slice_id, failure.token],
+                    )?;
+                    updated += 1;
+                } else {
+                    if task.failure_seen.as_deref() != Some(failure.token.as_str()) {
+                        skipped.push(target.raw_id.clone());
+                        continue;
+                    }
+                    conn.execute(
+                        "UPDATE pm_swarm_slices SET failure_seen = NULL WHERE slice_id = ?1",
+                        [&task.slice.slice_id],
+                    )?;
+                    updated += 1;
+                }
+            }
+            Ok((updated, skipped))
         })
     }
 

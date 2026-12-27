@@ -3856,6 +3856,17 @@ impl DeskDb {
                 if archived {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
+                    let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, &sid)? {
+                        self.data_dir()
+                            .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                    } else {
+                        None
+                    };
+                    af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                        tx,
+                        &sid,
+                        board_json.as_ref(),
+                    )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -7699,6 +7710,18 @@ impl DeskDb {
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
+                    let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {
+                        data_dir
+                            .as_deref()
+                            .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                    } else {
+                        None
+                    };
+                    af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                        tx,
+                        sid,
+                        board_json.as_ref(),
+                    )?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
