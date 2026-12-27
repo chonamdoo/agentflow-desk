@@ -153,9 +153,14 @@ final class AccountRotationTests: XCTestCase {
 
         XCTAssertFalse(try slice([stopped, account("b")]).hasNoUsableAccount)
         XCTAssertTrue(try slice([limited]).hasNoUsableAccount)
-        for state in ["unverified", "unsupported", "needs_login"] {
-            XCTAssertTrue(try slice([account("c", verification: state)]).hasNoUsableAccount, state)
+        for state in ["unverified", "unsupported"] {
+            let working = account("c", remaining: nil, verification: state, authState: "unknown")
+            XCTAssertFalse(try slice([working]).hasNoUsableAccount, state)
+            XCTAssertFalse(try slice([stopped, working]).hasNoUsableAccount, state)
+            XCTAssertEqual(try slice([working]).rotatableSiblingCount, 0, state)
         }
+        XCTAssertTrue(try slice([account("c", verification: "needs_login")]).hasNoUsableAccount)
+        XCTAssertTrue(try slice([account("c", verification: "unverified", authState: "error")]).hasNoUsableAccount)
         XCTAssertFalse(try slice([]).hasNoUsableAccount)
         XCTAssertFalse(try slice([account("off", failure: "billing_inactive", enabled: false)]).hasNoUsableAccount)
         XCTAssertTrue(try slice([limited, account("off", enabled: false)]).hasNoUsableAccount)

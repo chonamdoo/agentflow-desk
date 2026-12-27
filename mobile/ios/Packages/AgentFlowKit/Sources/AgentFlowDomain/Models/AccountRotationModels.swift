@@ -24,7 +24,6 @@ public struct ProviderFailoverPolicyData: Sendable, Equatable {
 }
 
 extension ProviderAccountItem {
-    private static let unusableVerificationStates: Set<String> = ["needs_login", "unverified", "unsupported"]
     private static let signedOutAuthStates: Set<String> = ["needs_login", "missing_key", "not_connected", "error"]
     private static let blockingFailures: Set<String> = [
         "cli_auth_expired", "account_org_mismatch", "workspace_permission_denied", "subscription_limit_exhausted"
@@ -40,7 +39,7 @@ extension ProviderAccountItem {
 
     public var isUsable: Bool {
         enabled && !isBillingInactive && !isOutOfQuota
-            && !Self.unusableVerificationStates.contains(verificationState ?? "")
+            && verificationState != "needs_login"
             && !Self.signedOutAuthStates.contains(authState ?? "")
             && !Self.blockingFailures.contains(failureClass ?? "")
     }
