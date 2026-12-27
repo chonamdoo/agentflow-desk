@@ -618,13 +618,27 @@ fn refused_resolution(code: A2UiRejectionCode) -> A2UiCardResolution {
     }
 }
 
+const EMPTY_FALLBACK_TEXT: &str = "카드를 불러오지 못했어요";
+
+fn normalize_fallback_text(kind: A2UiFallbackKind, text: &str) -> String {
+    if kind == A2UiFallbackKind::Refused {
+        return A2UI_REFUSAL_MESSAGE.to_string();
+    }
+    let clean = redact_clean_text(text);
+    if clean.trim().is_empty() {
+        EMPTY_FALLBACK_TEXT.to_string()
+    } else {
+        clean
+    }
+}
+
 fn malformed_resolution(code: A2UiRejectionCode, text: String) -> A2UiCardResolution {
     A2UiCardResolution {
         kind: A2UiFallbackKind::MalformedPlainText,
         surface: None,
         fallback: Some(A2UiCardFallback {
             kind: A2UiFallbackKind::MalformedPlainText,
-            text: redact_clean_text(&text),
+            text: normalize_fallback_text(A2UiFallbackKind::MalformedPlainText, &text),
             rejection_code: Some(code),
             actions_dropped: true,
             allow_composer_reply: true,
@@ -709,9 +723,10 @@ fn resolve_session_wire_card(messages: &[Value], surface_id: &str) -> A2UiCardRe
 fn make_fallback_genui_entry(fence_index: usize, resolution: &A2UiCardResolution) -> Option<Value> {
     let fallback = resolution.fallback.as_ref()?;
     let code = fallback.rejection_code.map(A2UiRejectionCode::as_str);
+    let safe_text = normalize_fallback_text(fallback.kind, &fallback.text);
     let fb_json = json!({
         "kind": fallback.kind,
-        "text": fallback.text,
+        "text": safe_text,
         "rejectionCode": code,
         "actionsDropped": fallback.actions_dropped,
         "allowComposerReply": fallback.allow_composer_reply,
@@ -723,7 +738,9 @@ fn make_fallback_genui_entry(fence_index: usize, resolution: &A2UiCardResolution
         "block".to_string(),
         json!({
             "kind": "fallback",
-            "text": fallback.text,
+            "fallback": safe_text,
+            "fallbackText": safe_text,
+            "text": safe_text,
             "rejectionCode": code,
             "actionsDropped": fallback.actions_dropped,
             "allowComposerReply": fallback.allow_composer_reply,
@@ -933,7 +950,18 @@ fn resolve_document_a2ui_block(item: &DocumentA2UiBlock, surface_id: &str) -> A2
         }
         DocumentA2UiBlockKind::DirectJson => {
             if item.block.source.len() > options.input_limits.max_source_bytes {
-                let res = malformed_resolution(A2UiRejectionCode::SizeLimitExceeded, String::new());
+                let probe = resolve_a2ui_express_card(&item.block.source, &options);
+                let res = if probe.kind == A2UiFallbackKind::Refused {
+                    probe
+                } else {
+                    malformed_resolution(
+                        A2UiRejectionCode::SizeLimitExceeded,
+                        probe
+                            .fallback
+                            .map(|fb| fb.text)
+                            .unwrap_or_else(|| EMPTY_FALLBACK_TEXT.to_string()),
+                    )
+                };
                 log_a2ui_fallback(surface_id, &res);
                 return res;
             }
@@ -946,7 +974,10 @@ fn resolve_document_a2ui_block(item: &DocumentA2UiBlock, surface_id: &str) -> A2
                     } else {
                         malformed_resolution(
                             A2UiRejectionCode::InvalidSyntax,
-                            item.block.source.trim().to_string(),
+                            probe
+                                .fallback
+                                .map(|fb| fb.text)
+                                .unwrap_or_else(|| item.block.source.trim().to_string()),
                         )
                     };
                     log_a2ui_fallback(surface_id, &res);
@@ -957,7 +988,10 @@ fn resolve_document_a2ui_block(item: &DocumentA2UiBlock, surface_id: &str) -> A2
                 Value::Array(msgs) => msgs,
                 Value::Object(_) => vec![raw],
                 _ => {
-                    let res = malformed_resolution(A2UiRejectionCode::InvalidSyntax, String::new());
+                    let res = malformed_resolution(
+                        A2UiRejectionCode::InvalidSyntax,
+                        EMPTY_FALLBACK_TEXT.to_string(),
+                    );
                     log_a2ui_fallback(surface_id, &res);
                     return res;
                 }
@@ -965,6 +999,18 @@ fn resolve_document_a2ui_block(item: &DocumentA2UiBlock, surface_id: &str) -> A2
             resolve_session_wire_card(&messages, surface_id)
         }
     }
+}
+
+fn find_unclosed_a2ui_tail(text: &str) -> Option<&str> {
+    let a = text.rfind("<a2ui>");
+    let b = text.rfind("<a2ui-json>");
+    let fenced_pos = match (a, b) {
+        (Some(x), Some(y)) => x.max(y),
+        (Some(x), None) => x,
+        (None, Some(y)) => y,
+        (None, None) => return None,
+    };
+    Some(&text[fenced_pos..])
 }
 
 fn append_a2ui_express_blocks(
@@ -980,8 +1026,36 @@ fn append_a2ui_express_blocks(
         Ok(parsed) => parsed,
         Err(err) => {
             let surface_id = format!("express-{next_fence_index}");
-            let res = malformed_resolution(err.code, String::new());
-            log_a2ui_fallback(&surface_id, &res);
+            if err.code != A2UiRejectionCode::UnclosedTag {
+                let res = malformed_resolution(err.code, EMPTY_FALLBACK_TEXT.to_string());
+                log_a2ui_fallback(&surface_id, &res);
+                return;
+            }
+            let res = if let Some(tail) = find_unclosed_a2ui_tail(text) {
+                let probe = resolve_session_express_card(tail, &surface_id);
+                if probe.kind == A2UiFallbackKind::Refused {
+                    probe
+                } else {
+                    malformed_resolution(
+                        err.code,
+                        probe
+                            .fallback
+                            .map(|fb| fb.text)
+                            .unwrap_or_else(|| EMPTY_FALLBACK_TEXT.to_string()),
+                    )
+                }
+            } else {
+                let res = malformed_resolution(err.code, EMPTY_FALLBACK_TEXT.to_string());
+                log_a2ui_fallback(&surface_id, &res);
+                res
+            };
+            let _ = push_session_resolution_entry(
+                next_fence_index,
+                &surface_id,
+                res,
+                bytes_kept,
+                blocks,
+            );
             return;
         }
     };
@@ -2471,7 +2545,21 @@ mod tests {
             );
         }
 
-        assert!(build("<a2ui>\nroot = Card(Text(\"unclosed\"))").is_empty());
+        let unclosed_blocks = build("<a2ui>\nroot = Card(Text(\"unclosed\"))");
+        assert_eq!(unclosed_blocks.len(), 1);
+        assert!(unclosed_blocks[0].get("a2ui").is_none());
+        assert_eq!(
+            unclosed_blocks[0]["fallback"]["kind"],
+            "malformed_plain_text"
+        );
+        assert_eq!(
+            unclosed_blocks[0]["fallback"]["rejectionCode"],
+            "unclosed_tag"
+        );
+        assert_eq!(unclosed_blocks[0]["block"]["kind"], "fallback");
+        assert_eq!(unclosed_blocks[0]["block"]["fallback"], "unclosed");
+        assert_eq!(unclosed_blocks[0]["block"]["fallbackText"], "unclosed");
+        assert_eq!(unclosed_blocks[0]["block"]["text"], "unclosed");
 
         let huge_source = format!(
             "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
@@ -2962,50 +3050,104 @@ root = Card(Column([
 
     #[tokio::test]
     async fn unregistered_synthetic_provider_produces_identical_session_genui_output() {
-        let db = std::sync::Arc::new(
-            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-                .expect("open db"),
-        );
+        use af_protocol::a2ui_express::{A2UiCompileOptions, resolve_a2ui_express_card};
+
         let sample = concat!(
             "<a2ui>\n$/env = \"staging\"\nroot = Card(Column([Text(\"배포 선택\"), ChoicePicker([{ id: \"staging\", label: \"스테이징\" }], $/env), Button(Text(\"이메일 확인 후 진행\"), action=Event(\"choice.submit\", { env: $/env }))]))\n</a2ui>\n",
             "<a2ui>\nroot = Card(FancyChart(\"p95\", 42, caption=\"지연\"))\n</a2ui>\n",
             "<a2ui>\nroot = Card(Column([Button(Text(\"승인\"), action=Event(\"card.reply\")), missingNode]))\n</a2ui>\n",
             "<a2ui>\nroot = Card(Text(\"constructor 설명\"\n</a2ui>"
         );
-        let mut results = Vec::new();
-        for provider_id in ["agy", "claude", "codex"] {
-            let sid = db
-                .create_session(
-                    &json!({ "provider": provider_id, "cwd": "/tmp" }),
-                    af_desk_db::UsageInitiatorKind::Unknown,
-                )
-                .expect("create session")
-                .0
-                .id;
-            let built = build_session_genui_blocks_in(
-                sample,
-                None,
-                ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        let unregistered_provider = "unregistered-future-provider-x";
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let err = db
+            .create_session(
+                &json!({ "provider": unregistered_provider, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
-            .await
-            .entries;
-            assert_eq!(built.len(), 4, "provider={provider_id}");
-            assert!(built[0].get("fallback").is_none());
-            assert_eq!(built[1]["fallback"]["kind"], "unknown_component_text_only");
-            assert!(
-                built[1]["fallback"]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("42")
-            );
-            assert_eq!(built[2]["fallback"]["kind"], "refused");
-            assert_eq!(built[2]["fallback"]["text"], A2UI_REFUSAL_MESSAGE);
-            assert_eq!(built[3]["fallback"]["kind"], "malformed_plain_text");
-            results.push(built);
-        }
-        assert_eq!(results[0], results[1]);
-        assert_eq!(results[1], results[2]);
-        let direct = build_session_genui_blocks(sample, &mut FileLineGrounder::new(None)).entries;
-        assert_eq!(results[0], direct);
+            .expect_err("db registry rejects unregistered provider");
+        assert!(format!("{err:?}").contains("unknown_provider"));
+
+        let registered = af_protocol::providers::KNOWN_PROVIDER_IDS
+            .iter()
+            .copied()
+            .find(|id| af_desk_db::write_sessions::new_session_provider_id(id).is_ok())
+            .expect("at least one registered provider");
+        let sid = db
+            .create_session(
+                &json!({ "provider": registered, "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create registered session")
+            .0
+            .id;
+        let registered_blocks = build_session_genui_blocks_in(
+            sample,
+            None,
+            ConversationScope::session(std::sync::Arc::clone(&db), &sid),
+        )
+        .await
+        .entries;
+        let unregistered_blocks =
+            build_session_genui_blocks(sample, &mut FileLineGrounder::new(None)).entries;
+
+        assert_eq!(registered_blocks.len(), 4);
+        assert_eq!(
+            serde_json::to_vec(&registered_blocks).expect("serialize registered"),
+            serde_json::to_vec(&unregistered_blocks).expect("serialize unregistered")
+        );
+        let direct_ref = resolve_a2ui_express_card(
+            "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
+            &A2UiCompileOptions::for_untrusted_model(unregistered_provider),
+        );
+        let registered_ref = resolve_a2ui_express_card(
+            "<a2ui>\nroot = Card(Text(\"요약\"))\n</a2ui>",
+            &A2UiCompileOptions::for_untrusted_model(unregistered_provider),
+        );
+        assert_eq!(direct_ref.kind, A2UiFallbackKind::Rendered);
+        assert_eq!(
+            direct_ref
+                .surface
+                .expect("direct surface")
+                .to_deterministic_json()
+                .expect("json"),
+            registered_ref
+                .surface
+                .expect("registered surface")
+                .to_deterministic_json()
+                .expect("json")
+        );
+        assert!(unregistered_blocks[0].get("fallback").is_none());
+        assert_eq!(
+            unregistered_blocks[1]["fallback"]["kind"],
+            "unknown_component_text_only"
+        );
+        assert!(
+            unregistered_blocks[1]["fallback"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("42")
+        );
+        assert_eq!(unregistered_blocks[2]["fallback"]["kind"], "refused");
+        assert_eq!(
+            unregistered_blocks[2]["fallback"]["text"],
+            A2UI_REFUSAL_MESSAGE
+        );
+        assert_eq!(
+            unregistered_blocks[3]["fallback"]["kind"],
+            "malformed_plain_text"
+        );
+        assert_eq!(unregistered_blocks[3]["block"]["kind"], "fallback");
+        assert_eq!(
+            unregistered_blocks[3]["block"]["fallback"],
+            unregistered_blocks[3]["block"]["text"]
+        );
+        assert_eq!(
+            unregistered_blocks[3]["block"]["fallbackText"],
+            unregistered_blocks[3]["block"]["text"]
+        );
     }
 }

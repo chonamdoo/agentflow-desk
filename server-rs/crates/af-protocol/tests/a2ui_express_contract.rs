@@ -2032,6 +2032,20 @@ root = Card(Button(Row([Text("확"), Text("인")]), action=Event("card.reply")))
         }
     }
 
+    let unknown_both = resolve_a2ui_express_card(
+        "<a2ui>\nroot = Card(MagicPanel(\"제목\", Text(\"내용\")))\n</a2ui>",
+        &opts,
+    );
+    assert_eq!(
+        unknown_both.kind,
+        A2UiFallbackKind::UnknownComponentTextOnly
+    );
+    let unknown_both_text = unknown_both.fallback.expect("unknown fallback").text;
+    assert!(
+        unknown_both_text.contains("제목") && unknown_both_text.contains("내용"),
+        "expected both own and child text, got: {unknown_both_text}"
+    );
+
     let wire_refused = fixture["wireRefusedCards"]
         .as_array()
         .expect("wireRefusedCards");
