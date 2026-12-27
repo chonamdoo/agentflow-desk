@@ -466,8 +466,9 @@ pub use types::{
     AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState,
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId, CapabilityState,
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
-    DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo,
-    HealthResponse, HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
+    CompletionCheckFailure, CompletionCheckItem, CompletionCheckTone, DiffAgainst, DiffChange,
+    DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo, HealthResponse,
+    HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, IngressKind, LiveStreamSupport, ModelRefreshDto, Project,
     ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
@@ -478,12 +479,12 @@ pub use types::{
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
-    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionCompactionPolicySummary,
-    SessionContextUsageSummary, TokenCountsSummary, UsageBreakdownDimension, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
-    UsageLimitsResponse, UsageModelPrice, UsageProjectSummary, UsageRateLimitWindowRecord,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, highlight_snippet_parts,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionCheckUsageSummary,
+    SessionCompactionPolicySummary, SessionContextUsageSummary, TokenCountsSummary,
+    UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
+    UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
+    UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

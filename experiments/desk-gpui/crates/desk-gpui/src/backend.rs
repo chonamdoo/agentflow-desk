@@ -68,6 +68,7 @@ use crate::add_bot_modal::{
 use crate::bot_import_views::BotImportPreviewOutcome;
 use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
+use crate::completion_check;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
@@ -14521,7 +14522,19 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         .collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
-    out
+    let mut deduped: Vec<ThreadItemView> = Vec::with_capacity(out.len());
+    let mut check_row_by_chain: HashMap<String, usize> = HashMap::new();
+    for item in out {
+        if let ThreadRoleKind::CompletionCheck(ref check) = item.role_kind {
+            if let Some(&idx) = check_row_by_chain.get(&check.chain_id) {
+                deduped[idx] = item;
+                continue;
+            }
+            check_row_by_chain.insert(check.chain_id.clone(), deduped.len());
+        }
+        deduped.push(item);
+    }
+    deduped
 }
 
 fn is_hidden_queued_owner_message(
@@ -15232,6 +15245,20 @@ fn format_other_item(
             badge: list.title(),
             body: list.plain_text(),
             role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        });
+    }
+    if lower_kind == "completion_check" {
+        let check = completion_check::from_item(v)?;
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        return Some(ThreadItemView {
+            id,
+            badge: completion_check::title(&check, lang).to_string(),
+            body: completion_check::plain_text(&check, lang),
+            role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -21549,6 +21576,123 @@ Idle: 2
             assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
             assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
         }
+    }
+
+    #[test]
+    fn a_completion_check_shows_the_same_for_every_provider_and_deduplicates_by_chain_id() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let running = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "completion_check",
+                    "id": "cc-1",
+                    "chainId": "cc-1",
+                    "state": "check_running",
+                    "status": null,
+                    "returnedCount": 0,
+                    "maxReturns": 3,
+                    "failures": [],
+                    "autoTurnIds": []
+                }))
+                .expect("running check"),
+            )
+        };
+        let failed = || {
+            make_record(
+                "t1",
+                3,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "completion_check",
+                    "id": "cc-1",
+                    "chainId": "cc-1",
+                    "state": "reported",
+                    "status": "failed",
+                    "reason": "limit_reached",
+                    "returnedCount": 3,
+                    "maxReturns": 3,
+                    "failures": [{ "index": 0, "command": "cargo test", "exitCode": 101 }],
+                    "autoTurnIds": ["t-2", "t-3", "t-4"]
+                }))
+                .expect("failed check"),
+            )
+        };
+        let checks_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::CompletionCheck(check) => Some((view.badge, check)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = checks_for(provider, vec![reply(), running(), failed()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "검사 실패", "{provider}");
+            assert_eq!(shown[0].1.chain_id, "cc-1", "{provider}");
+            assert_eq!(shown[0].1.returned_count, 3, "{provider}");
+            assert_eq!(shown[0].1.failures.len(), 1, "{provider}");
+            assert!(checks_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
+    fn malformed_completion_check_never_falls_through_to_other_item() {
+        let malformed = make_record(
+            "t1",
+            2,
+            serde_json::from_value(serde_json::json!({
+                "kind": "completion_check",
+                "summary": "should stay gated",
+                "message": "should not leak",
+                "text": "should return none"
+            }))
+            .expect("malformed completion_check"),
+        );
+        let mut dated_user_days = HashSet::new();
+        assert!(item_to_view(&malformed, None, &mut dated_user_days).is_none());
+
+        let shown = build_thread_items(&SessionSnapshot {
+            seq: 1,
+            session: sample_session(),
+            project_archived: false,
+            threads: vec![],
+            turns: vec![],
+            items: vec![malformed],
+            work_items: vec![],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        });
+        assert!(shown.is_empty());
     }
 
     #[test]

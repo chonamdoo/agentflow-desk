@@ -23,6 +23,7 @@ pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
 pub(crate) mod cloud_targets;
+pub(crate) mod completion_check;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
@@ -9555,6 +9556,8 @@ impl DeskApp {
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
+                pane.set_completion_checks_available(false, cx);
+                pane.set_session_completion_check_usage(None, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
                 pane.clear_side_chat_submit_lock(None, None, None, cx);
@@ -18059,6 +18062,13 @@ impl DeskApp {
         self.task_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
+        let cc_available = desk_protocol::is_capability_available(
+            caps_for_panes.as_ref(),
+            desk_protocol::CapabilityId::SessionsCompletionChecks,
+        );
+        self.thread_pane.update(cx, |p, cx| {
+            p.set_completion_checks_available(cc_available, cx);
+        });
         self.workflow_modal.update(cx, |m, cx| {
             m.set_capabilities(caps_for_panes.clone(), cx);
         });
@@ -18860,26 +18870,26 @@ impl DeskApp {
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
-        let (tokens, context_usage) = self
+        let (tokens, context_usage, check_usage) = self
             .active_session_id
             .as_deref()
             .map(|sid| {
                 let tokens = self
                     .status_bar_session_usage_cache
                     .latest_context_tokens(sid);
-                let context_usage = self
-                    .status_bar_session_usage_cache
-                    .get(sid)
-                    .and_then(|summary| summary.context_usage.clone());
-                (tokens, context_usage)
+                let summary = self.status_bar_session_usage_cache.get(sid);
+                let context_usage = summary.and_then(|s| s.context_usage.clone());
+                let check_usage = summary.and_then(|s| s.completion_checks.clone());
+                (tokens, context_usage, check_usage)
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
         self.thread_pane.update(cx, |pane, cx| {
             let stale = self
                 .active_session_id
                 .as_ref()
                 .is_some_and(|id| self.status_bar_session_usage_cache.is_stale(id));
             pane.set_session_context_usage(tokens, context_usage, stale, cx);
+            pane.set_session_completion_check_usage(check_usage, cx);
         });
     }
 
@@ -19453,8 +19463,7 @@ impl DeskApp {
                 cx.notify();
             });
             self.thread_pane.update(cx, |pane, cx| {
-                pane.display_lang = resolved;
-                cx.notify();
+                pane.set_display_lang(resolved, cx);
             });
             cx.notify();
         }
@@ -30291,6 +30300,7 @@ mod tests {
             turns: 4,
             latest_turn_context_tokens: None,
             context_usage: None,
+            completion_checks: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -30541,6 +30551,7 @@ mod tests {
                 turns: 1,
                 latest_turn_context_tokens: None,
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
@@ -30566,6 +30577,7 @@ mod tests {
                 turns: 10,
                 latest_turn_context_tokens: Some(30_000),
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -30591,6 +30603,7 @@ mod tests {
                 turns: 1,
                 latest_turn_context_tokens: Some(165_000),
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -30616,6 +30629,7 @@ mod tests {
                 turns: 11,
                 latest_turn_context_tokens: None,
                 context_usage: None,
+                completion_checks: None,
             },
         );
         let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -30650,6 +30664,7 @@ mod tests {
             turns: 1,
             latest_turn_context_tokens: None,
             context_usage: None,
+            completion_checks: None,
         };
         assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
 
