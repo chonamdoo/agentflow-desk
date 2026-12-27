@@ -52,6 +52,67 @@ const AFX_EXE_NAME: &str = "afx.exe";
 const AFX_EXE_NAME: &str = "afx";
 
 static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATEST_BUNDLED_AF_REPORT: std::sync::RwLock<Option<BundledAfSyncReport>> =
+    std::sync::RwLock::new(None);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundledAfSyncReport {
+    pub state_root: Option<PathBuf>,
+    pub current_bin_dir: Option<PathBuf>,
+    pub tools_resolve_error: Option<String>,
+}
+
+pub fn latest_bundled_af_sync_report() -> Option<BundledAfSyncReport> {
+    LATEST_BUNDLED_AF_REPORT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn store_bundled_af_sync_report(report: Option<BundledAfSyncReport>) {
+    let mut slot = LATEST_BUNDLED_AF_REPORT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = report;
+}
+
+fn existing_current_bin_dir(state_root: &Path) -> Option<PathBuf> {
+    let dir = state_root.join("install").join("current");
+    dir.is_dir().then_some(dir)
+}
+
+pub fn record_bundled_af_report_if_unset() {
+    if latest_bundled_af_sync_report().is_some() {
+        return;
+    }
+    let current_exe = std::env::current_exe().ok();
+    let Some(bundled_bin_dir) = bundled_af_bin_dir(current_exe.as_deref()) else {
+        return;
+    };
+    let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
+    if !is_executable_file(&bundled_af) {
+        return;
+    }
+    let report = match resolve_state_root_for_af(
+        &bundled_af,
+        std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
+    ) {
+        Ok(state_root) => {
+            let current_bin_dir = existing_current_bin_dir(&state_root);
+            BundledAfSyncReport {
+                state_root: Some(state_root),
+                current_bin_dir,
+                tools_resolve_error: None,
+            }
+        }
+        Err(err) => BundledAfSyncReport {
+            state_root: None,
+            current_bin_dir: None,
+            tools_resolve_error: Some(format!("{err:#}")),
+        },
+    };
+    store_bundled_af_sync_report(Some(report));
+}
 
 /// Options controlling local AgentFlow Desk server discovery and automatic startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,12 +667,14 @@ pub async fn ensure_local_desk_running(
         resolve_desk_home(opts.home.as_deref()).context("failed to resolve Nara home directory")?;
     let _startup_turn = leftover::wait_for_startup_turn(&home_dir).await;
     if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+        record_bundled_af_report_if_unset();
         let adopted = leftover::adopt(&home_dir, &discovered);
         return Ok((discovered, adopted));
     }
     match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
         RecoveryOutcome::Healthy { .. } => {
             if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+                record_bundled_af_report_if_unset();
                 let adopted = leftover::adopt(&home_dir, &discovered);
                 return Ok((discovered, adopted));
             }
@@ -1350,44 +1413,81 @@ fn sync_bundled_af_if_present(
     enriched_path: &OsStr,
 ) -> Option<PathBuf> {
     let dir = bundled_bin_dir?;
-    match sync_bundled_af_with(
+    let report = sync_bundled_af_with_report(
         dir,
         std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
         Some(enriched_path),
-    ) {
-        Ok(state_root) => state_root,
-        Err(err) => {
-            eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err:#}");
-            None
+    )?;
+    let state_root = if report.tools_resolve_error.is_none() {
+        report.state_root.clone()
+    } else {
+        if let Some(err) = report.tools_resolve_error.as_deref() {
+            eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err}");
         }
-    }
+        None
+    };
+    store_bundled_af_sync_report(Some(report));
+    state_root
 }
 
-fn sync_bundled_af_with(
+fn sync_bundled_af_with_report(
     bundled_bin_dir: &Path,
     explicit_state_root: Option<&OsStr>,
     path_env: Option<&OsStr>,
-) -> Result<Option<PathBuf>> {
+) -> Option<BundledAfSyncReport> {
     let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
     if !is_executable_file(&bundled_af) {
-        return Ok(None);
+        return None;
     }
-    let bundled_bytes = fs::read(&bundled_af)
-        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))?;
+    let bundled_bytes = match fs::read(&bundled_af)
+        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(BundledAfSyncReport {
+                state_root: None,
+                current_bin_dir: None,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     let sha256 = sha256_hex(&bundled_bytes);
     let sha8 = &sha256[..8];
-    let state_root = resolve_state_root_for_af(&bundled_af, explicit_state_root)?;
+    let state_root = match resolve_state_root_for_af(&bundled_af, explicit_state_root) {
+        Ok(root) => root,
+        Err(err) => {
+            return Some(BundledAfSyncReport {
+                state_root: None,
+                current_bin_dir: None,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     let version = probe_af_version(&bundled_af);
     let version_dir_name = format!("{version}-{sha8}");
     let version_dir = state_root.join("install").join(&version_dir_name);
     let target_af = version_dir.join(AF_EXE_NAME);
 
     if is_tools_lock_current(&state_root, &target_af, &sha256) {
-        ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-        return Ok(Some(state_root));
+        let symlink_err = ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)
+            .err()
+            .map(|err| format!("{err:#}"));
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: symlink_err,
+        });
     }
 
-    install_bundled_af_binary(&target_af, &bundled_bytes, &sha256)?;
+    if let Err(err) = install_bundled_af_binary(&target_af, &bundled_bytes, &sha256) {
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: Some(format!("{err:#}")),
+        });
+    }
 
     let mut resolve_cmd = Command::new(&target_af);
     resolve_cmd
@@ -1398,29 +1498,67 @@ fn sync_bundled_af_with(
     if let Some(path_val) = path_env {
         resolve_cmd.env("PATH", path_val);
     }
-    let output = resolve_cmd.output().with_context(|| {
+    let output = match resolve_cmd.output().with_context(|| {
         format!(
             "failed to run {} tools resolve --af {}",
             target_af.display(),
             target_af.display()
         )
-    })?;
+    }) {
+        Ok(out) => out,
+        Err(err) => {
+            let current_bin_dir = existing_current_bin_dir(&state_root);
+            return Some(BundledAfSyncReport {
+                state_root: Some(state_root),
+                current_bin_dir,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     if !output.status.success() && !is_tools_lock_current(&state_root, &target_af, &sha256) {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!(
-            "tools resolve exited with {}{}",
-            output.status,
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        );
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: Some(format!(
+                "tools resolve exited with {}{}",
+                output.status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            )),
+        });
     }
-    ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-    Ok(Some(state_root))
+    let symlink_err = ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)
+        .err()
+        .map(|err| format!("{err:#}"));
+    let current_bin_dir = existing_current_bin_dir(&state_root);
+    Some(BundledAfSyncReport {
+        state_root: Some(state_root),
+        current_bin_dir,
+        tools_resolve_error: symlink_err,
+    })
+}
+
+#[cfg(test)]
+fn sync_bundled_af_with(
+    bundled_bin_dir: &Path,
+    explicit_state_root: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Result<Option<PathBuf>> {
+    let Some(report) = sync_bundled_af_with_report(bundled_bin_dir, explicit_state_root, path_env)
+    else {
+        return Ok(None);
+    };
+    if let Some(err) = report.tools_resolve_error {
+        bail!("{err}");
+    }
+    Ok(report.state_root)
 }
 
 fn ensure_bundled_af_symlinks(
@@ -3678,6 +3816,53 @@ exit 1
         write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
         let broken_res = sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
         assert_eq!(broken_res, None);
+        assert!(
+            latest_bundled_af_sync_report()
+                .and_then(|r| r.tools_resolve_error)
+                .is_some_and(|err| err.contains("state-root failed"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_bundled_af_report_captures_tools_resolve_failure_reason() {
+        let root = temp_dir("sync-bundled-af-resolve-fail");
+        let bundled_dir = root.join("Resources/bin");
+        let state_root = root.join("state");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        let bundled_af = bundled_dir.join("af");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  printf 'af 2.0.0-alpha.5\n'
+  exit 0
+fi
+if [ "$1" = "tools" ] && [ "$2" = "resolve" ]; then
+  printf 'missing git binary\n' >&2
+  exit 78
+fi
+exit 1
+"#,
+            state_root = state_root.display(),
+        );
+        write_executable(&bundled_af, &script);
+
+        let report = sync_bundled_af_with_report(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("report should be returned");
+        assert_eq!(report.state_root.as_deref(), Some(state_root.as_path()));
+        let err = report
+            .tools_resolve_error
+            .expect("error should be captured");
+        assert!(err.contains("78"), "{err}");
+        assert!(err.contains("missing git binary"), "{err}");
 
         let _ = fs::remove_dir_all(&root);
     }

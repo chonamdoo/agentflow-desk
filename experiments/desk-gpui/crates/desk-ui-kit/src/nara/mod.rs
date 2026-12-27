@@ -22,8 +22,8 @@ pub use bot_face::{
 };
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions, nara_out,
-    nara_out_with_slots, nara_run,
+    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions,
+    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_run,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraSentItem, NaraSentStatus, NaraStalledReason, humanize_stalled_reason,
