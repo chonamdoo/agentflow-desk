@@ -427,6 +427,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("commands") => {
+            let provider_override = match CommandProviderFilter::from_query_override(ctx.raw_query)
+            {
+                Ok(filter) => filter,
+                Err(msg) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
             let res = run_db(ctx.db, move |db| {
                 let session = db.get_session(&id)?;
                 session.validate_wire_role()?;
@@ -439,7 +452,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             };
             let is_projectless_role = session.role.trim().eq_ignore_ascii_case("orchestrator")
                 || session.session_mode.is_some();
-            let provider_filter = CommandProviderFilter::from_session_provider(&session.provider);
+            let provider_filter = provider_override
+                .unwrap_or_else(|| CommandProviderFilter::from_session_provider(&session.provider));
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let home_dir = (!scope.is_restricted()).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
@@ -1024,6 +1038,146 @@ mod tests {
             let json: Value = serde_json::from_slice(&bytes).expect("json");
             assert_eq!(json["isExecutable"].as_bool(), Some(want), "{rel}: {json}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn restricted_mobile_scope_hides_user_home_commands_with_provider_override() {
+        let root = std::env::temp_dir().join(format!(
+            "af-session-cmds-mobile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let proj_dir = root.join("proj");
+        let sub_dir = proj_dir.join("sub");
+        let target_provider = SupportedProvider::ALL[0];
+        let other_provider = SupportedProvider::ALL
+            .into_iter()
+            .find(|p| *p != target_provider && p.descriptor().skills.user_dir.is_some())
+            .expect("alternate provider with user skill dir");
+        let user_skill_dir = other_provider
+            .descriptor()
+            .skills
+            .user_dir
+            .expect("user skill dir");
+        fs::create_dir_all(home_dir.join(user_skill_dir).join("private-home-skill")).unwrap();
+        fs::write(
+            home_dir
+                .join(user_skill_dir)
+                .join("private-home-skill/SKILL.md"),
+            "---\nname: private-home-skill\ndescription: secret\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sub_dir.join(".agent-flow/skills/sub-shared-skill")).unwrap();
+        fs::write(
+            sub_dir.join(".agent-flow/skills/sub-shared-skill/SKILL.md"),
+            "---\nname: sub-shared-skill\ndescription: allowed\n---\nbody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let db = Arc::new(
+            DeskDb::open(
+                &data_dir.join("desk.db"),
+                Some(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../migrations")
+                        .as_path(),
+                ),
+            )
+            .unwrap(),
+        );
+        let proj_str = proj_dir.display().to_string();
+        let sub_str = sub_dir.display().to_string();
+        let target_id = target_provider.id();
+        let query = format!("provider={}", other_provider.id());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-mob', 'local', 'Allowed', 'allowed', ?1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-mob', 'p-mob', 'agent', '{\"kind\":\"human\"}', 'Mobile', 'wk-mob', '{\"kind\":\"repo\"}', ?1, 'assisted', 'idle', ?2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [target_id, &sub_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let discovery = Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&data_dir),
+                Some(home_dir),
+                None,
+                true,
+            ),
+        );
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let unrestricted_ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "desktop_owner:local-human",
+            db: &db,
+            af_attach: None,
+            data_dir: &data_dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: Some(&discovery),
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: Some(&query),
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+            subagent_control: None,
+            work_tasks: None,
+        };
+        let resp = handle("/sessions/s-mob/commands", &unrestricted_ctx)
+            .await
+            .expect("route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let owner_arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert!(owner_arr.iter().any(|v| v["name"] == "sub-shared-skill"));
+        assert!(owner_arr.iter().any(|v| v["name"] == "private-home-skill"));
+
+        let restricted_ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "mobile:dev-1",
+            db: &db,
+            af_attach: None,
+            data_dir: &data_dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: Some(&discovery),
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: Some(&query),
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Projects(vec![
+                "p-mob".to_string(),
+            ])),
+            subagent_control: None,
+            work_tasks: None,
+        };
+        let resp = handle("/sessions/s-mob/commands", &restricted_ctx)
+            .await
+            .expect("route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let arr: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert!(arr.iter().any(|v| v["name"] == "sub-shared-skill"));
+        assert!(!arr.iter().any(|v| v["name"] == "private-home-skill"));
         let _ = fs::remove_dir_all(&root);
     }
 }

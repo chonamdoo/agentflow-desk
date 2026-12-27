@@ -691,6 +691,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **바뀐 것이 없는 읽기 (`#3140`).** `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`은 범위 필터가 끝난 최종 응답 본문으로 `ETag`를 계산해 싣고, `Cache-Control: no-cache`(기존 `no-store`가 없으면)와 `Vary: Authorization, Cookie`(기존 토큰 보존)를 붙인다. `GET /api/sessions`와 `GET /api/sessions/:id`는 강한 태그(`"..."`), `GET /api/snapshot`은 시각(`generatedAt`)과 목록 판 번호(`afInboxVersion.revision`)를 뺀 약한 태그(`W/"..."`)다. 요청의 `If-None-Match`가 RFC 9110 약한 비교(쉼표 목록, `*` 포함)로 지금 값과 같으면 본문·`Content-Type`·`Content-Length` 없이 `ETag`·`Cache-Control`·`Vary`를 실어 `304`를 돌려준다. `Cache-Control: no-store` 응답과 오류 응답에는 `ETag`나 `304`를 붙이지 않는다. 이 헤더를 보내지 않은 요청의 응답 본문은 지금과 같다.
 
+- **세션 명령·스킬 목록 프로바이더 재지정 (`GET /api/sessions/:id/commands`).** 선택 쿼리 `?provider=`를 받는다. 생략하거나 공백뿐이면 `session.provider`를 그대로 쓰고, 값이 있으면 `GET /api/projects/:id/commands?provider=`·`GET /api/commands?provider=`와 같은 `SupportedProvider` 설명자 규칙으로 검증한다(지원하지 않는 값은 `400 invalid_request`). 작업 디렉터리(`resolve_session_read_workspace_dir`), 프로젝트 없는 역할 분기, 제한된 모바일 토큰의 호스트 홈 숨김은 바꾸지 않는다.
+
 - **손으로 압축 (`#2831`).** `POST /api/sessions/:id/compact`는 도는 턴만 멈춘다. 줄 선 말은 지우지 않고 압축한 뒤 차례로 보낸다. 쉬는 대화를 압축하면 남아 있던 말은 그대로 두고, 압축 때문에 보내지 않는다. 응답 `status`는 압축 전 상태가 `idle`이 아니고 줄 선 말이 남으면 `queued`, 나머지는 `idle`이다. 자동 압축도 줄 선 말을 건드리지 않는다. `stop`과 `interrupt`는 이전처럼 줄 선 말을 취소한다.
 
 - **압축 요청이 다시 올 때 (`#3382`).** 이미 압축이 끝나고 다음 턴을 기다리는 대화에 `POST /api/sessions/:id/compact`가 다시 오면 도는 턴을 멈추지 않고 `manualCompactCount`를 늘리지 않으며 지금 상태를 그대로 돌려준다.
