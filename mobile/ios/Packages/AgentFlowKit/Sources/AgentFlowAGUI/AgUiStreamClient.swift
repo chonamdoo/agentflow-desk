@@ -8,6 +8,9 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
     public let maxRetryAfterSeconds: Double
     public let minHealthyConnectionSeconds: Double
     public let maxRetryAfterAttempts: Int
+    public let jitterRatio: Double
+
+    public static let defaultJitterRatio: Double = 0.2
 
     public init(
         initialDelaySeconds: Double = 0.75,
@@ -16,7 +19,8 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
         maxAttempts: Int = 6,
         maxRetryAfterSeconds: Double = 120.0,
         minHealthyConnectionSeconds: Double = 5.0,
-        maxRetryAfterAttempts: Int? = nil
+        maxRetryAfterAttempts: Int? = nil,
+        jitterRatio: Double = AgUiReconnectPolicy.defaultJitterRatio
     ) {
         self.initialDelaySeconds = initialDelaySeconds
         self.maxDelaySeconds = maxDelaySeconds
@@ -25,12 +29,26 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
         self.maxRetryAfterSeconds = max(0, maxRetryAfterSeconds)
         self.minHealthyConnectionSeconds = max(0, minHealthyConnectionSeconds)
         self.maxRetryAfterAttempts = max(1, maxRetryAfterAttempts ?? max(1, maxAttempts * 4))
+        self.jitterRatio = max(0, min(1, jitterRatio))
     }
 
     public func delaySeconds(forAttempt attempt: Int) -> Double {
         let exponent = max(0, attempt - 1)
         let scaled = initialDelaySeconds * pow(multiplier, Double(exponent))
         return min(maxDelaySeconds, scaled)
+    }
+
+    public func jitteredDelaySeconds(
+        forAttempt attempt: Int,
+        randomUnit: () -> Double = { Double.random(in: 0.0...1.0) }
+    ) -> Double {
+        let base = delaySeconds(forAttempt: attempt)
+        guard base > 0 else { return 0.0 }
+        guard jitterRatio > 0 else { return base }
+        let unit = max(0.0, min(1.0, randomUnit()))
+        let factor = 1.0 + (unit * 2.0 - 1.0) * jitterRatio
+        let upper = max(0.001, maxDelaySeconds)
+        return min(upper, max(0.001, base * factor))
     }
 }
 
@@ -56,6 +74,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
     private let maxFrameBytes: Int
     private let sleepHandler: @Sendable (Double) async throws -> Void
     private let nowProvider: @Sendable () -> Date
+    private let randomUnit: @Sendable () -> Double
 
     public static let maxRetryAfterSeconds: Double = 120.0
 
@@ -128,13 +147,15 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
         reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
         maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes,
         sleep: @escaping @Sendable (Double) async throws -> Void,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) }
     ) {
         self.session = session
         self.reconnectPolicy = reconnectPolicy
         self.maxFrameBytes = maxFrameBytes
         self.sleepHandler = sleep
         self.nowProvider = now
+        self.randomUnit = randomUnit
     }
 
     private static func output(for frame: SseFrame) -> AgUiStreamOutput? {
@@ -153,6 +174,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
         let maxFrameBytes = self.maxFrameBytes
         let sleepHandler = self.sleepHandler
         let nowProvider = self.nowProvider
+        let randomUnit = self.randomUnit
         return AsyncStream { continuation in
             let task = Task {
                 var attempt = 0
@@ -202,7 +224,10 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                                 continuation.yield(.status(.failed("AG-UI stream returned HTTP \(http.statusCode) after retries")))
                                 break
                             }
-                            let backoff = policy.delaySeconds(forAttempt: max(1, max(attempt + 1, retryAfterAttempts)))
+                            let backoff = policy.jitteredDelaySeconds(
+                                forAttempt: max(1, max(attempt + 1, retryAfterAttempts)),
+                                randomUnit: randomUnit
+                            )
                             let waitSeconds = min(policy.maxRetryAfterSeconds, max(retryAfter, backoff))
                             try await sleepHandler(waitSeconds)
                             continue
@@ -255,7 +280,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             continuation.yield(.status(.failed("Stream closed after retries")))
                             break
                         }
-                        let delay = policy.delaySeconds(forAttempt: attempt)
+                        let delay = policy.jitteredDelaySeconds(forAttempt: attempt, randomUnit: randomUnit)
                         try await sleepHandler(delay)
                     } catch is CancellationError {
                         break
@@ -277,7 +302,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             continuation.yield(.status(.failed(error.localizedDescription)))
                             break
                         }
-                        let delay = policy.delaySeconds(forAttempt: attempt)
+                        let delay = policy.jitteredDelaySeconds(forAttempt: attempt, randomUnit: randomUnit)
                         try? await sleepHandler(delay)
                     }
                 }

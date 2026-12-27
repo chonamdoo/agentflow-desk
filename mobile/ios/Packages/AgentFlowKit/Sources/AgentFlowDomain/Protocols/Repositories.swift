@@ -699,6 +699,7 @@ public enum DeskWorkspaceRealtimeEvent: Sendable, Equatable {
     case projectUpdated(projectId: String?)
     case settingsUpdated
     case providersUpdated
+    case estopUpdated
     case resync
 }
 

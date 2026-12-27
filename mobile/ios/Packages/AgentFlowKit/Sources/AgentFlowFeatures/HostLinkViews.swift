@@ -8,6 +8,7 @@ import SwiftUI
 public final class HostLinkMonitor {
     public private(set) var state = HostLinkState()
     public private(set) var phase = HostLinkState.Phase.connected
+    public private(set) var isRealtimeOpen = false
     @ObservationIgnored private var pendingChange: Task<Void, Never>?
 
     public init() {}
@@ -25,10 +26,14 @@ public final class HostLinkMonitor {
     func resume() { update { $0.resume(at: $1) } }
 
     func networkChanged(isOnline: Bool) {
+        if !isOnline {
+            isRealtimeOpen = false
+        }
         update { $0.networkChanged(isOnline: isOnline, at: $1) }
     }
 
     func reset(isOnline: Bool) {
+        isRealtimeOpen = false
         update {
             $0 = HostLinkState()
             $0.networkChanged(isOnline: isOnline, at: $1)
@@ -36,13 +41,20 @@ public final class HostLinkMonitor {
     }
 
     func loadFailed(_ error: Error) {
-        if case DomainError.transportFailure = error { lose() }
+        if case DomainError.transportFailure = error {
+            isRealtimeOpen = false
+            lose()
+        }
     }
 
     func receive(_ event: HostResourcesRealtimeEvent) {
         switch event {
-        case .changed, .reconnected: confirm()
-        case .disconnected: lose()
+        case .changed, .reconnected:
+            isRealtimeOpen = true
+            confirm()
+        case .disconnected:
+            isRealtimeOpen = false
+            lose()
         }
     }
 
@@ -82,11 +94,15 @@ struct HostLinkTracking: ViewModifier {
             .onChange(of: stores.networkReachability.isOnline, initial: true) { wasOnline, isOnline in
                 stores.hostLink.networkChanged(isOnline: isOnline)
                 if isOnline, !wasOnline, stores.shouldPoll {
+                    stores.probeRealtimeConnection()
                     stores.projects.send(.load)
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { stores.hostLink.resume() }
+                if phase == .active {
+                    stores.hostLink.resume()
+                    stores.probeRealtimeConnection()
+                }
             }
     }
 }

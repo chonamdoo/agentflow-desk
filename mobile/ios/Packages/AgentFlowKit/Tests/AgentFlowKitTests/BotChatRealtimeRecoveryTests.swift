@@ -663,7 +663,10 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
 
         XCTAssertEqual(socket1.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":898}"#])
         XCTAssertEqual(socket2.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":899}"#])
-        XCTAssertEqual(queue.recordedSleeps(), [0.75])
+        let recordedSleeps = queue.recordedSleeps()
+        XCTAssertEqual(recordedSleeps.count, 1)
+        XCTAssertGreaterThanOrEqual(recordedSleeps[0], 0.75 * 0.8 - 0.0001)
+        XCTAssertLessThanOrEqual(recordedSleeps[0], 0.75 * 1.2 + 0.0001)
         XCTAssertEqual(received.count, 4)
 
         guard case .botChatMessage(let firstMsg, _) = received[0] else {

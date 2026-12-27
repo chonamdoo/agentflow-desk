@@ -383,7 +383,12 @@ final class AgUiProtocolTests: XCTestCase {
         }
         MockAgUiURLProtocol.handler = nil
         XCTAssertEqual(persistentCounter.value, 5)
-        XCTAssertEqual(persistentSleeps.values, [0.5, 1.0, 2.0, 4.0])
+        let expectedCapped = [0.5, 1.0, 2.0, 4.0]
+        XCTAssertEqual(persistentSleeps.values.count, expectedCapped.count)
+        for (actual, expected) in zip(persistentSleeps.values, expectedCapped) {
+            XCTAssertGreaterThanOrEqual(actual, expected * 0.8 - 0.0001)
+            XCTAssertLessThanOrEqual(actual, expected * 1.2 + 0.0001)
+        }
         XCTAssertEqual(cappedStatuses.last, .failed("AG-UI stream returned HTTP 429 after retries"))
     }
 
@@ -429,7 +434,12 @@ final class AgUiProtocolTests: XCTestCase {
             }
         }
         XCTAssertEqual(quickEventCounter.value, 4)
-        XCTAssertEqual(quickEventSleeps.values, [0.75, 1.5, 3.0])
+        let expectedQuick = [0.75, 1.5, 3.0]
+        XCTAssertEqual(quickEventSleeps.values.count, expectedQuick.count)
+        for (actual, expected) in zip(quickEventSleeps.values, expectedQuick) {
+            XCTAssertGreaterThanOrEqual(actual, expected * 0.8 - 0.0001)
+            XCTAssertLessThanOrEqual(actual, expected * 1.2 + 0.0001)
+        }
         XCTAssertEqual(quickStatuses.last, .failed("Stream closed after retries"))
 
         let sustainedCounter = LockedCounter()
@@ -472,7 +482,11 @@ final class AgUiProtocolTests: XCTestCase {
             }
         }
         XCTAssertEqual(seenRunIds, ["ok-1", "ok-2", "ok-3"])
-        XCTAssertEqual(sustainedSleeps.values, [0.75, 0.75])
+        XCTAssertEqual(sustainedSleeps.values.count, 2)
+        for actual in sustainedSleeps.values {
+            XCTAssertGreaterThanOrEqual(actual, 0.75 * 0.8 - 0.0001)
+            XCTAssertLessThanOrEqual(actual, 0.75 * 1.2 + 0.0001)
+        }
 
         let dropCounter = LockedCounter()
         let dropSleeps = LockedDoubles()
@@ -517,7 +531,11 @@ final class AgUiProtocolTests: XCTestCase {
         MockAgUiURLProtocol.streamHandler = nil
 
         XCTAssertEqual(droppedRunIds, ["drop-1", "drop-2", "drop-3"])
-        XCTAssertEqual(dropSleeps.values, [0.75, 0.75])
+        XCTAssertEqual(dropSleeps.values.count, 2)
+        for actual in dropSleeps.values {
+            XCTAssertGreaterThanOrEqual(actual, 0.75 * 0.8 - 0.0001)
+            XCTAssertLessThanOrEqual(actual, 0.75 * 1.2 + 0.0001)
+        }
     }
 }
 

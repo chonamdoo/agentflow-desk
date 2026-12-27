@@ -67,6 +67,7 @@ public struct RootView: View {
     @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
+    @State private var inboxNeedsReload = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -90,6 +91,7 @@ public struct RootView: View {
 
     private func retryHostLink() {
         stores.hostLink.retry()
+        stores.probeRealtimeConnection()
         streamAttempt += 1
         stores.refreshAll()
     }
@@ -99,12 +101,74 @@ public struct RootView: View {
         return hostResourcesStreamKey
     }
 
+    private var snapshotPollTaskId: String {
+        "\(scenePhase == .active)-\(stores.shouldPoll)-\(stores.hostLink.isRealtimeOpen)-\(stores.connection.state.activeProfile?.id ?? "")"
+    }
+
+    @MainActor
+    private func runRootSnapshotPoll() async {
+        guard scenePhase == .active, stores.shouldPoll else { return }
+        await Self.runSnapshotPollLoop(
+            isRealtimeOpen: stores.hostLink.isRealtimeOpen,
+            onCheckStaleness: {
+                guard scenePhase == .active, stores.shouldPoll else { return }
+                stores.hostResources.send(.checkStaleness())
+            },
+            refresh: {
+                guard scenePhase == .active, stores.shouldPoll else { return }
+                stores.refreshData()
+            }
+        )
+    }
+
     @MainActor
     private func runWorkspaceStream() async {
         guard scenePhase == .active, stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
         for await event in stores.roomRealtimeClient.streamWorkspaceEvents() {
             if Task.isCancelled { break }
             stores.handleWorkspaceRealtimeEvent(event)
+        }
+    }
+
+    @MainActor
+    private func runInboxStream() async {
+        inboxNeedsReload = false
+        guard stores.connection.state.activeProfile != nil else { return }
+        for await _ in stores.roomRealtimeClient.streamInboxEvents() {
+            if Task.isCancelled { break }
+            stores.notifications.send(.load)
+            if stores.inbox.state.isLoading {
+                inboxNeedsReload = true
+            } else {
+                stores.inbox.send(.load)
+            }
+            stores.board.send(.load)
+        }
+    }
+
+    @MainActor
+    private func handleInboxLoadingChanged(wasLoading: Bool, isLoading: Bool) {
+        if wasLoading, !isLoading, inboxNeedsReload, stores.connection.state.activeProfile != nil {
+            inboxNeedsReload = false
+            stores.inbox.send(.load)
+        }
+    }
+
+    @MainActor
+    private func runHostResourcesStream() async {
+        guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
+        var sawInitialHostResync = streamAttempt > 0
+        for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
+            if Task.isCancelled { break }
+            stores.hostLink.receive(event)
+            Self.handleHostResourcesEvent(
+                event,
+                hostId: hostId,
+                sawInitialHostResync: &sawInitialHostResync,
+                sendHostResources: { stores.hostResources.send($0) },
+                shouldPoll: stores.shouldPoll,
+                refreshData: { stores.refreshData() }
+            )
         }
     }
 
@@ -561,11 +625,10 @@ public struct RootView: View {
             }
         }
         .task(id: "inbox-rt-\(stores.connection.state.activeProfile?.id ?? "")") {
-            guard stores.connection.state.activeProfile != nil else { return }
-            for await _ in stores.roomRealtimeClient.streamInboxEvents() {
-                if Task.isCancelled { break }
-                stores.notifications.send(.load)
-            }
+            await runInboxStream()
+        }
+        .onChange(of: stores.inbox.state.isLoading) { wasLoading, isLoading in
+            handleInboxLoadingChanged(wasLoading: wasLoading, isLoading: isLoading)
         }
         .task(id: workspaceStreamTaskId) {
             await runWorkspaceStream()
@@ -574,20 +637,7 @@ public struct RootView: View {
             stores.hostResources.send(.syncActiveHost(hostId: hostId))
         }
         .task(id: hostResourcesStreamKey) {
-            guard stores.shouldPoll, let hostId = stores.connection.state.activeProfile?.id else { return }
-            var sawInitialHostResync = streamAttempt > 0
-            for await event in stores.roomRealtimeClient.streamHostResourcesEvents() {
-                if Task.isCancelled { break }
-                stores.hostLink.receive(event)
-                Self.handleHostResourcesEvent(
-                    event,
-                    hostId: hostId,
-                    sawInitialHostResync: &sawInitialHostResync,
-                    sendHostResources: { stores.hostResources.send($0) },
-                    shouldPoll: stores.shouldPoll,
-                    refreshData: { stores.refreshData() }
-                )
-            }
+            await runHostResourcesStream()
         }
         .onChange(of: stores.networkReachability.isOnline, initial: true) { _, isOnline in
             let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
@@ -603,13 +653,8 @@ public struct RootView: View {
                 router.push(.settings)
             }
         )
-        .task(id: scenePhase == .active && stores.shouldPoll) {
-            guard scenePhase == .active, stores.shouldPoll else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
-                guard !Task.isCancelled, scenePhase == .active, stores.shouldPoll else { break }
-                stores.refreshData()
-            }
+        .task(id: snapshotPollTaskId) {
+            await runRootSnapshotPoll()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, stores.shouldPoll {
@@ -1238,6 +1283,30 @@ public struct RootView: View {
             CapabilitiesView()
         case .resultCodes:
             ResultCodesView()
+        }
+    }
+
+    @MainActor
+    public static func runSnapshotPollLoop(
+        isRealtimeOpen: Bool,
+        intervalSeconds: TimeInterval = 20,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
+        onCheckStaleness: (@MainActor () -> Void)? = nil,
+        refresh: @MainActor () -> Void
+    ) async {
+        while !Task.isCancelled {
+            do {
+                try await sleep(intervalSeconds)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            onCheckStaleness?()
+            if !isRealtimeOpen {
+                refresh()
+            }
         }
     }
 
