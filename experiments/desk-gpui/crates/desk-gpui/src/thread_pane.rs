@@ -4418,6 +4418,7 @@ impl ThreadPane {
             .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.has_pending_user_question = false;
         self.followup_state.clear();
+        self.login_again.clear_sessions();
         self.reset_working_tracking();
     }
 

@@ -1848,11 +1848,25 @@ async fn run_connected_journey(
     }
 
     stages.mark("login_again_card");
+    let (login_provider_id, login_provider_label) = app
+        .read_with(cx, |a, _| {
+            let kind = a
+                .provider_accounts_state
+                .accounts
+                .iter()
+                .find(|entry| entry.account.id == claude_a_id)
+                .map(|entry| entry.account.provider_kind.clone())
+                .ok_or_else(|| format!("missing seeded account {claude_a_id}"))?;
+            let label = a.provider_registry.display_name(&kind);
+            Ok::<_, String>((kind, label))
+        })
+        .map_err(|e| format!("read provider metadata: {e}"))??;
+    let expected_login_title = format!("{login_provider_label} 로그인이 만료됐어요");
     fs::write(&claude_turn_mode, "expired\n").map_err(|e| format!("write expired mode: {e}"))?;
     let again_sid = rt.block_on(create_idle_session(
         &client,
         &project_id,
-        "claude",
+        &login_provider_id,
         &claude_a_id,
         "login again card",
     ))?;
@@ -1896,7 +1910,7 @@ async fn run_connected_journey(
                         !view.signed_in
                             && !view.busy
                             && view.blocked.is_none()
-                            && view.title == "Claude 로그인이 만료됐어요"
+                            && view.title == expected_login_title
                             && view.action == "다시 로그인"
                             && view.detail.starts_with("auth_required · ")
                     })
@@ -1906,19 +1920,7 @@ async fn run_connected_journey(
         |cx| describe_login_card(&app, cx),
     )
     .await?;
-    let shown_when_switched_off = app
-        .update(cx, |a, cx| {
-            a.provider_accounts_state.is_b_off = true;
-            a.sync_session_login(cx);
-            let shown = a.thread_pane.read(cx).current_login_again().is_some();
-            a.provider_accounts_state.is_b_off = false;
-            a.sync_session_login(cx);
-            shown
-        })
-        .map_err(|e| format!("switch the login card off: {e}"))?;
-    if shown_when_switched_off {
-        return Err("the login card must be gone while the add-on is switched off".to_string());
-    }
+    let login_requests_before = backend_ctrl.login_command_request_count();
     let busy_after_press = app
         .update(cx, |a, cx| {
             a.thread_pane.update(cx, |pane, cx| {
@@ -1954,6 +1956,12 @@ async fn run_connected_journey(
         |cx| describe_login_card(&app, cx),
     )
     .await?;
+    let login_requests_sent = backend_ctrl.login_command_request_count() - login_requests_before;
+    if login_requests_sent != 1 {
+        return Err(format!(
+            "double-clicking login again must issue exactly 1 login_command request, got {login_requests_sent}"
+        ));
+    }
     let claude_a_login = data_dir
         .join("profiles")
         .join(&claude_a_id)
@@ -2020,6 +2028,22 @@ async fn run_connected_journey(
         .count();
     if asked != 1 {
         return Err(format!("nothing may be sent without a press, sent {asked}"));
+    }
+
+    stages.mark("login_again_addon_off");
+    let shown_when_switched_off = app
+        .update(cx, |a, cx| {
+            let prev = a.provider_accounts_state.is_b_off;
+            a.provider_accounts_state.is_b_off = true;
+            a.sync_session_login(cx);
+            let shown = a.thread_pane.read(cx).current_login_again().is_some();
+            a.provider_accounts_state.is_b_off = prev;
+            a.sync_session_login(cx);
+            shown
+        })
+        .map_err(|e| format!("switch the login card off: {e}"))?;
+    if shown_when_switched_off {
+        return Err("the login card must be gone while the add-on is switched off".to_string());
     }
 
     let patched_default_auto = rt

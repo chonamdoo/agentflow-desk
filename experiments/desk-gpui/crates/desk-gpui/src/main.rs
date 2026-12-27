@@ -2277,6 +2277,27 @@ pub(crate) fn apply_probed_account_recovery(
     true
 }
 
+pub(crate) fn session_login_confirmed(
+    session_account: Option<&str>,
+    asked_target_account: Option<&str>,
+    session_provider: Option<&str>,
+    target_provider_norm: &str,
+    probed_account_id: Option<&str>,
+    provider_needs_login: bool,
+    normalize: impl Fn(&str) -> String,
+) -> bool {
+    match (session_account.or(asked_target_account), probed_account_id) {
+        (Some(own), Some(probed)) => own == probed,
+        (Some(_), None) => false,
+        (None, None) => {
+            !provider_needs_login
+                && session_provider
+                    .is_some_and(|provider| normalize(provider) == target_provider_norm)
+        }
+        (None, Some(_)) => false,
+    }
+}
+
 pub(crate) fn resolve_pending_auth_expired_sessions(
     accounts: &mut ProviderAccountsViewState,
     pending_auth_expired_sessions: &mut PendingAuthExpiredSessions,
@@ -8105,20 +8126,23 @@ impl DeskApp {
     }
 
     fn provider_supports_login_command(&self, provider_id: &str) -> bool {
-        let any_login_command = self.provider_registry.descriptors().iter().any(|desc| {
-            desc.login_command
-                .as_deref()
-                .is_some_and(|cmd| !cmd.trim().is_empty())
-        });
-        if !any_login_command {
-            return true;
-        }
         self.provider_registry
             .resolve(provider_id)
             .is_some_and(|desc| {
                 desc.login_command
                     .as_deref()
                     .is_some_and(|cmd| !cmd.trim().is_empty())
+            })
+    }
+
+    fn account_supports_direct_login(&self, account_id: &str) -> bool {
+        self.provider_accounts_state
+            .accounts
+            .iter()
+            .find(|entry| entry.account.id == account_id)
+            .is_some_and(|entry| {
+                entry.account.auth_mode == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
+                    && self.provider_supports_login_command(&entry.account.provider_kind)
             })
     }
 
@@ -8147,27 +8171,29 @@ impl DeskApp {
                                 == Some(desk_protocol::AccountVerificationState::NeedsLogin)
                     });
                 let sign_in_here = match entry {
-                    Some(entry) => {
-                        entry.account.auth_mode
-                            == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
-                            && self.provider_supports_login_command(&entry.account.provider_kind)
-                    }
+                    Some(_) => self.account_supports_direct_login(id),
                     None => prov
                         .as_deref()
-                        .is_none_or(|p| self.provider_supports_login_command(p)),
+                        .is_some_and(|p| self.provider_supports_login_command(p)),
                 };
                 (expired, sign_in_here)
             }
-            (None, Some(provider)) => (
-                self.provider_reauth_info(&provider).0
-                    || self.setup_unready_for_provider(&provider),
-                self.setup_lists_provider(&provider),
-            ),
+            (None, Some(provider)) => {
+                let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider);
+                let expired = needs_login || self.setup_unready_for_provider(&provider);
+                let sign_in_here = if let Some(account_id) = reauth_account_id {
+                    self.account_supports_direct_login(&account_id)
+                } else {
+                    self.setup_lists_provider(&provider)
+                        && self.provider_supports_login_command(&provider)
+                };
+                (expired, sign_in_here)
+            }
             (None, None) => return,
         };
         self.thread_pane.update(cx, |pane, cx| {
             if expired {
-                pane.expire_login_again(&session_id, cx);
+                pane.clear_login_again_signed_in(&session_id, cx);
             }
             pane.set_login_again_guide_only(&session_id, !sign_in_here, cx);
         });
@@ -8180,18 +8206,24 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         let norm = self.provider_registry.normalize_or_raw(provider_id);
+        let provider_needs_login = self.provider_reauth_info(provider_id).0;
         let confirmed: Vec<String> = self
             .thread_pane
             .read(cx)
             .sessions_asking_for_login()
             .into_iter()
-            .filter(|id| match (self.session_account(id), account_id) {
-                (Some(own), Some(probed)) => own == probed,
-                (None, None) => self.session_provider(id).is_some_and(|provider| {
-                    self.provider_registry.normalize_or_raw(&provider) == norm
-                }),
-                _ => false,
+            .filter(|(id, asked_target)| {
+                session_login_confirmed(
+                    self.session_account(id),
+                    asked_target.as_deref(),
+                    self.session_provider(id).as_deref(),
+                    &norm,
+                    account_id,
+                    provider_needs_login,
+                    |raw| self.provider_registry.normalize_or_raw(raw),
+                )
             })
+            .map(|(id, _)| id)
             .collect();
         self.thread_pane.update(cx, |pane, cx| {
             for id in &confirmed {
@@ -8205,24 +8237,29 @@ impl DeskApp {
         provider_id: String,
         generation: u64,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<thread_pane::login_again::LoginOpenRequest> {
         self.hide_new_session_modal(cx);
         let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider_id);
         if needs_login && let Some(acct_id) = reauth_account_id {
             self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
             let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
-            self.backend.fetch_account_login_command(view_gen, acct_id)
+            self.backend
+                .fetch_account_login_command(view_gen, acct_id)
+                .map(thread_pane::login_again::LoginOpenRequest::LoginCommand)
         } else {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
-                let started = self.backend.fetch_setup_status(generation, true);
+                let req = self
+                    .backend
+                    .fetch_setup_status_request(generation, true)
+                    .map(thread_pane::login_again::LoginOpenRequest::SetupStatus);
                 self.sync_sidebar_selection(cx);
-                started
+                req
             } else {
                 self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
-                false
+                None
             }
         }
     }
@@ -14757,13 +14794,21 @@ impl DeskApp {
                     let signed_in_account =
                         self.pending_account_reauth_recheck
                             .take()
-                            .filter(|probed_account_id| {
-                                apply_probed_account_recovery(
+                            .and_then(|probed_account_id| {
+                                if !apply_probed_account_recovery(
                                     &mut self.provider_accounts_state,
                                     &mut self.pending_auth_expired_sessions,
                                     &list.accounts,
-                                    probed_account_id,
-                                )
+                                    &probed_account_id,
+                                ) {
+                                    return None;
+                                }
+                                let provider_kind = list
+                                    .accounts
+                                    .iter()
+                                    .find(|entry| entry.account.id == probed_account_id)
+                                    .map(|entry| entry.account.provider_kind.clone())?;
+                                Some((probed_account_id, provider_kind))
                             });
                     self.reports_pane
                         .update(cx, |pane, cx| pane.set_quota_accounts(&list.accounts, cx));
@@ -14778,8 +14823,8 @@ impl DeskApp {
                     });
                     self.sync_picker_auth_needed(cx);
                     self.sync_thread_model_picker(cx);
-                    if let Some(account_id) = signed_in_account {
-                        self.confirm_session_logins("", Some(&account_id), cx);
+                    if let Some((account_id, provider_kind)) = signed_in_account {
+                        self.confirm_session_logins(&provider_kind, Some(&account_id), cx);
                     }
                     cx.notify();
                 }
@@ -15197,9 +15242,13 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::AccountLoginCommandLoaded(_, _, res) => {
-                self.thread_pane
-                    .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
+            BackendMsg::AccountLoginCommandLoaded(_, request, res) => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.finish_login_again_request(
+                        thread_pane::login_again::LoginOpenRequest::LoginCommand(request),
+                        cx,
+                    );
+                });
                 match res {
                     Ok(cmd) => {
                         self.provider_accounts_state.login_command = Some(cmd);
@@ -15215,9 +15264,13 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::DismissAccountLoginCommand(_, _) => {
-                self.thread_pane
-                    .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
+            BackendMsg::DismissAccountLoginCommand(_, request) => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.finish_login_again_request(
+                        thread_pane::login_again::LoginOpenRequest::LoginCommand(request),
+                        cx,
+                    );
+                });
                 self.provider_accounts_state.login_command = None;
                 self.provider_accounts_state.login_command_notice = None;
                 cx.notify();
@@ -15278,43 +15331,47 @@ impl DeskApp {
                     .session_account(&session_id)
                     .map(str::to_string)
                     .or_else(|| self.provider_reauth_info(&provider).1);
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.bind_login_again_account(&session_id, account.clone());
+                });
                 let pending = if account.is_none()
                     && (provider.is_empty() || self.setup_unready_for_provider(&provider))
                 {
                     self.open_provider_connect(provider, generation, cx)
                 } else {
                     self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
-                    let command_account = account.filter(|id| {
-                        self.provider_accounts_state.accounts.iter().any(|entry| {
-                            entry.account.id == *id
-                                && entry.account.auth_mode
-                                    == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
-                                && self
-                                    .provider_supports_login_command(&entry.account.provider_kind)
-                        })
-                    });
+                    let command_account =
+                        account.filter(|id| self.account_supports_direct_login(id));
                     if let Some(account_id) = command_account {
                         let view_gen = self.quota_connection_generation.load(Ordering::Acquire);
                         self.backend
                             .fetch_account_login_command(view_gen, account_id)
+                            .map(thread_pane::login_again::LoginOpenRequest::LoginCommand)
                     } else {
-                        false
+                        None
                     }
                 };
-                if !pending {
-                    self.thread_pane
-                        .update(cx, |pane, cx| pane.finish_login_again_open(&session_id, cx));
-                }
+                self.thread_pane.update(cx, |pane, cx| {
+                    if let Some(request) = pending {
+                        pane.track_login_again_request(&session_id, request);
+                    } else {
+                        pane.finish_login_again_open(&session_id, cx);
+                    }
+                });
                 cx.notify();
             }
             BackendMsg::OpenProviderConnect(provider_id) => {
                 self.open_provider_connect(provider_id, generation, cx);
                 cx.notify();
             }
-            BackendMsg::SetupStatusLoaded(_, _, res) => {
+            BackendMsg::SetupStatusLoaded(_, request, res) => {
                 self.setup_state.loading = false;
-                self.thread_pane
-                    .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.finish_login_again_request(
+                        thread_pane::login_again::LoginOpenRequest::SetupStatus(request),
+                        cx,
+                    );
+                });
                 match res {
                     Ok((status, scope)) => {
                         let user_navigated_away = !matches!(
@@ -31082,6 +31139,65 @@ mod tests {
             probe_recovery_recheck_account(Some(7), None, 7, true, true),
             None
         );
+    }
+
+    #[test]
+    fn session_login_confirmed_matches_bound_target_account_and_blocks_false_signals() {
+        let norm = |raw: &str| raw.trim().to_ascii_lowercase();
+        assert!(session_login_confirmed(
+            None,
+            Some("acct-a"),
+            Some("prov-a"),
+            "prov-a",
+            Some("acct-a"),
+            false,
+            norm,
+        ));
+        assert!(!session_login_confirmed(
+            None,
+            Some("acct-a"),
+            Some("prov-a"),
+            "prov-a",
+            Some("acct-b"),
+            false,
+            norm,
+        ));
+        assert!(!session_login_confirmed(
+            None,
+            Some("acct-a"),
+            Some("prov-a"),
+            "prov-a",
+            None,
+            false,
+            norm,
+        ));
+        assert!(!session_login_confirmed(
+            None,
+            None,
+            Some("prov-a"),
+            "prov-a",
+            None,
+            true,
+            norm,
+        ));
+        assert!(session_login_confirmed(
+            None,
+            None,
+            Some("PROV-A"),
+            "prov-a",
+            None,
+            false,
+            norm,
+        ));
+        assert!(!session_login_confirmed(
+            Some("acct-a"),
+            None,
+            Some("prov-a"),
+            "prov-a",
+            None,
+            false,
+            norm,
+        ));
     }
 
     #[test]

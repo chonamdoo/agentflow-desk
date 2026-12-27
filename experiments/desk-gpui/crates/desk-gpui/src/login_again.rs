@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use desk_protocol::mcp::sanitize_mcp_error_message;
 use gpui::{
@@ -24,28 +24,58 @@ const SECRET_NAMES: [&str; 8] = [
 const LONG_SECRET_CHARS: usize = 24;
 const SECRET_MASK: &str = "[REDACTED]";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginOpenRequest {
+    Dispatching,
+    LoginCommand(u64),
+    SetupStatus(u64),
+}
+
 #[derive(Default)]
 pub(super) struct LoginAgain {
-    asked: HashSet<String>,
+    asked: HashMap<String, Option<String>>,
     signed_in: HashSet<String>,
     guide_only: HashSet<String>,
-    opening: HashSet<String>,
+    opening: HashMap<String, LoginOpenRequest>,
     detail_open: Option<String>,
     off: bool,
 }
 
 impl LoginAgain {
     fn begin_open(&mut self, session_id: &str) -> bool {
-        if !self.opening.insert(session_id.to_string()) {
+        if self.opening.contains_key(session_id) {
             return false;
         }
+        self.opening
+            .insert(session_id.to_string(), LoginOpenRequest::Dispatching);
         self.signed_in.remove(session_id);
-        self.asked.insert(session_id.to_string());
+        self.asked.insert(session_id.to_string(), None);
         true
     }
 
+    fn bind_asked_account(&mut self, session_id: &str, account_id: Option<String>) {
+        if let Some(target) = self.asked.get_mut(session_id) {
+            *target = account_id;
+        }
+    }
+
+    fn track_open_request(&mut self, session_id: &str, request: LoginOpenRequest) -> bool {
+        if let Some(entry) = self.opening.get_mut(session_id) {
+            *entry = request;
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish_open(&mut self, session_id: &str) -> bool {
-        self.opening.remove(session_id)
+        self.opening.remove(session_id).is_some()
+    }
+
+    fn finish_open_request(&mut self, request: LoginOpenRequest) -> bool {
+        let before = self.opening.len();
+        self.opening.retain(|_, pending| *pending != request);
+        self.opening.len() != before
     }
 
     fn clear_opening(&mut self) -> bool {
@@ -56,10 +86,15 @@ impl LoginAgain {
         true
     }
 
+    fn signed_out(&mut self, session_id: &str) -> bool {
+        self.signed_in.remove(session_id)
+    }
+
     pub(super) fn expired(&mut self, session_id: &str) -> bool {
+        let was_asked = self.asked.remove(session_id).is_some();
         let was_signed_in = self.signed_in.remove(session_id);
-        let was_opening = self.opening.remove(session_id);
-        was_signed_in || was_opening
+        let was_opening = self.opening.remove(session_id).is_some();
+        was_asked || was_signed_in || was_opening
     }
 
     pub(super) fn clear_sessions(&mut self) {
@@ -72,7 +107,7 @@ impl LoginAgain {
 
     fn confirmed(&mut self, session_id: &str) -> bool {
         self.opening.remove(session_id);
-        self.asked.remove(session_id) && self.signed_in.insert(session_id.to_string())
+        self.asked.remove(session_id).is_some() && self.signed_in.insert(session_id.to_string())
     }
 }
 
@@ -133,6 +168,7 @@ enum Hide {
     Nothing,
     Next,
     Value,
+    Quoted(char),
     Line,
 }
 
@@ -142,6 +178,8 @@ fn mask_secrets(text: &str) -> String {
     let mut rest = text;
     let mut named = None;
     let mut hide = Hide::Nothing;
+    let mut masked_quote = false;
+    let mut escaped = false;
     while let Some(first) = rest.chars().next() {
         let word = in_word(first);
         let end = rest.find(|c| in_word(c) != word).unwrap_or(rest.len());
@@ -150,43 +188,90 @@ fn mask_secrets(text: &str) -> String {
         if word {
             let lower = part.to_ascii_lowercase();
             let scheme = lower == "bearer" || lower == "basic";
-            let shaped = (part.starts_with("eyJ") && part.len() >= 12)
+            let is_jwt = part.starts_with("eyJ") && part.len() >= 12;
+            let shaped = is_jwt
                 || (part.len() >= LONG_SECRET_CHARS
                     && part.bytes().any(|b| b.is_ascii_digit())
                     && part.bytes().any(|b| b.is_ascii_alphabetic()));
-            if !scheme && (hide != Hide::Nothing || shaped) {
+            if matches!(hide, Hide::Quoted(_)) {
+                escaped = false;
+                if !masked_quote {
+                    out.push_str(SECRET_MASK);
+                    masked_quote = true;
+                }
+            } else if !scheme && (hide != Hide::Nothing || shaped) {
                 out.push_str(SECRET_MASK);
-                if hide == Hide::Next {
+                if hide == Hide::Next || (hide == Hide::Nothing && is_jwt) {
                     hide = Hide::Value;
                 }
             } else {
                 out.push_str(part);
             }
-            named = SECRET_NAMES
-                .iter()
-                .find(|name| lower.contains(*name))
-                .map(|name| {
-                    if *name == "cookie" {
-                        Hide::Line
-                    } else {
-                        Hide::Next
-                    }
-                });
-        } else {
-            if part.contains('\n') {
-                hide = Hide::Nothing;
-                named = None;
-            } else if let Some(scope) = named.take()
-                && hide != Hide::Line
-                && part.contains([':', '='])
-            {
-                hide = scope;
-            } else if hide == Hide::Value
-                && part.contains(|c: char| c.is_whitespace() || "\"',;{}".contains(c))
-            {
-                hide = Hide::Nothing;
+            if !matches!(hide, Hide::Quoted(_)) {
+                named = SECRET_NAMES
+                    .iter()
+                    .find(|name| lower.contains(*name))
+                    .map(|name| {
+                        if *name == "cookie" {
+                            Hide::Line
+                        } else {
+                            Hide::Next
+                        }
+                    });
             }
-            out.push_str(part);
+        } else {
+            for ch in part.chars() {
+                if ch == '\n' {
+                    hide = Hide::Nothing;
+                    named = None;
+                    masked_quote = false;
+                    escaped = false;
+                    out.push(ch);
+                } else if let Hide::Quoted(quote) = hide {
+                    if escaped {
+                        escaped = false;
+                        if !masked_quote {
+                            out.push_str(SECRET_MASK);
+                            masked_quote = true;
+                        }
+                    } else if ch == '\\' {
+                        escaped = true;
+                        if !masked_quote {
+                            out.push_str(SECRET_MASK);
+                            masked_quote = true;
+                        }
+                    } else if ch == quote {
+                        hide = Hide::Nothing;
+                        masked_quote = false;
+                        out.push(ch);
+                    } else if !masked_quote {
+                        out.push_str(SECRET_MASK);
+                        masked_quote = true;
+                    }
+                } else if let Some(scope) = named
+                    && hide != Hide::Line
+                    && matches!(ch, ':' | '=')
+                {
+                    named = None;
+                    hide = scope;
+                    out.push(ch);
+                } else if hide == Hide::Next && matches!(ch, '"' | '\'') {
+                    hide = Hide::Quoted(ch);
+                    masked_quote = false;
+                    escaped = false;
+                    out.push(ch);
+                } else if hide == Hide::Value && (ch.is_whitespace() || "\"',;{}".contains(ch)) {
+                    hide = Hide::Nothing;
+                    out.push(ch);
+                } else if hide == Hide::Value && !ch.is_ascii() {
+                    out.push_str(SECRET_MASK);
+                } else {
+                    if matches!(ch, ',' | ';' | '{' | '}') {
+                        named = None;
+                    }
+                    out.push(ch);
+                }
+            }
         }
     }
     out
@@ -223,6 +308,12 @@ impl ThreadPane {
         }
     }
 
+    pub fn clear_login_again_signed_in(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.login_again.signed_out(session_id) {
+            cx.notify();
+        }
+    }
+
     pub fn set_login_again_guide_only(
         &mut self,
         session_id: &str,
@@ -246,8 +337,30 @@ impl ThreadPane {
         }
     }
 
+    pub fn bind_login_again_account(&mut self, session_id: &str, account_id: Option<String>) {
+        self.login_again.bind_asked_account(session_id, account_id);
+    }
+
+    pub(crate) fn track_login_again_request(
+        &mut self,
+        session_id: &str,
+        request: LoginOpenRequest,
+    ) {
+        self.login_again.track_open_request(session_id, request);
+    }
+
     pub fn finish_login_again_open(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if self.login_again.finish_open(session_id) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_login_again_request(
+        &mut self,
+        request: LoginOpenRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if self.login_again.finish_open_request(request) {
             cx.notify();
         }
     }
@@ -258,8 +371,12 @@ impl ThreadPane {
         }
     }
 
-    pub fn sessions_asking_for_login(&self) -> Vec<String> {
-        self.login_again.asked.iter().cloned().collect()
+    pub fn sessions_asking_for_login(&self) -> Vec<(String, Option<String>)> {
+        self.login_again
+            .asked
+            .iter()
+            .map(|(session_id, target_account)| (session_id.clone(), target_account.clone()))
+            .collect()
     }
 
     pub fn confirm_login_again(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -287,7 +404,7 @@ impl ThreadPane {
         let session = self.session_id.as_deref();
         let signed_in = session.is_some_and(|id| self.login_again.signed_in.contains(id));
         let guide_only = session.is_some_and(|id| self.login_again.guide_only.contains(id));
-        let busy = session.is_some_and(|id| self.login_again.opening.contains(id));
+        let busy = session.is_some_and(|id| self.login_again.opening.contains_key(id));
         let label = self
             .relogin_provider_id()
             .map(|provider| self.model_picker.provider_registry.display_name(&provider))
@@ -419,7 +536,7 @@ pub(crate) fn login_again_card(
 
 #[cfg(test)]
 mod tests {
-    use super::{LoginAgain, last_turn_login_failure, mask_secrets};
+    use super::{LoginAgain, LoginOpenRequest, last_turn_login_failure, mask_secrets};
     use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 
     fn item(id: &str, role_kind: ThreadRoleKind, code: Option<&str>, body: &str) -> ThreadItemView {
@@ -466,6 +583,11 @@ mod tests {
         assert!(!state.confirmed("s1"));
         assert!(state.begin_open("s1"));
         assert!(!state.begin_open("s1"));
+        state.bind_asked_account("s1", Some("acct-1".to_string()));
+        assert_eq!(
+            state.asked.get("s1").map(Option::as_deref),
+            Some(Some("acct-1"))
+        );
         assert!(state.finish_open("s1"));
         assert!(!state.confirmed("s2"));
         assert!(state.confirmed("s1"));
@@ -488,15 +610,50 @@ mod tests {
     }
 
     #[test]
-    fn clear_opening_and_expired_release_the_busy_lock() {
+    fn expired_invalidates_asked_while_signed_out_preserves_it() {
         let mut state = LoginAgain::default();
         assert!(state.begin_open("s1"));
-        assert!(!state.begin_open("s1"));
+        assert!(!state.signed_out("s1"));
+        assert!(state.asked.contains_key("s1"));
+        assert!(state.opening.contains_key("s1"));
+
+        assert!(state.expired("s1"));
+        assert!(!state.asked.contains_key("s1"));
+        assert!(!state.opening.contains_key("s1"));
+        assert!(!state.confirmed("s1"));
+
+        assert!(state.begin_open("s1"));
+        assert!(state.confirmed("s1"));
+        assert!(state.begin_open("s1"));
+        assert!(!state.signed_out("s1"));
+        assert!(state.asked.contains_key("s1"));
+        assert!(state.confirmed("s1"));
+        assert!(state.signed_out("s1"));
+        assert!(!state.signed_in.contains("s1"));
+    }
+
+    #[test]
+    fn opening_lock_releases_only_for_the_matching_request() {
+        let mut state = LoginAgain::default();
+        assert!(state.begin_open("s1"));
+        assert!(state.track_open_request("s1", LoginOpenRequest::LoginCommand(10)));
+        assert!(state.begin_open("s2"));
+        assert!(state.track_open_request("s2", LoginOpenRequest::SetupStatus(10)));
+
+        assert!(!state.finish_open_request(LoginOpenRequest::LoginCommand(9)));
+        assert!(state.opening.contains_key("s1"));
+        assert!(state.opening.contains_key("s2"));
+
+        assert!(state.finish_open_request(LoginOpenRequest::SetupStatus(10)));
+        assert!(state.opening.contains_key("s1"));
+        assert!(!state.opening.contains_key("s2"));
+
+        assert!(state.finish_open_request(LoginOpenRequest::LoginCommand(10)));
+        assert!(state.opening.is_empty());
+
+        assert!(state.begin_open("s1"));
         assert!(state.clear_opening());
         assert!(!state.clear_opening());
-        assert!(state.begin_open("s1"));
-        assert!(state.expired("s1"));
-        assert!(state.begin_open("s1"));
     }
 
     #[test]
@@ -504,6 +661,11 @@ mod tests {
         for raw in [
             r#"{"access_token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zzhidden"}"#,
             r#"{"error":"bad","api_key":"zzhidden"}"#,
+            r#"{"password":"first zzhidden"}"#,
+            r#"{"password":"비밀번호 zzhidden 값"}"#,
+            r#"{"password":"escaped \"quote\" zzhidden"}"#,
+            "token='single quote zzhidden'",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zzsig",
             "x-api-key: zzhidden",
             "Cookie: theme=dark; sid=zzhidden",
             "refresh_token=1//0gzzhidden",
@@ -512,6 +674,8 @@ mod tests {
         ] {
             let shown = mask_secrets(raw);
             assert!(!shown.contains("zzhidden"), "{raw} -> {shown}");
+            assert!(!shown.contains("zzsig"), "{raw} -> {shown}");
+            assert!(!shown.contains("비밀번호"), "{raw} -> {shown}");
         }
         let plain = "401 Unauthorized: your token has expired, sign in again";
         assert_eq!(mask_secrets(plain), plain);
