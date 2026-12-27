@@ -18,6 +18,7 @@ import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { WorktreeConflictNotice } from "@/components/work-assist/worktree-conflict-notice";
 import { useClient } from "@/lib/api";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
@@ -317,6 +318,10 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 : t("newSession.checksOff")}
             </span>
           </div>
+          <WorktreeConflictNotice
+            projectId={project.id}
+            className="mt-[var(--s2u)] w-full rounded-[var(--r-md)] border border-[var(--line)]"
+          />
           <ProviderHeadroom
             ref={headroomRef}
             key={`headroom-${project.id}`}

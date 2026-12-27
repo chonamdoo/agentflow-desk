@@ -77,6 +77,7 @@ import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
+import { MobileAccountManagementRow } from "./mobile-account-management-row";
 import {
   formatIsolatedLoginCommand,
   type LoginStartOutcome,
@@ -1060,6 +1061,7 @@ export function ProviderAccountsSettings({
                 }
               />
             </SettingRow>
+            <MobileAccountManagementRow />
           </SettingsSection>
 
           {children}

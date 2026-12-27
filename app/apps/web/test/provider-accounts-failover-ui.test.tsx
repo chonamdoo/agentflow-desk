@@ -615,6 +615,13 @@ describe("Multi-account & session settings UI (#1989)", () => {
       }),
     );
 
+    const management = screen.getByTestId("mobile-account-management-toggle") as HTMLButtonElement;
+    await waitFor(() => expect(management.disabled).toBe(false));
+    expect(management.getAttribute("aria-checked")).toBe("false");
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(management.disabled).toBe(true);
+    act(() => useConnectionStore.setState({ viewOnly: false }));
+
     rerender(
       <QueryClientProvider client={queryClient}>
         <ClientProvider client={client}>
