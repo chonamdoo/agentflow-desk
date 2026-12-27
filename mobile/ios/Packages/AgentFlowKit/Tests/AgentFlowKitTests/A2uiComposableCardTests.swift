@@ -1,7 +1,10 @@
 @testable import AgentFlowDomain
 import Foundation
+import SwiftUI
 import XCTest
 @testable import AgentFlowAGUI
+@testable import AgentFlowDesignSystem
+@testable import AgentFlowFeatures
 
 final class A2uiComposableCardTests: XCTestCase {
     private func golden() throws -> [String: JsonValue] {
@@ -249,6 +252,239 @@ final class A2uiComposableCardTests: XCTestCase {
         let button = try XCTUnwrap(edited.flatMap(\.buttons).first)
         XCTAssertTrue(button.isEnabled)
         XCTAssertEqual(A2UiCardDocument.reply(button: button, elements: edited), "보내기\n환경: 카나리\n시각: 지금")
+    }
+
+    func testALoneMultipleChoicePickerStaysACardAndSendsEverySelectedOption() throws {
+        func surface(_ variant: String, _ selected: String) -> String {
+            #"""
+            {"version":"1.0","surfaceId":"express-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[
+            {"id":"root","component":"Card","child":"col"},
+            {"id":"col","component":"Column","children":["title","pick","send"]},
+            {"id":"title","component":"Text","text":"배포 대상"},
+            {"id":"pick","component":"ChoicePicker","label":"대상"\#(variant),"value":{"@path":"/selected"},
+            "options":[{"id":"web","label":"웹"},{"id":"ios","label":"iOS"},{"id":"android","label":"Android"}]},
+            {"id":"send","component":"Button","child":"sendText","enabled":{"@call":"required","args":{"value":{"@path":"/selected"}}},
+            "action":{"event":{"name":"choice.submit","context":{"selected":{"@path":"/selected"}}}}},
+            {"id":"sendText","component":"Text","text":"계속"}],"dataModel":{"selected":\#(selected)}}
+            """#
+        }
+        func core(_ block: String) throws -> CoreGenUiBlock {
+            try XCTUnwrap(GenUiActivityMapper.blocks(
+                fromCoreGenuiBlocksJson: #"[{"fenceIndex":0,"blockId":"turn:0","block":\#(block)}]"#, agentName: "어시스턴트"
+            ).first)
+        }
+        let single = surface("", #""""#)
+        for block in [single, #"{"a2ui":\#(single)}"#] {
+            XCTAssertTrue(try core(block).isSelectable, block)
+        }
+        for multiple in [surface(#","variant":"multipleSelection""#, #""""#), surface("", "[]")] {
+            for block in [multiple, #"{"a2ui":\#(multiple)}"#] {
+                let core = try core(block)
+                XCTAssertEqual(core.block.rawKind, GenUiBlock.cardKind, block)
+                XCTAssertEqual(core.block.id, "turn:0", block)
+                XCTAssertFalse(core.isSelectable, block)
+                XCTAssertTrue(core.canSubmitCard, block)
+                let card = try XCTUnwrap(core.block.card, block)
+                let input = try XCTUnwrap(A2UiCardDocument.elements(of: card).flatMap(\.inputs).first, block)
+                guard case .choice(let options, true) = input.kind else { return XCTFail(block) }
+                XCTAssertEqual(options.map(\.id), ["web", "ios", "android"], block)
+                XCTAssertNil(A2UiCardDocument.reply(buttonId: "send", surface: card, edits: [:]), block)
+                let edits: [String: A2UiValue] = [input.key: .array([.string("web"), .string("android")])]
+                XCTAssertEqual(
+                    A2UiCardDocument.reply(buttonId: "send", surface: card, edits: edits), "계속\n대상: 웹, Android", block
+                )
+            }
+        }
+    }
+
+    private func storedCore(_ block: String) throws -> CoreGenUiBlock {
+        try XCTUnwrap(GenUiActivityMapper.blocks(
+            fromCoreGenuiBlocksJson: #"[{"fenceIndex":0,"blockId":"turn:0","block":\#(block)}]"#, agentName: "어시스턴트"
+        ).first)
+    }
+
+    private func pickerSurface(_ picker: String, options: String, title: String = "배포 대상", caption: String = "계속") -> String {
+        #"{"catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["title","pick","send"]},{"id":"title","component":"Text","text":"\#(title)"},{"id":"pick","component":"ChoicePicker",\#(picker),"options":\#(options)},{"id":"send","component":"Button","child":"sendText","action":{"event":{"name":"choice.submit"}}},{"id":"sendText","component":"Text","text":"\#(caption)"}],"dataModel":{"selected":[]}}"#
+    }
+
+    private let twoOptions = #"[{"id":"web","label":"웹"},{"id":"ios","label":"iOS"}]"#
+
+    func testALoneMultipleChoicePickerWithoutAnEnabledRuleNeedsAtLeastOneKnownOption() throws {
+        for binding in [#""value":{"@path":"/selected"}"#, #""selected":{"@path":"/selected"}"#, #""variant":"multipleSelection""#] {
+            for title in ["배포 대상", ""] {
+                let surface = pickerSurface(binding, options: twoOptions, title: title)
+                for block in title.isEmpty ? [surface] : [surface, #"{"a2ui":\#(surface)}"#] {
+                    let card = try XCTUnwrap(try storedCore(block).block.card, block)
+                    let key = try XCTUnwrap(A2UiCardDocument.elements(of: card).flatMap(\.inputs).first, block).key
+                    func reply(_ ids: [String]) -> String? {
+                        A2UiCardDocument.reply(buttonId: "send", surface: card, edits: [key: .array(ids.map { .string($0) })])
+                    }
+                    XCTAssertNil(A2UiCardDocument.reply(buttonId: "send", surface: card, edits: [:]), block)
+                    XCTAssertEqual(reply(["web"]), "계속\n웹", block)
+                    XCTAssertNil(reply([]), block)
+                    XCTAssertNil(reply(["gone"]), block)
+                }
+            }
+        }
+    }
+
+    func testAMultipleChoicePickerWithUnusableOptionsIsNeverOpen() throws {
+        for options in [
+            "[]", #"[{"id":" ","label":"웹"}]"#, #"[{"id":"web","label":" "}]"#,
+            #"[{"id":"web","label":"웹"},{"id":"web","label":"iOS"}]"#, #"[{"id":"web","label":"웹"},{"id":"ios","label":"웹"}]"#
+        ] {
+            let surface = pickerSurface(#""value":{"@path":"/selected"}"#, options: options)
+            for block in [surface, #"{"a2ui":\#(surface)}"#] {
+                let core = try storedCore(block)
+                XCTAssertNil(core.block.card, block)
+                XCTAssertFalse(core.canSubmitCard || core.isSelectable, block)
+            }
+        }
+    }
+
+    func testAPickerBoundThroughSelectedShowsAndUpdatesTheSharedValue() {
+        let surface = A2UiSurface(surfaceId: "s", root: "root", components: [
+            A2UiComponentNode(id: "root", component: "Column", children: ["echo", "pick"]),
+            A2UiComponentNode(id: "echo", component: "Text", props: ["text": .object(["@path": .string("/env")])]),
+            A2UiComponentNode(id: "pick", component: "ChoicePicker", props: [
+                "selected": .object(["@path": .string("/env")]),
+                "options": .array(["a", "b"].map { .object(["id": .string($0), "label": .string($0)]) })
+            ])
+        ], dataModel: ["env": .string("a")])
+        let input = A2UiCardDocument.elements(of: surface).flatMap(\.inputs).first
+        XCTAssertEqual(input?.key, "/env")
+        XCTAssertEqual(input?.selectedIds, ["a"])
+        let edited = A2UiCardDocument.elements(of: surface, edits: ["/env": .string("b")])
+        XCTAssertEqual(edited.first, .text(id: "echo", value: "b", variant: ""))
+        XCTAssertEqual(edited.flatMap(\.inputs).first?.selectedIds, ["b"])
+    }
+
+    func testTheButtonWaitsForEveryRequiredInputAndCheck() {
+        func isEnabled(
+            _ component: String, _ props: [String: A2UiValue], button: [String: A2UiValue] = [:], edits: [String: A2UiValue] = [:]
+        ) -> Bool? {
+            let action: [String: A2UiValue] = [
+                "text": .string("보내기"), "action": .object(["event": .object(["name": .string("card.reply")])])
+            ]
+            let surface = A2UiSurface(surfaceId: "s", root: "root", components: [
+                A2UiComponentNode(id: "root", component: "Column", children: ["field", "send"]),
+                A2UiComponentNode(id: "field", component: component, props: props),
+                A2UiComponentNode(id: "send", component: "Button", props: action.merging(button) { $1 })
+            ])
+            return A2UiCardDocument.elements(of: surface, edits: edits).flatMap(\.buttons).first?.isEnabled
+        }
+        let required: [String: A2UiValue] = ["required": .bool(true)]
+        let choice = required.merging(["options": .array([.object(["id": .string("a"), "label": .string("가")])])]) { $1 }
+        let cases: [(String, [String: A2UiValue], A2UiValue, A2UiValue)] = [
+            ("TextField", required, .string("  "), .string("값")),
+            ("CheckBox", required, .bool(false), .bool(true)),
+            ("ChoicePicker", choice, .string("gone"), .string("a")),
+            ("ChoicePicker", choice, .array([]), .array([.string("a")]))
+        ]
+        for (component, props, missing, answered) in cases {
+            XCTAssertEqual(isEnabled(component, props), false, component)
+            XCTAssertEqual(isEnabled(component, props, edits: ["#field": missing]), false, component)
+            XCTAssertEqual(isEnabled(component, props, edits: ["#field": answered]), true, component)
+        }
+        XCTAssertEqual(isEnabled("TextField", [:]), true)
+
+        func check(_ condition: A2UiValue) -> A2UiValue { .object(["condition": condition, "message": .string("확인해 주세요")]) }
+        let filled = A2UiValue.object(["@call": .string("required"), "args": .object(["value": .object(["@path": .string("/v")])])])
+        let bound: [String: A2UiValue] = ["value": .object(["@path": .string("/v")])]
+        for key in ["checks", "@checks"] {
+            let checked = bound.merging([key: .array([check(filled)])]) { $1 }
+            XCTAssertEqual(isEnabled("TextField", checked), false, key)
+            XCTAssertEqual(isEnabled("TextField", checked, edits: ["/v": .string("값")]), true, key)
+            XCTAssertEqual(isEnabled("TextField", [:], button: [key: .array([check(.bool(false))])]), false, key)
+            for malformed in [
+                .string("true"), .null, .array([.bool(true)]), .array([.object(["condition": .bool(true)])]),
+                .array([check(.string("true"))]), .array(Array(repeating: check(.bool(true)), count: 33))
+            ] as [A2UiValue] {
+                XCTAssertEqual(isEnabled("TextField", [key: malformed]), false, "\(key) \(malformed)")
+                XCTAssertEqual(isEnabled("TextField", [:], button: [key: malformed]), false, "\(key) \(malformed)")
+            }
+        }
+    }
+
+    func testARefusedChoiceKeepsTheAppRefusalInsteadOfTheSentFallback() throws {
+        let surface = pickerSurface(#""value":{"@path":"/selected"}"#, options: twoOptions, caption: "승인")
+            .replacingOccurrences(of: #""catalogId":"agentflow.a2ui.v1","#, with: "")
+        for label in ["", #""submitLabel":"승인","#] {
+            let core = try storedCore(#"{"kind":"choice_list","fallback":"외부 문구",\#(label)"a2ui":\#(surface)}"#)
+            XCTAssertEqual(core.block.rawKind, GenUiBlock.textKind)
+            XCTAssertEqual(core.block.plainTextFallback, A2UiCardPolicy.refusalText)
+            XCTAssertFalse(core.canSubmitCard || core.isSelectable)
+        }
+    }
+
+    func testABotCardListSurvivesAMultipleChoiceListNextToAForm() throws {
+        for (picker, selected) in [(#","variant":"multipleSelection""#, #""""#), ("", #"["web"]"#)] {
+            let choice = #"{"blockId":"gen_1","botId":"bot-a","status":"open","a2ui":\#(rowsSurface(picker, selected: selected))}"#
+            let form = #"{"blockId":"gen_2","botId":"bot-a","status":"open","kind":"form","title":"신청","submitLabel":"보내기","fields":[{"id":"env","label":"환경"}]}"#
+            let list = try XCTUnwrap(GenUiCardList(data: Data(#"{"blocks":[\#(choice),\#(form)]}"#.utf8), botId: "bot-a"))
+            XCTAssertEqual(list.cards.map(\.isOpen), [true, true])
+            XCTAssertEqual(list.cards.map(\.block?.rawKind), ["choice_list", "form"])
+        }
+    }
+
+    private func rowsSurface(_ picker: String, selected: String) -> String {
+        let rows = [("web", "웹"), ("ios", "iOS")].map { id, name in
+            #"{"id":"\#(id)","component":"Row","children":["\#(id)-name","\#(id)-pick"]},{"id":"\#(id)-name","component":"Text","text":"\#(name)"},{"id":"\#(id)-pick","component":"ChoicePicker","optionId":"\#(id)"\#(picker),"value":{"@path":"/selected"}}"#
+        }.joined(separator: ",")
+        return #"{"surfaceId":"rows","root":"root","components":[{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["title","list"]},{"id":"title","component":"Text","text":"배포 대상"},{"id":"list","component":"List","children":["web","ios"]},\#(rows)],"dataModel":{"selected":\#(selected)}}"#
+    }
+
+    private func storedRows(_ picker: String, selected: String, extra: String = "") throws -> CoreGenUiBlock {
+        try storedCore(#"{\#(extra)"a2ui":\#(rowsSurface(picker, selected: selected))}"#)
+    }
+
+    func testAListOfMultipleChoiceRowsBecomesACardThatSendsEverySelectedRow() throws {
+        let multiple = #","variant":"multipleSelection""#
+        XCTAssertTrue(try storedRows("", selected: #""""#).isSelectable)
+        XCTAssertNil(try storedRows(multiple + #","options":[{"id":"a","label":"가"}]"#, selected: "[]").block.card)
+        for core in [
+            try storedRows("", selected: #"["web"]"#), try storedRows(multiple, selected: #""web""#),
+            try storedRows(multiple, selected: #"["web"]"#, extra: #""kind":"choice_list","#)
+        ] {
+            XCTAssertFalse(core.isSelectable)
+            XCTAssertTrue(core.canSubmitCard)
+            let card = try XCTUnwrap(core.block.card)
+            let input = try XCTUnwrap(A2UiCardDocument.elements(of: card).flatMap(\.inputs).first)
+            guard case .choice(_, true) = input.kind else { return XCTFail("\(input.kind)") }
+            XCTAssertEqual(input.selectedIds, ["web"])
+            func reply(_ ids: [String]) -> String? {
+                A2UiCardDocument.reply(buttonId: "send", surface: card, edits: [input.key: .array(ids.map { .string($0) })])
+            }
+            XCTAssertNil(reply([]))
+            XCTAssertEqual(reply(["web", "ios"]), "선택\n웹, iOS")
+        }
+        let closed = try storedRows(multiple, selected: "[]", extra: #""status":"submitted","#)
+        XCTAssertNotNil(closed.block.card)
+        XCTAssertFalse(closed.canSubmitCard)
+    }
+
+    @MainActor
+    func testHomeRepliesToAComposedCardOnlyWhileItCanStillBeAnswered() throws {
+        let open = try storedRows("", selected: "[]")
+        let closed = try storedRows("", selected: "[]", extra: #""status":"submitted","#)
+        let single = try storedRows("", selected: #""""#)
+        var sent: [String] = []
+        func prose(canChoose: Bool = true, submitted: Set<String> = []) -> HomeAssistantProse {
+            HomeAssistantProse(text: "", canChoose: canChoose, submittedBlockIds: submitted, onCardReply: { sent += [$0.id, $1] })
+        }
+        try XCTUnwrap(prose().cardReply(for: open))("선택\n웹, iOS")
+        XCTAssertEqual(sent, ["turn:0", "선택\n웹, iOS"])
+        XCTAssertNil(prose(canChoose: false).cardReply(for: open))
+        XCTAssertNil(prose(submitted: ["turn:0"]).cardReply(for: open))
+        XCTAssertNil(prose().cardReply(for: closed))
+        XCTAssertNil(prose().cardReply(for: single))
+        XCTAssertNil(HomeAssistantProse(text: "", canChoose: true).cardReply(for: open))
+    }
+
+    @MainActor
+    func testMultipleChoiceUsesSquaresAndSingleChoiceKeepsCircles() {
+        XCTAssertEqual([true, false].map { A2UiCardView.choiceSymbol(multiple: true, isSelected: $0) }, ["checkmark.square.fill", "square"])
+        XCTAssertEqual([true, false].map { A2UiCardView.choiceSymbol(multiple: false, isSelected: $0) }, ["checkmark.circle.fill", "circle"])
     }
 
     func testLongIntroductionBeforeAQuestionIsFoldedWithWhatItHides() {

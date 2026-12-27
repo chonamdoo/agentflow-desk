@@ -700,6 +700,9 @@ public struct BriefingView: View {
                             onSelectChoice: { block, optionId in
                                 guard let option = block.options.first(where: { $0.id == optionId }) else { return }
                                 orchestrator.send(.submitChoice(option.title, blockId: block.id))
+                            },
+                            onCardReply: { block, text in
+                                orchestrator.send(.submitChoice(text, blockId: block.id))
                             }
                         )
                     }

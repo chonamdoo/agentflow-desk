@@ -25,6 +25,11 @@ public struct A2UiCardView: View {
         self._page = State(initialValue: initialPage)
     }
 
+    static func choiceSymbol(multiple: Bool, isSelected: Bool) -> String {
+        if multiple { return isSelected ? "checkmark.square.fill" : "square" }
+        return isSelected ? "checkmark.circle.fill" : "circle"
+    }
+
     private var palette: AgentFlowPalette { AgentFlowPalette.resolved(for: colorScheme) }
     private var isLocked: Bool { onReply == nil || isSubmitted || isSending }
 
@@ -261,7 +266,7 @@ public struct A2UiCardView: View {
                                 .foregroundStyle(palette.fg)
                                 .multilineTextAlignment(.leading)
                             Spacer(minLength: 0)
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            Image(systemName: Self.choiceSymbol(multiple: multiple, isSelected: isSelected))
                                 .foregroundStyle(isSelected ? palette.fg : palette.fg4)
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
