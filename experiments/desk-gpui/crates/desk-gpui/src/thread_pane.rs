@@ -4921,6 +4921,14 @@ impl ThreadPane {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn resumable_session_id(&self) -> Option<&str> {
+        self.recovery
+            .resumable_session
+            .as_ref()
+            .map(|entry| entry.id.as_str())
+    }
+
     pub fn set_resuming_recovery(&mut self, resuming: bool, cx: &mut Context<Self>) {
         if self.recovery.set_resuming(resuming) {
             cx.notify();

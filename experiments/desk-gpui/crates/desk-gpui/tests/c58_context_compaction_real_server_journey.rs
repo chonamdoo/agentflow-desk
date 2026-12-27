@@ -25,6 +25,9 @@ use crate::thread_pane::{
 };
 use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
+#[path = "support/auto_context.rs"]
+mod auto_context;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const USAGE_THROTTLE: Duration = Duration::from_secs(3);
 
@@ -550,7 +553,205 @@ async fn wait_for(
     }
 }
 
+fn run_auto_context_only() {
+    let journey = Arc::new(Journey {
+        root: make_temp_dir("af-auto-context-gpui-journey"),
+        server: Mutex::new(None),
+    });
+    let panic_journey = Arc::clone(&journey);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        panic_journey.cleanup();
+        std::process::exit(1);
+    }));
+    let root = &journey.root;
+    let data_dir = root.join("data");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
+    let claude_bin = write_fake_c58_cli(&bin_dir);
+    seed_settings_with_fake_claude(&data_dir, &claude_bin);
+
+    let host_token = "auto-context-gpui-journey-token-0123456789";
+    let base_url = start_isolated_server(&journey, host_token);
+    let (status, body) = http_json(
+        &base_url,
+        "POST",
+        "/api/bots",
+        Some(host_token),
+        Some(&json!({
+            "slug": "auto-context-bot",
+            "displayName": "auto-context-bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 2,
+            "agentHarness": "claude",
+            "model": "claude-sonnet-4-6",
+        })),
+    );
+    assert!(
+        matches!(status, 200 | 201),
+        "create auto-context bot: {status} {body}"
+    );
+    let bot_id = body["botId"]
+        .as_str()
+        .or_else(|| body["bot"]["botId"].as_str())
+        .expect("bot_id")
+        .to_string();
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, host_token).expect("cfg")).expect("client");
+    backend.connect_client(client);
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+    let completed = Arc::new(AtomicBool::new(false));
+    let completed_app = Arc::clone(&completed);
+
+    gpui::Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut gpui::App| {
+            cx.bind_keys(build_app_keybindings());
+            let backend_for_win = Arc::clone(&backend);
+            let args_win = args.clone();
+            let window_bounds = WindowBounds::Windowed(Bounds::new(
+                Point::new(px(-20000.0), px(-20000.0)),
+                size(px(1440.0), px(900.0)),
+            ));
+            let entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
+            let entity_slot_init = Arc::clone(&entity_slot);
+            let app_handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(window_bounds),
+                        titlebar: Some(platform_titlebar_options()),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let entity = cx.new(|cx| {
+                            DeskApp::new(
+                                window,
+                                cx,
+                                &args_win,
+                                backend_for_win,
+                                bench,
+                                ui_rx,
+                                None,
+                                ConnectionMode::Local {
+                                    is_standalone: true,
+                                    identity: None,
+                                },
+                                Some(HostMode::Normal),
+                                None,
+                            )
+                        });
+                        *entity_slot_init.lock().expect("entity_slot") = Some(entity.clone());
+                        entity
+                    },
+                )
+                .expect("open hidden DeskApp window");
+            let window_handle: AnyWindowHandle = app_handle.into();
+            let app_entity = entity_slot
+                .lock()
+                .expect("entity_slot")
+                .take()
+                .expect("DeskApp entity");
+
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                backend.refresh_bots();
+                wait_for(
+                    cx,
+                    "settings and bot loaded",
+                    Duration::from_secs(15),
+                    |cx| {
+                        let gen_now = backend.connection_generation();
+                        app_entity
+                            .read_with(cx, |app, cx| {
+                                app.settings_document_connection.load(Ordering::Acquire) == gen_now
+                                    && app
+                                        .bots_pane
+                                        .read(cx)
+                                        .bots()
+                                        .iter()
+                                        .any(|b| b.bot_id == bot_id)
+                            })
+                            .unwrap_or(false)
+                    },
+                )
+                .await;
+
+                let auto_context = auto_context::Screen {
+                    app: &app_entity,
+                    window: window_handle,
+                    open: &ui_tx,
+                    bot_id: &bot_id,
+                    token: host_token,
+                };
+                auto_context.save(cx, &base_url).await;
+
+                journey.stop_server();
+                auto_context.refuse_while_cut_off(cx).await;
+
+                let base_url_after = start_isolated_server(&journey, host_token);
+                let gen_before = backend.connection_generation();
+                let client_after = DeskClient::new(
+                    DeskConfig::new(&base_url_after, host_token).expect("cfg after"),
+                )
+                .expect("client after");
+                backend.connect_client(client_after);
+                wait_for(
+                    cx,
+                    "GPUI reconnect after server restart",
+                    Duration::from_secs(15),
+                    |cx| {
+                        let gen_now = backend.connection_generation();
+                        gen_now > gen_before
+                            && app_entity
+                                .read_with(cx, |app, _| {
+                                    app.settings_document_connection.load(Ordering::Acquire)
+                                        == gen_now
+                                })
+                                .unwrap_or(false)
+                    },
+                )
+                .await;
+                auto_context.survives_restart(cx, &base_url_after).await;
+                auto_context.refuse_view_only(cx, &base_url_after).await;
+
+                journey.cleanup();
+                completed_app.store(true, Ordering::SeqCst);
+                eprintln!("AUTO_CONTEXT_REAL_SERVER_JOURNEY: PASSED");
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "GPUI Application::run exited before auto_context journey completed"
+    );
+}
+
 pub fn run() {
+    if std::env::args().any(|a| a == "auto_context_real_server_journey") {
+        run_auto_context_only();
+        return;
+    }
     let journey = Arc::new(Journey {
         root: make_temp_dir("af-c58-gpui-journey"),
         server: Mutex::new(None),
@@ -1344,6 +1545,15 @@ pub fn run() {
                 .await;
                 eprintln!("C58_STEP4_OWNER_OVERRIDE_DELEGATE_RELEASE_VERIFIED");
 
+                let auto_context = auto_context::Screen {
+                    app: &app_entity,
+                    window: window_handle,
+                    open: &ui_tx,
+                    bot_id: &bot_a,
+                    token: host_token,
+                };
+                auto_context.save(cx, &base_url_for_app).await;
+
                 app_entity
                     .update(cx, |app, cx| {
                         app.thread_pane.update(cx, |pane, cx| {
@@ -1539,6 +1749,7 @@ pub fn run() {
                 assert_eq!(st_rev_patch, 401, "revoked device PATCH must return 401");
 
                 journey.stop_server();
+                auto_context.refuse_while_cut_off(cx).await;
                 let base_url_after = start_isolated_server(&journey, host_token);
                 let (status, reloaded) = http_json(
                     &base_url_after,
@@ -1625,6 +1836,8 @@ pub fn run() {
                     })
                     .expect("policy unlocked after reconnect");
                 eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
+                auto_context.survives_restart(cx, &base_url_after).await;
+                auto_context.refuse_view_only(cx, &base_url_after).await;
 
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);

@@ -1,3 +1,6 @@
+#[path = "webhook_ingress_card.rs"]
+mod webhook_ingress_card;
+
 use crate::theme::{border, component_size, dim, opacity};
 use crate::ui_components::{
     render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
@@ -470,6 +473,7 @@ pub struct ChannelsOpsView {
     loaded_config: Option<DeskConfig>,
     last_loaded_at: Option<Instant>,
     capabilities: Option<Capabilities>,
+    find_connectors: Option<webhook_ingress_card::FindConnectors>,
 }
 
 impl Focusable for ChannelsOpsView {
@@ -538,6 +542,7 @@ impl ChannelsOpsView {
             loaded_config: None,
             last_loaded_at: None,
             capabilities: None,
+            find_connectors: None,
         }
     }
 
@@ -2665,7 +2670,9 @@ impl ChannelsOpsView {
                     ),
             );
         }
-        root = root.child(email_card);
+        root = root
+            .child(email_card)
+            .children(self.render_webhook_card(palette, cx));
 
         let inbound_provider =
             INBOUND_PROVIDERS[self.inbound_provider_idx % INBOUND_PROVIDERS.len()];
@@ -2996,7 +3003,7 @@ impl Render for ChannelsOpsView {
 }
 
 fn render_small_pill(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &str,
     enabled: bool,
     palette: &'static ThemePalette,

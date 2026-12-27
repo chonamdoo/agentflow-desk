@@ -1,3 +1,8 @@
+#[path = "think_recent.rs"]
+mod think_recent;
+
+pub(crate) use think_recent::recent_think_sessions;
+
 use crate::theme::dim;
 use crate::ui_components::{
     render_empty_state_card, render_fill_column, render_fill_column_compact,
@@ -177,6 +182,7 @@ pub struct StudiosThinkPane {
     deliverables: Vec<StudioDeliverableRecord>,
     recipes: Vec<StudioRecipeRecord>,
     vault_items: Vec<StudioDeliverableRecord>,
+    pub(crate) recent_sessions: Vec<think_recent::RecentThinkSession>,
     loading: bool,
     busy: bool,
     read_generation: u64,
@@ -184,7 +190,7 @@ pub struct StudiosThinkPane {
     loaded_config: Option<DeskConfig>,
     error_message: Option<String>,
     status_message: Option<String>,
-    think_prompt: ComposerBuffer,
+    pub(crate) think_prompt: ComposerBuffer,
     studio_name: ComposerBuffer,
     studio_category: ComposerBuffer,
     recipe_title: ComposerBuffer,
@@ -223,6 +229,7 @@ impl StudiosThinkPane {
             deliverables: Vec::new(),
             recipes: Vec::new(),
             vault_items: Vec::new(),
+            recent_sessions: Vec::new(),
             loading: false,
             busy: false,
             read_generation: 0,
@@ -480,7 +487,7 @@ impl StudiosThinkPane {
         cx.notify();
     }
 
-    fn start_think(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_think(&mut self, cx: &mut Context<Self>) {
         let text = self.think_prompt.text().trim().to_string();
         if text.is_empty() {
             self.error_message = Some("탐색할 질문이나 주제를 입력해 주세요.".to_string());
@@ -522,7 +529,10 @@ impl StudiosThinkPane {
                             (pane.callbacks.on_open_session)(session_id);
                         }
                         Ok(_) => {
-                            pane.status_message = Some("세션 요청을 처리했습니다.".to_string());
+                            pane.error_message = Some(
+                                "세션을 시작하지 못했습니다. 쓰던 글은 그대로 있습니다. 다시 시도해 주세요."
+                                    .to_string(),
+                            );
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
@@ -1145,6 +1155,7 @@ impl StudiosThinkPane {
                             ),
                     ),
             )
+            .children(self.render_recent_sessions(palette, cx))
     }
 
     fn render_studios_tab(
