@@ -5442,3 +5442,180 @@ async fn d21_r3_error_releases_device_claim_and_inspection_failure_fails_closed(
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn d21_r4_forced_pause_auto_recovers_while_only_viewer_is_backgrounded() {
+    let h = TestHarness::start("d21-r4-forced-pause-bg").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("d21-r4-adb");
+    let frame_file = tool_dir.join("frame.png");
+    let dump_file = tool_dir.join("dumpsys.txt");
+    let dump_tmp = tool_dir.join("dumpsys.tmp");
+    fs::write(&frame_file, minimal_png(720, 1280)).expect("write frame");
+    fs::write(&dump_file, "mDreamingLockscreen=false\n").expect("write clean dumpsys");
+    let fake_adb = tool_dir.join("adb");
+    write_executable(
+        &fake_adb,
+        &format!(
+            "#!/bin/sh\nif [ \"$4\" = \"dumpsys\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"exec-out\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 0\n",
+            dump_file.display(),
+            frame_file.display()
+        ),
+    );
+    h.server
+        .state()
+        .batch3_state
+        .live_surface_bridges
+        .set_test_tool_path("adb", Some(fake_adb));
+
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5591",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("slot");
+
+    let (_, ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let ticket = ticket_body["ticket"].as_str().expect("ticket");
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ws");
+    let _ready = recv_next_message_of_type(&mut ws, "ready").await;
+    let first_frame = recv_next_binary_frame(&mut ws).await;
+    let (first_hdr, _) = decode_live_surface_frame(&first_frame).expect("decode initial frame");
+
+    fs::write(
+        &dump_tmp,
+        "mCurrentFocus=Window{abc123 u0 com.example.auth/LoginActivity}\nWindow{abc123 u0 com.example.auth/LoginActivity}:\n  mAttrs={(0,0)(fillxfill) fl=SECURE}\n",
+    )
+    .expect("write sensitive tmp");
+    fs::rename(&dump_tmp, &dump_file).expect("rename sensitive dumpsys");
+
+    let paused_ev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = recv_next_message_of_type(&mut ws, "state").await;
+            if ev["state"].as_str() == Some("paused") {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for paused state");
+    assert_eq!(
+        paused_ev["pauseReason"].as_str(),
+        Some("sensitive_screen"),
+        "{paused_ev}"
+    );
+    let paused_gen = paused_ev["generation"].as_u64().expect("paused gen");
+
+    ws.send(Message::Text(
+        json!({ "type": "pause", "reason": "backgrounded" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send backgrounded pause");
+
+    let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let hint = slot.capture_hint();
+        if hint.connected_viewers == 1 && hint.active_viewers == 0 && hint.server_forced_pause {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < pause_deadline,
+            "viewer pause did not apply: {hint:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    fs::write(&dump_tmp, "mDreamingLockscreen=false\n").expect("write clean tmp");
+    fs::rename(&dump_tmp, &dump_file).expect("rename clean dumpsys");
+
+    let live_ev = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some("state")
+                        && val["state"].as_str() == Some("live")
+                    {
+                        return val;
+                    }
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    panic!("received binary frame while viewer was still paused");
+                }
+                Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for live state: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for auto live broadcast");
+    let live_gen = live_ev["generation"].as_u64().expect("live gen");
+    assert!(
+        live_gen > paused_gen,
+        "expected generation bump on clear: paused={paused_gen}, live={live_gen}"
+    );
+
+    ws.send(Message::Text(
+        json!({ "type": "resume" }).to_string().into(),
+    ))
+    .await
+    .expect("send resume");
+
+    let resumed_frame = recv_next_binary_frame(&mut ws).await;
+    let (resumed_hdr, payload) =
+        decode_live_surface_frame(&resumed_frame).expect("decode resumed frame");
+    assert_eq!(resumed_hdr.codec, LiveSurfaceFrameCodec::Png);
+    assert_eq!((resumed_hdr.width, resumed_hdr.height), (720, 1280));
+    assert!(payload.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        resumed_hdr.generation >= live_gen && resumed_hdr.generation > first_hdr.generation,
+        "expected new generation frame: first={}, live={}, resumed={}",
+        first_hdr.generation,
+        live_gen,
+        resumed_hdr.generation
+    );
+
+    let _ = ws.close(None).await;
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}

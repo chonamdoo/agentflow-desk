@@ -368,6 +368,7 @@ pub struct LiveSurfaceCaptureHint {
     pub state: LiveSurfaceState,
     pub server_forced_pause: bool,
     pub active_viewers: u32,
+    pub connected_viewers: usize,
     pub max_fps: u8,
     pub shutdown: bool,
 }
@@ -597,6 +598,7 @@ impl LiveSurfaceSlot {
             server_forced_pause: inner.state == LiveSurfaceState::Paused
                 && is_server_forced_pause(inner.pause_reason),
             active_viewers: count_active_viewers(&inner.viewers),
+            connected_viewers: inner.viewers.len(),
             max_fps: self.default_max_fps.clamp(1, 30),
             shutdown: inner.shutdown_flag,
         }

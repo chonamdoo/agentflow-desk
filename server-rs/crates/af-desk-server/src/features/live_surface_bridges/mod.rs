@@ -28,7 +28,7 @@ const DEFAULT_FRAME_QUALITY: u8 = 75;
 const RECONNECTING_THRESHOLD: u32 = 2;
 const ERROR_THRESHOLD: u32 = 10;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
-const MAX_DUMPSYS_BYTES: usize = 256 * 1024;
+const MAX_DUMPSYS_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CaptureMode {
@@ -433,13 +433,13 @@ pub(super) fn capture_mode(slot: &LiveSurfaceSlot) -> CaptureMode {
     if hint.shutdown || hint.state.is_terminal() {
         return CaptureMode::Stop;
     }
-    if hint.active_viewers == 0 {
+    if hint.connected_viewers == 0 {
         return CaptureMode::IdleWait;
     }
     if hint.server_forced_pause {
         return CaptureMode::ForcedPauseCheck;
     }
-    if hint.state == LiveSurfaceState::Paused {
+    if hint.active_viewers == 0 || hint.state == LiveSurfaceState::Paused {
         return CaptureMode::IdleWait;
     }
     let fps = u64::from(hint.max_fps.clamp(1, 30));
