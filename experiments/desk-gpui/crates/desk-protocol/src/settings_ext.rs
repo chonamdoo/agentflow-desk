@@ -975,7 +975,7 @@ pub struct MobileSettings {
     pub allow_conversation_account_switch: bool,
     #[serde(default)]
     pub allow_account_management: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_fail_closed_bool")]
     pub allow_secret_requests: bool,
 }
 
@@ -992,7 +992,7 @@ pub struct SettingsDocument {
     pub autonomy: AutonomySettings,
     #[serde(default)]
     pub providers: ProvidersSettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mobile: MobileSettings,
     #[serde(default)]
     pub models: ModelPickerSettings,
@@ -2451,6 +2451,21 @@ mod tests {
             assert_eq!(doc.mobile.allow_secret_requests, expected, "{snapshot}");
             let sent = serde_json::to_value(&doc).expect("serialize settings");
             assert_eq!(sent["mobile"]["allowSecretRequests"], json!(expected));
+        }
+
+        for (mobile, account_management) in [
+            (json!(null), false),
+            (
+                json!({ "allowAccountManagement": true, "allowSecretRequests": null }),
+                true,
+            ),
+        ] {
+            let snapshot = json!({ "theme": "dark", "locale": "ko", "mobile": mobile });
+            let doc = SettingsDocument::from_snapshot_value(&snapshot);
+            assert!(!doc.mobile.allow_secret_requests, "{snapshot}");
+            assert_eq!(doc.mobile.allow_account_management, account_management);
+            assert_eq!(doc.theme.as_deref(), Some("dark"), "{snapshot}");
+            assert_eq!(doc.locale.as_deref(), Some("ko"), "{snapshot}");
         }
     }
 

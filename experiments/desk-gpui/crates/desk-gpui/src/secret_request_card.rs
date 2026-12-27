@@ -33,6 +33,12 @@ const NOT_FOUND: &str = "요청을 찾지 못했어요. 필요하면 AI에게 �
 const INVALID_VALUES: &str = "값이 비었거나 너무 길어서 저장하지 못했어요. 값을 다시 넣어 주세요.";
 const NOT_SAVED: &str = "저장하지 못했어요. 값을 다시 넣어 주세요.";
 const UNCONFIRMED: &str = "저장됐는지 확인하지 못했어요. 칸이 그대로 있으면 값을 다시 넣어 주세요.";
+const DECLINE_ALREADY_ANSWERED: &str = "이미 답한 요청이에요. 거절은 반영하지 않았어요.";
+const DECLINE_AGENT_STOPPED: &str = "AI가 멈춰서 요청이 끝났어요. 거절은 반영하지 않았어요.";
+const DECLINE_EXPIRED: &str = "시간이 지나 요청이 끝났어요. 거절은 반영하지 않았어요.";
+const NOT_DECLINED: &str = "거절을 보내지 못했어요. 다시 거절해 주세요.";
+const DECLINE_UNCONFIRMED: &str =
+    "거절됐는지 확인하지 못했어요. 칸이 그대로 있으면 다시 거절해 주세요.";
 const TOO_LONG: &str = "값이 너무 길어요. 한 칸에 16,384바이트까지 넣을 수 있어요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,6 +86,7 @@ pub struct SecretRequestLoad {
 pub struct SecretAnswerTicket {
     pub session_id: String,
     pub request_id: String,
+    pub connection_generation: u64,
     sequence: u64,
     save: bool,
 }
@@ -146,18 +153,26 @@ impl SecretRequestFailure {
         }
     }
 
-    fn notice(self) -> Option<&'static str> {
-        Some(match self {
-            Self::AlreadyAnswered => ALREADY_ANSWERED,
-            Self::AgentStopped => AGENT_STOPPED,
-            Self::Expired => EXPIRED,
-            Self::NotFound | Self::Unsupported => NOT_FOUND,
-            Self::InvalidValues => INVALID_VALUES,
-            Self::NotSaved => NOT_SAVED,
-            Self::Unconfirmed => UNCONFIRMED,
+    fn notice(self, save: bool) -> Option<&'static str> {
+        let (saving, declining) = match self {
+            Self::AlreadyAnswered => (ALREADY_ANSWERED, DECLINE_ALREADY_ANSWERED),
+            Self::AgentStopped => (AGENT_STOPPED, DECLINE_AGENT_STOPPED),
+            Self::Expired => (EXPIRED, DECLINE_EXPIRED),
+            Self::NotFound | Self::Unsupported => (NOT_FOUND, NOT_FOUND),
+            Self::InvalidValues => (INVALID_VALUES, NOT_DECLINED),
+            Self::NotSaved => (NOT_SAVED, NOT_DECLINED),
+            Self::Unconfirmed => (UNCONFIRMED, DECLINE_UNCONFIRMED),
             Self::OwnerOnly | Self::ReadOnly | Self::SignedOut => return None,
-        })
+        };
+        Some(if save { saving } else { declining })
     }
+}
+
+fn is_final(status: SecretRequestStatus) -> bool {
+    !matches!(
+        status,
+        SecretRequestStatus::Pending | SecretRequestStatus::Unknown
+    )
 }
 
 pub struct SecretDraft {
@@ -173,9 +188,16 @@ impl SecretDraft {
         }
     }
 
-    fn insert(&mut self, range_utf16: Option<Range<usize>>, text: &str) {
+    fn replaces_text(&self, range_utf16: Option<&Range<usize>>) -> bool {
+        range_utf16.map_or_else(
+            || self.buffer.is_composing() || !self.buffer.selected_range().is_empty(),
+            |range| !range.is_empty(),
+        )
+    }
+
+    fn insert(&mut self, range_utf16: Option<Range<usize>>, text: &str) -> bool {
         if matches!(text, "\n" | "\r" | "\r\n") {
-            return;
+            return false;
         }
         let mut clean = text.replace("\r\n", "\n").replace('\r', "\n");
         clean.retain(|ch| ch != '\0');
@@ -184,8 +206,22 @@ impl SecretDraft {
         } else {
             clean.as_str()
         };
+        let changed = !kept.is_empty() || self.replaces_text(range_utf16.as_ref());
         self.buffer.replace_text_in_range(range_utf16, kept);
         wipe_string(&mut clean);
+        changed
+    }
+
+    fn compose(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        selected_utf16: Option<Range<usize>>,
+    ) -> bool {
+        let changed = !text.is_empty() || self.replaces_text(range_utf16.as_ref());
+        self.buffer
+            .replace_and_mark_text_in_range(range_utf16, text, selected_utf16);
+        changed
     }
 
     fn blank(&self) -> bool {
@@ -292,6 +328,12 @@ impl Drop for SecretDraft {
     }
 }
 
+#[derive(Debug)]
+struct AnswerNotice {
+    request_id: String,
+    text: &'static str,
+}
+
 #[derive(Debug, Default)]
 pub struct SecretRequests {
     session_id: Option<String>,
@@ -306,7 +348,7 @@ pub struct SecretRequests {
     draft_owner: Option<String>,
     drafts: Vec<SecretDraft>,
     answering: Option<SecretAnswerTicket>,
-    notice: Option<&'static str>,
+    notice: Option<AnswerNotice>,
     load_failed: bool,
     latest_request: u64,
     answer_sequence: u64,
@@ -396,6 +438,7 @@ impl SecretRequests {
             },
         }
         self.settle_drafts();
+        self.drop_settled_notice();
         let pending: Vec<String> = self
             .requests
             .iter()
@@ -403,6 +446,19 @@ impl SecretRequests {
             .map(|request| request.request_id.clone())
             .collect();
         self.seen_pending.extend(pending);
+    }
+
+    fn drop_settled_notice(&mut self) {
+        let done = self.notice.as_ref().is_some_and(|notice| {
+            self.current()
+                .is_some_and(|request| request.request_id != notice.request_id)
+                || self.requests.iter().any(|request| {
+                    request.request_id == notice.request_id && is_final(self.status_of(request))
+                })
+        });
+        if done {
+            self.notice = None;
+        }
     }
 
     fn status_of(&self, request: &SecretRequest) -> SecretRequestStatus {
@@ -435,6 +491,9 @@ impl SecretRequests {
     }
 
     pub fn settled(&self) -> Option<SecretRequestStatus> {
+        if self.gate.archived {
+            return None;
+        }
         self.requests
             .iter()
             .rev()
@@ -443,12 +502,7 @@ impl SecretRequests {
                     || self.latest_turn.as_deref() == Some(request.turn_id.as_str())
             })
             .map(|request| self.status_of(request))
-            .find(|status| {
-                !matches!(
-                    status,
-                    SecretRequestStatus::Pending | SecretRequestStatus::Unknown
-                )
-            })
+            .find(|status| is_final(*status))
     }
 
     pub fn lock_reason(&self) -> Option<&'static str> {
@@ -466,7 +520,14 @@ impl SecretRequests {
         if self.accepts_input() && self.drafts.iter().any(SecretDraft::too_long) {
             return Some(TOO_LONG);
         }
-        self.notice.or(self.load_failed.then_some(LOAD_FAILED))
+        self.notice
+            .as_ref()
+            .filter(|notice| {
+                self.current()
+                    .is_none_or(|request| request.request_id == notice.request_id)
+            })
+            .map(|notice| notice.text)
+            .or(self.load_failed.then_some(LOAD_FAILED))
     }
 
     pub fn shows_anything(&self) -> bool {
@@ -483,6 +544,18 @@ impl SecretRequests {
 
     fn draft_mut(&mut self, field: usize) -> Option<&mut SecretDraft> {
         self.drafts.get_mut(field)
+    }
+
+    fn edit(&mut self, field: usize, change: impl FnOnce(&mut SecretDraft) -> bool) {
+        if self.draft_mut(field).is_some_and(change) {
+            self.notice = None;
+        }
+    }
+
+    fn select(&mut self, field: usize, change: impl FnOnce(&mut ComposerBuffer)) {
+        if let Some(draft) = self.draft_mut(field) {
+            change(&mut draft.buffer);
+        }
     }
 
     fn is_masked(&self, field: usize) -> bool {
@@ -510,12 +583,15 @@ impl SecretRequests {
         let Some(request) = self.current().filter(|_| self.accepts_input()) else {
             return false;
         };
-        let complete = request
+        request
             .fields
             .iter()
             .zip(&self.drafts)
-            .all(|(field, draft)| !draft.too_long() && (field.optional || !draft.blank()));
-        complete && self.drafts.iter().any(|draft| !draft.blank())
+            .all(|(field, draft)| !draft.too_long() && (field.optional || !draft.blank()))
+    }
+
+    fn can_save_with_enter(&self) -> bool {
+        self.can_save() && self.drafts.iter().any(|draft| !draft.blank())
     }
 
     pub fn begin_save(&mut self) -> Option<(SecretAnswerTicket, SecretRequestAnswer)> {
@@ -550,6 +626,7 @@ impl SecretRequests {
         let ticket = SecretAnswerTicket {
             session_id: self.session_id.clone()?,
             request_id: self.current()?.request_id.clone(),
+            connection_generation: self.generation,
             sequence: self.answer_sequence,
             save,
         };
@@ -577,7 +654,10 @@ impl SecretRequests {
                     self.ended.insert(ticket.request_id.clone(), status);
                 }
                 self.answer_refused = failure.lock_reason();
-                self.notice = failure.notice();
+                self.notice = failure.notice(ticket.save).map(|text| AnswerNotice {
+                    request_id: ticket.request_id.clone(),
+                    text,
+                });
             }
         }
         self.settle_drafts();

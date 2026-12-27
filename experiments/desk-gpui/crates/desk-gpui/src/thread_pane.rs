@@ -11806,11 +11806,7 @@ impl Render for ThreadPane {
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(self.secret_requests.clone())),
             );
-        } else if self
-            .secret_requests
-            .focus_handle(cx)
-            .is_focused(window)
-        {
+        } else if self.secret_requests.focus_handle(cx).is_focused(window) {
             self.focus_handle.focus(window);
         }
 

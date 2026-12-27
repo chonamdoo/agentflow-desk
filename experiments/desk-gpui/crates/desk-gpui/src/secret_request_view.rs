@@ -208,17 +208,28 @@ impl SecretRequestCard {
         self.buffer().is_some_and(ComposerBuffer::is_composing)
     }
 
-    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut super::SecretDraft)) {
-        if let Some(draft) = self.state.draft_mut(self.active_field) {
-            change(draft);
-            self.state.notice = None;
-            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-            cx.notify();
-        }
+    fn takes_keys(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window) && self.state.accepts_input()
+    }
+
+    fn edit(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut super::SecretDraft) -> bool,
+    ) {
+        self.state.edit(self.active_field, change);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn select(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ComposerBuffer)) {
+        self.state.select(self.active_field, change);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
     }
 
     fn activate(&mut self, field: usize, cx: &mut Context<Self>) {
-        self.edit(cx, |draft| draft.buffer.unmark_text());
+        self.select(cx, ComposerBuffer::unmark_text);
         self.active_field = field;
         if let Some(request) = self.state.current() {
             let above =
@@ -256,7 +267,7 @@ impl SecretRequestCard {
             cx.stop_propagation();
             return;
         }
-        if !self.focus_handle.is_focused(window) || !self.state.accepts_input() {
+        if !self.takes_keys(window) {
             return;
         }
         if crate::ime::should_guard_ime_key(self.composing(), key, None) {
@@ -265,7 +276,7 @@ impl SecretRequestCard {
         }
         match key {
             "enter" => {
-                if self.state.can_save() {
+                if self.state.can_save_with_enter() {
                     self.save(cx);
                 } else if self.active_field + 1 < self.state.drafts().len() {
                     self.activate(self.active_field + 1, cx);
@@ -276,40 +287,26 @@ impl SecretRequestCard {
                 if primary && draft.buffer.selected_range().is_empty() {
                     draft.buffer.move_home_with_select(true);
                 }
-                draft.buffer.backspace();
+                draft.buffer.backspace()
             }),
-            "delete" => self.edit(cx, |draft| {
-                draft.buffer.delete();
-            }),
+            "delete" => self.edit(cx, |draft| draft.buffer.delete()),
             "left" if !primary => {
-                self.edit(cx, |draft| draft.buffer.move_left_with_select(select));
+                self.select(cx, |buffer| buffer.move_left_with_select(select));
             }
             "right" if !primary => {
-                self.edit(cx, |draft| draft.buffer.move_right_with_select(select));
+                self.select(cx, |buffer| buffer.move_right_with_select(select));
             }
             "left" | "up" | "home" => {
-                self.edit(cx, |draft| {
-                    draft.buffer.set_selection_utf8(
-                        if select {
-                            draft.buffer.anchor_utf8()
-                        } else {
-                            0
-                        },
-                        0,
-                    );
+                self.select(cx, |buffer| {
+                    let anchor = if select { buffer.anchor_utf8() } else { 0 };
+                    buffer.set_selection_utf8(anchor, 0);
                 });
             }
             "right" | "down" | "end" => {
-                self.edit(cx, |draft| {
-                    let end = draft.buffer.text().len();
-                    draft.buffer.set_selection_utf8(
-                        if select {
-                            draft.buffer.anchor_utf8()
-                        } else {
-                            end
-                        },
-                        end,
-                    );
+                self.select(cx, |buffer| {
+                    let end = buffer.text().len();
+                    let anchor = if select { buffer.anchor_utf8() } else { end };
+                    buffer.set_selection_utf8(anchor, end);
                 });
             }
             _ => return,
@@ -317,22 +314,29 @@ impl SecretRequestCard {
         cx.stop_propagation();
     }
 
-    fn on_paste(&mut self, _: &ComposerPaste, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_keys(window) {
+            return;
+        }
         if let Some(mut text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.edit(cx, |draft| draft.insert(None, &text));
             desk_protocol::secret_requests::wipe_string(&mut text);
         }
     }
 
-    fn on_copy(&mut self, _: &ThreadCopySelection, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_copy(&mut self, _: &ThreadCopySelection, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_keys(window) {
+            return;
+        }
         self.copy_shown_selection(cx);
     }
 
-    fn on_cut(&mut self, _: &ThreadCutSelection, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_cut(&mut self, _: &ThreadCutSelection, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_keys(window) {
+            return;
+        }
         if self.copy_shown_selection(cx) {
-            self.edit(cx, |draft| {
-                draft.buffer.backspace();
-            });
+            self.edit(cx, |draft| draft.buffer.backspace());
         }
     }
 
@@ -347,8 +351,11 @@ impl SecretRequestCard {
         true
     }
 
-    fn on_select_all(&mut self, _: &ThreadSelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit(cx, |draft| draft.buffer.select_all());
+    fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_keys(window) {
+            return;
+        }
+        self.select(cx, ComposerBuffer::select_all);
     }
 
     fn byte_at(&self, field: usize, position: Point<Pixels>) -> Option<usize> {
@@ -377,16 +384,11 @@ impl SecretRequestCard {
         let masked = self.state.is_masked(field);
         let byte = self.byte_at(field, event.position).unwrap_or_default();
         let mut drag = std::mem::take(&mut self.drag);
-        self.edit(cx, |draft| {
+        self.select(cx, |buffer| {
             if masked && event.click_count > 1 {
-                draft.buffer.select_all();
+                buffer.select_all();
             } else {
-                drag.begin_click(
-                    &mut draft.buffer,
-                    byte,
-                    event.click_count,
-                    event.modifiers.shift,
-                );
+                drag.begin_click(buffer, byte, event.click_count, event.modifiers.shift);
             }
         });
         self.drag = drag;
@@ -867,7 +869,7 @@ impl EntityInputHandler for SecretRequestCard {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit(cx, |draft| draft.buffer.unmark_text());
+        self.select(cx, ComposerBuffer::unmark_text);
     }
 
     fn replace_text_in_range(
@@ -889,9 +891,7 @@ impl EntityInputHandler for SecretRequestCard {
         cx: &mut Context<Self>,
     ) {
         self.edit(cx, |draft| {
-            draft
-                .buffer
-                .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+            draft.compose(range_utf16, new_text, new_selected_range)
         });
     }
 

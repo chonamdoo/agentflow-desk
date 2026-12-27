@@ -7928,7 +7928,7 @@ impl DeskApp {
         let gate = SecretRequestGate {
             connected: self.surface_state.connection.connected,
             signed_out: self.backend.is_session_revoked(),
-            archived: self.thread_pane.read(cx).session_archived,
+            archived: self.thread_pane.read(cx).is_session_archived(),
             read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
             full_stop: self.bots_estop,
             host_hold: self.surface_state.host_mode.mode != HostMode::Normal,

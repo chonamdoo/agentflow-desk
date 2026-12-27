@@ -17,7 +17,13 @@ fn write_executable(path: &Path, content: &str) {
 
 fn write_fake_clis(root: &Path, bin: &Path) {
     fs::create_dir_all(bin).expect("create fake bin dir");
-    for (name, client_request_id) in [("first", "ask-1"), ("second", "ask-2")] {
+    let mail = json!({ "name": "mail", "label": "이메일", "secret": false, "optional": true });
+    let key = json!({ "name": "key", "label": "API 키", "secret": true, "optional": false });
+    for (name, client_request_id, fields) in [
+        ("first", "ask-1", json!([key, mail])),
+        ("second", "ask-2", json!([key, mail])),
+        ("third", "ask-3", json!([mail])),
+    ] {
         let call = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -30,10 +36,7 @@ fn write_fake_clis(root: &Path, bin: &Path) {
                     "url": "https://store.example.com/keys",
                     "timeoutMs": 60000,
                     "clientRequestId": client_request_id,
-                    "fields": [
-                        { "name": "key", "label": "API 키", "secret": true, "optional": false },
-                        { "name": "mail", "label": "이메일", "secret": false, "optional": true }
-                    ]
+                    "fields": fields
                 }
             }
         });
@@ -53,7 +56,7 @@ done
 if [ -n "$config" ]; then
   url=$(tr -d '\n' < "$config" | sed -E 's/.*"url" *: *"([^"]*)".*/\1/')
   auth=$(tr -d '\n' < "$config" | sed -E 's/.*"Authorization" *: *"([^"]*)".*/\1/')
-  for name in first second; do
+  for name in first second third; do
     /usr/bin/curl -s --max-time 60 -X POST "$url" -H "Authorization: $auth" -H 'Content-Type: application/json' \
       -H 'Accept: application/json, text/event-stream' --data-binary @"ROOT/$name.json" > "ROOT/$name.part"
     mv "ROOT/$name.part" "ROOT/$name.log"
@@ -331,6 +334,18 @@ async fn secret_request_is_answered_once_and_the_mobile_setting_persists_on_the_
     )
     .await;
 
+    let third = next_pending(&client, session_id).await;
+    assert!(third.fields.iter().all(|field| field.optional));
+    let empty = client
+        .answer_secret_request(
+            session_id,
+            &third.request_id,
+            SecretRequestAnswer::Save(SecretRequestValues::default()),
+        )
+        .await
+        .expect("save with every optional field left empty");
+    assert_eq!(empty.status, SecretRequestStatus::Saved);
+
     let first_tool = wait_for_file(&root.join("first.log")).await;
     assert!(first_tool.contains("secret-ref:"), "{first_tool}");
     let second_tool = wait_for_file(&root.join("second.log")).await;
@@ -359,7 +374,11 @@ async fn secret_request_is_answered_once_and_the_mobile_setting_persists_on_the_
             .iter()
             .map(|request| request.status)
             .collect::<Vec<_>>(),
-        [SecretRequestStatus::Saved, SecretRequestStatus::Declined]
+        [
+            SecretRequestStatus::Saved,
+            SecretRequestStatus::Declined,
+            SecretRequestStatus::Saved
+        ]
     );
     realtime.shutdown().await;
     assert_no_plaintext_on_disk(&root.join("data"));

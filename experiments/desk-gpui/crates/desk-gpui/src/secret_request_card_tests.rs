@@ -2,6 +2,7 @@ use desk_protocol::DeskError;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::composer::ComposerDragState;
 
 const PLAINTEXT: &str = "typed-plaintext-must-not-leak";
 
@@ -327,4 +328,111 @@ fn pasted_keys_keep_their_lines_and_long_values_are_refused() {
     state.drafts[0].insert(None, &"x".repeat(SECRET_VALUE_MAX_BYTES));
     assert!(!state.can_save());
     assert_eq!(state.notice(), Some(TOO_LONG));
+}
+
+#[test]
+fn a_request_with_only_optional_fields_can_be_saved_empty() {
+    let mut row = request("a", "pending");
+    for field in &mut row.fields {
+        field.optional = true;
+    }
+    let mut state = opened(vec![row]);
+    assert!(state.can_save());
+    assert!(!state.can_save_with_enter());
+    let (_, answer) = state.begin_save().expect("save");
+    let SecretRequestAnswer::Save(values) = &answer else {
+        panic!("save must carry values");
+    };
+    assert_eq!(values.len(), 0);
+}
+
+#[test]
+fn a_failed_answer_is_explained_only_beside_its_own_request() {
+    let mut state = typed();
+    let (ticket, _) = state.begin_save().expect("save");
+    let load = state
+        .answered(&ticket, Err(SecretRequestFailure::Unconfirmed))
+        .expect("reload");
+    assert_eq!(state.notice(), Some(UNCONFIRMED));
+    state.loaded(&load, Ok(vec![request("a", "saved")]));
+    assert_eq!(state.settled(), Some(SecretRequestStatus::Saved));
+    assert_eq!(state.notice(), None);
+
+    let mut state = opened(vec![request("a", "pending"), request("b", "pending")]);
+    state.drafts[0].insert(None, PLAINTEXT);
+    let (ticket, _) = state.begin_save().expect("save");
+    let load = state
+        .answered(&ticket, Err(http(409, "already_answered")))
+        .expect("reload");
+    assert_eq!(state.current().map(|r| r.request_id.as_str()), Some("b"));
+    assert_eq!(state.notice(), None);
+    state.loaded(&load, Ok(vec![request("b", "pending")]));
+    let load = state.reload_for("s-1").expect("reload");
+    state.loaded(&load, Ok(vec![request("b", "saved")]));
+    assert!(state.current().is_none());
+    assert_eq!(state.notice(), None);
+}
+
+#[test]
+fn a_failure_notice_stays_until_the_text_really_changes() {
+    let failed = || {
+        let mut state = typed();
+        let (ticket, _) = state.begin_save().expect("save");
+        state.answered(&ticket, Err(SecretRequestFailure::NotSaved));
+        assert_eq!(state.notice(), Some(NOT_SAVED));
+        state
+    };
+    let mut state = failed();
+    state.select(0, |buffer| {
+        ComposerDragState::default().begin_click(buffer, 0, 1, false);
+    });
+    state.select(0, ComposerBuffer::unmark_text);
+    state.select(0, ComposerBuffer::select_all);
+    state.select(0, |buffer| buffer.move_left_with_select(true));
+    state.edit(0, |draft| draft.buffer.backspace());
+    state.edit(0, |draft| draft.insert(None, "\n"));
+    state.edit(0, |draft| draft.compose(None, "", None));
+    assert_eq!(state.notice(), Some(NOT_SAVED));
+
+    state.edit(0, |draft| draft.insert(None, "k"));
+    assert_eq!(state.notice(), None);
+
+    let mut state = failed();
+    state.edit(0, |draft| draft.compose(None, "ㅎ", None));
+    assert_eq!(state.notice(), None);
+
+    let mut state = failed();
+    state.sync(Some("s-2"), 1, online(), None);
+    assert_eq!(state.notice(), None);
+}
+
+#[test]
+fn a_failed_decline_does_not_talk_about_saving() {
+    for (failure, expected) in [
+        (http(409, "already_answered"), DECLINE_ALREADY_ANSWERED),
+        (http(409, "agent_stopped"), DECLINE_AGENT_STOPPED),
+        (http(409, "expired"), DECLINE_EXPIRED),
+        (http(500, "store_failed"), NOT_DECLINED),
+        (SecretRequestFailure::Unconfirmed, DECLINE_UNCONFIRMED),
+    ] {
+        let mut state = typed();
+        let (ticket, _) = state.begin_decline().expect("decline");
+        state.answered(&ticket, Err(failure));
+        assert_eq!(state.notice(), Some(expected), "{failure:?}");
+        assert!(!expected.contains("저장"));
+    }
+}
+
+#[test]
+fn an_archived_session_hides_the_settled_line() {
+    let mut state = opened(vec![request("a", "saved")]);
+    state.sync(Some("s-1"), 1, online(), Some("turn-a"));
+    assert_eq!(state.settled(), Some(SecretRequestStatus::Saved));
+    let gate = SecretRequestGate {
+        archived: true,
+        ..online()
+    };
+    state.sync(Some("s-1"), 1, gate, Some("turn-a"));
+    assert_eq!(state.settled(), None);
+    assert!(!state.shows_anything());
 }

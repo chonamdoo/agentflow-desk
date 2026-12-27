@@ -4529,8 +4529,8 @@ impl BackendController {
         ticket: SecretAnswerTicket,
         answer: desk_protocol::SecretRequestAnswer,
     ) {
-        let (client, tx) = self.scoped_client();
-        let Some(client) = client else {
+        let tx = self.scoped_tx(ticket.connection_generation);
+        let Some(client) = self.client_for_view(ticket.connection_generation) else {
             let _ = tx.try_send(BackendMsg::SecretRequestAnswered {
                 ticket,
                 result: Err(SecretRequestFailure::NotSaved),
@@ -16762,6 +16762,57 @@ mod tests {
                 ..
             }) if project_id == "p-on"
         ));
+    }
+
+    #[test]
+    fn secret_request_answer_is_never_sent_to_a_replacement_connection() {
+        use crate::secret_request_card::{SecretRequestGate, SecretRequests};
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let client = DeskClient::new(DeskConfig::new(server, "t".repeat(32)).unwrap()).unwrap();
+        let answer = |generation: u64| {
+            let gate = SecretRequestGate {
+                connected: true,
+                visible: true,
+                ..SecretRequestGate::default()
+            };
+            let mut card = SecretRequests::default();
+            let load = card.sync(Some("s-1"), generation, gate, None).unwrap();
+            let request = serde_json::from_value(serde_json::json!({
+                "requestId": "a",
+                "sessionId": "s-1",
+                "turnId": "turn-a",
+                "label": "배포 키",
+                "reason": "",
+                "fields": [{ "name": "key", "label": "API 키" }],
+                "status": "pending",
+                "templateId": "af.secret.request"
+            }))
+            .unwrap();
+            card.loaded(&load, Ok(vec![request]));
+            let (ticket, answer) = card.begin_decline().unwrap();
+            assert_eq!(ticket.connection_generation, generation);
+            backend.answer_secret_request(ticket, answer);
+            runtime.block_on(async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            });
+            listener.accept().is_ok()
+        };
+        let old = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let new = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        assert!(!answer(old));
+        assert!(rx.try_recv().is_err());
+        assert!(answer(new));
     }
 
     #[test]
