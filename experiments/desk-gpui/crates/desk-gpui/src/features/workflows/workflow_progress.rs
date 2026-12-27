@@ -542,7 +542,7 @@ mod tests {
     fn records() -> WorkflowRecords {
         let snap: Snapshot = serde_json::from_value(json!({"seq":3,"runner":{"state":"connected"},
             "projects":[{"id":"p","path":"/p","name":"프로젝트"},{"id":"q","path":"/q","name":"다른 프로젝트"}],
-            "sessions":[{"id":"s","projectId":"p","af_run":"r","status":"completed"},{"id":"t","projectId":"q","af_run":"r","status":"running"},{"id":"unbound","projectId":"p","status":"running"}],
+            "sessions":[{"id":"s","projectId":"p","afRun":"r","status":"completed"},{"id":"t","projectId":"q","afRun":"r","status":"running"},{"id":"unbound","projectId":"p","status":"running"}],
             "af":{"projects":[{"id":"p","path":"/p","runs":[{"run":"r","card_state":"BLOCKED","waiting_on":"human_approval","attempt":{"task":"review","n":2}}]}],
             "runs":[{"run":"r","project":"q","card_state":"MERGED"}]}})).unwrap();
         snap.into()
@@ -655,7 +655,7 @@ mod tests {
             "seq": 4,
             "runner": { "state": "connected" },
             "projects": [{ "id": "p", "path": "/p", "name": "프로젝트" }],
-            "sessions": [{ "id": "s", "projectId": "p", "af_run": "r", "status": "running" }],
+            "sessions": [{ "id": "s", "projectId": "p", "afRun": "r", "status": "running" }],
             "af": {
                 "projects": [{
                     "id": "p",

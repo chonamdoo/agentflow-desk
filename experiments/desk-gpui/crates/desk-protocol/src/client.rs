@@ -1093,6 +1093,54 @@ impl DeskClient {
         parse_work_items_response(value)
     }
 
+    pub async fn create_session_work_item(
+        &self,
+        session_id: &str,
+        title: &str,
+        verbatim_constraint: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
+        let url = self.session_url(session_id, "work-items")?;
+        let mut body = serde_json::Map::new();
+        body.insert("title".to_string(), serde_json::json!(title));
+        if let Some(constraint) = verbatim_constraint.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(
+                "verbatimConstraint".to_string(),
+                serde_json::json!(constraint),
+            );
+        }
+        if let Some(key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("idempotencyKey".to_string(), serde_json::json!(key));
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::Value::Object(body))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let value: serde_json::Value = decode_json_response(response).await?;
+        parse_work_items_response(value)
+    }
+
+    pub async fn get_session_work_item_history(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::transcript::SessionWorkItemHistoryResponse, DeskError> {
+        let mut url = self.session_url(session_id, "work-items")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base URL cannot be a base".to_string()))?
+            .push("history");
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let value: serde_json::Value = decode_json_response(response).await?;
+        parse_work_item_history_response(value)
+    }
+
     /// Calls `PATCH /api/sessions/:id/work-items/:item_id` to transition status and optional completion evidence.
     pub async fn transition_session_work_item(
         &self,
@@ -1100,23 +1148,24 @@ impl DeskClient {
         item_id: &str,
         status: &str,
         evidence_ref: Option<&str>,
+        expected_revision: i64,
     ) -> Result<crate::transcript::SessionWorkItemsResponse, DeskError> {
         let mut url = self.session_url(session_id, "work-items")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base URL cannot be a base".to_string()))?
             .push(item_id);
-        let body = match evidence_ref {
-            Some(evidence) => serde_json::json!({
-                "status": status,
-                "evidenceRef": evidence,
-            }),
-            None => serde_json::json!({
-                "status": status,
-            }),
-        };
+        let mut body = serde_json::Map::new();
+        body.insert("status".to_string(), serde_json::json!(status));
+        body.insert(
+            "expectedRevision".to_string(),
+            serde_json::json!(expected_revision),
+        );
+        if let Some(evidence) = evidence_ref {
+            body.insert("evidenceRef".to_string(), serde_json::json!(evidence));
+        }
         let response = self
             .authorized_request(Method::PATCH, url)?
-            .json(&body)
+            .json(&serde_json::Value::Object(body))
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -2166,6 +2215,23 @@ fn parse_work_items_response(
         })?),
     };
     Ok(crate::transcript::SessionWorkItemsResponse { work_items, seq })
+}
+
+fn parse_work_item_history_response(
+    value: serde_json::Value,
+) -> Result<crate::transcript::SessionWorkItemHistoryResponse, DeskError> {
+    let history_val = value.get("history").ok_or_else(|| {
+        DeskError::Protocol(
+            "work-items history response missing required 'history' array".to_string(),
+        )
+    })?;
+    if !history_val.is_array() {
+        return Err(DeskError::Protocol(
+            "work-items history response 'history' field must be an array".to_string(),
+        ));
+    }
+    let history = serde_json::from_value(history_val.clone()).map_err(DeskError::Decode)?;
+    Ok(crate::transcript::SessionWorkItemHistoryResponse { history })
 }
 
 #[cfg(test)]
@@ -3987,13 +4053,25 @@ mod tests {
         assert_eq!(loaded.seq, Some(12));
 
         let non_array_err = client
-            .transition_session_work_item("s-wi", "wi-1", "verified_done", Some("user_confirmed"))
+            .transition_session_work_item(
+                "s-wi",
+                "wi-1",
+                "verified_done",
+                Some("user_confirmed"),
+                1,
+            )
             .await
             .unwrap_err();
         assert!(matches!(non_array_err, DeskError::Protocol(_)));
 
         let transitioned = client
-            .transition_session_work_item("s-wi", "wi-1", "verified_done", Some("user_confirmed"))
+            .transition_session_work_item(
+                "s-wi",
+                "wi-1",
+                "verified_done",
+                Some("user_confirmed"),
+                1,
+            )
             .await
             .unwrap();
         assert_eq!(transitioned.work_items.len(), 1);
