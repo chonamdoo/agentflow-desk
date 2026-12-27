@@ -27,7 +27,7 @@ use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{SCOPE_MOBILE_STANDARD, run_db};
 use crate::human_checks::ask;
-use crate::human_checks::ask::fail_request_and_notify;
+use crate::human_checks::ask::fail_unsent_request_and_notify;
 use crate::mcp_schema_compat::is_class_b_off;
 use crate::routes_batch3::sessions_inbox_orch::{
     dispatch_session_turn_action, session_turn_error_response,
@@ -443,15 +443,19 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
             if !existing
                 && (resp.status().is_client_error()
                     || resp.status() == StatusCode::SERVICE_UNAVAILABLE)
-            {
-                let _ = fail_request_and_notify(
+                && let Err(err) = fail_unsent_request_and_notify(
                     ctx.db,
                     ctx.realtime,
                     &session.id,
                     &req.id,
                     "요청을 보내지 못해 확인 목록을 만들지 못했어요.",
                 )
-                .await;
+                .await
+            {
+                eprintln!(
+                    "human_checks fail_unsent failed for {}/{}: {err}",
+                    session.id, req.id
+                );
             }
             return resp;
         }
@@ -560,14 +564,60 @@ async fn handle_put_result(session_id: &str, check_id: &str, ctx: &Batch3Context
     )
 }
 
-async fn load_ask_fix_target(
+enum AskFixPlan {
+    AlreadyDone(HumanCheckRequestRecord),
+    Send {
+        check: HumanCheckItemRecord,
+        result: HumanCheckResultRecord,
+    },
+}
+
+async fn load_ask_fix_plan(
     db: &Arc<DeskDb>,
     session_id: &str,
     check_id: &str,
-    req: &HumanCheckRequestRecord,
-) -> Result<(HumanCheckItemRecord, HumanCheckResultRecord), DbError> {
-    let (sid, cid, target_seq) = (session_id.to_string(), check_id.to_string(), req.result_seq);
+    request_id: &str,
+) -> Result<AskFixPlan, DbError> {
+    let (sid, cid, rid) = (
+        session_id.to_string(),
+        check_id.to_string(),
+        request_id.to_string(),
+    );
     run_db(db, move |db| {
+        db.ensure_session_writable(&sid)?;
+        if let Some(existing) = db.get_human_check_ask_fix_request(&sid, &rid)? {
+            if existing.check_id.as_deref() != Some(cid.as_str()) {
+                return Err(DbError::Conflict {
+                    code: "human_check_request_conflict",
+                    message: "같은 요청 식별자를 다른 확인 항목에 쓸 수 없어요".to_string(),
+                });
+            }
+            if existing.status != HumanCheckRequestStatus::Waiting {
+                return Ok(AskFixPlan::AlreadyDone(existing));
+            }
+            let view = db.get_human_check_item(&sid, &cid)?;
+            let Some(latest) = view
+                .result
+                .filter(|r| r.result == HumanCheckVerdict::Differs)
+            else {
+                return Err(DbError::Conflict {
+                    code: "check_not_differs",
+                    message: "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요".to_string(),
+                });
+            };
+            if let Some(seq) = existing.result_seq
+                && latest.seq != seq
+            {
+                return Err(DbError::Conflict {
+                    code: "check_not_differs",
+                    message: "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요".to_string(),
+                });
+            }
+            return Ok(AskFixPlan::Send {
+                check: view.item,
+                result: latest,
+            });
+        }
         let view = db.get_human_check_item(&sid, &cid)?;
         let Some(latest) = view
             .result
@@ -578,15 +628,10 @@ async fn load_ask_fix_target(
                 message: "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요".to_string(),
             });
         };
-        if let Some(seq) = target_seq
-            && latest.seq != seq
-        {
-            return Err(DbError::Conflict {
-                code: "check_not_differs",
-                message: "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요".to_string(),
-            });
-        }
-        Ok((view.item, latest))
+        Ok(AskFixPlan::Send {
+            check: view.item,
+            result: latest,
+        })
     })
     .await
 }
@@ -596,32 +641,11 @@ async fn handle_ask_fix(session_id: &str, check_id: &str, ctx: &Batch3Context<'_
         Ok(tuple) => tuple,
         Err(resp) => return *resp,
     };
-    let (sid, cid) = (session.id.clone(), check_id.to_string());
-    let outcome = match run_db(ctx.db, move |db| {
-        db.reserve_human_check_ask_fix(&sid, &cid, &request_id)
-    })
-    .await
+    let (check, result) = match load_ask_fix_plan(ctx.db, &session.id, check_id, &request_id).await
     {
-        Ok(o) => o,
+        Ok(AskFixPlan::AlreadyDone(req)) => return reply_duplicate(ctx, &req),
+        Ok(AskFixPlan::Send { check, result }) => (check, result),
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
-    };
-    let (req, check, result, existing) = match outcome {
-        ReserveHumanCheckAskFixOutcome::Reserved {
-            request,
-            check,
-            result,
-        } => (request, *check, *result, false),
-        ReserveHumanCheckAskFixOutcome::Existing(req)
-            if req.status != HumanCheckRequestStatus::Waiting =>
-        {
-            return reply_duplicate(ctx, &req);
-        }
-        ReserveHumanCheckAskFixOutcome::Existing(req) => {
-            match load_ask_fix_target(ctx.db, &session.id, check_id, &req).await {
-                Ok((check, result)) => (req, check, result, true),
-                Err(err) => return db_error_response(err, &ctx.as_batch1()),
-            }
-        }
     };
     let attachments = if result.attachment_ids.is_empty() {
         Vec::new()
@@ -639,6 +663,29 @@ async fn handle_ask_fix(session_id: &str, check_id: &str, ctx: &Batch3Context<'_
             Ok(v) => v,
             Err(err) => return db_error_response(err, &ctx.as_batch1()),
         }
+    };
+    let (sid_r, cid_r, req_id_r, expected_seq) = (
+        session.id.clone(),
+        check_id.to_string(),
+        request_id,
+        Some(result.seq),
+    );
+    let outcome = match run_db(ctx.db, move |db| {
+        db.reserve_human_check_ask_fix_expected(&sid_r, &cid_r, &req_id_r, expected_seq)
+    })
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    let (req, existing) = match outcome {
+        ReserveHumanCheckAskFixOutcome::Reserved { request, .. } => (request, false),
+        ReserveHumanCheckAskFixOutcome::Existing(req)
+            if req.status != HumanCheckRequestStatus::Waiting =>
+        {
+            return reply_duplicate(ctx, &req);
+        }
+        ReserveHumanCheckAskFixOutcome::Existing(req) => (req, true),
     };
     let mut input = json!({ "text": format_ask_fix_prompt(&check, &result, attachments.len()) });
     if !attachments.is_empty() {

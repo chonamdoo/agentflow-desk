@@ -737,6 +737,25 @@ impl DeskDb {
         request_row_id: &str,
         reason: &str,
     ) -> Result<HumanCheckRequestUpdate, DbError> {
+        self.fail_human_check_request_inner(session_id, request_row_id, reason, false)
+    }
+
+    pub fn fail_unsent_human_check_request(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+        reason: &str,
+    ) -> Result<HumanCheckRequestUpdate, DbError> {
+        self.fail_human_check_request_inner(session_id, request_row_id, reason, true)
+    }
+
+    fn fail_human_check_request_inner(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+        reason: &str,
+        require_unsent: bool,
+    ) -> Result<HumanCheckRequestUpdate, DbError> {
         let trimmed = req_text(
             reason,
             0,
@@ -753,6 +772,18 @@ impl DeskDb {
                     changed: false,
                     event_seq: None,
                 });
+            }
+            if require_unsent && existing.kind == HumanCheckRequestKind::List {
+                let cmid = existing.client_message_id();
+                if lookup_item_turn_state(tx, session_id, &cmid)?.is_some()
+                    || has_queued_message(tx, session_id, &cmid)?
+                {
+                    return Ok(HumanCheckRequestUpdate {
+                        request: existing,
+                        changed: false,
+                        event_seq: None,
+                    });
+                }
             }
             mark_request_failed(tx, session_id, request_row_id, reason_text, &now_iso())?;
             let request = require_request(tx, session_id, request_row_id)?;
@@ -894,11 +925,24 @@ impl DeskDb {
         })
     }
 
-    pub fn reserve_human_check_ask_fix(
+    pub fn get_human_check_ask_fix_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<HumanCheckRequestRecord>, DbError> {
+        let req_id = normalize_request_id(request_id)?;
+        self.with_conn(|conn| {
+            get_session_on_conn(conn, session_id)?;
+            request_by_key(conn, session_id, HumanCheckRequestKind::AskFix, &req_id)
+        })
+    }
+
+    pub fn reserve_human_check_ask_fix_expected(
         &self,
         session_id: &str,
         check_id: &str,
         request_id: &str,
+        expected_result_seq: Option<i64>,
     ) -> Result<ReserveHumanCheckAskFixOutcome, DbError> {
         let req_id = normalize_request_id(request_id)?;
         self.with_write_tx(|tx| {
@@ -912,17 +956,51 @@ impl DeskDb {
                         "같은 요청 식별자를 다른 확인 항목에 쓸 수 없어요",
                     ));
                 }
+                if existing.status == HumanCheckRequestStatus::Waiting {
+                    let Some(latest) = latest_result(tx, session_id, check_id)?
+                        .filter(|r| r.result == HumanCheckVerdict::Differs)
+                    else {
+                        return Err(conflict(
+                            "check_not_differs",
+                            "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요",
+                        ));
+                    };
+                    if let Some(target_seq) = existing.result_seq
+                        && latest.seq != target_seq
+                    {
+                        return Err(conflict(
+                            "check_not_differs",
+                            "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요",
+                        ));
+                    }
+                    if let Some(exp_seq) = expected_result_seq
+                        && latest.seq != exp_seq
+                    {
+                        return Err(conflict(
+                            "check_not_differs",
+                            "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요",
+                        ));
+                    }
+                }
                 return Ok(ReserveHumanCheckAskFixOutcome::Existing(existing));
             }
             let check = require_item(tx, session_id, check_id)?;
-            let Some(result) =
-                latest_result(tx, session_id, check_id)?.filter(|r| r.result == HumanCheckVerdict::Differs)
+            let Some(result) = latest_result(tx, session_id, check_id)?
+                .filter(|r| r.result == HumanCheckVerdict::Differs)
             else {
                 return Err(conflict(
                     "check_not_differs",
                     "가장 새 확인 결과가 다를 때만 다시 시킬 수 있어요",
                 ));
             };
+            if let Some(exp_seq) = expected_result_seq
+                && result.seq != exp_seq
+            {
+                return Err(conflict(
+                    "check_not_differs",
+                    "확인 결과가 바뀌어 다시 시키기를 새로 눌러 주세요",
+                ));
+            }
             let (id, now) = (new_uuid(), now_iso());
             tx.execute(
                 "INSERT INTO session_human_check_requests (id, session_id, kind, request_id, check_id, result_seq, status, created_at, updated_at) VALUES (?1, ?2, 'ask_fix', ?3, ?4, ?5, 'waiting', ?6, ?6)",
@@ -1186,7 +1264,7 @@ mod tests {
         )
         .expect("append matches");
         assert!(matches!(
-            db.reserve_human_check_ask_fix("s-hc", &c0, "fix-bad"),
+            db.reserve_human_check_ask_fix_expected("s-hc", &c0, "fix-bad", None),
             Err(DbError::Conflict {
                 code: "check_not_differs",
                 ..
@@ -1205,7 +1283,7 @@ mod tests {
         )
         .expect("append differs");
         let ReserveHumanCheckAskFixOutcome::Reserved { request: fix, .. } = db
-            .reserve_human_check_ask_fix("s-hc", &c0, "fix-1")
+            .reserve_human_check_ask_fix_expected("s-hc", &c0, "fix-1", None)
             .expect("reserve fix")
         else {
             panic!("expected reserved");
@@ -1246,7 +1324,7 @@ mod tests {
         ));
         assert!(matches!(
             reopened
-                .reserve_human_check_ask_fix("s-hc", &c0, "fix-1")
+                .reserve_human_check_ask_fix_expected("s-hc", &c0, "fix-1", None)
                 .expect("replay fix"),
             ReserveHumanCheckAskFixOutcome::Existing(_)
         ));
@@ -1441,6 +1519,121 @@ mod tests {
         };
         assert_eq!(status_of(&r_recent.id), "waiting");
         assert_eq!(status_of(&r_old.id), "failed");
+    }
+
+    #[test]
+    fn fail_unsent_skips_dispatched_and_ask_fix_rechecks_expected_seq() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        seed_session(&db, "s-r3");
+        let reserve = |rid: &str| match db
+            .reserve_human_check_list_request("s-r3", rid)
+            .expect("reserve")
+        {
+            ReserveHumanCheckListOutcome::Reserved(r) => r,
+            other => panic!("expected reserved, got {other:?}"),
+        };
+        let (r_unsent, r_queued) = (reserve("unsent"), reserve("queued"));
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO queued_messages (id, session_id, input, created_at) VALUES ('qm-r3', 's-r3', ?1, 't')",
+                [json!({ "clientMessageId": r_queued.client_message_id() }).to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("seed queued");
+        let u_queued = db
+            .fail_unsent_human_check_request("s-r3", &r_queued.id, "err")
+            .expect("fail_unsent queued");
+        assert!(!u_queued.changed);
+        assert_eq!(u_queued.request.status, HumanCheckRequestStatus::Waiting);
+        let u_unsent = db
+            .fail_unsent_human_check_request("s-r3", &r_unsent.id, "err")
+            .expect("fail_unsent unsent");
+        assert!(u_unsent.changed);
+        assert_eq!(u_unsent.request.status, HumanCheckRequestStatus::Failed);
+
+        let StoreHumanCheckListOutcome::Stored { list, .. } = db
+            .store_human_check_list(
+                "s-r3",
+                &r_queued.id,
+                &[NewHumanCheckItem {
+                    question: "동시 수정 검사".into(),
+                    how: None,
+                    device: None,
+                }],
+            )
+            .expect("store list")
+        else {
+            panic!("expected stored");
+        };
+        let cid = list.items[0].item.id.clone();
+        let d1 = db
+            .append_human_check_result_with_artifacts(
+                &res(
+                    "s-r3",
+                    &cid,
+                    HumanCheckVerdict::Differs,
+                    Some("첫 실패"),
+                    &[],
+                    HumanCheckApprovedByKind::DesktopOwner,
+                ),
+                &[],
+            )
+            .expect("d1");
+        db.append_human_check_result_with_artifacts(
+            &res(
+                "s-r3",
+                &cid,
+                HumanCheckVerdict::Matches,
+                Some("통과"),
+                &[],
+                HumanCheckApprovedByKind::DesktopOwner,
+            ),
+            &[],
+        )
+        .expect("m1");
+        assert!(matches!(
+            db.reserve_human_check_ask_fix_expected("s-r3", &cid, "fix-stale", Some(d1.result.seq)),
+            Err(DbError::Conflict {
+                code: "check_not_differs",
+                ..
+            })
+        ));
+        let d2 = db
+            .append_human_check_result_with_artifacts(
+                &res(
+                    "s-r3",
+                    &cid,
+                    HumanCheckVerdict::Differs,
+                    Some("새 실패"),
+                    &[],
+                    HumanCheckApprovedByKind::DesktopOwner,
+                ),
+                &[],
+            )
+            .expect("d2");
+        assert!(matches!(
+            db.reserve_human_check_ask_fix_expected(
+                "s-r3",
+                &cid,
+                "fix-old-seq",
+                Some(d1.result.seq)
+            ),
+            Err(DbError::Conflict {
+                code: "check_not_differs",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.reserve_human_check_ask_fix_expected(
+                "s-r3",
+                &cid,
+                "fix-cur-seq",
+                Some(d2.result.seq)
+            )
+            .expect("reserve current"),
+            ReserveHumanCheckAskFixOutcome::Reserved { .. }
+        ));
     }
 
     #[test]

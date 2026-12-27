@@ -309,6 +309,7 @@ pub fn build_ask_fix_attachments_json(
         out.push(json!({
             "id": art.id, "type": "image", "kind": "image", "name": art.name,
             "mimeType": art.media_type, "mediaType": art.media_type, "sizeBytes": meta.len(),
+            "sha256": expected_sha,
             "path": path.to_string_lossy(), "source": { "type": "artifact", "artifactId": art.id },
         }));
     }

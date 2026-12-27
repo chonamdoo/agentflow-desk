@@ -238,6 +238,28 @@ pub async fn fail_request_and_notify(
     Ok(update.changed)
 }
 
+pub async fn fail_unsent_request_and_notify(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+    request_row_id: &str,
+    reason: &str,
+) -> Result<bool, DbError> {
+    let (sid, rid, reason) = (
+        session_id.to_string(),
+        request_row_id.to_string(),
+        reason.to_string(),
+    );
+    let update = run_db(db, move |db| {
+        db.fail_unsent_human_check_request(&sid, &rid, &reason)
+    })
+    .await?;
+    if update.event_seq.is_some() {
+        sync_db_events_and_notify(db, realtime).await;
+    }
+    Ok(update.changed)
+}
+
 pub struct AskTurn {
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
@@ -268,12 +290,12 @@ impl AskTurn {
         }))
     }
 
-    pub async fn complete(mut self, reply_text: &str) -> Result<bool, DbError> {
-        self.done = true;
-        if is_class_b_off() {
+    pub async fn complete(&mut self, reply_text: &str) -> Result<bool, DbError> {
+        if self.done || is_class_b_off() {
+            self.done = true;
             return Ok(false);
         }
-        match parse_human_check_block(reply_text) {
+        let outcome = match parse_human_check_block(reply_text) {
             Ok(items) => {
                 save_list_and_notify(
                     &self.db,
@@ -294,7 +316,11 @@ impl AskTurn {
                 )
                 .await
             }
+        };
+        if outcome.is_ok() {
+            self.done = true;
         }
+        outcome
     }
 }
 
@@ -356,5 +382,27 @@ mod tests {
             }
         }
         assert!(!ASK_USER_MESSAGE.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn ask_turn_complete_keeps_done_false_on_db_error() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let rt = Arc::new(Batch4State::default());
+        let mut ask_turn = AskTurn {
+            db,
+            realtime: rt,
+            session_id: "missing-session".to_string(),
+            request_row_id: "missing-req".to_string(),
+            done: false,
+        };
+        let res = ask_turn
+            .complete("```human-check\n{\"items\":[{\"question\":\"확인\"}]}\n```")
+            .await;
+        assert!(res.is_err());
+        assert!(!ask_turn.done);
+        ask_turn.done = true;
     }
 }

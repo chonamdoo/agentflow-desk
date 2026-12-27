@@ -745,17 +745,44 @@ async fn human_checks_disabled_double_slash_mobile_scope_stale_ask_fix_and_tampe
         .expect("att_id")
         .to_string();
     let art = db.get_artifact(&att_id).expect("artifact");
-    fs::write(data_dir.join(&art.path), b"tampered-bytes-not-original").expect("tamper");
-    let tampered = af_desk_server::human_checks::records::build_ask_fix_attachments_json(
-        &db,
-        &data_dir,
-        &sid_a,
-        &[att_id],
+    let art_path = data_dir.join(&art.path);
+    let orig_bytes = fs::read(&art_path).expect("read original");
+    let tampered_bytes: Vec<u8> = orig_bytes.iter().map(|b| b ^ 0xFF).collect();
+    assert_eq!(tampered_bytes.len(), orig_bytes.len());
+    assert_ne!(tampered_bytes, orig_bytes);
+    fs::write(&art_path, &tampered_bytes).expect("tamper same size");
+
+    let (st, tampered_http) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_a}/human-checks/{check_id}/ask-fix"),
+        Some(json!({ "requestId": "tampered-fix-1" })),
+    )
+    .await;
+    assert!(
+        !st.is_success(),
+        "same-size tampered photo must reject HTTP ask-fix: {st} {tampered_http}"
     );
-    assert!(tampered.is_err(), "tampered attachment must fail closed");
+    assert_eq!(call_count(&fake_state), 0);
+
+    let rehydrated = af_desk_server::chat_attachments::rehydrate_saved_attachments(
+        &[json!({
+            "id": art.id,
+            "path": art_path.to_string_lossy(),
+            "mimeType": art.media_type,
+            "sizeBytes": orig_bytes.len(),
+            "sha256": art.sha256,
+        })],
+        &data_dir,
+        Some(&db),
+    );
+    assert!(
+        rehydrated.is_empty(),
+        "rehydrate_saved_attachments must drop same-size tampered file"
+    );
 
     let af_desk_db::human_checks::ReserveHumanCheckAskFixOutcome::Reserved { .. } = db
-        .reserve_human_check_ask_fix(&sid_a, &check_id, "waiting-fix-1")
+        .reserve_human_check_ask_fix_expected(&sid_a, &check_id, "waiting-fix-1", None)
         .expect("reserve waiting fix")
     else {
         panic!("expected reserved waiting fix");

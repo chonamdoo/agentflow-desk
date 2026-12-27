@@ -11510,8 +11510,14 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
-                        let human_check_reply =
-                            human_check_turn.as_ref().map(|_| final_text.clone());
+                        if let Some(ref mut ask_turn) = human_check_turn
+                            && let Err(err) = ask_turn.complete(&final_text).await
+                        {
+                            eprintln!(
+                                "human_checks finalize failed for {}/{}: {err}",
+                                session.id, turn_id
+                            );
+                        }
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,
@@ -11523,15 +11529,6 @@ pub fn spawn_session_turn_with_provenance(
                         )
                         .await;
                         if committed && identity_matches {
-                            if let (Some(ask_turn), Some(reply)) =
-                                (human_check_turn.take(), human_check_reply.as_deref())
-                                && let Err(err) = ask_turn.complete(reply).await
-                            {
-                                eprintln!(
-                                    "human_checks finalize failed for {}/{}: {err}",
-                                    session.id, turn_id
-                                );
-                            }
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
                                 crate::utility_model::PostTurnRuntime {
