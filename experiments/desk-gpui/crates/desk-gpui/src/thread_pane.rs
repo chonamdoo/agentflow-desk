@@ -2535,6 +2535,9 @@ pub struct ThreadPane {
     preserved_queue_message_ids: HashSet<String>,
     pending_queued_snapshots: Vec<PendingQueuedSnapshot>,
     preserved_recovery_keys: std::collections::BTreeMap<u64, PreservedQueueKey>,
+    queue_load_seq: u64,
+    queue_stop_pending: bool,
+    queue_stop_seq: u64,
     pub busy_queue_message_id: Option<String>,
     pub queue_editing_message_id: Option<String>,
     queue_saved_composer_text: Option<String>,
@@ -2789,6 +2792,9 @@ impl ThreadPane {
             preserved_queue_message_ids: HashSet::new(),
             pending_queued_snapshots: Vec::new(),
             preserved_recovery_keys: std::collections::BTreeMap::new(),
+            queue_load_seq: 0,
+            queue_stop_pending: false,
+            queue_stop_seq: 0,
             busy_queue_message_id: None,
             queue_editing_message_id: None,
             queue_saved_composer_text: None,
@@ -4898,9 +4904,21 @@ impl ThreadPane {
         cx.notify();
     }
 
-    pub fn apply_queue_loaded(&mut self, sid: &str, msgs: Vec<QueuedMessageRecord>) {
+    pub fn apply_queue_loaded_with_seq(
+        &mut self,
+        sid: &str,
+        msgs: Vec<QueuedMessageRecord>,
+        loaded_seq: u64,
+    ) {
         if self.session_id.as_deref() != Some(sid) {
             return;
+        }
+        self.queue_load_seq = self.queue_load_seq.max(loaded_seq);
+        if self.queue_stop_pending
+            && loaded_seq > self.queue_stop_seq
+            && (!can_interrupt_session(&self.session_status) || msgs.is_empty())
+        {
+            self.queue_stop_pending = false;
         }
         reconcile_queue_snapshot_and_recovery(
             &msgs,
@@ -4908,6 +4926,8 @@ impl ThreadPane {
             &mut self.preserved_recovery_keys,
             &mut self.preserved_queue_message_ids,
             &mut self.outbox,
+            Some(loaded_seq),
+            self.queue_stop_pending,
         );
         let cancel_edit =
             should_cancel_queue_edit_after_load(self.queue_editing_message_id.as_deref(), &msgs);
@@ -4937,6 +4957,8 @@ impl ThreadPane {
                     &mut self.preserved_recovery_keys,
                     &mut self.preserved_queue_message_ids,
                     &mut self.outbox,
+                    None,
+                    self.queue_stop_pending,
                 );
                 let cancel_edit = should_cancel_queue_edit_after_action(
                     self.queue_editing_message_id.as_deref(),
@@ -4979,6 +5001,8 @@ impl ThreadPane {
         self.preserved_queue_message_ids.clear();
         self.pending_queued_snapshots.clear();
         self.preserved_recovery_keys.clear();
+        self.queue_stop_pending = false;
+        self.queue_stop_seq = 0;
         self.busy_queue_message_id = None;
         self.queue_editing_message_id = None;
         self.queue_saved_composer_text = None;
@@ -6477,6 +6501,8 @@ impl ThreadPane {
                 || was_active
                 || can_stop_session(&self.session_status))
         {
+            self.queue_stop_pending = true;
+            self.queue_stop_seq = self.queue_load_seq;
             self.preserve_queued_messages_on_stop();
         }
         self.working_stopped_by_user = true;
@@ -6772,12 +6798,7 @@ impl ThreadPane {
                 }
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
-                if self.pending_stop_after_send {
-                    self.pending_stop_after_send = false;
-                    self.awaiting_turn_confirmation = false;
-                    self.working_stopped_by_user = true;
-                    self.trigger_stop_or_interrupt(true);
-                } else if was_queued_send {
+                if was_queued_send {
                     self.pending_queued_snapshots.push(PendingQueuedSnapshot {
                         send_id: id,
                         client_message_id: intent
@@ -6791,8 +6812,20 @@ impl ThreadPane {
                             .iter()
                             .map(|f| f.name.clone())
                             .collect(),
+                        accepted_at_queue_seq: self.queue_load_seq,
                     });
-                } else {
+                }
+                if self.pending_stop_after_send {
+                    self.pending_stop_after_send = false;
+                    self.awaiting_turn_confirmation = false;
+                    self.working_stopped_by_user = true;
+                    if was_queued_send {
+                        self.queue_stop_pending = true;
+                        self.queue_stop_seq = self.queue_load_seq;
+                        self.preserve_queued_messages_on_stop();
+                    }
+                    self.trigger_stop_or_interrupt(true);
+                } else if !was_queued_send {
                     self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
                 }
             }
@@ -13063,6 +13096,7 @@ struct PendingQueuedSnapshot {
     client_message_id: Option<String>,
     text: String,
     attachment_names: Vec<String>,
+    accepted_at_queue_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13187,23 +13221,49 @@ fn preserve_queued_messages(
     preserved_count
 }
 
+fn queued_content_matches(
+    server: &QueuedMessageRecord,
+    client_message_id: Option<&str>,
+    text: &str,
+    attachment_names: &[String],
+    allow_content_fallback: bool,
+) -> bool {
+    let server_cid = server.client_message_id();
+    if let (Some(a), Some(b)) = (client_message_id, server_cid) {
+        return a == b;
+    }
+    allow_content_fallback
+        && server.text().trim() == text.trim()
+        && server.attachment_names() == attachment_names
+}
+
 fn reconcile_queue_snapshot_and_recovery(
     msgs: &[QueuedMessageRecord],
     pending_snapshots: &mut Vec<PendingQueuedSnapshot>,
     preserved_keys: &mut std::collections::BTreeMap<u64, PreservedQueueKey>,
     preserved_ids: &mut HashSet<String>,
     outbox: &mut SendOutbox,
+    loaded_seq: Option<u64>,
+    queue_stop_pending: bool,
 ) {
     for qm in msgs {
-        let qm_text = qm.text().trim();
-        let qm_atts = qm.attachment_names();
-        let qm_cid = qm.client_message_id();
         if let Some(pos) = pending_snapshots.iter().position(|snap| {
-            (snap.client_message_id.is_some() && snap.client_message_id.as_deref() == qm_cid)
-                || (snap.text.trim() == qm_text && snap.attachment_names == qm_atts)
+            queued_content_matches(
+                qm,
+                snap.client_message_id.as_deref(),
+                &snap.text,
+                &snap.attachment_names,
+                true,
+            )
         }) {
             pending_snapshots.remove(pos);
         }
+    }
+    if queue_stop_pending {
+        return;
+    }
+    if let Some(seq) = loaded_seq {
+        pending_snapshots.retain(|snap| seq <= snap.accepted_at_queue_seq);
     }
     let stale_recovery_ids: Vec<(u64, String, bool)> = preserved_keys
         .iter()
@@ -13212,14 +13272,13 @@ fn reconcile_queue_snapshot_and_recovery(
                 if key.server_id.as_deref() == Some(qm.id.as_str()) {
                     return true;
                 }
-                if key.client_message_id.is_some()
-                    && key.client_message_id.as_deref() == qm.client_message_id()
-                {
-                    return true;
-                }
-                key.server_id.is_none()
-                    && qm.text().trim() == key.text.trim()
-                    && qm.attachment_names() == key.attachment_names
+                queued_content_matches(
+                    qm,
+                    key.client_message_id.as_deref(),
+                    &key.text,
+                    &key.attachment_names,
+                    key.server_id.is_none(),
+                )
             })?;
             Some((*outbox_id, matched.id.clone(), matched.is_held()))
         })
@@ -16102,6 +16161,7 @@ mod tests {
             client_message_id: Some("cid-fast".to_string()),
             text: "빠른 대기 메시지".to_string(),
             attachment_names: vec!["shot.png".to_string()],
+            accepted_at_queue_seq: 1,
         }];
 
         let count = preserve_queued_messages(
@@ -16165,6 +16225,30 @@ mod tests {
             &mut preserved_keys,
             &mut preserved_ids,
             &mut outbox,
+            Some(2),
+            true,
+        );
+        assert_eq!(outbox.visible().count(), 3);
+
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(3),
+            true,
+        );
+        assert_eq!(outbox.visible().count(), 3);
+
+        reconcile_queue_snapshot_and_recovery(
+            &alive_on_server,
+            &mut pending,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(4),
+            false,
         );
         let remaining: Vec<String> = outbox
             .visible()
@@ -16181,15 +16265,87 @@ mod tests {
             client_message_id: Some("cid-1".to_string()),
             text: "첫 대기 메시지".to_string(),
             attachment_names: Vec::new(),
+            accepted_at_queue_seq: 4,
         }];
         reconcile_queue_snapshot_and_recovery(
-            &[q1],
+            &[q1.clone()],
             &mut pending_reflected,
             &mut preserved_keys,
             &mut preserved_ids,
             &mut outbox,
+            Some(4),
+            false,
         );
         assert!(pending_reflected.is_empty());
+
+        let mut pending_consumed = vec![PendingQueuedSnapshot {
+            send_id: 100,
+            client_message_id: Some("cid-done".to_string()),
+            text: "이미 실행된 메시지".to_string(),
+            attachment_names: Vec::new(),
+            accepted_at_queue_seq: 4,
+        }];
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending_consumed,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(4),
+            false,
+        );
+        assert_eq!(pending_consumed.len(), 1);
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending_consumed,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(5),
+            false,
+        );
+        assert!(pending_consumed.is_empty());
+        assert_eq!(
+            preserve_queued_messages(
+                &[],
+                &mut pending_consumed,
+                &mut preserved_ids,
+                &mut preserved_keys,
+                &origin,
+                &mut outbox,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ),
+            0
+        );
+
+        assert!(!queued_content_matches(
+            &q1,
+            Some("cid-other"),
+            "첫 대기 메시지",
+            &[],
+            true,
+        ));
+        assert!(queued_content_matches(
+            &q1,
+            Some("cid-1"),
+            "다른 본문",
+            &[],
+            false,
+        ));
+        assert!(queued_content_matches(
+            &q1,
+            None,
+            "첫 대기 메시지",
+            &[],
+            true,
+        ));
+        assert!(!queued_content_matches(
+            &q1,
+            None,
+            "첫 대기 메시지",
+            &[],
+            false,
+        ));
     }
 
     #[test]

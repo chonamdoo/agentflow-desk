@@ -12454,7 +12454,9 @@ impl DeskApp {
                 ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         match result {
-                            Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
+                            Ok(msgs) => {
+                                pane.apply_queue_loaded_with_seq(&session_id, msgs, request)
+                            }
                             Err(err) => pane.error_message = Some(err),
                         }
                         cx.notify();

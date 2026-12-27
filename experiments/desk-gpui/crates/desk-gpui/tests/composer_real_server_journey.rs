@@ -1224,12 +1224,13 @@ fn verify_thread_running_turn_queue(cx: &mut App, failures: &mut Vec<String>) {
                         backend.load_session_queue(sid.clone(), next_seq);
                     }
                     BackendMsg::SessionQueueLoaded {
+                        request,
                         session_id,
                         result: Ok(msgs),
                         ..
                     } if session_id == sid => {
                         pane.update(cx, |p, cx| {
-                            p.apply_queue_loaded(&session_id, msgs);
+                            p.apply_queue_loaded_with_seq(&session_id, msgs, request);
                             cx.notify();
                         });
                     }
@@ -1650,6 +1651,25 @@ fn verify_pending_stop_finish_send_guard(cx: &mut App, failures: &mut Vec<String
         p.finish_send(id_b, Ok(()), cx);
         if interrupts.load(Ordering::Relaxed) != 1 || p.pending_stop_after_send() {
             failures.push("pending_stop_guard: active session stop did not fire once".to_string());
+        }
+
+        p.session_status = "running".to_string();
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "즉시 중단 대기");
+        p.trigger_send(cx);
+        let id_immediate = sent.lock().expect("sent")[4].id;
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(id_immediate, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 2
+            || !p
+                .preserved_recovery_texts()
+                .iter()
+                .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: immediate stop after queued accept lost recovery card"
+                    .to_string(),
+            );
         }
     });
 }
