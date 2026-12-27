@@ -3068,3 +3068,105 @@ fn express_stream_handles_char_boundaries_fences_strict_healing_and_bounds() {
     assert_eq!(refused_seen, 1);
     assert!(close_seen);
 }
+
+#[test]
+fn r3_utf8_oversize_shared_dag_pointer_segments_and_prose_after_close() {
+    use af_protocol::{
+        A2UiFallbackKind, A2UiStreamPart, decompile_a2ui_wire_to_express, open_a2ui_express_stream,
+    };
+
+    let opts = A2UiCompileOptions::for_untrusted_model("r3-checks");
+
+    let mut ko_oversize = open_a2ui_express_stream(opts.clone(), None);
+    let ko_body = format!(
+        "<a2ui>\nroot = Card(Text(\"{}\"))\n</a2ui>",
+        "가".repeat(30_000)
+    );
+    let mut ko_fallback = None;
+    for part in ko_oversize.push_chunk(&ko_body) {
+        if let A2UiStreamPart::BlockFallback { fallback, .. } = part {
+            ko_fallback = Some(fallback);
+        }
+    }
+    let ko_fallback = ko_fallback.expect("oversize Korean block fallback");
+    assert_eq!(ko_fallback.kind, A2UiFallbackKind::MalformedPlainText);
+    assert_eq!(
+        ko_fallback.rejection_code,
+        Some(A2UiRejectionCode::SizeLimitExceeded)
+    );
+
+    let mut dag_lines = vec!["n15 = Divider(\"horizontal\")".to_string()];
+    for level in (0..15).rev() {
+        let next = format!("n{}", level + 1);
+        dag_lines.push(format!("n{level} = Column([{next}, {next}])"));
+    }
+    dag_lines.push("root = Card(n0)".to_string());
+    let dag_src = format!("<a2ui>\n{}\n</a2ui>", dag_lines.join("\n"));
+    let dag_compiled = compile_a2ui_express(&dag_src, &opts).expect("compile shared DAG");
+    let dag_decompiled = decompile_a2ui_wire_to_express(&dag_compiled.to_wire_json_messages())
+        .expect("decompile DAG");
+    let dag_recompiled = compile_a2ui_express(&dag_decompiled, &opts).expect("recompile DAG");
+    assert_eq!(
+        dag_compiled.components.len(),
+        dag_recompiled.components.len()
+    );
+
+    let ptr_doc = concat!(
+        "<a2ui>\n",
+        "$/prototype-id = \"proto-1\"\n",
+        "$/my-prototype = \"ok\"\n",
+        "$/x-trustLevel = 1\n",
+        "root = Card(Column([Text($/prototype-id), Text($/my-prototype)]))\n",
+        "</a2ui>"
+    );
+    let ptr_expected = compile_a2ui_express(ptr_doc, &opts).expect("oneshot ptr doc");
+    let mut ptr_stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut ptr_final = None;
+    for ch in ptr_doc.chars() {
+        let s = ch.to_string();
+        for part in ptr_stream.push_chunk(&s) {
+            match part {
+                A2UiStreamPart::SurfaceSnapshot {
+                    complete: true,
+                    surface,
+                    ..
+                } => ptr_final = Some(surface),
+                A2UiStreamPart::BlockFallback { fallback, .. } => {
+                    panic!("false early refusal on valid pointer segment: {fallback:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(ptr_stream.finish().is_empty());
+    assert_eq!(
+        ptr_final
+            .expect("ptr final surface")
+            .to_deterministic_json()
+            .expect("ptr json 1"),
+        ptr_expected.to_deterministic_json().expect("ptr json 2")
+    );
+
+    let trailing_prose = "z".repeat(70_000);
+    let single_chunk = format!("<a2ui>root = Card(Text(\"ok\"))</a2ui>{trailing_prose}");
+    let mut prose_stream = open_a2ui_express_stream(opts, None);
+    let mut got_complete = false;
+    let mut got_prose = String::new();
+    for part in prose_stream.push_chunk(&single_chunk) {
+        match part {
+            A2UiStreamPart::SurfaceSnapshot { complete: true, .. } => got_complete = true,
+            A2UiStreamPart::TextDelta(t) => got_prose.push_str(&t),
+            A2UiStreamPart::BlockFallback { fallback, .. } => {
+                panic!("small block before large prose rejected: {fallback:?}");
+            }
+            _ => {}
+        }
+    }
+    for part in prose_stream.finish() {
+        if let A2UiStreamPart::TextDelta(t) = part {
+            got_prose.push_str(&t);
+        }
+    }
+    assert!(got_complete);
+    assert_eq!(got_prose.len(), trailing_prose.len());
+}

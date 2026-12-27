@@ -10105,37 +10105,68 @@ impl<'a> DecompileCtx<'a> {
     }
 }
 
-fn normalized_decompile_tree(
-    by_id: &HashMap<&str, &A2UiWireComponent>,
-    id: &str,
-) -> Result<Value, A2UiExpressError> {
-    let node = by_id.get(id).copied().ok_or_else(|| {
+fn decompile_trees_equal<'a>(
+    orig_by_id: &HashMap<&'a str, &'a A2UiWireComponent>,
+    orig_id: &'a str,
+    recomp_by_id: &HashMap<&'a str, &'a A2UiWireComponent>,
+    recomp_id: &'a str,
+    memo: &mut HashMap<(&'a str, &'a str), bool>,
+    visits: &mut usize,
+    max_visits: usize,
+) -> Result<bool, A2UiExpressError> {
+    if let Some(&cached) = memo.get(&(orig_id, recomp_id)) {
+        return Ok(cached);
+    }
+    *visits += 1;
+    if *visits > max_visits {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::WorkBudgetExceeded,
+            "round-trip equivalence check exceeded graph visit budget",
+        ));
+    }
+    let orig = orig_by_id.get(orig_id).copied().ok_or_else(|| {
         A2UiExpressError::new(
             A2UiRejectionCode::DanglingComponentRef,
-            format!("missing component '{id}' during round-trip check"),
+            format!("missing component '{orig_id}' during round-trip check"),
         )
     })?;
-    let child = match node.child.as_deref() {
-        Some(cid) => normalized_decompile_tree(by_id, cid)?,
-        None => Value::Null,
-    };
-    let mut children = Vec::with_capacity(node.children.len());
-    for cid in &node.children {
-        children.push(normalized_decompile_tree(by_id, cid)?);
+    let recomp = recomp_by_id.get(recomp_id).copied().ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::DanglingComponentRef,
+            format!("missing component '{recomp_id}' during round-trip check"),
+        )
+    })?;
+    if orig.component != recomp.component
+        || orig.child.is_some() != recomp.child.is_some()
+        || orig.children.len() != recomp.children.len()
+        || orig.props.len() != recomp.props.len()
+    {
+        memo.insert((orig_id, recomp_id), false);
+        return Ok(false);
     }
-    let mut props = Map::new();
-    for (k, v) in &node.props {
-        props.insert(k.clone(), canonicalize_value(v));
+    for (k, v) in &orig.props {
+        match recomp.props.get(k) {
+            Some(rv) if canonicalize_value(v) == canonicalize_value(rv) => {}
+            _ => {
+                memo.insert((orig_id, recomp_id), false);
+                return Ok(false);
+            }
+        }
     }
-    let mut obj = Map::new();
-    obj.insert(
-        "component".to_string(),
-        Value::String(node.component.clone()),
-    );
-    obj.insert("child".to_string(), child);
-    obj.insert("children".to_string(), Value::Array(children));
-    obj.insert("props".to_string(), Value::Object(props));
-    Ok(Value::Object(obj))
+    if let (Some(oc), Some(rc)) = (orig.child.as_deref(), recomp.child.as_deref())
+        && !decompile_trees_equal(orig_by_id, oc, recomp_by_id, rc, memo, visits, max_visits)?
+    {
+        memo.insert((orig_id, recomp_id), false);
+        return Ok(false);
+    }
+    for (oc, rc) in orig.children.iter().zip(recomp.children.iter()) {
+        if !decompile_trees_equal(orig_by_id, oc, recomp_by_id, rc, memo, visits, max_visits)? {
+            memo.insert((orig_id, recomp_id), false);
+            return Ok(false);
+        }
+    }
+    memo.insert((orig_id, recomp_id), true);
+    Ok(true)
 }
 
 pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2UiExpressError> {
@@ -10243,14 +10274,23 @@ pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2Ui
             "decompiled Express data model mismatch on round-trip verification",
         ));
     }
+    let max_visits = recompile_opts.work_limits.max_graph_visits;
     let recompiled_by_id: HashMap<&str, &A2UiWireComponent> = recompiled
         .components
         .iter()
         .map(|n| (n.id.as_str(), n))
         .collect();
-    if normalized_decompile_tree(&by_id, &surface.root)?
-        != normalized_decompile_tree(&recompiled_by_id, &recompiled.root)?
-    {
+    let mut memo = HashMap::new();
+    let mut visits = 0usize;
+    if !decompile_trees_equal(
+        &by_id,
+        &surface.root,
+        &recompiled_by_id,
+        &recompiled.root,
+        &mut memo,
+        &mut visits,
+        max_visits,
+    )? {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::InvalidLegacyRecord,
             "decompiled Express component tree mismatch on round-trip verification",
@@ -10558,14 +10598,22 @@ impl A2UiExpressStream {
         let search_base = self.block_buf.len();
         self.block_buf.push_str(input);
 
-        if self.block_buf.len() > self.options.input_limits.max_source_bytes {
-            let fallback_text = extract_plain_text_from_malformed(
-                &self.block_buf[..self.block_buf.len().min(A2UI_MAX_STRING_LEN)],
-            );
-            let scan_end = self.block_buf.find(close_tag);
-            if let Some(end_idx) = scan_end {
-                let after = self.block_buf[end_idx + close_tag.len()..].to_string();
-                let block_index = self.block_index;
+        let scan_start = search_base.saturating_sub(close_tag.len());
+        let mut aligned_start = scan_start;
+        while aligned_start > 0 && !self.block_buf.is_char_boundary(aligned_start) {
+            aligned_start -= 1;
+        }
+        if let Some(rel_end) = self.block_buf[aligned_start..].find(close_tag) {
+            let end_idx = aligned_start + rel_end;
+            let after = self.block_buf[end_idx + close_tag.len()..].to_string();
+            let block_index = self.block_index;
+            let block_opts = self.current_block_options();
+            if end_idx > self.options.input_limits.max_source_bytes {
+                let mut cap = end_idx.min(A2UI_MAX_STRING_LEN);
+                while cap > 0 && !self.block_buf.is_char_boundary(cap) {
+                    cap -= 1;
+                }
+                let fallback_text = extract_plain_text_from_malformed(&self.block_buf[..cap]);
                 self.reset_block();
                 if let Some(fallback) =
                     malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, fallback_text)
@@ -10578,30 +10626,7 @@ impl A2UiExpressStream {
                 }
                 return (!after.is_empty()).then_some(after);
             }
-            self.poison_block();
-            if let Some(fallback) =
-                malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, fallback_text)
-                    .fallback
-            {
-                parts.push(A2UiStreamPart::BlockFallback {
-                    block_index: self.block_index,
-                    fallback,
-                });
-            }
-            return None;
-        }
-
-        let scan_start = search_base.saturating_sub(close_tag.len());
-        let mut aligned_start = scan_start;
-        while aligned_start > 0 && !self.block_buf.is_char_boundary(aligned_start) {
-            aligned_start -= 1;
-        }
-        if let Some(rel_end) = self.block_buf[aligned_start..].find(close_tag) {
-            let end_idx = aligned_start + rel_end;
             let body = self.block_buf[..end_idx].to_string();
-            let after = self.block_buf[end_idx + close_tag.len()..].to_string();
-            let block_index = self.block_index;
-            let block_opts = self.current_block_options();
             self.reset_block();
 
             if body.contains("<a2ui>") {
@@ -10640,6 +10665,25 @@ impl A2UiExpressStream {
             }
 
             return (!after.is_empty()).then_some(after);
+        }
+
+        if self.block_buf.len() > self.options.input_limits.max_source_bytes {
+            let mut cap = self.block_buf.len().min(A2UI_MAX_STRING_LEN);
+            while cap > 0 && !self.block_buf.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            let fallback_text = extract_plain_text_from_malformed(&self.block_buf[..cap]);
+            self.poison_block();
+            if let Some(fallback) =
+                malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, fallback_text)
+                    .fallback
+            {
+                parts.push(A2UiStreamPart::BlockFallback {
+                    block_index: self.block_index,
+                    fallback,
+                });
+            }
+            return None;
         }
 
         if self.block_buf.contains("<a2ui>") {
@@ -10685,9 +10729,9 @@ impl A2UiExpressStream {
             return None;
         }
 
+        self.heal_attempts += 1;
+        self.last_heal_len = candidate.len();
         if let Some(healed) = heal_express_stream_source(candidate, &self.progressive_keys) {
-            self.heal_attempts += 1;
-            self.last_heal_len = candidate.len();
             let block_opts = self.current_block_options();
             if let Ok(compiled) = compile_a2ui_express(&healed, &block_opts)
                 && let Ok(validated) = validate_wire_messages(
@@ -10790,6 +10834,26 @@ fn detect_closed_early_refusal(candidate: &str) -> Option<A2UiRejectionCode> {
         if b == b'"' || b == b'\'' {
             in_string = Some(b);
             i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'/') {
+            let ptr_start = i + 2;
+            i = ptr_start;
+            while i < bytes.len() && !is_express_pointer_disallowed_byte(bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                let ptr_body = &candidate[ptr_start..i];
+                for seg in ptr_body.split('/') {
+                    let lower_seg = seg.to_ascii_lowercase();
+                    if UNSAFE_POINTER_SEGMENTS.contains(&lower_seg.as_str()) {
+                        return Some(A2UiRejectionCode::UnsafePointer);
+                    }
+                    if FORBIDDEN_TRUST_FIELD_KEYS.contains(&lower_seg.as_str()) {
+                        return Some(A2UiRejectionCode::ForgedTrustField);
+                    }
+                }
+            }
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -10896,23 +10960,10 @@ fn active_progressive_key(frames: &[HealFrame], data_binding_key: Option<&str>) 
 
 fn ends_with_incomplete_non_string_token(candidate: &str) -> bool {
     let trimmed = candidate.trim_end();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let bytes = trimmed.as_bytes();
-    let Some(&last) = bytes.last() else {
+    let Some(&last) = trimmed.as_bytes().last() else {
         return true;
     };
-    if matches!(last, b'"' | b'\'' | b')' | b']' | b'}') {
-        return false;
-    }
-    if matches!(
-        last,
-        b'$' | b'/' | b'-' | b'.' | b'+' | b'=' | b':' | b',' | b'(' | b'[' | b'{' | b'?'
-    ) {
-        return true;
-    }
-    last.is_ascii_alphanumeric() || last == b'_'
+    !matches!(last, b'"' | b'\'' | b')' | b']' | b'}')
 }
 
 fn heal_express_stream_source(
