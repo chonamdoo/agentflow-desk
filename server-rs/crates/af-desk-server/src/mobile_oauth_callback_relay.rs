@@ -1,4 +1,5 @@
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -7,11 +8,11 @@ use http_body_util::Full;
 use hyper::Response;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
-use crate::provider_login_sessions::ProviderLoginError;
+use crate::provider_login_sessions::{ProviderLoginError, ProviderLoginSessionManager};
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -20,6 +21,25 @@ const MAX_CALLBACK_URL_LEN: usize = 4096;
 const MAX_CODE_LEN: usize = 2048;
 const MAX_STATE_LEN: usize = 1024;
 const MAX_QUERY_LEN: usize = 4096;
+const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+pub const UNSHIP_TRIGGER: &str = "Remove mobile_oauth_callback_relay.rs and its /login-sessions/:id/callback route arm once all supported providers support relay-free mobile login (e.g. Device Code).";
+
+struct RelayFlightGuard {
+    manager: Arc<ProviderLoginSessionManager>,
+    attempt_id: String,
+    accepted: bool,
+}
+
+impl Drop for RelayFlightGuard {
+    fn drop(&mut self) {
+        self.manager
+            .finish_loopback_callback_relay(&self.attempt_id, self.accepted);
+    }
+}
+
+fn is_class_b_disabled() -> bool {
+    std::env::var(CLASS_B_OFF_ENV).is_ok_and(|v| v.trim() == "1")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -101,28 +121,28 @@ fn has_forbidden_char(value: &str) -> bool {
         .any(|ch| ch.is_control() || ch == '\\' || ch == '\0')
 }
 
-fn is_safe_callback_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.starts_with("//") || has_forbidden_char(path) {
+fn is_safe_non_root_callback_path(path: &str) -> bool {
+    if !path.starts_with('/') || path == "/" || path.starts_with("//") || has_forbidden_char(path) {
         return false;
     }
-    let decoded = url::form_urlencoded::parse(format!("p={path}").as_bytes())
-        .find(|(k, _)| k == "p")
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default();
-    if has_forbidden_char(&decoded) {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%5c") || lower.contains("%2f%2f") {
         return false;
     }
-    for segment in path.split('/') {
-        if segment == ".." || segment.eq_ignore_ascii_case("%2e%2e") {
-            return false;
-        }
+    !path.split('/').any(|seg| seg == "..")
+}
+
+fn extract_raw_path_before_parse(raw_url: &str) -> Option<&str> {
+    let after_scheme = raw_url.split_once("://")?.1;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_end..];
+    if !rest.starts_with('/') {
+        return None;
     }
-    for segment in decoded.split('/') {
-        if segment == ".." {
-            return false;
-        }
-    }
-    true
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    Some(&rest[..path_end])
 }
 
 fn is_allowed_loopback_host(parsed: &Url) -> bool {
@@ -133,20 +153,16 @@ fn is_allowed_loopback_host(parsed: &Url) -> bool {
     }
 }
 
-fn normalize_expected_path(expected_path: Option<&str>) -> &str {
-    match expected_path {
-        Some(p) if is_safe_callback_path(p) => p,
-        _ => "/",
-    }
-}
-
 pub fn validate_and_build_forward_url(
     req: &CallbackRelayRequest,
     assigned_port: u16,
-    assigned_path: Option<&str>,
+    assigned_path: &str,
 ) -> Result<String, RelayValidationError> {
     if assigned_port == 0 {
         return Err(RelayValidationError::PortMismatch);
+    }
+    if !is_safe_non_root_callback_path(assigned_path) {
+        return Err(RelayValidationError::InvalidPath);
     }
     let has_url = req
         .callback_url
@@ -165,13 +181,14 @@ pub fn validate_and_build_forward_url(
     }
 
     if let Some(raw_url) = req.callback_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        if raw_url.len() > MAX_CALLBACK_URL_LEN {
+        let trimmed = raw_url.trim();
+        if trimmed.len() > MAX_CALLBACK_URL_LEN {
             return Err(RelayValidationError::TooLong);
         }
-        if has_forbidden_char(raw_url) {
+        if has_forbidden_char(trimmed) {
             return Err(RelayValidationError::ControlChar);
         }
-        let parsed = Url::parse(raw_url.trim()).map_err(|_| RelayValidationError::InvalidUrl)?;
+        let parsed = Url::parse(trimmed).map_err(|_| RelayValidationError::InvalidUrl)?;
         if parsed.scheme() != "http" {
             return Err(RelayValidationError::InvalidScheme);
         }
@@ -187,15 +204,13 @@ pub fn validate_and_build_forward_url(
         if parsed.fragment().is_some() {
             return Err(RelayValidationError::FragmentForbidden);
         }
-        let path = parsed.path();
-        if !is_safe_callback_path(path) {
+        let raw_path =
+            extract_raw_path_before_parse(trimmed).ok_or(RelayValidationError::InvalidPath)?;
+        if !is_safe_non_root_callback_path(raw_path) || raw_path != assigned_path {
             return Err(RelayValidationError::InvalidPath);
         }
-        if let Some(expected) = assigned_path
-            && is_safe_callback_path(expected)
-            && expected != "/"
-            && path != expected
-        {
+        let parsed_path = parsed.path();
+        if parsed_path != assigned_path {
             return Err(RelayValidationError::InvalidPath);
         }
         return Ok(match parsed.query() {
@@ -206,13 +221,11 @@ pub fn validate_and_build_forward_url(
                 if has_forbidden_char(q) {
                     return Err(RelayValidationError::ControlChar);
                 }
-                format!("http://127.0.0.1:{assigned_port}{path}?{q}")
+                format!("http://127.0.0.1:{assigned_port}{assigned_path}?{q}")
             }
-            _ => format!("http://127.0.0.1:{assigned_port}{path}"),
+            _ => format!("http://127.0.0.1:{assigned_port}{assigned_path}"),
         });
     }
-
-    let path = normalize_expected_path(assigned_path);
 
     if let Some(raw_code) = req.code.as_deref().filter(|s| !s.trim().is_empty()) {
         if raw_code.len() > MAX_CODE_LEN {
@@ -233,7 +246,9 @@ pub fn validate_and_build_forward_url(
             ser.append_pair("state", raw_state.trim());
         }
         let query = ser.finish();
-        return Ok(format!("http://127.0.0.1:{assigned_port}{path}?{query}"));
+        return Ok(format!(
+            "http://127.0.0.1:{assigned_port}{assigned_path}?{query}"
+        ));
     }
 
     let raw_query = req.query.as_deref().map(str::trim).unwrap_or_default();
@@ -247,7 +262,9 @@ pub fn validate_and_build_forward_url(
     if has_forbidden_char(stripped) || stripped.contains('#') {
         return Err(RelayValidationError::InvalidQuery);
     }
-    Ok(format!("http://127.0.0.1:{assigned_port}{path}?{stripped}"))
+    Ok(format!(
+        "http://127.0.0.1:{assigned_port}{assigned_path}?{stripped}"
+    ))
 }
 
 async fn send_loopback_get(assigned_port: u16, target_uri: &str) -> Result<u16, ()> {
@@ -278,7 +295,18 @@ async fn send_loopback_get(assigned_port: u16, target_uri: &str) -> Result<u16, 
 pub async fn handle_callback_relay(
     ctx: &Batch2Context<'_>,
     attempt_id: &str,
+    owner_session: &str,
 ) -> Response<Full<Bytes>> {
+    if is_class_b_disabled() {
+        return json_error_opts(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "feature_disabled",
+            "Loopback OAuth callback relay is disabled.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
     let parsed_req = match parse_callback_relay_request(ctx.body) {
         Ok(req) => req,
         Err(err) => {
@@ -295,7 +323,7 @@ pub async fn handle_callback_relay(
     let session = match ctx
         .state
         .provider_login_sessions
-        .active_loopback_session(attempt_id)
+        .begin_loopback_callback_relay(attempt_id, owner_session)
     {
         Ok(session) => session,
         Err(ProviderLoginError::NotFound) => {
@@ -311,7 +339,25 @@ pub async fn handle_callback_relay(
             return json_error_opts(
                 StatusCode::CONFLICT,
                 "callback_listener_unavailable",
-                "Login session does not have an active loopback callback listener.",
+                "Login session does not have a verified loopback callback listener.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(ProviderLoginError::Conflict("callback_relay_in_progress")) => {
+            return json_error_opts(
+                StatusCode::CONFLICT,
+                "callback_relay_in_progress",
+                "A callback relay is already in progress for this login session.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Err(ProviderLoginError::Conflict("callback_already_relayed")) => {
+            return json_error_opts(
+                StatusCode::CONFLICT,
+                "callback_already_relayed",
+                "A callback has already been accepted for this login session.",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
@@ -322,29 +368,58 @@ pub async fn handle_callback_relay(
         }
     };
 
-    if session.owner_session != ctx.actor {
+    let mut flight_guard = RelayFlightGuard {
+        manager: Arc::clone(&ctx.state.provider_login_sessions),
+        attempt_id: session.attempt_id.clone(),
+        accepted: false,
+    };
+
+    let lookup_id = session.account_id.clone();
+    let acc =
+        match crate::http_primitives::run_db(ctx.db, move |db| db.get_provider_account(&lookup_id))
+            .await
+        {
+            Ok(acc) => acc,
+            Err(_) => {
+                return json_error_opts(
+                    StatusCode::CONFLICT,
+                    "account_unavailable",
+                    "Provider account is unavailable for callback relay.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        };
+
+    let enabled = acc.get("enabled").and_then(Value::as_bool) == Some(true);
+    let archived = acc.get("archivedAt").is_some_and(|v| !v.is_null());
+    if !enabled || archived {
         return json_error_opts(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the caller that started this login session can relay its callback.",
+            StatusCode::CONFLICT,
+            "account_unavailable",
+            "Provider account is disabled or archived.",
             ctx.csp_host,
             ctx.skip_csp,
         );
     }
 
-    let lookup_id = session.account_id.clone();
-    let current_gen =
-        crate::http_primitives::run_db(ctx.db, move |db| db.get_provider_account(&lookup_id))
-            .await
-            .ok()
-            .and_then(|acc| {
-                acc.get("authGeneration")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|g| u64::try_from(g).ok())
-            });
-    if let Some(live_gen) = current_gen
-        && live_gen != session.auth_generation
-    {
+    let is_subscription_cli =
+        acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli");
+    if !is_subscription_cli {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only subscription CLI accounts support loopback callback relay.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
+    let live_gen = acc
+        .get("authGeneration")
+        .and_then(Value::as_i64)
+        .and_then(|g| u64::try_from(g).ok());
+    if live_gen != Some(session.auth_generation) {
         return json_error_opts(
             StatusCode::CONFLICT,
             "login_attempt_stale",
@@ -357,7 +432,7 @@ pub async fn handle_callback_relay(
     let forward_url = match validate_and_build_forward_url(
         &parsed_req,
         session.assigned_port,
-        session.assigned_path.as_deref(),
+        &session.assigned_path,
     ) {
         Ok(url) => url,
         Err(err) => {
@@ -383,16 +458,19 @@ pub async fn handle_callback_relay(
     };
 
     match send_loopback_get(session.assigned_port, target_uri).await {
-        Ok(code_num) if (200..300).contains(&code_num) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "ok": true,
-                "attemptId": session.attempt_id,
-                "forwardedStatus": code_num,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(code_num) if (200..300).contains(&code_num) => {
+            flight_guard.accepted = true;
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "attemptId": session.attempt_id,
+                    "forwardedStatus": code_num,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Ok(code_num) => json_response_opts(
             StatusCode::BAD_GATEWAY,
             &json!({
@@ -425,25 +503,27 @@ mod tests {
     #[test]
     fn validates_allowed_loopback_urls_and_code_payloads() {
         let req_ip = CallbackRelayRequest {
-            callback_url: Some("http://127.0.0.1:41234/callback?code=abc&state=xyz".to_owned()),
+            callback_url: Some(
+                "http://127.0.0.1:41234/auth/callback?code=abc&state=xyz".to_owned(),
+            ),
             code: None,
             state: None,
             query: None,
         };
         assert_eq!(
-            validate_and_build_forward_url(&req_ip, 41234, Some("/callback")),
-            Ok("http://127.0.0.1:41234/callback?code=abc&state=xyz".to_owned())
+            validate_and_build_forward_url(&req_ip, 41234, "/auth/callback"),
+            Ok("http://127.0.0.1:41234/auth/callback?code=abc&state=xyz".to_owned())
         );
 
         let req_lh = CallbackRelayRequest {
-            callback_url: Some("http://localhost:41234/callback?code=abc".to_owned()),
+            callback_url: Some("http://localhost:41234/auth/callback?code=abc".to_owned()),
             code: None,
             state: None,
             query: None,
         };
         assert_eq!(
-            validate_and_build_forward_url(&req_lh, 41234, Some("/callback")),
-            Ok("http://127.0.0.1:41234/callback?code=abc".to_owned())
+            validate_and_build_forward_url(&req_lh, 41234, "/auth/callback"),
+            Ok("http://127.0.0.1:41234/auth/callback?code=abc".to_owned())
         );
 
         let req_code = CallbackRelayRequest {
@@ -453,7 +533,7 @@ mod tests {
             query: None,
         };
         assert_eq!(
-            validate_and_build_forward_url(&req_code, 41234, Some("/oauth/cb")),
+            validate_and_build_forward_url(&req_code, 41234, "/oauth/cb"),
             Ok("http://127.0.0.1:41234/oauth/cb?code=secret-code&state=secret-state".to_owned())
         );
 
@@ -464,53 +544,57 @@ mod tests {
             query: Some("?code=q1&state=s1".to_owned()),
         };
         assert_eq!(
-            validate_and_build_forward_url(&req_query, 41234, Some("/callback")),
-            Ok("http://127.0.0.1:41234/callback?code=q1&state=s1".to_owned())
+            validate_and_build_forward_url(&req_query, 41234, "/auth/callback"),
+            Ok("http://127.0.0.1:41234/auth/callback?code=q1&state=s1".to_owned())
         );
     }
 
     #[test]
-    fn rejects_ssrf_port_mismatch_scheme_traversal_and_control_chars() {
+    fn rejects_ssrf_port_mismatch_scheme_traversal_root_path_and_control_chars() {
         let cases = [
             (
-                "http://169.254.169.254:41234/callback?code=x",
+                "http://169.254.169.254:41234/auth/callback?code=x",
                 RelayValidationError::HostForbidden,
             ),
             (
-                "http://evil.example:41234/callback?code=x",
+                "http://evil.example:41234/auth/callback?code=x",
                 RelayValidationError::HostForbidden,
             ),
             (
-                "http://127.0.0.2:41234/callback?code=x",
+                "http://127.0.0.2:41234/auth/callback?code=x",
                 RelayValidationError::HostForbidden,
             ),
             (
-                "http://localhost.evil.com:41234/callback?code=x",
+                "http://localhost.evil.com:41234/auth/callback?code=x",
                 RelayValidationError::HostForbidden,
             ),
             (
-                "http://[::1]:41234/callback?code=x",
+                "http://[::1]:41234/auth/callback?code=x",
                 RelayValidationError::HostForbidden,
             ),
             (
-                "http://127.0.0.1:50000/callback?code=x",
+                "http://127.0.0.1:50000/auth/callback?code=x",
                 RelayValidationError::PortMismatch,
             ),
             (
-                "http://127.0.0.1/callback?code=x",
+                "http://127.0.0.1/auth/callback?code=x",
                 RelayValidationError::PortMismatch,
             ),
             (
-                "https://127.0.0.1:41234/callback?code=x",
+                "https://127.0.0.1:41234/auth/callback?code=x",
                 RelayValidationError::InvalidScheme,
             ),
             ("file:///etc/passwd", RelayValidationError::InvalidScheme),
             (
-                "http://user:pass@127.0.0.1:41234/callback?code=x",
+                "http://user:pass@127.0.0.1:41234/auth/callback?code=x",
                 RelayValidationError::UserInfoForbidden,
             ),
             (
-                "http://127.0.0.1:41234/../secret?code=x",
+                "http://127.0.0.1:41234/auth/../auth/callback?code=x",
+                RelayValidationError::InvalidPath,
+            ),
+            (
+                "http://127.0.0.1:41234/auth/%2e%2e/auth/callback?code=x",
                 RelayValidationError::InvalidPath,
             ),
             (
@@ -518,15 +602,19 @@ mod tests {
                 RelayValidationError::InvalidPath,
             ),
             (
-                "http://127.0.0.1:41234/callback?code=x#frag",
+                "http://127.0.0.1:41234/?code=x",
+                RelayValidationError::InvalidPath,
+            ),
+            (
+                "http://127.0.0.1:41234/auth/callback?code=x#frag",
                 RelayValidationError::FragmentForbidden,
             ),
             (
-                "http://127.0.0.1:41234/callback?code=x\r\nX:1",
+                "http://127.0.0.1:41234/auth/callback?code=x\r\nX:1",
                 RelayValidationError::ControlChar,
             ),
             (
-                "http://127.0.0.1:41234\\@evil.com/callback?code=x",
+                "http://127.0.0.1:41234\\@evil.com/auth/callback?code=x",
                 RelayValidationError::ControlChar,
             ),
         ];
@@ -538,12 +626,22 @@ mod tests {
                 query: None,
             };
             assert_eq!(
-                validate_and_build_forward_url(&req, 41234, Some("/callback")),
+                validate_and_build_forward_url(&req, 41234, "/auth/callback"),
                 Err(expected),
                 "url={url}"
             );
             assert!(!expected.message().contains("code=x"));
         }
+        let root_req = CallbackRelayRequest {
+            callback_url: None,
+            code: Some("c1".to_owned()),
+            state: None,
+            query: None,
+        };
+        assert_eq!(
+            validate_and_build_forward_url(&root_req, 41234, "/"),
+            Err(RelayValidationError::InvalidPath)
+        );
         assert_eq!(
             RelayValidationError::MissingInput.code(),
             "invalid_callback_input"
@@ -552,9 +650,15 @@ mod tests {
             parse_callback_relay_request(b"{}").map(|r| validate_and_build_forward_url(
                 &r,
                 41234,
-                Some("/callback")
+                "/auth/callback"
             )),
             Ok(Err(RelayValidationError::MissingInput))
+        );
+        assert_eq!(
+            ProviderLoginError::Conflict("callback_relay_in_progress")
+                .status_and_code()
+                .1,
+            "callback_relay_in_progress"
         );
     }
 
@@ -575,11 +679,11 @@ mod tests {
             req_line
         });
 
-        let status = send_loopback_get(port, "/callback?code=c1&state=s1")
+        let status = send_loopback_get(port, "/auth/callback?code=c1&state=s1")
             .await
             .expect("send");
         assert_eq!(status, 302);
         let req_line = server.await.expect("join");
-        assert!(req_line.starts_with("GET /callback?code=c1&state=s1 HTTP/1.1"));
+        assert!(req_line.starts_with("GET /auth/callback?code=c1&state=s1 HTTP/1.1"));
     }
 }

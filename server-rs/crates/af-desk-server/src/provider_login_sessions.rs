@@ -92,7 +92,7 @@ pub struct ActiveLoopbackSession {
     pub owner_session: String,
     pub auth_generation: u64,
     pub assigned_port: u16,
-    pub assigned_path: Option<String>,
+    pub assigned_path: String,
 }
 
 pub trait ProviderLoginRunner: Send + Sync {
@@ -274,6 +274,9 @@ pub fn sanitize_response_for_actor_with_device_code(
             .as_deref()
             .and_then(sanitize_device_user_code);
     }
+    if !device_code_allowed || resp.state != ProviderLoginAttemptState::AwaitingUser {
+        resp.authorization_url = None;
+    }
     resp.message = resp.message.as_deref().and_then(sanitize_message);
     resp
 }
@@ -407,8 +410,22 @@ fn detect_untrusted_http_url(cleaned: &str) -> bool {
     false
 }
 
+fn is_safe_non_root_callback_path(path: &str) -> bool {
+    if !path.starts_with('/') || path == "/" || path.starts_with("//") {
+        return false;
+    }
+    if path.contains('\\') || path.chars().any(|c| c.is_control() || c == '\0') {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%5c") || lower.contains("%2f%2f") {
+        return false;
+    }
+    !path.split('/').any(|seg| seg == "..")
+}
+
 fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
-    if candidate.contains('\\') {
+    if candidate.contains('\\') || candidate.chars().any(|c| c.is_control() || c == '\0') {
         return None;
     }
     let parsed = url::Url::parse(candidate).ok()?;
@@ -428,30 +445,34 @@ fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
     }
     let port = parsed.port().filter(|&p| p > 0)?;
     let path = parsed.path();
-    if !path.starts_with('/') || path.starts_with("//") || path.contains("..") {
+    if !is_safe_non_root_callback_path(path) {
         return None;
     }
     Some((port, path.to_owned()))
 }
 
-fn extract_loopback_listener_from_line(cleaned: &str) -> Option<(u16, String)> {
+type OAuthRedirectTarget = (String, u16, String);
+
+fn extract_oauth_redirect_from_line(cleaned: &str) -> Option<OAuthRedirectTarget> {
     let lower = cleaned.to_ascii_lowercase();
     for (idx, _) in lower.match_indices("https://") {
         let candidate = slice_http_url_candidate(&cleaned[idx..]);
-        if let Ok(parsed) = url::Url::parse(candidate) {
+        if candidate.contains('\\') || candidate.chars().any(|c| c.is_control() || c == '\0') {
+            continue;
+        }
+        if let Ok(parsed) = url::Url::parse(candidate)
+            && parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host().is_some()
+        {
             for (k, v) in parsed.query_pairs() {
                 if (k == "redirect_uri" || k == "callback_url")
-                    && let Some(found) = parse_loopback_listener_parts(&v)
+                    && let Some((port, path)) = parse_loopback_listener_parts(&v)
                 {
-                    return Some(found);
+                    return Some((candidate.to_owned(), port, path));
                 }
             }
-        }
-    }
-    for (idx, _) in lower.match_indices("http://") {
-        let candidate = slice_http_url_candidate(&cleaned[idx..]);
-        if let Some(found) = parse_loopback_listener_parts(candidate) {
-            return Some(found);
         }
     }
     None
@@ -558,7 +579,6 @@ struct OutputScanState {
     pending_line: String,
     line_overflowed: bool,
     untrusted_url_detected: bool,
-    loopback_listener: Option<(u16, String)>,
 }
 
 impl OutputScanState {
@@ -569,11 +589,10 @@ impl OutputScanState {
             pending_line: String::new(),
             line_overflowed: false,
             untrusted_url_detected: false,
-            loopback_listener: None,
         }
     }
 
-    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, Option<(u16, String)>, bool) {
+    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, Option<OAuthRedirectTarget>, bool) {
         if self.buf.len() < PROVIDER_LOGIN_MAX_OUTPUT_BYTES {
             let room = PROVIDER_LOGIN_MAX_OUTPUT_BYTES - self.buf.len();
             let take = chunk.len().min(room);
@@ -586,15 +605,15 @@ impl OutputScanState {
         }
         let text = String::from_utf8_lossy(chunk);
         let mut device_code = None;
-        let mut listener = None;
+        let mut oauth_redirect = None;
         for ch in text.chars() {
             if matches!(ch, '\n' | '\r') {
-                let (code, found_listener, bad_url) = self.flush_line();
+                let (code, found_redirect, bad_url) = self.flush_line();
                 if device_code.is_none() {
                     device_code = code;
                 }
-                if listener.is_none() {
-                    listener = found_listener;
+                if found_redirect.is_some() {
+                    oauth_redirect = found_redirect;
                 }
                 if bad_url {
                     self.untrusted_url_detected = true;
@@ -612,19 +631,19 @@ impl OutputScanState {
                 }
             }
         }
-        (device_code, listener, self.untrusted_url_detected)
+        (device_code, oauth_redirect, self.untrusted_url_detected)
     }
 
-    fn finish(&mut self) -> (Option<String>, Option<(u16, String)>, bool, String) {
-        let (code, listener, bad_url) = self.flush_line();
+    fn finish(&mut self) -> (Option<String>, Option<OAuthRedirectTarget>, bool, String) {
+        let (code, oauth_redirect, bad_url) = self.flush_line();
         if bad_url {
             self.untrusted_url_detected = true;
         }
         let captured = String::from_utf8_lossy(&self.buf).into_owned();
-        (code, listener, self.untrusted_url_detected, captured)
+        (code, oauth_redirect, self.untrusted_url_detected, captured)
     }
 
-    fn flush_line(&mut self) -> (Option<String>, Option<(u16, String)>, bool) {
+    fn flush_line(&mut self) -> (Option<String>, Option<OAuthRedirectTarget>, bool) {
         let overflowed = std::mem::take(&mut self.line_overflowed);
         if self.pending_line.is_empty() {
             return (None, None, false);
@@ -632,21 +651,45 @@ impl OutputScanState {
         let raw = std::mem::take(&mut self.pending_line);
         let cleaned = strip_ansi_escape_sequences(&raw);
         let bad_url = detect_untrusted_http_url(&cleaned);
-        let listener = if bad_url || overflowed {
+        let oauth_redirect = if bad_url || overflowed {
             None
         } else {
-            let found = extract_loopback_listener_from_line(&cleaned);
-            if self.loopback_listener.is_none() {
-                self.loopback_listener = found.clone();
-            }
-            found
+            extract_oauth_redirect_from_line(&cleaned)
         };
         let code = if bad_url || overflowed {
             None
         } else {
             extract_device_user_code_from_line(&cleaned)
         };
-        (code, listener, bad_url)
+        (code, oauth_redirect, bad_url)
+    }
+}
+
+fn apply_scanned_login_metadata(
+    rec: &mut AttemptRecord,
+    maybe_code: Option<String>,
+    maybe_redirect: Option<OAuthRedirectTarget>,
+) {
+    if rec.state.is_terminal() || rec.state != ProviderLoginAttemptState::AwaitingUser {
+        return;
+    }
+    if let Some((auth_url, port, path)) = maybe_redirect {
+        let can_set_listener = rec.assigned_loopback_port.is_none()
+            || rec
+                .assigned_loopback_path
+                .as_deref()
+                .is_none_or(|p| p == "/");
+        if can_set_listener {
+            rec.assigned_loopback_port = Some(port);
+            rec.assigned_loopback_path = Some(path);
+            rec.authorization_url = Some(auth_url);
+        }
+    }
+    if let Some(code) = maybe_code
+        && rec.device_user_code.is_none()
+    {
+        rec.interaction = ProviderLoginInteraction::DeviceCode;
+        rec.device_user_code = Some(code);
     }
 }
 
@@ -668,53 +711,25 @@ where
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let (maybe_code, maybe_listener, bad_url) = scanner.push_bytes(&chunk[..n]);
+                    let (maybe_code, maybe_redirect, bad_url) = scanner.push_bytes(&chunk[..n]);
                     if bad_url {
                         untrusted_tx.send_replace(true);
-                    } else if maybe_code.is_some() || maybe_listener.is_some() {
+                    } else if maybe_code.is_some() || maybe_redirect.is_some() {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(rec) = guard.attempts.get_mut(&attempt_id)
-                            && !rec.state.is_terminal()
-                            && rec.state == ProviderLoginAttemptState::AwaitingUser
-                        {
-                            if let Some((port, path)) = maybe_listener
-                                && rec.assigned_loopback_port.is_none()
-                            {
-                                rec.assigned_loopback_port = Some(port);
-                                rec.assigned_loopback_path = Some(path);
-                            }
-                            if let Some(code) = maybe_code
-                                && rec.device_user_code.is_none()
-                            {
-                                rec.interaction = ProviderLoginInteraction::DeviceCode;
-                                rec.device_user_code = Some(code);
-                            }
+                        if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                            apply_scanned_login_metadata(rec, maybe_code, maybe_redirect);
                         }
                     }
                 }
             }
         }
-        let (maybe_code, maybe_listener, bad_url, captured) = scanner.finish();
+        let (maybe_code, maybe_redirect, bad_url, captured) = scanner.finish();
         if bad_url {
             untrusted_tx.send_replace(true);
-        } else if maybe_code.is_some() || maybe_listener.is_some() {
+        } else if maybe_code.is_some() || maybe_redirect.is_some() {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = guard.attempts.get_mut(&attempt_id)
-                && !rec.state.is_terminal()
-                && rec.state == ProviderLoginAttemptState::AwaitingUser
-            {
-                if let Some((port, path)) = maybe_listener
-                    && rec.assigned_loopback_port.is_none()
-                {
-                    rec.assigned_loopback_port = Some(port);
-                    rec.assigned_loopback_path = Some(path);
-                }
-                if let Some(code) = maybe_code
-                    && rec.device_user_code.is_none()
-                {
-                    rec.interaction = ProviderLoginInteraction::DeviceCode;
-                    rec.device_user_code = Some(code);
-                }
+            if let Some(rec) = guard.attempts.get_mut(&attempt_id) {
+                apply_scanned_login_metadata(rec, maybe_code, maybe_redirect);
             }
         }
         captured
@@ -814,8 +829,11 @@ struct AttemptRecord {
     expires_at: String,
     deadline: Instant,
     device_user_code: Option<String>,
+    authorization_url: Option<String>,
     assigned_loopback_port: Option<u16>,
     assigned_loopback_path: Option<String>,
+    callback_relay_in_flight: bool,
+    callback_relay_completed: bool,
     allow_device_code: bool,
     reason_code: Option<String>,
     message: Option<String>,
@@ -840,6 +858,7 @@ impl AttemptRecord {
             request_id: Some(self.request_id.clone()),
             auth_generation: Some(self.auth_generation),
             device_user_code: self.device_user_code.clone(),
+            authorization_url: self.authorization_url.clone(),
             reason_code: self.reason_code.clone(),
             message: self.message.clone(),
             deduplicated,
@@ -899,6 +918,7 @@ impl ManagerInner {
             return None;
         }
         record.device_user_code = None;
+        record.authorization_url = None;
         record.reason_code = reason_code;
         record.message = message;
         record.recheck_required = recheck_required;
@@ -1070,18 +1090,22 @@ impl ProviderLoginSessionManager {
         self.poll_interval_ms
     }
 
-    pub fn active_loopback_session(
+    pub fn begin_loopback_callback_relay(
         &self,
         attempt_id: &str,
+        owner_session: &str,
     ) -> Result<ActiveLoopbackSession, ProviderLoginError> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let _ = inner.sweep_expired(now);
         let rec = inner
             .attempts
-            .get(attempt_id)
+            .get_mut(attempt_id)
             .ok_or(ProviderLoginError::NotFound)?;
-        if rec.state.is_terminal() {
+        if rec.owner_session != owner_session {
+            return Err(ProviderLoginError::Forbidden);
+        }
+        if rec.state != ProviderLoginAttemptState::AwaitingUser {
             return Err(ProviderLoginError::Conflict("login_session_not_active"));
         }
         let assigned_port =
@@ -1090,38 +1114,39 @@ impl ProviderLoginSessionManager {
                 .ok_or(ProviderLoginError::Conflict(
                     "callback_listener_unavailable",
                 ))?;
+        let assigned_path = rec
+            .assigned_loopback_path
+            .as_deref()
+            .filter(|p| is_safe_non_root_callback_path(p))
+            .map(ToOwned::to_owned)
+            .ok_or(ProviderLoginError::Conflict(
+                "callback_listener_unavailable",
+            ))?;
+        if rec.callback_relay_in_flight {
+            return Err(ProviderLoginError::Conflict("callback_relay_in_progress"));
+        }
+        if rec.callback_relay_completed {
+            return Err(ProviderLoginError::Conflict("callback_already_relayed"));
+        }
+        rec.callback_relay_in_flight = true;
         Ok(ActiveLoopbackSession {
             attempt_id: rec.attempt_id.clone(),
             account_id: rec.account_id.clone(),
             owner_session: rec.owner_session.clone(),
             auth_generation: rec.auth_generation,
             assigned_port,
-            assigned_path: rec.assigned_loopback_path.clone(),
+            assigned_path,
         })
     }
 
-    pub fn set_attempt_loopback_listener(
-        &self,
-        attempt_id: &str,
-        port: u16,
-        expected_path: Option<String>,
-    ) -> Result<(), ProviderLoginError> {
-        if port == 0 {
-            return Err(ProviderLoginError::Conflict(
-                "callback_listener_unavailable",
-            ));
-        }
+    pub fn finish_loopback_callback_relay(&self, attempt_id: &str, accepted: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rec = inner
-            .attempts
-            .get_mut(attempt_id)
-            .ok_or(ProviderLoginError::NotFound)?;
-        if rec.state.is_terminal() {
-            return Err(ProviderLoginError::Conflict("login_session_not_active"));
+        if let Some(rec) = inner.attempts.get_mut(attempt_id) {
+            rec.callback_relay_in_flight = false;
+            if accepted {
+                rec.callback_relay_completed = true;
+            }
         }
-        rec.assigned_loopback_port = Some(port);
-        rec.assigned_loopback_path = expected_path;
-        Ok(())
     }
 
     pub async fn start(
@@ -1228,8 +1253,11 @@ impl ProviderLoginSessionManager {
                             expires_at: format_expiry(self.ttl),
                             deadline: now + self.ttl,
                             device_user_code: None,
+                            authorization_url: None,
                             assigned_loopback_port: None,
                             assigned_loopback_path: None,
+                            callback_relay_in_flight: false,
+                            callback_relay_completed: false,
                             allow_device_code: allow_mobile_device_code,
                             reason_code: None,
                             message: None,
@@ -1668,6 +1696,7 @@ impl ProviderLoginSessionManager {
                         && !rec.state.is_terminal()
                     {
                         rec.device_user_code = None;
+                        rec.authorization_url = None;
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -1702,6 +1731,7 @@ impl ProviderLoginSessionManager {
                         && !rec.state.is_terminal()
                     {
                         rec.device_user_code = None;
+                        rec.authorization_url = None;
                     }
                 }
                 reap_login_child(&mut child, pgid, reap_grace).await;
@@ -1800,6 +1830,7 @@ impl ProviderLoginSessionManager {
                         return;
                     }
                     rec.device_user_code = None;
+                    rec.authorization_url = None;
                 }
 
                 let verification_fut: Pin<
@@ -2875,6 +2906,23 @@ mod tests {
         let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
         let (_, _, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
         assert!(bad_split, "boundary-spanning untrusted URL not caught");
+
+        let mut codex_scan = OutputScanState::new();
+        let (_, bare_redir, bare_bad) =
+            codex_scan.push_bytes(b"Starting local login server on http://localhost:1455\n");
+        assert!(!bare_bad);
+        assert!(
+            bare_redir.is_none(),
+            "bare localhost stdout must not bind callback listener"
+        );
+        let (_, official_redir, official_bad) = codex_scan.push_bytes(
+            b"https://auth.example.test/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        );
+        assert!(!official_bad);
+        let (auth_url, port, path) = official_redir.expect("official redirect_uri captured");
+        assert!(auth_url.starts_with("https://auth.example.test/oauth/authorize"));
+        assert_eq!(port, 1455);
+        assert_eq!(path, "/auth/callback");
 
         assert_eq!(
             extract_device_user_code_from_line("User code: ABCD-1234"),
