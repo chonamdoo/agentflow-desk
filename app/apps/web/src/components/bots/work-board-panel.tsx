@@ -157,10 +157,29 @@ type BucketBoardEntry =
       readonly items: readonly GroupedRowItem[];
     };
 
+function totalCountsFromBots(
+  projection: WorkBoardProjectionState,
+): { readonly workingCount: number; readonly needsYouCount: number } {
+  if (projection.bots.length === 0) {
+    return {
+      workingCount: projection.workingCount,
+      needsYouCount: projection.needsYouCount,
+    };
+  }
+  let workingCount = 0;
+  let needsYouCount = 0;
+  for (const bot of projection.bots) {
+    workingCount += bot.workingCount;
+    needsYouCount += bot.needsYouCount;
+  }
+  return { workingCount, needsYouCount };
+}
+
 function buildBucketEntries(
   rows: readonly WorkBoardRow[],
   botNames: ReadonlyMap<string, string>,
   selectedBotId: string | null,
+  parentTitleByRunId: ReadonlyMap<string, string>,
   t: Translator["t"],
 ): BucketBoardEntry[] {
   const botRowByRunId = new Map<string, WorkBoardRow>();
@@ -190,17 +209,17 @@ function buildBucketEntries(
     }
   }
 
-  const ungroupedByAfRun = new Set<string>();
+  const groupedByAfRun = new Set<string>();
   for (const row of topRows) {
     if (row.truth === "af" && row.afRunId && (afRunCounts.get(row.afRunId) ?? 0) >= 2) {
-      ungroupedByAfRun.add(row.rowId);
+      groupedByAfRun.add(row.rowId);
     }
   }
 
   const botCounts = new Map<string, number>();
   if (selectedBotId === null) {
     for (const row of topRows) {
-      if (ungroupedByAfRun.has(row.rowId)) continue;
+      if (groupedByAfRun.has(row.rowId)) continue;
       if (row.botId) {
         botCounts.set(row.botId, (botCounts.get(row.botId) ?? 0) + 1);
       }
@@ -208,7 +227,10 @@ function buildBucketEntries(
   }
 
   const expandWithChildren = (row: WorkBoardRow): GroupedRowItem[] => {
-    const items: GroupedRowItem[] = [{ row, parentTitle: null, indented: false }];
+    const crossBucketParent = row.truth === "bot" ? (parentTitleByRunId.get(row.runId) ?? null) : null;
+    const items: GroupedRowItem[] = [
+      { row, parentTitle: crossBucketParent, indented: crossBucketParent !== null },
+    ];
     const children = childrenByParentRowId.get(row.rowId);
     if (children) {
       for (const child of children) {
@@ -247,7 +269,7 @@ function buildBucketEntries(
       emittedBots.add(row.botId);
       const groupItems: GroupedRowItem[] = [];
       for (const candidate of topRows) {
-        if (!ungroupedByAfRun.has(candidate.rowId) && candidate.botId === row.botId) {
+        if (!groupedByAfRun.has(candidate.rowId) && candidate.botId === row.botId) {
           groupItems.push(...expandWithChildren(candidate));
         }
       }
@@ -363,12 +385,10 @@ export function WorkBoardPanel({
 }: WorkBoardPanelProps) {
   const translator = useI18n();
   const { t, lang } = translator;
-  const [localBotId, setLocalBotId] = useState<string | null>(null);
-  const [localFocus, setLocalFocus] = useState<WorkBoardFocus>("all");
-  const selectedBotId =
-    !onFilterChange && filter.botId === undefined ? localBotId : normalizeBotId(filter.botId);
-  const selectedFocus: WorkBoardFocus =
-    !onFilterChange && filter.focus === undefined ? localFocus : (filter.focus ?? "all");
+  const [localBotId, setLocalBotId] = useState<string | null>(() => normalizeBotId(filter.botId));
+  const [localFocus, setLocalFocus] = useState<WorkBoardFocus>(() => filter.focus ?? "all");
+  const selectedBotId = onFilterChange ? normalizeBotId(filter.botId) : localBotId;
+  const selectedFocus: WorkBoardFocus = onFilterChange ? (filter.focus ?? "all") : localFocus;
 
   const setSelectedBotId = (nextBotId: string | null) => {
     if (onFilterChange) {
@@ -419,9 +439,16 @@ export function WorkBoardPanel({
   const ready = isBoardReady(projection, loading, error);
   const clientFiltered =
     Boolean(q) || selectedFocus === "review_draft" || (selectedBotId !== null && !onFilterChange);
-  const boardTotals: Partial<Record<WorkBoardBucket, number>> = clientFiltered
-    ? {}
-    : { needs_you: projection.needsYouCount, in_progress: projection.workingCount };
+  const boardTotals: Partial<Record<WorkBoardBucket, number>> =
+    !filterReady || clientFiltered
+      ? {}
+      : { needs_you: projection.needsYouCount, in_progress: projection.workingCount };
+  const parentTitleByRunId = new Map<string, string>();
+  for (const row of visibleRows) {
+    if (row.truth === "af" && row.delegationId && !parentTitleByRunId.has(row.delegationId)) {
+      parentTitleByRunId.set(row.delegationId, row.title);
+    }
+  }
   const countLabel = (loadedCount: number, bucket: WorkBoardBucket | null): string | null => {
     const total = bucket ? boardTotals[bucket] : undefined;
     if (!filterReady || (filter.bucket && filter.bucket !== bucket)) {
@@ -597,7 +624,13 @@ export function WorkBoardPanel({
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {bucketsToShow.map((bucket) => {
               const items = grouped[bucket];
-              const entries = buildBucketEntries(items, botNames, selectedBotId, t);
+              const entries = buildBucketEntries(
+                items,
+                botNames,
+                selectedBotId,
+                parentTitleByRunId,
+                t,
+              );
               return (
                 <div
                   key={bucket}
@@ -740,14 +773,22 @@ export function WorkBoardPanel({
       {projection.nextCursor && onLoadMore ? (
         <div className="flex flex-col items-center gap-1.5 pt-1">
           <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
-            {t(
-              q || filter.bucket || selectedBotId || selectedFocus === "review_draft"
-                ? "bots.board.loadedMatchingNote"
-                : "bots.board.loadedNote",
-              {
-                count: projection.rows.length,
-              },
-            )}
+            {selectedFocus === "review_draft"
+              ? t("bots.board.focus.loadedNote", {
+                  loaded: projection.rows.length,
+                  count: visibleRows.length,
+                })
+              : t(
+                  q || filter.bucket || selectedBotId
+                    ? "bots.board.loadedMatchingNote"
+                    : "bots.board.loadedNote",
+                  {
+                    count:
+                      selectedBotId !== null && !onFilterChange
+                        ? visibleRows.length
+                        : projection.rows.length,
+                  },
+                )}
           </p>
           <button
             type="button"
@@ -774,8 +815,12 @@ export function CollapsibleWorkBoard({
 }: CollapsibleWorkBoardProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
-  const { projection, loading = false, error = null } = panelProps;
+  const { projection, filter, loading = false, error = null } = panelProps;
   const ready = isBoardReady(projection, loading, error);
+  const summaryCounts =
+    normalizeBotId(filter?.botId) !== null
+      ? totalCountsFromBots(projection)
+      : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
 
   return (
     <div data-testid="work-board-collapsible" className="flex flex-col gap-2">
@@ -799,10 +844,10 @@ export function CollapsibleWorkBoard({
           {ready ? (
             <>
               <ToneBadge tone="running" glyph="working" className="text-foreground">
-                {t("bots.board.bucket.in_progress")} {projection.workingCount}
+                {t("bots.board.bucket.in_progress")} {summaryCounts.workingCount}
               </ToneBadge>
               <ToneBadge tone="needs" glyph="alert" className="text-foreground">
-                {t("bots.board.bucket.needs_you")} {projection.needsYouCount}
+                {t("bots.board.bucket.needs_you")} {summaryCounts.needsYouCount}
               </ToneBadge>
             </>
           ) : !error && !open ? (
@@ -1106,18 +1151,21 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
     return refresh();
   }, [loadMore, refresh]);
 
-  const snapshot = useMemo<WorkBoardSnapshot | null>(
-    () =>
-      projection.seq < 0
-        ? null
-        : {
-            ...projection,
-            kind: "snapshot",
-            bots: [...projection.bots],
-            rows: [...projection.rows],
-          },
-    [projection],
-  );
+  const snapshot = useMemo<WorkBoardSnapshot | null>(() => {
+    if (projection.seq < 0) return null;
+    const summaryCounts =
+      normalizeBotId(filter.botId) !== null
+        ? totalCountsFromBots(projection)
+        : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
+    return {
+      ...projection,
+      workingCount: summaryCounts.workingCount,
+      needsYouCount: summaryCounts.needsYouCount,
+      kind: "snapshot",
+      bots: [...projection.bots],
+      rows: [...projection.rows],
+    };
+  }, [projection, filter.botId]);
 
   const filterReady = isSameFilter(filter, loadedFilter);
   const error = failure ? describeWorkBoardError(failure.cause, t) : null;

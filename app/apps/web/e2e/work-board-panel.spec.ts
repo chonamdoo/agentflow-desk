@@ -488,16 +488,24 @@ test("work board bot filter, draft/review focus and bot grouping work against re
   await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toHaveCount(0);
   expect(requests.length).toBe(beforeFocus);
 
+  const globalToggleText = await page.getByTestId("work-board-toggle").textContent();
   await page.getByTestId(`work-board-bot-${alphaId}`).click();
   await expect.poll(() => requests.some((url) => url.includes(`botId=${alphaId}`))).toBe(true);
   await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-verify")).toBeVisible();
   await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toHaveCount(0);
   await expect(page.getByTestId(`work-board-group-header-bot-${alphaId}`)).toHaveCount(0);
+  expect(await page.getByTestId("work-board-toggle").textContent()).toBe(globalToggleText);
+
+  await page.getByTestId("work-board-filter-review-draft").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-verify")).toBeVisible();
+  await expect(page.getByTestId(`work-board-group-header-bot-${alphaId}`)).toHaveCount(0);
 
   await page.getByTestId("work-board-bot-all").click();
   await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toBeVisible();
-  await page.getByTestId("work-board-filter-review-draft").click();
-  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toBeVisible();
+  await expect(page.getByTestId(`work-board-group-header-bot-${alphaId}`)).toContainText(
+    "Alpha Filter Bot",
+  );
 
   for (const theme of ["light", "dark"]) {
     await page.evaluate((mode) => {

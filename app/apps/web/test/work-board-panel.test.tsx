@@ -82,11 +82,18 @@ function makeSnapshot(overrides: Partial<WorkBoardSnapshot> = {}): WorkBoardSnap
   };
 }
 
-function HookHarness() {
+function HookHarness({
+  onSnapshot,
+}: {
+  onSnapshot?: (snapshot: WorkBoardSnapshot | null) => void;
+} = {}) {
   const wb = useWorkBoardSnapshot();
   useEffect(() => {
     void wb.refresh();
   }, [wb.refresh]);
+  useEffect(() => {
+    onSnapshot?.(wb.snapshot);
+  }, [onSnapshot, wb.snapshot]);
   return (
     <div>
       <button type="button" data-testid="trigger-refresh" onClick={() => void wb.refresh()}>
@@ -1153,5 +1160,147 @@ describe("work board projection merge and panel", () => {
     expect(
       screen.getByTestId("work-board-filter-review-draft").getAttribute("aria-pressed"),
     ).toBe("true");
+  });
+
+  it("handles uncontrolled initial filter prop, cross-bucket parent links, draft loadedNote accuracy, and preserves global needs-you counts when bot-filtered", async () => {
+    const bots = [
+      {
+        botId: "bot-a",
+        displayName: "Alpha Bot",
+        workingCount: 50,
+        needsYouCount: 0,
+        activeRing: true,
+        estopped: false,
+      },
+      {
+        botId: "bot-b",
+        displayName: "Beta Bot",
+        workingCount: 0,
+        needsYouCount: 1,
+        activeRing: false,
+        estopped: false,
+      },
+    ];
+    const crossRows: WorkBoardRow[] = [
+      makeAfRow({
+        rowId: "af:cross-parent",
+        cardKey: "cross-parent",
+        bucket: "in_progress",
+        botId: "bot-a",
+        delegationId: "cross-child",
+        cardState: "WORKING",
+        title: "상위 실행 카드",
+        updatedAt: 9000,
+      }),
+      makeBotRow({
+        rowId: "bot:cross-child",
+        runId: "cross-child",
+        bucket: "needs_you",
+        botId: "bot-a",
+        botRunState: "WAITING_APPROVAL",
+        title: "다른 열 하위 승인",
+        updatedAt: 8000,
+      }),
+      makeBotRow({
+        rowId: "bot:alpha-2",
+        runId: "alpha-2",
+        bucket: "in_progress",
+        botId: "bot-a",
+        botRunState: "RUNNING",
+        title: "Alpha second run",
+        updatedAt: 7000,
+      }),
+    ];
+    const proj = applyWorkBoardSnapshot(
+      createEmptyWorkBoardProjection(),
+      makeSnapshot({ bots, rows: crossRows, workingCount: 50, needsYouCount: 1, nextCursor: "next" }),
+    );
+    const { unmount } = render(
+      <WorkBoardPanel
+        projection={proj}
+        filter={{ bucket: null, search: "", botId: null, focus: "all" }}
+        onLoadMore={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("work-board-parent-bot:cross-child").textContent).toContain(
+      "상위 실행 카드 › 위임 작업",
+    );
+    expect(screen.getByTestId("work-board-group-header-bot-bot-a")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("work-board-bot-bot-a"));
+    expect(screen.queryByTestId("work-board-group-header-bot-bot-a")).toBeNull();
+    expect(screen.getByTestId("work-board-row-af:cross-parent")).toBeTruthy();
+    expect(screen.getByTestId("work-board-row-bot:alpha-2")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("work-board-filter-review-draft"));
+    expect(
+      screen.getByTestId("work-board-filter-review-draft").getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByTestId("work-board-loaded-note").textContent).toBe(
+      "불러온 최근 작업 3개 중 초안·검토 1개를 보여줍니다.",
+    );
+    unmount();
+
+    const alphaOnlyRows = Array.from({ length: 50 }, (_, index) =>
+      makeBotRow({
+        rowId: `bot:a-${index}`,
+        runId: `a-${index}`,
+        botId: "bot-a",
+        bucket: "in_progress",
+        botRunState: "RUNNING",
+        updatedAt: 5000 - index,
+      }),
+    );
+    const snapshotRef: { current: WorkBoardSnapshot | null } = { current: null };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const botId = new URL(String(input), "http://localhost").searchParams.get("botId");
+      if (botId === "bot-a") {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(
+              Response.json(
+                makeSnapshot({
+                  seq: 2,
+                  bots,
+                  rows: alphaOnlyRows,
+                  workingCount: 50,
+                  needsYouCount: 0,
+                  nextCursor: "next",
+                }),
+              ),
+            );
+          }, 20);
+        });
+      }
+      return Response.json(
+        makeSnapshot({
+          seq: 1,
+          bots,
+          rows: alphaOnlyRows,
+          workingCount: 50,
+          needsYouCount: 1,
+          nextCursor: "next",
+        }),
+      );
+    });
+
+    render(
+      <HookHarness
+        onSnapshot={(snap) => {
+          snapshotRef.current = snap;
+        }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("work-board-bot-bot-a")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("work-board-filter-review-draft"));
+    expect(screen.getByTestId("work-board-loaded-note").textContent).toBe(
+      "불러온 최근 작업 50개 중 초안·검토 0개를 보여줍니다.",
+    );
+    fireEvent.click(screen.getByTestId("work-board-bot-bot-a"));
+    expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중");
+    await waitFor(() => expect(snapshotRef.current?.seq).toBe(2));
+    expect(screen.getByTestId("work-board-toggle").textContent).toContain("확인 필요 1");
+    expect(snapshotRef.current?.needsYouCount).toBe(1);
+    expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0+)");
   });
 });
