@@ -623,6 +623,7 @@ async fn dispatch_granted_role_turn(
     body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
+    af_desk_db::write_sessions::reject_reserved_client_message_id(&body)?;
     let recall_scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(SessionTurnDispatchError::Recall)?;
     let mut val = dispatch_session_turn_action_inner(
@@ -5479,6 +5480,9 @@ async fn handle_queue(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
+            return Some(db_error_response(err, &b1));
+        }
         let sender = body
             .get("sender")
             .and_then(Value::as_str)
@@ -5797,6 +5801,9 @@ async fn handle_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
+                return Some(db_error_response(err, &b1));
+            }
             let mut raw_input = queued_input(body);
             if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
                 return Some(*resp);

@@ -1046,6 +1046,26 @@ async fn pr_feedback_fix_turn_recovers_existing_turn_without_duplicate_or_confli
             .expect("count events");
         assert_eq!(event_count, 1, "{label}: missing inbox.updated");
 
+        if label == "none" {
+            let delivery_summary: String = db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT summary_json FROM session_pr_feedback_deliveries WHERE inbox_item_id = ?1 LIMIT 1",
+                        [&inbox_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .expect("summary_json");
+            let summary_val: Value = serde_json::from_str(&delivery_summary).expect("json");
+            let accepted = summary_val["fixTurn"]["acceptedClientMessageIds"]
+                .as_array()
+                .expect("acceptedClientMessageIds");
+            assert!(
+                accepted.len() >= 2,
+                "expected derived recovery cmid in acceptedClientMessageIds: {summary_val}"
+            );
+        }
         if label == "diff" {
             let (st_other_retry, other_retry) = http_call(
                 port,
@@ -1185,6 +1205,36 @@ async fn pr_feedback_fix_turn_reserves_prefix_and_allows_retry_reopen_round() {
         (st, &spoof_q["error"]["code"]),
         (StatusCode::BAD_REQUEST, &json!("invalid_client_message_id")),
         "{spoof_q}"
+    );
+    let (st, spoof_q_nested) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "clientMessageId": "pr-feedback-fix:top-spoof",
+            "input": { "text": "spoof nested", "clientMessageId": "safe-nested" },
+        })),
+    )
+    .await;
+    assert_eq!(
+        (st, &spoof_q_nested["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_client_message_id")),
+        "{spoof_q_nested}"
+    );
+    let (st, spoof_patch) = http_call(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/queue/msg-1"),
+        Some(json!({
+            "clientMessageId": "pr-feedback-fix:spoof",
+            "input": { "text": "edit" },
+        })),
+    )
+    .await;
+    assert_eq!(
+        (st, &spoof_patch["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_client_message_id")),
+        "{spoof_patch}"
     );
     assert_eq!(call_count(&fake_state), 0);
 

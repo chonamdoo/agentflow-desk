@@ -572,8 +572,8 @@ fn resolve_after_dispatch(
                  resolution = ?1,
                  resolved_at = ?2,
                  updated_at = ?2
-             WHERE id = ?3 AND status = 'open' AND resolved_at IS NULL",
-            af_desk_db::rusqlite::params![resolution_str, now, input.inbox_id],
+             WHERE id = ?3 AND status = 'open' AND resolved_at IS NULL AND attempts = ?4",
+            af_desk_db::rusqlite::params![resolution_str, now, input.inbox_id, input.attempts],
         )?;
         if updated > 0 {
             tx.execute(
@@ -609,8 +609,15 @@ fn resolve_after_dispatch(
                     "action": "pr_feedback_fix_turn",
                 }),
             )?;
+            Ok(item)
+        } else if item.status == "open" && item.attempts != input.attempts {
+            Err(DbError::Conflict {
+                code: "inbox_item_not_open",
+                message: "확인함 항목 회차가 바뀌어 닫지 않았어요".to_string(),
+            })
+        } else {
+            Ok(item)
         }
-        Ok(item)
     })
 }
 
@@ -788,8 +795,7 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
             } => {
                 let caller_cmid = target.client_message_id.clone();
                 let saved_cmid = existing_turn.client_message_id.clone();
-                let recovered_cmid =
-                    (request_id.is_some() && caller_cmid != saved_cmid).then_some(caller_cmid);
+                let recovered_cmid = (caller_cmid != saved_cmid).then_some(caller_cmid);
                 let turn_val = json!({
                     "ok": true,
                     "duplicate": true,
@@ -898,5 +904,113 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
             ctx.csp_host,
             ctx.skip_csp,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_desk_db::automation_guards_pr_feedback::{
+        BindSessionPrLinkInput, SessionPrFeedbackCategory, SessionPrFeedbackInput,
+        SessionPrFeedbackOutcome, SessionPrFeedbackStore,
+    };
+
+    #[test]
+    fn resolve_after_dispatch_rejects_stale_attempts_without_closing_reopened_item() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("in-memory db");
+        let root = std::env::temp_dir().join(format!("af-stale-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        db.create_project(&json!({ "id": "proj-1", "name": "P1", "path": root }))
+            .expect("create project");
+        let (sess, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "projectId": "proj-1",
+                    "cwd": root,
+                    "title": "Stale",
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create session");
+        db.bind_session_verified_pr(&BindSessionPrLinkInput {
+            session_id: &sess.id,
+            repository: "acme/stale",
+            pr_number: 5,
+            server_verified: true,
+        })
+        .expect("bind pr");
+        let inbox_id = match db
+            .record_session_pr_feedback_once(&SessionPrFeedbackInput {
+                session_id: &sess.id,
+                repository: "acme/stale",
+                pr_number: 5,
+                head_sha: "sha-5",
+                category: SessionPrFeedbackCategory::CiFailure,
+                project_id: Some("proj-1"),
+                title: "Stale test",
+                body: Some("fail"),
+                pr_json: &json!({
+                    "repository": "acme/stale",
+                    "number": 5,
+                    "url": "https://github.com/acme/stale/pull/5",
+                    "state": "open",
+                    "title": "Stale test",
+                    "headSha": "sha-5",
+                }),
+                summary_json: &json!({ "failingChecks": ["check"] }),
+                max_notifications_per_pr: None,
+            })
+            .expect("record feedback")
+        {
+            SessionPrFeedbackOutcome::Created { inbox_item_id, .. } => inbox_item_id,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        let retried = db.retry_inbox_item(&inbox_id, None).expect("retry");
+        assert_eq!(retried.status, "open");
+        assert_eq!(retried.attempts, 2);
+
+        let err = resolve_after_dispatch(
+            &db,
+            ResolveFixInput {
+                inbox_id: inbox_id.clone(),
+                session_id: sess.id.clone(),
+                attempts: 1,
+                repository: "acme/stale".to_string(),
+                pr_number: 5,
+                head_sha: "sha-5".to_string(),
+                client_message_id: "pr-feedback-fix:item:a1:key".to_string(),
+                recovered_client_message_id: None,
+                request_id: Some("r1".to_string()),
+                turn_id: Some("t1".to_string()),
+                approved_by: "local-human".to_string(),
+                approved_by_kind: "desktop_owner",
+            },
+        )
+        .expect_err("stale attempts must conflict");
+        assert!(
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "inbox_item_not_open",
+                    ..
+                }
+            ),
+            "unexpected err: {err:?}"
+        );
+
+        let after = db.get_inbox_item(&inbox_id).expect("re-read");
+        assert_eq!(after.status, "open");
+        assert_eq!(after.attempts, 2);
+        assert!(after.resolution.is_none());
+        assert!(after.resolved_at.is_none());
+        let delivery = load_latest_delivery(&db, &inbox_id)
+            .expect("load delivery")
+            .expect("delivery");
+        assert!(delivery.summary_json.get("fixTurn").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
