@@ -517,24 +517,16 @@ export function AfStartDialog({
     initialProvider,
   ]);
 
-  const activeCompositionItem = useMemo(
-    () =>
-      allCompositions.find(
-        (item) => item.selector === selectedComposition || item.id === selectedComposition,
-      ),
-    [allCompositions, selectedComposition],
-  );
+  const activeCompositionItem = useMemo(() => {
+    const chosen = allCompositions.find(
+      (item) => item.selector === selectedComposition || item.id === selectedComposition,
+    );
+    if (chosen?.selectable !== false) return chosen;
+    return allCompositions.find((item) => item.pinned && item.selectable !== false) ?? chosen;
+  }, [allCompositions, selectedComposition]);
 
   const pin = list?.pinnedComposition;
   const pinBlocked = activeCompositionItem?.selectable === false;
-  const pinnedSelector = allCompositions.find(
-    (item) => item.pinned && item.selectable !== false,
-  )?.selector;
-
-  useEffect(() => {
-    if (pinBlocked && pinnedSelector) setSelectedComposition(pinnedSelector);
-  }, [pinBlocked, pinnedSelector]);
-
   const resolvedProviderId = useMemo(
     () => resolveAfStartProviderId(startProvider, presets, providerDescriptors),
     [startProvider, presets, providerDescriptors],
