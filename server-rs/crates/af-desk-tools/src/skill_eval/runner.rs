@@ -1274,6 +1274,11 @@ where
 
         if config.budget_usd > 0.0 && (spent_usd + proposal.estimated_cost_usd) > config.budget_usd
         {
+            let restored_last = restore_original_skill(
+                &last_accepted_skill_path,
+                &last_accepted_skill_bytes,
+                &last_accepted_bundle_sha256,
+            )?;
             let early_train_score = incumbent_outcome
                 .report
                 .get("score")
@@ -1355,11 +1360,6 @@ where
                     }
                 }
             }
-            let restored_last = restore_original_skill(
-                &last_accepted_skill_path,
-                &last_accepted_skill_bytes,
-                &last_accepted_bundle_sha256,
-            )?;
             let cumulative_now = prior_rounds_used + rounds_history.len();
             write_ledger_rounds_used(
                 config.ledger_path.as_deref(),

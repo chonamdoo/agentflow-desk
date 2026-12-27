@@ -4504,3 +4504,128 @@ fn cd_g5_r2_regrade_empty_trace_dir_input_restore_and_embedded_noise() {
         json!([constants::STALL_ROOT_CAUSE_INFRA_NOISE])
     );
 }
+
+#[test]
+fn cd_g5_r3_budget_exceeded_restores_before_holdout_overfit_check() {
+    let tmp = ScopedTmp::new("af-sel-cd-g5-r3-budget-holdout");
+    let ext_tmp = ScopedTmp::new("af-sel-cd-g5-r3-holdout");
+    let holdout_dir = ext_tmp.path.join("holdout-10");
+    fs::create_dir_all(&holdout_dir).expect("mkdir holdout");
+    let mut manifest_lines = Vec::new();
+    for idx in 1..=10 {
+        let fname = format!("case-{idx:02}.json");
+        let token = if idx <= 5 { "HOLDOUT_A" } else { "HOLDOUT_B" };
+        let payload = json!({
+            "cases": [{
+                "id": format!("h{idx:02}"),
+                "kind": "content_assertion",
+                "required_substrings": [token]
+            }]
+        });
+        let fpath = holdout_dir.join(&fname);
+        fs::write(
+            &fpath,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&payload).expect("json")
+            ),
+        )
+        .expect("write holdout case");
+        let digest = sealed::sha256_file(&fpath).expect("sha256");
+        manifest_lines.push(format!("{digest}  {fname}"));
+    }
+    let manifest_path = holdout_dir.join("manifest.sha256");
+    fs::write(&manifest_path, format!("{}\n", manifest_lines.join("\n"))).expect("manifest");
+
+    let bench = write_benchmark(
+        &tmp.path.join("partial-bench.json"),
+        &json!({
+            "cases": [
+                {"id": "t1", "kind": "content_assertion", "required_substrings": ["TRAIN_A"]},
+                {"id": "t2", "kind": "content_assertion", "required_substrings": ["TRAIN_B"]},
+                {"id": "t3", "kind": "content_assertion", "required_substrings": ["TRAIN_C"]}
+            ]
+        }),
+        true,
+    );
+    let baseline = write_skill(
+        &tmp.path.join("base"),
+        "r3-budget-skill",
+        "Verify budget exceeded restores accepted skill bytes before holdout overfit check.",
+        "# R3 Budget Skill\n\n## Workflow\n\nBaseline contains TRAIN_A and HOLDOUT_A with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let accepted_r1 = write_skill(
+        &tmp.path.join("r1"),
+        "r3-budget-skill",
+        "Verify budget exceeded restores accepted skill bytes before holdout overfit check.",
+        "# R3 Budget Skill\n\n## Workflow\n\nAccepted round1 contains TRAIN_A TRAIN_B HOLDOUT_A HOLDOUT_B with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let bad_r2 = write_skill(
+        &tmp.path.join("r2"),
+        "r3-budget-skill",
+        "Verify budget exceeded restores accepted skill bytes before holdout overfit check.",
+        "# R3 Budget Skill\n\n## Workflow\n\nRejected round2 drops holdout tokens completely with detailed deterministic operational guidance exceeding minimum body length bounds.",
+        "1.0.0",
+        "MIT",
+        &[],
+    );
+    let r1_bytes = fs::read(&accepted_r1).expect("read r1 bytes");
+    let bad_r2_bytes = fs::read(&bad_r2).expect("read r2 bytes");
+    let r1_for_closure = accepted_r1.clone();
+    let cfg = runner::HillClimbConfig {
+        max_rounds: 2,
+        layer: 1,
+        budget_usd: 1.0,
+        executor_model: s("model-alpha-1"),
+        judge_model: s("model-beta-2"),
+        external_holdout_dir: Some(holdout_dir),
+        holdout_manifest: Some(manifest_path),
+        require_sealed_holdout: true,
+        repo_root: Some(repo_root()),
+        ..Default::default()
+    };
+
+    let res = runner::run_hill_climb(
+        &baseline,
+        &bench,
+        &cfg,
+        Some(move |round_number: usize, _inc: &Value| {
+            if round_number == 1 {
+                Some(runner::CandidateProposal {
+                    round_number,
+                    skill_path: r1_for_closure.clone(),
+                    description: s("accept_generalizing_r1"),
+                    estimated_cost_usd: 0.5,
+                    traces: None,
+                })
+            } else {
+                fs::write(&r1_for_closure, &bad_r2_bytes)
+                    .expect("overwrite r1 before budget check");
+                Some(runner::CandidateProposal {
+                    round_number,
+                    skill_path: r1_for_closure.clone(),
+                    description: s("over_budget_overwrite_r2"),
+                    estimated_cost_usd: 1.0,
+                    traces: None,
+                })
+            }
+        }),
+        None,
+        None,
+    )
+    .expect("budget restore before holdout run");
+    assert_eq!(res["verdict"], json!(constants::VERDICT_BUDGET_EXCEEDED));
+    assert_eq!(res["skillFileOverwrittenAndRestored"], json!(true));
+    assert_eq!(res["overfitVerdict"]["overfit"], json!(false));
+    assert_eq!(
+        res["holdoutVerdict"]["reason"],
+        json!("sealed_holdout_verified")
+    );
+    assert_eq!(fs::read(&accepted_r1).expect("r1 preserved"), r1_bytes);
+}
