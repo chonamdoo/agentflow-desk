@@ -752,12 +752,39 @@ fn status_bar_meter_windows(
         }))
 }
 
-fn format_status_bar_window_label(
-    win: &StatusBarQuotaWindow,
-    _index: usize,
-    _tier: StatusBarWidthTier,
-) -> String {
+fn format_status_bar_window_label(win: &StatusBarQuotaWindow) -> String {
     win.window_label_ko.trim_end_matches(" 남음").to_string()
+}
+
+fn status_bar_window_tooltip(win_label: &str, win: &StatusBarQuotaWindow) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(countdown) = win.resets_countdown_ko.as_deref() {
+        parts.push(countdown.to_string());
+    } else if let Some(reset) = win.resets_at_short.as_deref() {
+        parts.push(format!("{reset} 초기화"));
+    }
+    if let Some(measured) = win.measured_at_ko.as_deref() {
+        parts.push(measured.to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{win_label} · {}", parts.join(" · ")))
+    }
+}
+
+fn status_bar_no_window_tone_color(meter: &StatusBarQuotaMeter, palette: &ThemePalette) -> u32 {
+    if meter.is_warning && !meter.is_limited {
+        palette.needs
+    } else if meter.remaining_percent.is_none() && !meter.is_limited {
+        palette.text_tertiary
+    } else {
+        crate::ui_components::quota_meter_color_hex(
+            meter.remaining_percent,
+            meter.is_limited,
+            palette,
+        )
+    }
 }
 
 fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalette) -> u32 {
@@ -3755,6 +3782,7 @@ impl DeskApp {
                             app.previous_problems.reset_connection();
                             app.surface_state
                                 .on_transport_closed(failure.reason.clone());
+                            app.clear_approvals_and_queue_on_disconnect(cx);
                             app.factory_stop
                                 .update(cx, |control, cx| control.bind(None, cx));
                             app.settings_pane
@@ -3764,6 +3792,12 @@ impl DeskApp {
                                 pane.connected = false;
                                 cx.notify();
                             });
+                            app.thread_pane.update(cx, |pane, cx| {
+                                pane.on_work_items_connection_reset();
+                                cx.notify();
+                            });
+                            app.sync_thread_work_items_writable(cx);
+                            app.sync_swarm_submit_guard();
                             cx.notify();
                             false
                         }
@@ -6460,6 +6494,7 @@ impl DeskApp {
                             app.backend.load_usage_server_limits();
                         }
                         app.sync_status_bar_usage(false);
+                        app.backend.fetch_host_status();
                     }
                 });
                 if alive.is_err() {
@@ -7766,6 +7801,9 @@ impl DeskApp {
                 let id = app.host_alert_device_id();
                 app.surface_state
                     .observe_host_resources(&id, chrono::Utc::now().timestamp_millis());
+                if app.surface_state.connection.connected {
+                    app.backend.fetch_host_status();
+                }
                 app.schedule_host_alert_expiry(cx);
                 cx.notify();
             });
@@ -22219,9 +22257,8 @@ impl DeskApp {
     }
 
     fn host_came_back(&mut self) {
-        if self.surface_state.host_reconnected() {
-            self.backend.fetch_host_status();
-        }
+        let _ = self.surface_state.host_reconnected();
+        self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
                 .map(host_resume_notice)
@@ -25526,7 +25563,7 @@ fn build_status_bar_element(
                     );
                 }
                 let win_color = status_bar_window_tone_color(win, palette);
-                let win_label = format_status_bar_window_label(win, win_idx, width_tier);
+                let win_label = format_status_bar_window_label(win);
                 let show_reset = width_tier == StatusBarWidthTier::Wide
                     || (width_tier == StatusBarWidthTier::Medium && win_idx == 0);
                 let severity = win.severity_label_ko.as_deref().filter(|_| {
@@ -25534,6 +25571,9 @@ fn build_status_bar_element(
                         || win.remaining_percent.is_none()
                         || width_tier != StatusBarWidthTier::Narrow
                 });
+                if let Some(tip) = status_bar_window_tooltip(&win_label, win) {
+                    tip_parts.push(tip);
+                }
                 item = item.child(crate::ui_components::render_shell_quota_window(
                     win_label,
                     win.remaining_percent,
@@ -25543,31 +25583,15 @@ fn build_status_bar_element(
                     win_color,
                     palette,
                 ));
-                if let Some(countdown) = win.resets_countdown_ko.as_deref() {
-                    tip_parts.push(countdown.to_string());
-                } else if let Some(reset) = win.resets_at_short.as_deref() {
-                    tip_parts.push(format!("{reset} 초기화"));
-                }
-                if let Some(measured) = win.measured_at_ko.as_deref() {
-                    tip_parts.push(measured.to_string());
-                }
             }
             if !tip_parts.is_empty() {
                 item = item.tooltip(crate::ui_components::build_room_hint_tooltip(
-                    tip_parts.join(" · "),
+                    tip_parts.join(" / "),
                     palette,
                 ));
             }
         } else {
-            let pct_color = if meter.remaining_percent.is_none() && !meter.is_limited {
-                palette.text_tertiary
-            } else {
-                crate::ui_components::quota_meter_color_hex(
-                    meter.remaining_percent,
-                    meter.is_limited,
-                    palette,
-                )
-            };
+            let pct_color = status_bar_no_window_tone_color(&meter, palette);
             let status_text = match meter.status_label_ko.as_deref() {
                 Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
                 Some(text) => text.to_string(),
@@ -30992,15 +31016,37 @@ mod tests {
         let mut windows = status_bar_meter_windows(&meters[2]);
         let gemini_weekly = windows.next().unwrap();
         assert!(windows.next().is_none());
-        assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Wide),
-            "주간"
+        assert_eq!(format_status_bar_window_label(gemini_weekly), "주간");
+        let tip = status_bar_window_tooltip(
+            "5시간",
+            &StatusBarQuotaWindow {
+                window_id: "5h".into(),
+                window_label_ko: "5시간 남음".into(),
+                remaining_percent: Some(50),
+                resets_countdown_ko: Some("초기화까지 2시간".into()),
+                measured_at_ko: Some("잰 시각 14:00".into()),
+                ..Default::default()
+            },
         );
         assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Narrow),
-            "주간"
+            tip.as_deref(),
+            Some("5시간 · 초기화까지 2시간 · 잰 시각 14:00")
         );
         let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(
+            status_bar_no_window_tone_color(&meters[3], dark),
+            dark.needs
+        );
+        let exhausted_meter = StatusBarQuotaMeter {
+            is_limited: true,
+            is_warning: false,
+            remaining_percent: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_no_window_tone_color(&exhausted_meter, dark),
+            dark.failed
+        );
         assert_eq!(status_bar_window_tone_color(gemini_weekly, dark), dark.fg3);
         let restricted_with_left = StatusBarQuotaWindow {
             window_id: "5h".into(),

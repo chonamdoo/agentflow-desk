@@ -10393,7 +10393,16 @@ impl Render for ThreadPane {
                                                     .child("닫기"),
                                             ),
                                     )
-                                    .child(panel),
+                                    .child(
+                                        div()
+                                            .id("thread-subtasks-sheet-scroll")
+                                            .block()
+                                            .w_full()
+                                            .max_h(gpui::relative(spacing::SUBAGENT_LIST_FRACTION))
+                                            .track_scroll(&self.subagent_scroll_handle)
+                                            .overflow_y_scroll()
+                                            .child(panel),
+                                    ),
                             )
                         }))
                     })
