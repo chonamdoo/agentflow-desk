@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::Violation;
-use crate::diff::{FileDiff, FileStatus};
+use crate::diff::{DiffSource, FileDiff, FileStatus, load_source_tree_rs_files};
 use crate::lexer::{Language, lex_source};
 use crate::text::is_word_start;
 
@@ -80,19 +80,26 @@ pub fn parse_suite_merged_names(suite_source: &str) -> BTreeSet<String> {
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_string = false;
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
-        if in_string {
+        if in_double {
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '"' {
-                in_string = false;
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
             }
         } else if ch == '"' {
-            in_string = true;
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
         } else if ch == '#' {
             return &line[..idx];
         }
@@ -104,21 +111,29 @@ fn extract_quoted_strings(text: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut chars = text.char_indices();
     while let Some((_, ch)) = chars.next() {
-        if ch != '"' {
-            continue;
-        }
-        let mut value = String::new();
-        let mut escaped = false;
-        for (_, inner) in chars.by_ref() {
-            if escaped {
-                value.push(inner);
-                escaped = false;
-            } else if inner == '\\' {
-                escaped = true;
-            } else if inner == '"' {
-                values.push(value);
-                break;
-            } else {
+        if ch == '"' {
+            let mut value = String::new();
+            let mut escaped = false;
+            for (_, inner) in chars.by_ref() {
+                if escaped {
+                    value.push(inner);
+                    escaped = false;
+                } else if inner == '\\' {
+                    escaped = true;
+                } else if inner == '"' {
+                    values.push(value);
+                    break;
+                } else {
+                    value.push(inner);
+                }
+            }
+        } else if ch == '\'' {
+            let mut value = String::new();
+            for (_, inner) in chars.by_ref() {
+                if inner == '\'' {
+                    values.push(value);
+                    break;
+                }
                 value.push(inner);
             }
         }
@@ -366,7 +381,7 @@ pub fn find_nested_cargo_lines(source: &str) -> Vec<usize> {
     }
 
     let mut bound_cargo_idents = BTreeSet::new();
-    let mut hit_lines = BTreeSet::new();
+    let mut hit_lines = Vec::new();
 
     for lit in &lexed.strings {
         if lit.value == "CARGO"
@@ -392,12 +407,12 @@ pub fn find_nested_cargo_lines(source: &str) -> Vec<usize> {
                 continue;
             }
             if lit.value == "cargo" && trimmed_arg == lit.raw.trim() {
-                hit_lines.insert(lit.start_line);
+                hit_lines.push(lit.start_line);
                 matched = true;
                 break;
             }
             if lit.value == "CARGO" && is_cargo_env_call_at(code_only, lit.start_byte, &lit.value) {
-                hit_lines.insert(lit.start_line);
+                hit_lines.push(lit.start_line);
                 matched = true;
                 break;
             }
@@ -406,11 +421,12 @@ pub fn find_nested_cargo_lines(source: &str) -> Vec<usize> {
             && let Some(ident) = command_arg_ident(code_only, arg_start, arg_end)
             && bound_cargo_idents.contains(ident)
         {
-            hit_lines.insert(cmd_line);
+            hit_lines.push(cmd_line);
         }
     }
 
-    hit_lines.into_iter().collect()
+    hit_lines.sort_unstable();
+    hit_lines
 }
 
 pub fn find_nested_cargo_line(source: &str) -> Option<usize> {
@@ -424,6 +440,7 @@ enum SourceSnapshot<'a> {
     GitIndex {
         repo_root: &'a Path,
         files: BTreeSet<String>,
+        rs_blobs: BTreeMap<String, String>,
     },
 }
 
@@ -454,7 +471,13 @@ impl<'a> SourceSnapshot<'a> {
                 }
             }
         }
-        Ok(Self::GitIndex { repo_root, files })
+        let rs_blobs =
+            load_source_tree_rs_files(repo_root, &DiffSource::Staged, CRATES_ROOT, false);
+        Ok(Self::GitIndex {
+            repo_root,
+            files,
+            rs_blobs,
+        })
     }
 
     fn has_dir(&self, rel_dir: &str) -> bool {
@@ -477,9 +500,19 @@ impl<'a> SourceSnapshot<'a> {
     fn read_file(&self, rel_path: &str) -> Option<String> {
         match self {
             Self::WorkingTree { repo_root } => fs::read_to_string(repo_root.join(rel_path)).ok(),
-            Self::GitIndex { repo_root, files } => {
+            Self::GitIndex {
+                repo_root,
+                files,
+                rs_blobs,
+            } => {
                 if !files.contains(rel_path) {
                     return None;
+                }
+                if rel_path.ends_with(".rs") {
+                    return rs_blobs
+                        .get(rel_path)
+                        .cloned()
+                        .or_else(|| read_git_file(repo_root, "", rel_path));
                 }
                 read_git_file(repo_root, "", rel_path)
             }
@@ -599,6 +632,11 @@ fn scan_standalone_server_tests_in(
                 .map(|p| format!("{SERVER_CRATE_DIR}/{}", p.trim_start_matches("./")))
         })
         .collect();
+    let disabled_names: BTreeSet<String> = declared
+        .iter()
+        .filter(|target| !target.test_enabled && target.path.is_none())
+        .filter_map(|target| target.name.clone())
+        .collect();
     let gated_paths: BTreeSet<String> = declared
         .iter()
         .filter(|target| target.is_feature_gated())
@@ -628,6 +666,7 @@ fn scan_standalone_server_tests_in(
         if merged.contains(stem)
             || gated.contains(stem)
             || disabled_paths.contains(&rel)
+            || disabled_names.contains(stem)
             || gated_paths.contains(&rel)
         {
             continue;
@@ -1132,7 +1171,7 @@ mod tests {
             find_nested_cargo_lines(
                 "fn t() { let _ = Command::new(\"cargo\"); let _ = Command::new(\"cargo\"); }\n"
             ),
-            vec![1]
+            vec![1, 1]
         );
         assert_eq!(
             find_nested_cargo_lines(
@@ -1248,7 +1287,7 @@ mod tests {
         write_repo_file(
             &dir,
             SERVER_CARGO_TOML,
-            "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n\n[[test]]\nname = \"custom\"\npath = \"tests/custom/entry.rs\"\n\n[[test]]\nname = \"ts_only\"\nrequired-features = [\"test-support\"]\n",
+            "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n\n[[test]]\nname = \"custom\"\npath = 'tests/custom/entry.rs'\n\n[[test]]\nname = \"disabled_no_path\"\ntest = false\n\n[[test]]\nname = \"ts_only\"\nrequired-features = [\"test-support\"]\n",
         );
         write_repo_file(
             &dir,
@@ -1262,6 +1301,11 @@ mod tests {
         );
         write_repo_file(
             &dir,
+            "server-rs/crates/af-desk-server/tests/disabled_no_path.rs",
+            "fn d() {}\n",
+        );
+        write_repo_file(
+            &dir,
             "server-rs/crates/af-desk-server/tests/ts_only.rs",
             "fn c() {}\n",
         );
@@ -1269,6 +1313,7 @@ mod tests {
         assert!(standalone.contains("server-rs/crates/af-desk-server/tests/sub/main.rs"));
         assert!(standalone.contains("server-rs/crates/af-desk-server/tests/custom/entry.rs"));
         assert!(standalone.contains("server-rs/crates/af-desk-server/tests/ts_only.rs"));
+        assert!(!standalone.contains("server-rs/crates/af-desk-server/tests/disabled_no_path.rs"));
         let _ = fs::remove_dir_all(&dir);
     }
 
