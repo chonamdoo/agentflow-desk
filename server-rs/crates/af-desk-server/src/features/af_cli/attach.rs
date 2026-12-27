@@ -690,6 +690,17 @@ pub enum NeedsInteractiveCause {
     ProjectSupervised,
 }
 
+impl AttachInner {
+    fn latch_needs_interactive(&mut self, run_id: &str, now_ms: u64, cause: NeedsInteractiveCause) {
+        self.needs_interactive_since_ms
+            .entry(run_id.to_string())
+            .or_insert(now_ms);
+        self.needs_interactive_causes
+            .entry(run_id.to_string())
+            .or_insert(cause);
+    }
+}
+
 impl NeedsInteractiveCause {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -697,6 +708,16 @@ impl NeedsInteractiveCause {
             Self::UnattendedCap => "unattended_cap",
             Self::SettingsUnreadable => "settings_unreadable",
             Self::ProjectSupervised => "project_supervised",
+        }
+    }
+
+    pub fn from_str_exact(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "owner_cap" => Some(Self::OwnerCap),
+            "unattended_cap" => Some(Self::UnattendedCap),
+            "settings_unreadable" => Some(Self::SettingsUnreadable),
+            "project_supervised" => Some(Self::ProjectSupervised),
+            _ => None,
         }
     }
 
@@ -718,6 +739,7 @@ struct NeedsInteractiveSnapshot {
     project_autonomies: BTreeMap<String, af_protocol::policy::AutonomyLevel>,
     pm_slice_ids: BTreeSet<String>,
     unattended_request_ids: BTreeSet<String>,
+    recorded_causes: BTreeMap<String, NeedsInteractiveCause>,
 }
 
 fn classify_needs_interactive_cause(
@@ -727,6 +749,9 @@ fn classify_needs_interactive_cause(
     request_id: Option<&str>,
 ) -> NeedsInteractiveCause {
     use af_protocol::policy::AutonomyLevel;
+    if let Some(cause) = request_id.and_then(|rid| snapshot.recorded_causes.get(rid).copied()) {
+        return cause;
+    }
     if !snapshot.settings_readable {
         return NeedsInteractiveCause::SettingsUnreadable;
     }
@@ -744,24 +769,14 @@ fn classify_needs_interactive_cause(
         .and_then(|o| o.strip_prefix("card:"))
         .is_some_and(|sid| snapshot.pm_slice_ids.contains(sid))
         || request_id.is_some_and(|rid| snapshot.unattended_request_ids.contains(rid));
-    if snapshot.owner_cap < requested
-        && matches!(
-            snapshot.owner_cap,
-            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
-        )
-    {
-        return NeedsInteractiveCause::OwnerCap;
-    }
-    if is_unattended
-        && snapshot.unattended_cap < requested
-        && matches!(
-            snapshot.unattended_cap,
-            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
-        )
-    {
-        return NeedsInteractiveCause::UnattendedCap;
-    }
-    NeedsInteractiveCause::ProjectSupervised
+    NeedsInteractiveCause::from_str_exact(crate::policy_shadow::compute_af_start_interactive_cause(
+        snapshot.settings_readable,
+        requested,
+        snapshot.owner_cap,
+        snapshot.unattended_cap,
+        !is_unattended,
+    ))
+    .unwrap_or(NeedsInteractiveCause::ProjectSupervised)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1130,6 +1145,7 @@ impl AfAttachSupervisor {
             let mut project_autonomies = BTreeMap::new();
             let mut pm_slice_ids = BTreeSet::new();
             let mut unattended_request_ids = BTreeSet::new();
+            let mut recorded_causes = BTreeMap::new();
             if let Some(db) = db {
                 estop_active = match db.get_estop_state() {
                     Ok((active, _, _)) => active,
@@ -1138,17 +1154,37 @@ impl AfAttachSupervisor {
                 match db.list_projects(true) {
                     Ok(projects) => {
                         for (board_id, board_path) in board_projects {
-                            let matched = projects.iter().find(|p| {
-                                p.archived_at.is_none()
-                                    && (p.id == board_id
-                                        || board_path.as_deref() == Some(p.path.as_str()))
+                            let board_canon = board_path.as_deref().map(|bp| {
+                                fs::canonicalize(bp).unwrap_or_else(|_| PathBuf::from(bp))
                             });
-                            if let Some(proj) = matched {
-                                if proj.kill_switch {
-                                    project_kills.insert(board_id.clone());
+                            let mut matched_kill = false;
+                            let mut matched_autonomy = None;
+                            for p in &projects {
+                                if p.archived_at.is_some() {
+                                    continue;
                                 }
-                                let level = AutonomyLevel::from_str_lossy(proj.autonomy.as_deref())
-                                    .unwrap_or(AutonomyLevel::Supervised);
+                                let path_matches = board_canon.as_deref().is_some_and(|bc| {
+                                    board_path.as_deref() == Some(p.path.as_str())
+                                        || fs::canonicalize(&p.path)
+                                            .unwrap_or_else(|_| PathBuf::from(&p.path))
+                                            == bc
+                                });
+                                if p.id == board_id || path_matches {
+                                    if p.kill_switch {
+                                        matched_kill = true;
+                                    }
+                                    if matched_autonomy.is_none() {
+                                        matched_autonomy = Some(
+                                            AutonomyLevel::from_str_lossy(p.autonomy.as_deref())
+                                                .unwrap_or(AutonomyLevel::Supervised),
+                                        );
+                                    }
+                                }
+                            }
+                            if matched_kill {
+                                project_kills.insert(board_id.clone());
+                            }
+                            if let Some(level) = matched_autonomy {
                                 project_autonomies.insert(board_id, level);
                             }
                         }
@@ -1162,11 +1198,16 @@ impl AfAttachSupervisor {
                         pm_slice_ids.insert(sid);
                     }
                 }
-                for rid in card_request_ids {
-                    if let Some(actor) = crate::policy_shadow::get_af_start_actor_db(&db, &rid)
-                        && !crate::policy_shadow::TurnProvenance::for_actor(&actor).attended
-                    {
+                let (actors, causes) =
+                    crate::policy_shadow::list_af_start_flags_db(&db, &card_request_ids);
+                for (rid, actor) in actors {
+                    if !crate::policy_shadow::TurnProvenance::for_actor(&actor).attended {
                         unattended_request_ids.insert(rid);
+                    }
+                }
+                for (rid, raw_cause) in causes {
+                    if let Some(cause) = NeedsInteractiveCause::from_str_exact(&raw_cause) {
+                        recorded_causes.insert(rid, cause);
                     }
                 }
             }
@@ -1181,6 +1222,7 @@ impl AfAttachSupervisor {
                     project_autonomies,
                     pm_slice_ids,
                     unattended_request_ids,
+                    recorded_causes,
                 },
             )
         })
@@ -1197,6 +1239,7 @@ impl AfAttachSupervisor {
                     project_autonomies: BTreeMap::new(),
                     pm_slice_ids: BTreeSet::new(),
                     unattended_request_ids: BTreeSet::new(),
+                    recorded_causes: BTreeMap::new(),
                 },
             )
         })
@@ -1846,14 +1889,7 @@ impl AfAttachSupervisor {
                                     origin,
                                     req_id,
                                 );
-                                guard
-                                    .needs_interactive_since_ms
-                                    .entry(run_id.clone())
-                                    .or_insert(now_ms);
-                                guard
-                                    .needs_interactive_causes
-                                    .entry(run_id.clone())
-                                    .or_insert(cause);
+                                guard.latch_needs_interactive(&run_id, now_ms, cause);
                             }
                             guard
                                 .run_self_refusals
@@ -2714,6 +2750,7 @@ mod tests {
             project_autonomies: project_autonomies.clone(),
             pm_slice_ids: BTreeSet::new(),
             unattended_request_ids: BTreeSet::new(),
+            recorded_causes: BTreeMap::new(),
         };
         let sup_cause = classify_needs_interactive_cause(
             &sup_snap,
@@ -2732,10 +2769,7 @@ mod tests {
             Some("req-full"),
         );
         assert_eq!(initial_cause, NeedsInteractiveCause::OwnerCap);
-        inner
-            .needs_interactive_causes
-            .entry("run-latched".to_string())
-            .or_insert(initial_cause);
+        inner.latch_needs_interactive("run-latched", 1_000, initial_cause);
 
         let raised_snap = NeedsInteractiveSnapshot {
             owner_cap: AutonomyLevel::Full,
@@ -2748,13 +2782,14 @@ mod tests {
             Some("req-full"),
         );
         assert_eq!(later_cause, NeedsInteractiveCause::ProjectSupervised);
-        inner
-            .needs_interactive_causes
-            .entry("run-latched".to_string())
-            .or_insert(later_cause);
+        inner.latch_needs_interactive("run-latched", 2_000, later_cause);
         assert_eq!(
             inner.needs_interactive_causes.get("run-latched").copied(),
             Some(NeedsInteractiveCause::OwnerCap)
+        );
+        assert_eq!(
+            inner.needs_interactive_since_ms.get("run-latched").copied(),
+            Some(1_000)
         );
 
         let mut unattended_request_ids = BTreeSet::new();
@@ -2764,9 +2799,10 @@ mod tests {
             settings_readable: true,
             owner_cap: AutonomyLevel::Full,
             unattended_cap: AutonomyLevel::Supervised,
-            project_autonomies,
+            project_autonomies: project_autonomies.clone(),
             pm_slice_ids: BTreeSet::new(),
             unattended_request_ids,
+            recorded_causes: BTreeMap::new(),
         };
         assert_eq!(
             classify_needs_interactive_cause(
@@ -2777,5 +2813,56 @@ mod tests {
             ),
             NeedsInteractiveCause::UnattendedCap
         );
+
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let bot_unattended_cause = crate::policy_shadow::compute_af_start_interactive_cause(
+            true,
+            AutonomyLevel::WorkspaceAuto,
+            AutonomyLevel::Full,
+            AutonomyLevel::Supervised,
+            false,
+        );
+        crate::policy_shadow::record_af_start_cause_db(&db, "req-bot-l3", bot_unattended_cause);
+        let bot_supervised_cause = crate::policy_shadow::compute_af_start_interactive_cause(
+            true,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::Supervised,
+            AutonomyLevel::Full,
+            false,
+        );
+        crate::policy_shadow::record_af_start_cause_db(&db, "req-bot-l1", bot_supervised_cause);
+        let (_, raw_causes) = crate::policy_shadow::list_af_start_flags_db(
+            &db,
+            &["req-bot-l3".to_string(), "req-bot-l1".to_string()],
+        );
+        let recorded_causes: BTreeMap<String, NeedsInteractiveCause> = raw_causes
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, NeedsInteractiveCause::from_str_exact(&v)?)))
+            .collect();
+        let bot_snap = NeedsInteractiveSnapshot {
+            settings_readable: true,
+            owner_cap: AutonomyLevel::Supervised,
+            unattended_cap: AutonomyLevel::Supervised,
+            project_autonomies,
+            pm_slice_ids: BTreeSet::new(),
+            unattended_request_ids: BTreeSet::new(),
+            recorded_causes,
+        };
+        let bot_l3 = classify_needs_interactive_cause(
+            &bot_snap,
+            "proj-sup",
+            Some("bot:step-l3"),
+            Some("req-bot-l3"),
+        );
+        assert_eq!(bot_l3, NeedsInteractiveCause::UnattendedCap);
+        assert!(bot_l3.next_actions().contains(&"raise_unattended_cap"));
+        let bot_l1 = classify_needs_interactive_cause(
+            &bot_snap,
+            "proj-full",
+            Some("bot:step-l1"),
+            Some("req-bot-l1"),
+        );
+        assert_eq!(bot_l1, NeedsInteractiveCause::ProjectSupervised);
+        assert!(!bot_l1.next_actions().contains(&"raise_owner_cap"));
     }
 }

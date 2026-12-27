@@ -2721,6 +2721,8 @@ impl DeskPmBackend {
             requested: preset_to_autonomy_level(requested_preset),
             attended: false,
         };
+        let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+            .map(ToString::to_string);
         let effective_autonomy = run_db(&self.db, move |db| {
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2739,6 +2741,13 @@ impl DeskPmBackend {
                 Err(reason) => return Err(crate::policy_shadow::stop_deny_db_error(reason)),
             };
             db.recheck_estop_epoch(estop_epoch)?;
+            if let Some(ref req_id) = pm_req_id {
+                crate::policy_shadow::record_af_start_cause_db(
+                    db,
+                    req_id,
+                    outcome.interactive_cause,
+                );
+            }
             Ok(outcome.effective_autonomy)
         })
         .await

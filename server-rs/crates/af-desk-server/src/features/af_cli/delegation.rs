@@ -1676,12 +1676,14 @@ async fn submit_persisted_delegation(
         requested: preset_to_autonomy_level(requested_preset),
         attended: false,
     };
+    let deleg_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+        .map(ToString::to_string);
     let deleg_stop_check = run_db(db, move |d| {
         crate::policy_shadow::seed_provider_policy_logged(d, &deleg_data_dir, "af_delegation");
         let (estop_on, _, epoch_now) = d.get_estop_state()?;
         let epoch_changed = recorded_epoch.is_some_and(|epoch| epoch != epoch_now);
         let bot_paused = crate::policy_shadow::is_bot_scope_paused(d, &deleg_bot_id);
-        Ok(crate::policy_shadow::enforce_af_start_policy_with_autonomy(
+        let res = crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_protocol::policy::StopInput {
                 host_mode: deleg_host_mode,
                 estop: estop_on || epoch_changed,
@@ -1693,8 +1695,13 @@ async fn submit_persisted_delegation(
             deleg_explicit_model.as_deref(),
             Some(&deleg_project_path),
             deleg_autonomy,
-        )
-        .map(|outcome| outcome.effective_autonomy))
+        );
+        if let Ok(ref outcome) = res
+            && let Some(ref req_id) = deleg_req_id
+        {
+            crate::policy_shadow::record_af_start_cause_db(d, req_id, outcome.interactive_cause);
+        }
+        Ok(res.map(|outcome| outcome.effective_autonomy))
     })
     .await;
     let effective_autonomy = match deleg_stop_check {

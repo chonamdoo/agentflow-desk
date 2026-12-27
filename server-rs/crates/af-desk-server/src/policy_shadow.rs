@@ -2462,13 +2462,14 @@ pub struct AfStartShadowParams<'a> {
 
 pub(crate) fn read_af_start_settings_and_caps(
     data_dir: &Path,
-) -> (Value, AutonomyLevel, AutonomyLevel, bool) {
+) -> (Value, bool, AutonomyLevel, AutonomyLevel, bool) {
     match af_desk_db::settings::try_read_settings_json(data_dir) {
         Ok(settings) => {
             let owner_cap = read_owner_cap_level(&settings);
             let unattended_cap = read_unattended_cap_level(&settings);
             (
                 settings,
+                true,
                 owner_cap,
                 unattended_cap,
                 owner_cap == AutonomyLevel::ReadOnly,
@@ -2476,6 +2477,7 @@ pub(crate) fn read_af_start_settings_and_caps(
         }
         Err(_) => (
             af_desk_db::settings::default_settings_json(),
+            false,
             AutonomyLevel::Supervised,
             AutonomyLevel::Supervised,
             false,
@@ -2483,7 +2485,38 @@ pub(crate) fn read_af_start_settings_and_caps(
     }
 }
 
+pub fn compute_af_start_interactive_cause(
+    settings_readable: bool,
+    requested: AutonomyLevel,
+    owner_cap: AutonomyLevel,
+    unattended_cap: AutonomyLevel,
+    attended: bool,
+) -> &'static str {
+    if !settings_readable {
+        return "settings_unreadable";
+    }
+    if owner_cap < requested
+        && matches!(
+            owner_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
+        return "owner_cap";
+    }
+    if !attended
+        && unattended_cap < requested
+        && matches!(
+            unattended_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
+        return "unattended_cap";
+    }
+    "project_supervised"
+}
+
 const AF_START_ACTOR_PREFIX: &str = "af_start_actor:";
+const AF_START_CAUSE_PREFIX: &str = "af_start_cause:";
 
 pub fn record_af_start_actor_db(db: &DeskDb, request_id: &str, actor: &str) {
     let trimmed_req = request_id.trim();
@@ -2497,20 +2530,57 @@ pub fn record_af_start_actor_db(db: &DeskDb, request_id: &str, actor: &str) {
     }
 }
 
-pub fn get_af_start_actor_db(db: &DeskDb, request_id: &str) -> Option<String> {
+pub fn record_af_start_cause_db(db: &DeskDb, request_id: &str, cause: &str) {
     let trimmed_req = request_id.trim();
-    if trimmed_req.is_empty() {
-        return None;
+    let trimmed_cause = cause.trim();
+    if trimmed_req.is_empty() || trimmed_cause.is_empty() {
+        return;
     }
-    let key = format!("{AF_START_ACTOR_PREFIX}{trimmed_req}");
-    db.get_policy_flag(&key).ok().flatten()
+    let key = format!("{AF_START_CAUSE_PREFIX}{trimmed_req}");
+    if let Err(err) = db.set_policy_flag(&key, trimmed_cause) {
+        eprintln!("policy_shadow: failed to record af start cause '{key}': {err}");
+    }
+}
+
+pub fn list_af_start_flags_db(
+    db: &DeskDb,
+    request_ids: &[String],
+) -> (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let mut actors = std::collections::BTreeMap::new();
+    let mut causes = std::collections::BTreeMap::new();
+    if request_ids.is_empty() {
+        return (actors, causes);
+    }
+    let mut keys = Vec::with_capacity(request_ids.len() * 2);
+    for rid in request_ids {
+        let trimmed = rid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        keys.push(format!("{AF_START_ACTOR_PREFIX}{trimmed}"));
+        keys.push(format!("{AF_START_CAUSE_PREFIX}{trimmed}"));
+    }
+    let Ok(rows) = db.list_policy_flags_by_keys(&keys) else {
+        return (actors, causes);
+    };
+    for (key, value) in rows {
+        if let Some(rid) = key.strip_prefix(AF_START_ACTOR_PREFIX) {
+            actors.insert(rid.to_string(), value);
+        } else if let Some(rid) = key.strip_prefix(AF_START_CAUSE_PREFIX) {
+            causes.insert(rid.to_string(), value);
+        }
+    }
+    (actors, causes)
 }
 
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
         let _ = seed_provider_policy_logged(params.db, params.data_dir, site);
-        let (settings, owner_cap, unattended_cap, _) =
+        let (settings, _, owner_cap, unattended_cap, _) =
             read_af_start_settings_and_caps(params.data_dir);
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
@@ -3183,6 +3253,7 @@ pub struct AfStartPolicyParams<'a> {
 pub struct AfStartPolicyOutcome {
     pub resolved_model: Option<ResolvedModel>,
     pub effective_autonomy: AutonomyLevel,
+    pub interactive_cause: &'static str,
 }
 
 pub fn enforce_af_start_policy_with_autonomy(
@@ -3193,7 +3264,7 @@ pub fn enforce_af_start_policy_with_autonomy(
     write_target: Option<&Path>,
     autonomy: AfStartAutonomy,
 ) -> Result<AfStartPolicyOutcome, PolicyDenyReason> {
-    let (settings, owner_cap, unattended_cap, persisted_read_only) =
+    let (settings, settings_readable, owner_cap, unattended_cap, persisted_read_only) =
         read_af_start_settings_and_caps(data_dir);
     let disabled = read_disabled_providers(data_dir);
     let norm_provider = non_empty_trimmed(explicit_provider)
@@ -3242,9 +3313,17 @@ pub fn enforce_af_start_policy_with_autonomy(
             if persisted_read_only {
                 Err(PolicyDenyReason::OwnerAutonomyCapReadOnly)
             } else {
+                let interactive_cause = compute_af_start_interactive_cause(
+                    settings_readable,
+                    input.autonomy.requested,
+                    owner_cap,
+                    unattended_cap,
+                    input.autonomy.attended,
+                );
                 Ok(AfStartPolicyOutcome {
                     resolved_model,
                     effective_autonomy: autonomy,
+                    interactive_cause,
                 })
             }
         }

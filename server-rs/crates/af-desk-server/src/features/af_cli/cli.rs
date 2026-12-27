@@ -598,6 +598,7 @@ pub async fn handle(
                     Err(reason) => return Ok(Err(reason)),
                 };
                 let mut effective_autonomy = first.effective_autonomy;
+                let mut interactive_cause = first.interactive_cause;
                 for (stage_provider, stage_model) in &stage_policy_targets {
                     match crate::policy_shadow::enforce_af_start_policy(
                         crate::policy_shadow::AfStartPolicyParams {
@@ -613,8 +614,10 @@ pub async fn handle(
                         },
                     ) {
                         Ok(stage_outcome) => {
-                            effective_autonomy =
-                                effective_autonomy.min(stage_outcome.effective_autonomy);
+                            if stage_outcome.effective_autonomy < effective_autonomy {
+                                effective_autonomy = stage_outcome.effective_autonomy;
+                                interactive_cause = stage_outcome.interactive_cause;
+                            }
                         }
                         Err(reason) => return Ok(Err(reason)),
                     }
@@ -622,6 +625,7 @@ pub async fn handle(
                 Ok(Ok(crate::policy_shadow::AfStartPolicyOutcome {
                     resolved_model: first.resolved_model,
                     effective_autonomy,
+                    interactive_cause,
                 }))
             })
             .await;
@@ -690,6 +694,7 @@ pub async fn handle(
                 .map(ToString::to_string);
             let shadow_autonomy = start_autonomy;
             let shadow_effective_autonomy = policy_outcome.effective_autonomy;
+            let start_cause = policy_outcome.interactive_cause;
             crate::policy_shadow::spawn_shadow_task("af_start_api", move || {
                 let _ = crate::policy_shadow::evaluate_af_start_site_shadow(
                     crate::policy_shadow::AfStartShadowParams {
@@ -720,6 +725,21 @@ pub async fn handle(
                     },
                 );
             });
+            if op == "start"
+                && let Some(req_id) =
+                    crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+                        .map(ToString::to_string)
+            {
+                let actor_to_store = (!start_autonomy.attended).then(|| ctx.actor.to_string());
+                let _ = run_db(ctx.db, move |db| {
+                    crate::policy_shadow::record_af_start_cause_db(db, &req_id, start_cause);
+                    if let Some(actor) = actor_to_store.as_deref() {
+                        crate::policy_shadow::record_af_start_actor_db(db, &req_id, actor);
+                    }
+                    Ok(())
+                })
+                .await;
+            }
         }
         let removal_id = if op == "project-remove"
             && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
@@ -766,22 +786,9 @@ pub async fn handle(
             && let Ok(ref out) = res
             && !out.timed_out
             && out.code == Some(0)
+            && let Some(attach) = ctx.af_attach.as_deref()
         {
-            if !start_autonomy.attended
-                && let Some(req_id) =
-                    crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
-                        .map(ToString::to_string)
-            {
-                let actor_to_store = ctx.actor.to_string();
-                let _ = run_db(ctx.db, move |db| {
-                    crate::policy_shadow::record_af_start_actor_db(db, &req_id, &actor_to_store);
-                    Ok(())
-                })
-                .await;
-            }
-            if let Some(attach) = ctx.af_attach.as_deref() {
-                attach.notify_start(Some(&cwd), started_host_id.as_deref());
-            }
+            attach.notify_start(Some(&cwd), started_host_id.as_deref());
         }
         if op == "project-remove"
             && let Ok(ref out) = res
