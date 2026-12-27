@@ -735,21 +735,23 @@ else
 fi
 
 DISK_SIZE_VALID=1
+: > "$MOCK_LOG"
 for bad_size_args in \
   "--data-disk-size --dry-run" \
   "--data-disk-size 0GB" \
   "--boot-disk-size 50GiB" \
   "--data-disk-size 100MB"; do
   rc=0
-  bash "$GCP_DIR/cloud-host.sh" up --project test-proj $bad_size_args >/dev/null 2>&1 || rc=$?
+  env PATH="$MOCK_BIN_DEPLOY:$PATH" bash "$GCP_DIR/cloud-host.sh" up \
+    --project test-proj --desk-home "$TMP_DIR/desk-home-bad-size" $bad_size_args >/dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 2 ]; then
     DISK_SIZE_VALID=0
   fi
 done
-if [ "$DISK_SIZE_VALID" -eq 1 ]; then
-  pass "cloud-host.sh rejects invalid disk size values with exit 2"
+if [ "$DISK_SIZE_VALID" -eq 1 ] && [ ! -s "$MOCK_LOG" ]; then
+  pass "cloud-host.sh rejects invalid disk size values with exit 2 and zero gcloud calls"
 else
-  fail "cloud-host.sh rejects invalid disk size values with exit 2"
+  fail "cloud-host.sh rejects invalid disk size values with exit 2 and zero gcloud calls"
 fi
 
 assert_grep "afdesk-server.service sets AF_BIN=/usr/local/bin/af" '^Environment=AF_BIN=/usr/local/bin/af$' "$SCRIPT_DIR/systemd/user/afdesk-server.service"
@@ -769,27 +771,51 @@ fi
 QUAR_SNIPPET="$TMP_DIR/quar-snippet.sh"
 sed -n '/^BOOT_MODE=/,/^systemctl start "user@/p' "$SCRIPT_DIR/provision.sh" > "$QUAR_SNIPPET"
 QUAR_OUT=$(bash -c "set -euo pipefail; cat() { printf 'quarantine\n'; }; . '$QUAR_SNIPPET'")
-if grep -q 'quarantine' <<< "$QUAR_OUT" && ! grep -q 'user@' <<< "$QUAR_OUT"; then
-  pass "provision.sh skips af scope init and user start in quarantine"
+ADOPT_OUT=$(bash -c "set -euo pipefail; cat() { printf 'adopting\n'; }; . '$QUAR_SNIPPET'")
+if grep -q 'quarantine' <<< "$QUAR_OUT" && ! grep -q 'user@' <<< "$QUAR_OUT" && \
+   grep -q 'adopting' <<< "$ADOPT_OUT" && ! grep -q 'user@' <<< "$ADOPT_OUT"; then
+  pass "provision.sh skips af scope init and user start in quarantine and adopting"
 else
-  fail "provision.sh skips af scope init and user start in quarantine"
+  fail "provision.sh skips af scope init and user start in quarantine and adopting"
 fi
 
-DISK_SNIPPET="$TMP_DIR/disk-snippet.sh"
-sed -n '/^INIT_BINDING_PENDING=/,/^if \[ "\$HOST_MODE" = "boot-hold" \]; then$/p' "$GCP_DIR/cloud-host.sh" |
+EARLY_PENDING_SNIPPET="$TMP_DIR/early-pending.sh"
+sed -n '/^DATA_DEV="\/dev\/disk\/by-id\/google-\${DEVICE_NAME}"$/,/^export DEBIAN_FRONTEND=noninteractive$/p' "$GCP_DIR/cloud-host.sh" |
   sed -e 's|/var/lib/afdesk/init-binding-pending|'"$TMP_DIR"'/var-lib/init-binding-pending|g' \
       -e 's|/var/lib/afdesk/binding\.json|'"$TMP_DIR"'/var-lib/binding.json|g' \
       -e 's|/var/lib/afdesk|'"$TMP_DIR"'/var-lib|g' \
-      -e 's|/usr/local/sbin/afdesk-hostctl|'"$TMP_DIR"'/disk-stub/afdesk-hostctl|g' \
-      -e '$d' > "$DISK_SNIPPET"
+      -e 's|"/dev/disk/by-id/google-\${DEVICE_NAME}"|"$DATA_DEV"|g' \
+      -e 's|! -b "\$DATA_DEV"|! -e "$DATA_DEV"|g' \
+      -e '$d' > "$EARLY_PENDING_SNIPPET"
+
+DISK_SNIPPET="$TMP_DIR/disk-snippet.sh"
+{
+  cat "$EARLY_PENDING_SNIPPET"
+  sed -n '/^if \[ ! -b "\$DATA_DEV" \]; then$/,/^if \[ "\$HOST_MODE" = "boot-hold" \]; then$/p' "$GCP_DIR/cloud-host.sh" |
+    sed -e 's|/var/lib/afdesk/init-binding-pending|'"$TMP_DIR"'/var-lib/init-binding-pending|g' \
+        -e 's|/var/lib/afdesk/binding\.json|'"$TMP_DIR"'/var-lib/binding.json|g' \
+        -e 's|/var/lib/afdesk|'"$TMP_DIR"'/var-lib|g' \
+        -e 's|/usr/local/sbin/afdesk-hostctl|'"$TMP_DIR"'/disk-stub/afdesk-hostctl|g' \
+        -e 's|! -b "\$DATA_DEV"|! -e "$DATA_DEV"|g' \
+        -e '$d'
+} > "$DISK_SNIPPET"
 DISK_STUB="$TMP_DIR/disk-stub"
 mkdir -p "$DISK_STUB" "$TMP_DIR/work/vm" "$TMP_DIR/var-lib"
+cat > "$DISK_STUB/lsblk" <<'EOF'
+#!/usr/bin/env bash
+[ -n "${FAKE_SERIAL:-}" ] && printf '%s\n' "$FAKE_SERIAL"
+exit 0
+EOF
 cat > "$DISK_STUB/blkid" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *"-s TYPE"*)
     [ -n "${FAKE_BLKID_TYPE_RC:-}" ] && [ "$FAKE_BLKID_TYPE_RC" -ne 0 ] && exit "$FAKE_BLKID_TYPE_RC"
     [ -n "${FAKE_BLKID_TYPE:-}" ] && printf '%s\n' "$FAKE_BLKID_TYPE"
+    exit 0
+    ;;
+  *"-s UUID"*)
+    [ -n "${FAKE_UUID:-}" ] && printf '%s\n' "$FAKE_UUID"
     exit 0
     ;;
 esac
@@ -817,7 +843,7 @@ if [ "${FAKE_WRITE_BINDING:-1}" -eq 1 ]; then
   printf '{}\n' > "$BINDING_DST"
 fi
 EOF
-chmod +x "$DISK_STUB/blkid" "$DISK_STUB/mkfs.ext4" "$DISK_STUB/install" "$DISK_STUB/afdesk-hostctl" "$TMP_DIR/work/vm/provision.sh"
+chmod +x "$DISK_STUB/lsblk" "$DISK_STUB/blkid" "$DISK_STUB/mkfs.ext4" "$DISK_STUB/install" "$DISK_STUB/afdesk-hostctl" "$TMP_DIR/work/vm/provision.sh"
 BLANK_DEV="$TMP_DIR/blank.img"
 dd if=/dev/zero of="$BLANK_DEV" bs=1024 count=4 status=none
 
@@ -829,36 +855,80 @@ run_disk_case() {
     FAKE_BLKID_TYPE="${3:-}" FAKE_BLKID_TYPE_RC="${4:-2}" \
     FAKE_PROV_FAIL="${5:-0}" FAKE_WRITE_BINDING="${6:-1}" \
     FAKE_HOST_MODE="${7:-boot-hold}" \
+    FAKE_SERIAL="${8:-serial-a}" FAKE_UUID="${9:-uuid-1}" \
     bash -c "set -euo pipefail; . '$DISK_SNIPPET'"
 }
 
 rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
-if ! run_disk_case 1 "$BLANK_DEV" "" 2 1 0 boot-hold >/dev/null 2>&1 && \
+if ! run_disk_case 1 "$BLANK_DEV" "" 2 1 0 boot-hold serial-a uuid-1 >/dev/null 2>&1 && \
    [ -f "$TMP_DIR/var-lib/init-binding-pending" ] && \
+   [ "$(stat -f '%Lp' "$TMP_DIR/var-lib/init-binding-pending" 2>/dev/null || stat -c '%a' "$TMP_DIR/var-lib/init-binding-pending")" = "600" ] && \
+   grep -qx 'serial=serial-a' "$TMP_DIR/var-lib/init-binding-pending" && \
+   grep -qx 'uuid=uuid-1' "$TMP_DIR/var-lib/init-binding-pending" && \
    grep -q '^MKFS -L afdesk-data ' "$TMP_DIR/disk.log" && \
-   run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold >/dev/null 2>&1 && \
+   run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold serial-a uuid-1 >/dev/null 2>&1 && \
    ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
    grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
    grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
    [ -f "$TMP_DIR/var-lib/binding.json" ] && \
    [ ! -e "$TMP_DIR/var-lib/init-binding-pending" ]; then
-  pass "cloud-host.sh recovers interrupted first bootstrap via init-binding-pending without reformatting"
+  pass "cloud-host.sh recovers interrupted first bootstrap via serial+uuid pending marker (0600)"
 else
-  fail "cloud-host.sh recovers interrupted first bootstrap via init-binding-pending without reformatting"
+  fail "cloud-host.sh recovers interrupted first bootstrap via serial+uuid pending marker (0600)"
 fi
 
-rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
-QUAR_UP_ERR="$TMP_DIR/quar-up.err"
-if ! run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 0 quarantine >/dev/null 2>"$QUAR_UP_ERR" && \
-   ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
-   grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" && \
-   ! grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
-   grep -q 'quarantine' "$QUAR_UP_ERR" && \
-   grep -q 'adopt' "$QUAR_UP_ERR" && \
-   ! grep -q 'check journalctl' "$QUAR_UP_ERR"; then
-  pass "cloud-host.sh skips --init-binding on existing ext4 and prints adopt guidance on quarantine"
+MISMATCH_OK=1
+for bad_disk in "serial-b:uuid-1" "serial-a:uuid-2"; do
+  IFS=: read -r bser buuid <<< "$bad_disk"
+  rm -f "$TMP_DIR/var-lib/binding.json"
+  printf 'serial=serial-a\nuuid=uuid-1\n' > "$TMP_DIR/var-lib/init-binding-pending"
+  chmod 0600 "$TMP_DIR/var-lib/init-binding-pending"
+  if ! run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 0 boot-hold "$bser" "$buuid" >/dev/null 2>&1 || \
+     grep -q '^MKFS ' "$TMP_DIR/disk.log" || \
+     grep -q -- '--init-binding' "$TMP_DIR/disk.log"; then
+    MISMATCH_OK=0
+  fi
+done
+if [ "$MISMATCH_OK" -eq 1 ]; then
+  pass "cloud-host.sh refuses --init-binding when pending serial or uuid mismatches"
 else
-  fail "cloud-host.sh skips --init-binding on existing ext4 and prints adopt guidance on quarantine"
+  fail "cloud-host.sh refuses --init-binding when pending serial or uuid mismatches"
+fi
+
+rm -f "$TMP_DIR/var-lib/binding.json"
+printf 'serial=serial-a\n' > "$TMP_DIR/var-lib/init-binding-pending"
+chmod 0600 "$TMP_DIR/var-lib/init-binding-pending"
+if run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 1 boot-hold serial-a uuid-9 >/dev/null 2>&1 && \
+   ! grep -q '^MKFS ' "$TMP_DIR/disk.log" && \
+   grep -q -- '--init-binding' "$TMP_DIR/disk.log" && \
+   [ ! -e "$TMP_DIR/var-lib/init-binding-pending" ]; then
+  pass "cloud-host.sh recovers pre-mkfs pending marker with matching serial only"
+else
+  fail "cloud-host.sh recovers pre-mkfs pending marker with matching serial only"
+fi
+
+QUAR_MODES_OK=1
+for hmode in quarantine adopting; do
+  rm -f "$TMP_DIR/var-lib/init-binding-pending" "$TMP_DIR/var-lib/binding.json"
+  QUAR_UP_ERR="$TMP_DIR/quar-up-${hmode}.err"
+  if run_disk_case 0 "$BLANK_DEV" "ext4" 0 0 0 "$hmode" serial-a uuid-1 >/dev/null 2>"$QUAR_UP_ERR" || \
+     grep -q '^MKFS ' "$TMP_DIR/disk.log" || \
+     ! grep -q '^PROV --gcp-iap-ssh ' "$TMP_DIR/disk.log" || \
+     grep -q -- '--init-binding' "$TMP_DIR/disk.log" || \
+     ! grep -q "$hmode" "$QUAR_UP_ERR" || \
+     ! grep -q 'af-desk-host host adopt --original-retired' "$QUAR_UP_ERR" || \
+     ! grep -q 'af hold --global --pause' "$QUAR_UP_ERR" || \
+     ! grep -q 'af status --all --board' "$QUAR_UP_ERR" || \
+     ! grep -q 'af-desk-host host adopt --commit' "$QUAR_UP_ERR" || \
+     ! grep -q 'af-desk-host host resume' "$QUAR_UP_ERR" || \
+     grep -q 'check journalctl' "$QUAR_UP_ERR"; then
+    QUAR_MODES_OK=0
+  fi
+done
+if [ "$QUAR_MODES_OK" -eq 1 ]; then
+  pass "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt steps for quarantine/adopting"
+else
+  fail "cloud-host.sh skips --init-binding on existing ext4 and prints full adopt steps for quarantine/adopting"
 fi
 
 DISK_REFUSE_OK=1
@@ -867,14 +937,17 @@ for bad_case in \
   "xfs:0" \
   ":1"; do
   IFS=: read -r ftype frc <<< "$bad_case"
-  if run_disk_case 0 "$BLANK_DEV" "$ftype" "$frc" 0 0 boot-hold >/dev/null 2>&1 || grep -q '^MKFS ' "$TMP_DIR/disk.log"; then
+  REFUSE_ERR="$TMP_DIR/refuse.err"
+  if run_disk_case 0 "$BLANK_DEV" "$ftype" "$frc" 0 0 boot-hold serial-a uuid-1 >/dev/null 2>"$REFUSE_ERR" || \
+     grep -q '^MKFS ' "$TMP_DIR/disk.log" || \
+     { [ "$frc" -ne 1 ] && ! grep -q 'init-binding-pending' "$REFUSE_ERR"; }; then
     DISK_REFUSE_OK=0
   fi
 done
 if [ "$DISK_REFUSE_OK" -eq 1 ]; then
-  pass "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks"
+  pass "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with manual recovery hint"
 else
-  fail "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks"
+  fail "cloud-host.sh refuses to format existing blank, non-ext4, and blkid-error disks with manual recovery hint"
 fi
 
 BASH32_BIN="$TMP_DIR/bin-bash32"

@@ -21,6 +21,9 @@ No `AGENT_FLOW_STATE_ROOT` or `XDG_STATE_HOME` environment variables are set any
 
 ```bash
 # First-time provisioning (creates user, linger, umask 0022, units, firewall, sshd, initial binding.json):
+sudo /opt/afdesk/provision.sh --init-binding
+
+# On GCP VMs only, pass --gcp-iap-ssh so temporary IAP SSH is permitted inside the guest:
 sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding
 
 # Idempotent re-run (preserves existing authorized_keys, git-credential, binding.json):

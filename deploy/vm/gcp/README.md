@@ -69,8 +69,9 @@ deploy/vm/gcp/snapshot-schedule.sh --project <gcp-project> --region asia-northea
 sudo mkfs.ext4 -L afdesk-data /dev/disk/by-id/google-afdesk-data
 lsblk -ndo SERIAL /dev/disk/by-id/google-afdesk-data
 sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding --data-device /dev/disk/by-id/google-afdesk-data
-# Existing GCP VM one-time migration (run over Tailscale SSH):
-sudo /opt/afdesk/provision.sh --gcp-iap-ssh
+# Existing GCP VM one-time migration (copy latest provision.sh over Tailscale first):
+scp -o IdentitiesOnly=yes deploy/vm/provision.sh <user>@<tailscale-ip>:/tmp/provision.sh
+ssh <user>@<tailscale-ip> 'sudo install -m 0755 -o root -g root /tmp/provision.sh /opt/afdesk/provision.sh && sudo /opt/afdesk/provision.sh --gcp-iap-ssh'
 sudo /opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata
 sudo /opt/afdesk/provision.sh --check
 sudo /opt/afdesk/check-scope.sh
@@ -84,7 +85,7 @@ deploy/vm/gcp/restore-volume.sh --dry-run --mode new-instance --snapshot <snap-n
 
 ## 5. Updating the server
 
-`cloud-host.sh deploy` builds the checked-out commit on the VM and passes the bundle to `afdesk-hostctl deploy`. Release rules, exit codes, and recovery are in [`../README.md`](../README.md).
+`cloud-host.sh deploy` builds the checked-out commit on the VM and passes the bundle to `afdesk-hostctl deploy`. Release rules, exit codes, and recovery are in [`../README.md`](../README.md). Existing VMs with a custom `--instance` name that still use network tag `afdesk-vm` must pass `--tag afdesk-vm` explicitly to `cloud-host.sh`.
 
 1. Check out a commit that is on the first-parent history of `origin/main`, in a full clone. Any other commit is refused.
 2. Run with `--dry-run` first. It makes no cloud call.
