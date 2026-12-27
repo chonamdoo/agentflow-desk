@@ -970,7 +970,8 @@ impl ProviderAccountsViewState {
         let mut pending = Vec::new();
         for provider in &self.installed_providers {
             let norm = self.registry.normalize_or_raw(&provider.id);
-            if matches!(norm.as_str(), "claude" | "codex" | "agy")
+            if !norm.is_empty()
+                && (self.registry.is_empty() || self.registry.resolve(&norm).is_some())
                 && self.cli_update_fetched_providers.insert(norm.clone())
             {
                 pending.push(norm);
@@ -3742,6 +3743,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             };
         ProviderRegistry::new(vec![
             make("claude", "Claude", &["claude-code"]),
@@ -6134,5 +6136,40 @@ exit 1
             serde_json::json!(20)
         );
         assert!(pct_entry.get("ownerAutoRotate").is_none());
+    }
+
+    #[test]
+    fn take_unfetched_cli_update_providers_includes_synthetic_registered_provider() {
+        let mut state = ProviderAccountsViewState {
+            cli_update_available: true,
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "acme-ai".to_string(),
+                    display_name: "Acme AI".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ]),
+            installed_providers: vec![
+                ProviderInfo {
+                    id: "acme-ai".to_string(),
+                    display_name: "Acme AI".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+                ProviderInfo {
+                    id: "unregistered".to_string(),
+                    display_name: "Unregistered".to_string(),
+                    capabilities: Default::default(),
+                    models: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.take_unfetched_cli_update_providers(1),
+            vec!["acme-ai".to_string()]
+        );
+        assert!(state.take_unfetched_cli_update_providers(1).is_empty());
     }
 }

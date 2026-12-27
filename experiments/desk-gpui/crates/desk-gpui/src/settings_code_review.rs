@@ -1087,7 +1087,7 @@ fn default_provider_for_new_slot(
         .find(|u| !used.contains(&normalize_provider_key(&u.provider)))
         .or_else(|| pool.first())
         .map(|u| u.provider.clone())
-        .unwrap_or_else(|| "claude".to_string())
+        .unwrap_or_default()
 }
 
 fn next_slot_id(existing_slots: &[ReviewSlot]) -> String {
@@ -4235,5 +4235,19 @@ mod tests {
         let (floor_req, _) = state.begin_confirm_floor().expect("confirmed floor req");
         assert!(floor_req.confirm);
         assert_eq!(floor_req.floor, "single");
+    }
+
+    #[test]
+    fn default_provider_for_new_slot_returns_empty_when_no_units_and_picks_synthetic_provider() {
+        let mut status = sample_v9_status();
+        status.units.clear();
+        assert_eq!(default_provider_for_new_slot(&status, &[]), "");
+
+        status.units.push(AfReviewUnit {
+            provider: "acme-ai".to_string(),
+            usable: true,
+            ..sample_v9_status().units[0].clone()
+        });
+        assert_eq!(default_provider_for_new_slot(&status, &[]), "acme-ai");
     }
 }

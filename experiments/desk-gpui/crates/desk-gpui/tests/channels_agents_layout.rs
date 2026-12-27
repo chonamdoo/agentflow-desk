@@ -299,6 +299,7 @@ fn audit_agent_config_registry(count: usize) -> desk_protocol::ProviderRegistry 
             cli_sync_supported: true,
             cli_sync_path: Some(sync_path.to_string()),
             config_root: root.map(str::to_string),
+            ..Default::default()
         }
     };
     let mut items = Vec::new();

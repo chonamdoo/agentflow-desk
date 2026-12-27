@@ -2892,6 +2892,21 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
     }
 }
 
+fn resolve_reinstall_refresh_providers(provider_id: &str, provider_ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in provider_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    let trigger = provider_id.trim();
+    if !trigger.is_empty() && !out.iter().any(|existing: &String| existing == trigger) {
+        out.push(trigger.to_string());
+    }
+    out
+}
+
 impl BackendController {
     pub fn new(runtime: Arc<Runtime>, ui_tx: async_channel::Sender<BackendMsg>) -> Self {
         let client_slot = Arc::new(Mutex::new(None));
@@ -7078,7 +7093,13 @@ impl BackendController {
         }
     }
 
-    pub fn reinstall_af_root(&self, generation: u64, provider_id: String, root: String) {
+    pub fn reinstall_af_root(
+        &self,
+        generation: u64,
+        provider_id: String,
+        root: String,
+        provider_ids: Vec<String>,
+    ) {
         let Some(client) = self.client_for_view(generation) else {
             return;
         };
@@ -7095,12 +7116,12 @@ impl BackendController {
                 .await
                 .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
             if result.is_ok() {
-                for pid in ["claude", "codex", "agy"] {
-                    if let Ok(updated) = client.get_provider_cli_update(pid).await {
+                for pid in resolve_reinstall_refresh_providers(&provider_id, &provider_ids) {
+                    if let Ok(updated) = client.get_provider_cli_update(&pid).await {
                         let _ = tx
                             .send(BackendMsg::ProviderCliUpdateLoaded {
                                 generation,
-                                provider_id: pid.to_string(),
+                                provider_id: pid.clone(),
                                 result: Ok(updated),
                                 clear_error: pid == provider_id,
                             })
@@ -25291,5 +25312,23 @@ Idle: 2
         let (_, ambig_id, ambig_reset) = extract_error_resets_at(&ambiguous_roots);
         assert_eq!(ambig_id, None);
         assert_eq!(ambig_reset, None);
+    }
+
+    #[test]
+    fn resolve_reinstall_refresh_providers_uses_registry_ids_and_trigger_fallback() {
+        let dynamic = vec![
+            "acme-ai".to_string(),
+            "beta-cli".to_string(),
+            "acme-ai".to_string(),
+            " ".to_string(),
+        ];
+        assert_eq!(
+            resolve_reinstall_refresh_providers("gamma-cli", &dynamic),
+            vec!["acme-ai", "beta-cli", "gamma-cli"]
+        );
+        assert_eq!(
+            resolve_reinstall_refresh_providers("acme-ai", &[]),
+            vec!["acme-ai"]
+        );
     }
 }

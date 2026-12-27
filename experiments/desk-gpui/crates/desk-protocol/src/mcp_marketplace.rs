@@ -310,30 +310,29 @@ pub fn is_valid_mcp_secret_key(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpMarketplaceProviderTarget {
-    Claude,
-    Codex,
-    Agy,
-    #[serde(other)]
-    Unknown,
-}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct McpMarketplaceProviderTarget(pub String);
 
 impl McpMarketplaceProviderTarget {
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Agy];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Unknown => "unknown",
-        }
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into().trim().to_ascii_lowercase())
     }
 
-    pub fn label(self, registry: &crate::types::ProviderRegistry) -> String {
+    pub fn id(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn label(&self, registry: &crate::types::ProviderRegistry) -> String {
         registry.display_name(self.id())
+    }
+
+    pub fn from_registry(registry: &crate::types::ProviderRegistry) -> Vec<Self> {
+        registry
+            .descriptors()
+            .iter()
+            .map(|descriptor| Self::new(&descriptor.id))
+            .collect()
     }
 }
 
@@ -701,7 +700,7 @@ mod tests {
                 required: true,
                 help_url: Some("https://github.com/settings/tokens".to_string()),
             }],
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: vec!["bot-1".to_string()],
             policy_epoch: 1,
         };
@@ -730,7 +729,7 @@ mod tests {
                 "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
                 "vault:mcp.github.GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
             )]),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: vec![],
             tool_manifest_sha256: Some("b".repeat(64)),
             last_test_ok: Some(true),
@@ -792,7 +791,7 @@ mod tests {
             },
             secrets,
             confirmed_by_owner: true,
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             remember_secrets: Some(true),
             oauth: Some(oauth.clone()),
@@ -861,18 +860,31 @@ mod tests {
     }
 
     #[test]
-    fn mcp_provider_target_deserializes_unknown_future_provider_as_unknown() {
+    fn mcp_provider_target_preserves_unknown_future_provider_ids() {
         let decoded: Vec<McpMarketplaceProviderTarget> =
-            serde_json::from_str(r#"["claude","acme","agy"]"#)
+            serde_json::from_str(r#"["claude","acme-ai","agy"]"#)
                 .expect("deserialize provider targets with unknown entry");
         assert_eq!(
             decoded,
             vec![
-                McpMarketplaceProviderTarget::Claude,
-                McpMarketplaceProviderTarget::Unknown,
-                McpMarketplaceProviderTarget::Agy,
+                McpMarketplaceProviderTarget::new("claude"),
+                McpMarketplaceProviderTarget::new("acme-ai"),
+                McpMarketplaceProviderTarget::new("agy"),
             ]
         );
-        assert_eq!(McpMarketplaceProviderTarget::Unknown.id(), "unknown");
+        assert_eq!(decoded[1].id(), "acme-ai");
+        let wire = serde_json::to_string(&decoded).expect("serialize provider targets");
+        assert_eq!(wire, r#"["claude","acme-ai","agy"]"#);
+
+        let registry =
+            crate::types::ProviderRegistry::new(vec![crate::types::ProviderDescriptorDto {
+                id: "acme-ai".to_string(),
+                display_name: "Acme AI".to_string(),
+                enabled: true,
+                ..Default::default()
+            }]);
+        let from_reg = McpMarketplaceProviderTarget::from_registry(&registry);
+        assert_eq!(from_reg, vec![McpMarketplaceProviderTarget::new("acme-ai")]);
+        assert_eq!(from_reg[0].label(&registry), "Acme AI");
     }
 }

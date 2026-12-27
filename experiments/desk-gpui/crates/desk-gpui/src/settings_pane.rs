@@ -6190,14 +6190,10 @@ this.spawn_computer_action(cx, async move {
                 img_engine_help,
                 {
                     let mut epills = div().flex().flex_wrap().gap(px(space::S1U));
-                    for (eid, elabel) in [
-                        ("auto", lang.text("자동", "Auto")),
-                        ("codex", "Codex"),
-                        ("gemini", "Gemini"),
-                        ("openai", "OpenAI"),
-                        ("none", lang.text("끄기", "Off")),
-                    ] {
-                        let eid_s = eid.to_string();
+                    for (eid, elabel) in
+                        resolve_image_engine_choices(self.image_engines.as_ref(), &ig.engine, lang)
+                    {
+                        let eid_s = eid.clone();
                         epills = epills.child(Self::render_pill_button(
                             format!("settings-img-engine-{eid}"),
                             elabel,
@@ -8889,6 +8885,42 @@ pub fn measure_settings_pane_layout_in_window(
     Ok(measurements)
 }
 
+fn resolve_image_engine_choices(
+    report: Option<&ImageEnginesResponse>,
+    selected_engine: &str,
+    lang: NaraDisplayLang,
+) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> =
+        vec![("auto".to_string(), lang.text("자동", "Auto").to_string())];
+    if let Some(report) = report {
+        for engine in &report.engines {
+            let id = engine.id.trim();
+            if !id.is_empty()
+                && id != "auto"
+                && id != "none"
+                && !choices.iter().any(|(existing, _)| existing == id)
+            {
+                let label = if engine.label.trim().is_empty() {
+                    id.to_string()
+                } else {
+                    engine.label.clone()
+                };
+                choices.push((id.to_string(), label));
+            }
+        }
+    }
+    let selected = selected_engine.trim();
+    if !selected.is_empty()
+        && selected != "auto"
+        && selected != "none"
+        && !choices.iter().any(|(existing, _)| existing == selected)
+    {
+        choices.push((selected.to_string(), selected.to_string()));
+    }
+    choices.push(("none".to_string(), lang.text("끄기", "Off").to_string()));
+    choices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9344,7 +9376,7 @@ mod tests {
         }));
         settings_sync.apply_snapshot(&mut current, stale_snapshot);
         assert!(current.mobile.allow_conversation_account_switch);
-        assert_eq!(current.providers.default, "claude");
+        assert_eq!(current.providers.default, "auto");
         assert!(!current.providers.auto_switch_on_limit);
 
         let mut confirmed_mobile = SettingsDocument::default();
@@ -9357,7 +9389,7 @@ mod tests {
         assert!(settings_sync.apply_patch_dispatch(&mut current, true));
         assert!(settings_sync.apply_settings_error(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 0);
-        assert_eq!(current.providers.default, "claude");
+        assert_eq!(current.providers.default, "auto");
         assert!(current.mobile.allow_conversation_account_switch);
         assert!(!current.providers.auto_switch_on_limit);
     }
@@ -9915,5 +9947,51 @@ mod tests {
         assert!(!style_ui.pending_patch);
         assert_eq!(current.response_style.preset, "friendly");
         assert!(current.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn image_engine_choices_use_server_engines_and_include_synthetic_provider() {
+        use desk_protocol::{ImageEngineInfo, ImageEnginesResponse};
+
+        let report = ImageEnginesResponse {
+            engines: vec![
+                ImageEngineInfo {
+                    id: "acme-ai".to_string(),
+                    label: "Acme Image".to_string(),
+                    available: true,
+                    reason: None,
+                    default_model: None,
+                },
+                ImageEngineInfo {
+                    id: "gemini".to_string(),
+                    label: "Gemini".to_string(),
+                    available: false,
+                    reason: None,
+                    default_model: None,
+                },
+            ],
+            active: None,
+            daily_cap: None,
+            usage: None,
+        };
+        let choices = resolve_image_engine_choices(Some(&report), "acme-ai", NaraDisplayLang::En);
+        assert_eq!(
+            choices,
+            vec![
+                ("auto".to_string(), "Auto".to_string()),
+                ("acme-ai".to_string(), "Acme Image".to_string()),
+                ("gemini".to_string(), "Gemini".to_string()),
+                ("none".to_string(), "Off".to_string()),
+            ]
+        );
+        let fallback = resolve_image_engine_choices(None, "acme-fallback", NaraDisplayLang::En);
+        assert_eq!(
+            fallback,
+            vec![
+                ("auto".to_string(), "Auto".to_string()),
+                ("acme-fallback".to_string(), "acme-fallback".to_string()),
+                ("none".to_string(), "Off".to_string()),
+            ]
+        );
     }
 }

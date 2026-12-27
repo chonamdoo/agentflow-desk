@@ -133,7 +133,7 @@ fn oauth_modal(fx: &mut FixtureCx) -> GalleryView {
                 enabled: None,
             },
             vault_refs: Default::default(),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             tool_manifest_sha256: None,
             last_test_ok: None,
@@ -264,7 +264,7 @@ fn sample_preview(host_compatible: bool) -> McpMarketplacePreviewResponse {
             enabled: None,
         },
         required_secrets: Vec::new(),
-        target_providers: vec![McpMarketplaceProviderTarget::Claude],
+        target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
         target_bot_ids: vec!["bot-pm".into()],
         policy_epoch: 1,
     }

@@ -172,6 +172,10 @@ pub struct ProviderCapabilitiesDto {
     pub af_coding_delegation: bool,
     #[serde(default = "default_true")]
     pub read_only: bool,
+    #[serde(default, alias = "managed_cost_unobserved")]
+    pub managed_cost_unobserved: Option<bool>,
+    #[serde(default, alias = "latest_version_check")]
+    pub latest_version_check: Option<bool>,
 }
 
 impl Default for ProviderCapabilitiesDto {
@@ -182,6 +186,8 @@ impl Default for ProviderCapabilitiesDto {
             auto_fallback: false,
             af_coding_delegation: false,
             read_only: true,
+            managed_cost_unobserved: None,
+            latest_version_check: None,
         }
     }
 }
@@ -210,6 +216,8 @@ pub struct ProviderDescriptorDto {
     pub model_refresh: ModelRefreshDto,
     #[serde(default)]
     pub capabilities: ProviderCapabilitiesDto,
+    #[serde(default, alias = "usage_mode")]
+    pub usage_mode: String,
     #[serde(default)]
     pub cli_sync_supported: bool,
     #[serde(default)]
@@ -221,6 +229,13 @@ pub struct ProviderDescriptorDto {
 impl ProviderDescriptorDto {
     pub fn supports_read_only(&self) -> bool {
         self.capabilities.read_only
+    }
+
+    pub fn hides_unverified_start_models(&self) -> bool {
+        if let Some(explicit) = self.capabilities.managed_cost_unobserved {
+            return explicit;
+        }
+        self.usage_mode == "cumulative_thread"
     }
 }
 
@@ -261,9 +276,24 @@ impl ProviderRegistry {
                     .capabilities
                     .get("readOnly")
                     .and_then(Value::as_bool)
-                    .unwrap_or(
-                        !id.eq_ignore_ascii_case("agy") && !id.eq_ignore_ascii_case("antigravity"),
-                    );
+                    .unwrap_or(true);
+                let managed_cost_unobserved = p
+                    .capabilities
+                    .get("managedCostUnobserved")
+                    .or_else(|| p.capabilities.get("managed_cost_unobserved"))
+                    .and_then(Value::as_bool);
+                let latest_version_check = p
+                    .capabilities
+                    .get("latestVersionCheck")
+                    .or_else(|| p.capabilities.get("latest_version_check"))
+                    .and_then(Value::as_bool);
+                let usage_mode = p
+                    .capabilities
+                    .get("usageMode")
+                    .or_else(|| p.capabilities.get("usage_mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 Some(ProviderDescriptorDto {
                     id: id.to_string(),
                     display_name: display_name.clone(),
@@ -281,7 +311,10 @@ impl ProviderRegistry {
                         auto_fallback: false,
                         af_coding_delegation: false,
                         read_only,
+                        managed_cost_unobserved,
+                        latest_version_check,
                     },
+                    usage_mode,
                     cli_sync_supported: false,
                     cli_sync_path: None,
                     config_root: None,
@@ -404,7 +437,12 @@ impl ProviderRegistry {
         }
         self.resolve(key)
             .map(ProviderDescriptorDto::supports_read_only)
-            .unwrap_or(!key.eq_ignore_ascii_case("agy") && !key.eq_ignore_ascii_case("antigravity"))
+            .unwrap_or(true)
+    }
+
+    pub fn hides_unverified_start_models(&self, raw: &str) -> bool {
+        self.resolve(raw)
+            .is_some_and(ProviderDescriptorDto::hides_unverified_start_models)
     }
 }
 
@@ -1634,6 +1672,7 @@ mod tests {
                     auto_fallback: true,
                     af_coding_delegation: true,
                     read_only: true,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1657,7 +1696,9 @@ mod tests {
                     auto_fallback: false,
                     af_coding_delegation: false,
                     read_only: false,
+                    ..Default::default()
                 },
+                ..Default::default()
             },
         ]);
 
@@ -1677,6 +1718,37 @@ mod tests {
         assert!(!registry.supports_read_only("AntiGravity"));
         assert_eq!(registry.config_root_ids(), vec!["claude"]);
         assert_eq!(registry.cli_sync_ids(), vec!["claude", "agy"]);
+
+        let synthetic_registry = ProviderRegistry::new(vec![
+            ProviderDescriptorDto {
+                id: "acme-ai".to_string(),
+                display_name: "Acme AI".to_string(),
+                usage_mode: "cumulative_thread".to_string(),
+                capabilities: ProviderCapabilitiesDto {
+                    read_only: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "acme-explicit".to_string(),
+                display_name: "Acme Explicit".to_string(),
+                usage_mode: "cumulative_thread".to_string(),
+                capabilities: ProviderCapabilitiesDto {
+                    read_only: true,
+                    managed_cost_unobserved: Some(false),
+                    latest_version_check: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        assert!(!synthetic_registry.supports_read_only("acme-ai"));
+        assert!(synthetic_registry.supports_read_only("acme-explicit"));
+        assert!(synthetic_registry.supports_read_only("unlisted-provider"));
+        assert!(synthetic_registry.hides_unverified_start_models("acme-ai"));
+        assert!(!synthetic_registry.hides_unverified_start_models("acme-explicit"));
+        assert!(!synthetic_registry.hides_unverified_start_models("unlisted-provider"));
     }
 
     #[test]

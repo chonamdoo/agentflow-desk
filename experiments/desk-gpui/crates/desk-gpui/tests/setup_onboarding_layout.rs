@@ -76,10 +76,12 @@ fn sample_registry(include_fourth: bool) -> ProviderRegistry {
                 auto_fallback: true,
                 af_coding_delegation: true,
                 read_only: true,
+                ..Default::default()
             },
             cli_sync_supported: true,
             cli_sync_path: Some(".claude/CLAUDE.md".to_string()),
             config_root: Some("claude".to_string()),
+            ..Default::default()
         },
         ProviderDescriptorDto {
             id: "codex".to_string(),
@@ -98,10 +100,12 @@ fn sample_registry(include_fourth: bool) -> ProviderRegistry {
                 auto_fallback: true,
                 af_coding_delegation: true,
                 read_only: true,
+                ..Default::default()
             },
             cli_sync_supported: true,
             cli_sync_path: Some(".codex/AGENTS.md".to_string()),
             config_root: Some("codex".to_string()),
+            ..Default::default()
         },
         ProviderDescriptorDto {
             id: "agy".to_string(),
@@ -120,10 +124,12 @@ fn sample_registry(include_fourth: bool) -> ProviderRegistry {
                 auto_fallback: false,
                 af_coding_delegation: false,
                 read_only: false,
+                ..Default::default()
             },
             cli_sync_supported: true,
             cli_sync_path: Some(".gemini/GEMINI.md".to_string()),
             config_root: None,
+            ..Default::default()
         },
     ];
     if include_fourth {
@@ -144,10 +150,12 @@ fn sample_registry(include_fourth: bool) -> ProviderRegistry {
                 auto_fallback: true,
                 af_coding_delegation: false,
                 read_only: true,
+                ..Default::default()
             },
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         });
     }
     ProviderRegistry::new(providers)

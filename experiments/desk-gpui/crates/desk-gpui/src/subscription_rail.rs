@@ -1195,6 +1195,7 @@ mod tests {
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         };
         let mut state = ProviderAccountsViewState {
             registry: desk_protocol::ProviderRegistry::new(vec![

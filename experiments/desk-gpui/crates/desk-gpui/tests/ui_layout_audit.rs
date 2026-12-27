@@ -1622,10 +1622,12 @@ fn audit_provider_registry(count: usize) -> desk_protocol::ProviderRegistry {
                 auto_fallback: delegation,
                 af_coding_delegation: delegation,
                 read_only: delegation,
+                ..Default::default()
             },
             cli_sync_supported: true,
             cli_sync_path: Some(format!(".{id}/AGENTS.md")),
             config_root: delegation.then(|| id.to_string()),
+            ..Default::default()
         }
     };
     let mut items = Vec::new();

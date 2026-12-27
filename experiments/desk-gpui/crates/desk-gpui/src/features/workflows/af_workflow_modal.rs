@@ -5987,6 +5987,7 @@ mod tests {
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         };
         let mut state = AfWorkflowModalState {
             registry: desk_protocol::ProviderRegistry::new(vec![
@@ -6235,6 +6236,7 @@ mod tests {
                     cli_sync_supported: false,
                     cli_sync_path: None,
                     config_root: None,
+                    ..Default::default()
                 },
                 desk_protocol::ProviderDescriptorDto {
                     id: "agy".into(),
@@ -6251,6 +6253,7 @@ mod tests {
                     cli_sync_supported: false,
                     cli_sync_path: None,
                     config_root: None,
+                    ..Default::default()
                 },
             ]),
             project_id: "proj-1".into(),
@@ -6354,6 +6357,7 @@ mod tests {
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         };
         let mut state = AfWorkflowModalState {
             registry: desk_protocol::ProviderRegistry::new(vec![
@@ -6742,6 +6746,7 @@ routes:
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             },
         ]));
         state.reset_for_project(1, "proj-1".into(), "Desk".into());
@@ -6867,6 +6872,7 @@ routes:
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             },
         ]));
         state.reset_for_project(1, "p1".into(), "Demo".into());
