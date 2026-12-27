@@ -1014,6 +1014,23 @@ final class CodeReviewSettingsTests: XCTestCase {
     }
 
     @MainActor
+    func testViewModelCancelledLoadStopsTheSpinnerWithoutAnError() async {
+        let stub = StubReviewConfigClient(contextResult: .failure(CancellationError()))
+        let vm = CodeReviewSettingsViewModel(canEditWorkspace: true)
+        await vm.loadInitial(client: stub)
+        XCTAssertFalse(vm.isLoadingContext)
+        XCTAssertNil(vm.loadError)
+
+        await stub.setContextResult(.success(ReviewWorkspaceContext(
+            parallelReviewAvailable: true, projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")]
+        )))
+        await stub.setStatusResult(.failure(CancellationError()), for: "proj-1")
+        await vm.loadInitial(client: stub)
+        XCTAssertFalse(vm.isLoadingStatus)
+        XCTAssertNil(vm.loadError)
+    }
+
+    @MainActor
     func testViewModelDisabledCapabilityFiresZeroReviewCallsAndFloorConfirmationWorks() async throws {
         let disabledStub = StubReviewConfigClient(
             contextResult: .success(ReviewWorkspaceContext(parallelReviewAvailable: false, projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")]))

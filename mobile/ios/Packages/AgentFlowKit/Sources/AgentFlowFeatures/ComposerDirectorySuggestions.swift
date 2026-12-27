@@ -24,13 +24,14 @@ struct ComposerMentionOptions {
 
 enum ComposerDirectoryQuery: Equatable {
     case skill(String)
+    case command(String)
     case file(String)
 
     static func active(in text: String, choosingSkill: Bool) -> Self? {
         let trimmed = text.drop(while: \.isWhitespace)
         if trimmed.hasPrefix("/"), !trimmed.contains(where: \.isWhitespace) {
             let token = trimmed.dropFirst()
-            return .skill(String(token.hasPrefix("skill:") ? token.dropFirst("skill:".count) : token))
+            return hasSkillPrefix(token) ? .skill(String(token.dropFirst("skill:".count))) : .command(String(token))
         }
         if choosingSkill { return .skill("") }
         return RoomMentionParser.activeQuery(in: text).map(Self.file)
@@ -41,20 +42,32 @@ enum ComposerDirectoryQuery: Equatable {
         return text + (text.isEmpty || text.last?.isWhitespace == true ? "@" : " @")
     }
 
-    var skills: Bool {
-        if case .skill = self { return true }
-        return false
+    var slash: Bool {
+        if case .file = self { return false }
+        return true
     }
 
-    func matches(_ name: String) -> Bool {
+    func matches(_ entry: ComposerDirectoryEntry) -> Bool {
         switch self {
-        case .skill(let prefix), .file(let prefix):
-            return prefix.isEmpty || name.localizedStandardContains(prefix)
+        case .skill(let prefix):
+            return entry.kind == .skill && Self.hasPrefix(entry.name, prefix)
+        case .command(let prefix):
+            return entry.kind != .file && Self.hasPrefix(entry.name, prefix)
+        case .file(let prefix):
+            return entry.kind == .file && (prefix.isEmpty || entry.name.localizedStandardContains(prefix))
         }
     }
 
+    private static func hasPrefix(_ name: String, _ prefix: String) -> Bool {
+        prefix.isEmpty || name.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil
+    }
+
+    private static func hasSkillPrefix<Text: StringProtocol>(_ text: Text) -> Bool {
+        text.prefix("skill:".count).lowercased() == "skill:"
+    }
+
     static func normalized(_ name: String, skill: Bool) -> String? {
-        let cleaned = skill && name.hasPrefix("skill:") ? String(name.dropFirst("skill:".count)) : name
+        let cleaned = skill && hasSkillPrefix(name) ? String(name.dropFirst("skill:".count)) : name
         guard !cleaned.isEmpty, !cleaned.hasPrefix("/"),
               !cleaned.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !cleaned.contains("@"), !cleaned.contains("\"") else { return nil }
@@ -63,12 +76,12 @@ enum ComposerDirectoryQuery: Equatable {
         return cleaned
     }
 
-    func inserting(_ name: String, in text: String) -> String? {
-        guard let value = Self.normalized(name, skill: skills) else { return nil }
+    func inserting(_ name: String, in text: String, kind: ComposerDirectoryEntry.Kind = .skill) -> String? {
+        guard let value = Self.normalized(name, skill: slash) else { return nil }
         switch self {
-        case .skill:
-            let suffix = text == "@" || Self.active(in: text, choosingSkill: false)?.skills == true ? "" : text
-            return "/skill:\(value) " + suffix
+        case .skill, .command:
+            let suffix = text == "@" || Self.active(in: text, choosingSkill: false)?.slash == true ? "" : text
+            return (kind == .command ? "/\(value) " : "/skill:\(value) ") + suffix
         case .file:
             guard Self.active(in: text, choosingSkill: false) == self, let at = text.lastIndex(of: "@") else { return nil }
             let token = value.contains(where: \.isWhitespace) ? "\"\(value)\"" : value
@@ -79,6 +92,8 @@ enum ComposerDirectoryQuery: Equatable {
 
 struct ComposerDirectorySuggestions: View {
     let target: WorkspaceClient.ComposerDestination
+    var provider: String? = nil
+    var activeProvider: String? = nil
     @Binding var text: String
     @Binding var choosingSkill: Bool
     let bots: [ComposerCandidate]
@@ -99,6 +114,8 @@ struct ComposerDirectorySuggestions: View {
         let profile: RemoteHostProfile
         let generation: UInt64
         let skills: Bool
+        var provider: String? = nil
+        var activeProvider: String? = nil
     }
 
     struct Request: Equatable {
@@ -106,61 +123,62 @@ struct ComposerDirectorySuggestions: View {
         let profile: RemoteHostProfile
         let generation: UInt64
         let skills: Bool
+        var provider: String? = nil
+        var activeProvider: String? = nil
         let retry: Int
+
+        var key: CacheKey {
+            CacheKey(
+                target: target, profile: profile, generation: generation, skills: skills,
+                provider: provider, activeProvider: activeProvider
+            )
+        }
     }
 
     struct DirectoryState {
         private(set) var loaded: Request?
-        private(set) var names: [String] = []
+        private(set) var entries: [ComposerDirectoryEntry] = []
         private(set) var failed = false
+        private var current: Request?
         private var cacheScope: CacheScope?
-        private var cache: [CacheKey: [String]] = [:]
+        private var cache: [CacheKey: [ComposerDirectoryEntry]] = [:]
 
         mutating func syncScope(_ next: CacheScope?) {
             guard cacheScope != next else { return }
             cache = [:]
             cacheScope = next
+            current = nil
             loaded = nil
-            names = []
+            entries = []
             failed = false
         }
 
         mutating func begin(_ request: Request?, scope: CacheScope?) -> Bool {
             syncScope(scope)
             failed = false
+            current = request
             guard let request else {
                 loaded = nil
-                names = []
+                entries = []
                 return false
             }
-            let key = CacheKey(
-                target: request.target,
-                profile: request.profile,
-                generation: request.generation,
-                skills: request.skills
-            )
-            if let cached = cache[key] {
-                names = cached
+            if let cached = cache[request.key] {
+                entries = cached
                 loaded = request
                 return true
             }
             loaded = nil
-            names = []
+            entries = []
             return true
         }
 
-        mutating func finish(_ fetched: [String]?, for request: Request) {
+        mutating func finish(_ fetched: [ComposerDirectoryEntry]?, for request: Request) {
             let requestScope = CacheScope(profile: request.profile, generation: request.generation)
             guard cacheScope == requestScope else { return }
+            if let fetched { cache[request.key] = fetched }
+            guard current == request else { return }
             if let fetched {
-                let key = CacheKey(
-                    target: request.target,
-                    profile: request.profile,
-                    generation: request.generation,
-                    skills: request.skills
-                )
-                cache[key] = fetched
-                names = fetched
+                entries = fetched
                 failed = false
             } else {
                 failed = true
@@ -194,7 +212,7 @@ struct ComposerDirectorySuggestions: View {
                   let request,
                   let workspace = source?.workspace else { return }
             do {
-                let fetched = try await workspace.composerNames(for: request.target, skills: request.skills)
+                let fetched = try await workspace.composerEntries(for: request.target, slash: request.skills, provider: request.provider)
                 guard !Task.isCancelled else { return }
                 directory.finish(fetched, for: request)
             } catch {
@@ -205,8 +223,11 @@ struct ComposerDirectorySuggestions: View {
     }
 
     private func request(for query: ComposerDirectoryQuery?) -> Request? {
-        guard let query, query.skills || target.hasFiles, let source, source.workspace != nil else { return nil }
-        return Request(target: target, profile: source.profile, generation: source.generation, skills: query.skills, retry: retry)
+        guard let query, query.slash || target.hasFiles, let source, source.workspace != nil else { return nil }
+        return Request(
+            target: target, profile: source.profile, generation: source.generation, skills: query.slash,
+            provider: query.slash ? provider : nil, activeProvider: query.slash ? activeProvider : nil, retry: retry
+        )
     }
 
     @ViewBuilder private func results(for query: ComposerDirectoryQuery, request: Request?) -> some View {
@@ -228,30 +249,38 @@ struct ComposerDirectorySuggestions: View {
                 ProgressView("목록을 불러오는 중")
             } else if directory.failed {
                 Button("목록을 불러오지 못했습니다. 다시 시도") { retry += 1 }
-            } else if matches.isEmpty {
-                Text(query.skills ? "일치하는 스킬이 없습니다." : "일치하는 파일이 없습니다.")
+            } else if matches.isEmpty, SessionCompactCommand(text) == nil {
+                Text(Self.emptyMessage(for: query))
                     .font(AgentFlowFont.ui)
             }
         }
     }
 
+    static func emptyMessage(for query: ComposerDirectoryQuery) -> String {
+        switch query {
+        case .skill: "일치하는 스킬이 없습니다."
+        case .command: "일치하는 스킬·커맨드가 없습니다."
+        case .file: "일치하는 파일이 없습니다."
+        }
+    }
+
     private func suggestions(for query: ComposerDirectoryQuery, request: Request?) -> [ComposerCandidate] {
-        var result = !query.skills && ComposerMentionOptions.showsBots(for: target) ? bots : []
-        let files = query.skills ? [] : attachments.map(\.name)
-        let remote = request != nil && directory.loaded == request ? directory.names : []
-        var seen = Set<String>()
-        for raw in files + remote {
-            guard let name = ComposerDirectoryQuery.normalized(raw, skill: query.skills),
-                  query.matches(name), seen.insert(name).inserted else { continue }
+        var result = !query.slash && ComposerMentionOptions.showsBots(for: target) ? bots : []
+        let files = query.slash ? [] : attachments.map(\.name)
+        let remote = request != nil && directory.loaded == request ? directory.entries : []
+        var seen = Set<ComposerDirectoryEntry>()
+        for raw in files.map({ ComposerDirectoryEntry(name: $0, kind: .file) }) + remote {
+            guard let name = ComposerDirectoryQuery.normalized(raw.name, skill: query.slash) else { continue }
+            let entry = ComposerDirectoryEntry(name: name, kind: raw.kind)
+            guard query.matches(entry), seen.insert(entry).inserted else { continue }
             let draft = text
-            let prefix = query.skills ? "skill" : "file"
             result.append(ComposerCandidate(
-                id: "composer-\(prefix)-\(name)",
-                prefix: query.skills ? "/" : "@",
+                id: "composer-\(entry.kind.rawValue)-\(name)",
+                prefix: query.slash ? "/" : "@",
                 title: name,
-                detail: query.skills ? "스킬" : (files.contains(name) ? "첨부 파일" : "파일")
+                detail: Self.detail(for: entry, attached: files.contains(name))
             ) {
-                guard draft == text, let updated = query.inserting(name, in: text) else { return }
+                guard draft == text, let updated = query.inserting(name, in: text, kind: entry.kind) else { return }
                 choosingSkill = false
                 text = updated
                 onInsert()
@@ -260,8 +289,16 @@ struct ComposerDirectorySuggestions: View {
         return result
     }
 
+    private static func detail(for entry: ComposerDirectoryEntry, attached: Bool) -> String {
+        switch entry.kind {
+        case .skill: "스킬"
+        case .command: "커맨드"
+        case .file: attached ? "첨부 파일" : "파일"
+        }
+    }
+
     private func attachmentActions(for query: ComposerDirectoryQuery) -> [ComposerCandidate] {
-        guard !query.skills, let addFile else { return [] }
+        guard !query.slash, let addFile else { return [] }
         return [ComposerCandidate(id: "mention-add-file", prefix: "+", title: "파일 추가", detail: "", select: addFile)]
     }
 }

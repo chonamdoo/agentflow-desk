@@ -300,6 +300,9 @@ public struct BriefingView: View {
                     ),
                     isFocused: $composerFocused,
                     directoryTarget: state.selectedProjectId.map { .project($0) } ?? .home,
+                    directoryProvider: state.selectedProjectId.flatMap { id in
+                        projects?.state.projects.first { $0.id == id }?.defaultProvider
+                    },
                     candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
