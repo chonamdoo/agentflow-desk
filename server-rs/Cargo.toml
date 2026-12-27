@@ -58,6 +58,48 @@ opt-level = 3
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
+[profile.dev.package.syn]
+opt-level = 2
+
+[profile.dev.package.proc-macro2]
+opt-level = 2
+
+[profile.dev.package.oxc_allocator]
+opt-level = 2
+
+[profile.dev.package.oxc_ast]
+opt-level = 2
+
+[profile.dev.package.oxc_ast_visit]
+opt-level = 2
+
+[profile.dev.package.oxc_diagnostics]
+opt-level = 2
+
+[profile.dev.package.oxc_ecmascript]
+opt-level = 2
+
+[profile.dev.package.oxc_index]
+opt-level = 2
+
+[profile.dev.package.oxc_parser]
+opt-level = 2
+
+[profile.dev.package.oxc_regular_expression]
+opt-level = 2
+
+[profile.dev.package.oxc_semantic]
+opt-level = 2
+
+[profile.dev.package.oxc_span]
+opt-level = 2
+
+[profile.dev.package.oxc_syntax]
+opt-level = 2
+
+[profile.dev.package.af-adr-lint]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
