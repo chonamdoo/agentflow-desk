@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -37,7 +36,7 @@ const POLL: Duration = Duration::from_millis(40);
 
 const SCRIPTED_PROVIDER: &str = r#"#!__PY__
 import json, os, sys, time, urllib.request
-log = "__LOG__"
+log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0]))), "logs")
 argv = sys.argv[1:]
 
 def emit(obj):
@@ -141,37 +140,38 @@ else:
 
 const FAKE_AF: &str = r#"#!/bin/sh
 set -eu
-printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "__ROOT__/af.log"
+root="$(cd "$(dirname "$0")" && pwd)"
+printf '%s human=%s\n' "$*" "${AF_HUMAN_SURFACE-unset}" >> "$root/af.log"
 case "${1:-}" in
   host) printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d' ;;
-  state-root) printf '{"resolved":"__ROOT__/state-root","source":"env"}\n' ;;
+  state-root) printf '{"resolved":"%s/state-root","source":"env"}\n' "$root" ;;
   start)
-    if [ -f "__ROOT__/full" ]; then
+    if [ -f "$root/full" ]; then
       printf '%s\n' 'af: at_capacity' >&2
       exit 2
     fi
-    if [ -f "__ROOT__/no-answer" ]; then exit 0; fi
-    n=$(grep -c '^start ' "__ROOT__/af.log")
-    printf '{"run":"run-%s","branch":"af/run-%s","worktree":"__ROOT__/wt"}\n' "$n" "$n"
+    if [ -f "$root/no-answer" ]; then exit 0; fi
+    n=$(grep -c '^start ' "$root/af.log")
+    printf '{"run":"run-%s","branch":"af/run-%s","worktree":"%s/wt"}\n' "$n" "$n" "$root"
     ;;
   status)
-    if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then
-      cat "__ROOT__/board.json"
-    elif [ "${2:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
-      cat "__ROOT__/project-board.json"
-    elif [ "${2:-}" = "--project" ] && [ "${4:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
-      cat "__ROOT__/project-board.json"
-      printf '%s\n' "$3" >> "__ROOT__/board-polled.log"
+    if [ "${2:-}" = "--all" ] && [ -f "$root/board.json" ]; then
+      cat "$root/board.json"
+    elif [ "${2:-}" = "--board" ] && [ -f "$root/project-board.json" ]; then
+      cat "$root/project-board.json"
+    elif [ "${2:-}" = "--project" ] && [ "${4:-}" = "--board" ] && [ -f "$root/project-board.json" ]; then
+      cat "$root/project-board.json"
+      printf '%s\n' "$3" >> "$root/board-polled.log"
     else
       printf '%s\n' '{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}'
     fi
     ;;
   project)
-    if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
+    if [ "${2:-}" = "add" ]; then cat "$root/project-add.json"; fi
     ;;
   abort)
     if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
-      python3 - "__ROOT__" "$3" <<'PY'
+      python3 - "$root" "$3" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 req_id = sys.argv[2]
@@ -195,8 +195,8 @@ for name in ("project-board.json", "board.json"):
     path.write_text(json.dumps(data))
 PY
     fi
-    if [ -f "__ROOT__/timeout-abort-once" ]; then
-      rm -f "__ROOT__/timeout-abort-once"
+    if [ -f "$root/timeout-abort-once" ]; then
+      rm -f "$root/timeout-abort-once"
       exit 1
     fi
     ;;
@@ -208,8 +208,7 @@ esac
 "#;
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    super::test_cache::write_executable(path, body);
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -232,12 +231,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn python3_path() -> String {
-    let out = Command::new("python3")
-        .args(["-c", "import sys; print(sys.executable)"])
-        .output()
-        .expect("python3");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+fn python3_path() -> &'static str {
+    static PY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PY.get_or_init(|| {
+        let out = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("python3");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    })
+    .as_str()
 }
 
 #[derive(Default)]
@@ -311,19 +314,12 @@ impl Fx {
         for dir in ["bin", "home", "lock", "data", "logs/rules", "wt"] {
             fs::create_dir_all(root.join(dir)).expect("mkdir");
         }
+        let provider_script = SCRIPTED_PROVIDER.replace("__PY__", python3_path());
         for name in ["claude", "codex"] {
-            write_exec(
-                &root.join("bin").join(name),
-                &SCRIPTED_PROVIDER
-                    .replace("__PY__", &python3_path())
-                    .replace("__LOG__", &root.join("logs").display().to_string()),
-            );
+            write_exec(&root.join("bin").join(name), &provider_script);
         }
         let af = root.join("fake-af.sh");
-        write_exec(
-            &af,
-            &FAKE_AF.replace("__ROOT__", &root.display().to_string()),
-        );
+        write_exec(&af, FAKE_AF);
         fs::write(
             root.join("data/tools.lock.json"),
             json!({ "schema": 1, "af": { "path": af.display().to_string() } }).to_string(),

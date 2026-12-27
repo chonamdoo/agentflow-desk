@@ -91,14 +91,42 @@ fn run_git_sync(cwd: &Path, args: &[&str]) {
     );
 }
 
+fn shared_init_repo_template() -> PathBuf {
+    static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let git_cache = super::fake_provider::shared_cache_subdir("git");
+            let key = format!(
+                "{:x}",
+                Sha256::digest(
+                    b"audit-init-repo-v1\0test@example.com\0Test User\0README.md\0hello\n\x002026-01-01T00:00:00+0000"
+                )
+            );
+            let target = git_cache.join(&key);
+            if !target.is_dir() {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = git_cache.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
+                fs::create_dir_all(&tmp).expect("create repo template dir");
+                run_git_sync(&tmp, &["init"]);
+                run_git_sync(&tmp, &["config", "user.email", "test@example.com"]);
+                run_git_sync(&tmp, &["config", "user.name", "Test User"]);
+                fs::write(tmp.join("README.md"), "hello\n").expect("write readme");
+                run_git_sync(&tmp, &["add", "."]);
+                run_git_sync(&tmp, &["commit", "-m", "init"]);
+                if let Err(err) = fs::rename(&tmp, &target) {
+                    let _ = fs::remove_dir_all(&tmp);
+                    if !target.is_dir() {
+                        panic!("publish git template {}: {err}", target.display());
+                    }
+                }
+            }
+            target
+        })
+        .clone()
+}
+
 fn init_git_repo(dir: &Path) {
-    fs::create_dir_all(dir).expect("create repo dir");
-    run_git_sync(dir, &["init"]);
-    run_git_sync(dir, &["config", "user.email", "test@example.com"]);
-    run_git_sync(dir, &["config", "user.name", "Test User"]);
-    fs::write(dir.join("README.md"), "hello\n").expect("write readme");
-    run_git_sync(dir, &["add", "."]);
-    run_git_sync(dir, &["commit", "-m", "init"]);
+    copy_dir_all(&shared_init_repo_template(), dir);
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {
@@ -375,13 +403,13 @@ async fn p0_1_poller_pauses_clock_during_needs_you_and_keeps_tracking_live_run_p
 
     let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-live","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
     let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
-    let count_file = root.join("poll-count.txt");
     let fake_af = root.join("fake-af-poller.sh");
     let script = format!(
         r#"#!/bin/sh
 set -eu
+ROOT="$(cd "$(dirname "$0")" && pwd)"
 if [ "${{1:-}}" = "state-root" ]; then
-  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$ROOT"
   exit 0
 fi
 proj=""
@@ -398,10 +426,10 @@ if [ "$mode" = summary ]; then
   exit 0
 fi
 if [ "$mode" = watch ]; then
-  printf '%s\n' '{1}'
+  printf '%s\n' '{run_done_line}'
   exit 0
 fi
-COUNT_FILE="{0}"
+COUNT_FILE="$ROOT/poll-count.txt"
 N=0
 if [ -f "$COUNT_FILE" ]; then
   N=$(cat "$COUNT_FILE")
@@ -415,13 +443,9 @@ elif [ "$N" -le 11 ]; then
 else
   printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-live","desired":"done","branch":"af/live","worktree":"/tmp/wt-live"}}]}}\n' "$proj"
 fi
-"#,
-        count_file.display(),
-        run_done_line,
-        state_root = root.join("state-root").display(),
+"#
     );
-    fs::write(&fake_af, script).expect("write fake af");
-    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    super::fake_provider::write_executable(&fake_af, &script);
     fs::write(
         data_dir.join("tools.lock.json"),
         serde_json::to_string_pretty(&json!({
@@ -517,15 +541,10 @@ async fn p0_1_poller_terminates_cleanly_when_af_run_is_permanently_missing() {
     .expect("create bot");
 
     let fake_af = root.join("fake-af-missing.sh");
-    fs::write(
+    super::fake_provider::write_executable(
         &fake_af,
-        format!(
-            "#!/bin/sh\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nprintf '{{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[]}}\\n'\n",
-            state_root = root.join("state-root").display(),
-        ),
-    )
-    .expect("write fake af");
-    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        "#!/bin/sh\nROOT=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nif [ \"${1:-}\" = \"state-root\" ]; then\n  printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$ROOT\"\n  exit 0\nfi\nprintf '{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[]}\\n'\n",
+    );
     fs::write(
         data_dir.join("tools.lock.json"),
         serde_json::to_string_pretty(&json!({
@@ -625,13 +644,13 @@ async fn p0_1_poller_survives_brief_transient_outage_after_max_wait_and_complete
 
     let run_done_line = r#"{"schema":"af-events/1","trace_id":"0192f3a45b6c70008000000000000001","span_id":"bf31c492df405b0c","parent_span_id":null,"name":"run.done","time":"2026-12-01T00:00:06Z","attributes":{"agent_flow.run_id":"af-run-blip","agent_flow.seq":6,"agent_flow.record.hash":"ad2898a21d861217333ec21ef4e8c074a281534d0f83ee3d8ff7e45ece0ae65b","agent_flow.actor.kind":"controller","agent_flow.span.kind":"run"}}"#;
     let done_sha = format!("{:x}", Sha256::digest(run_done_line.as_bytes()));
-    let count_file = root.join("blip-count.txt");
     let fake_af = root.join("fake-af-blip.sh");
     let script = format!(
         r#"#!/bin/sh
 set -eu
+ROOT="$(cd "$(dirname "$0")" && pwd)"
 if [ "${{1:-}}" = "state-root" ]; then
-  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  printf '{{"resolved":"%s/state-root","source":"env"}}\n' "$ROOT"
   exit 0
 fi
 proj=""
@@ -648,10 +667,10 @@ if [ "$mode" = summary ]; then
   exit 0
 fi
 if [ "$mode" = watch ]; then
-  printf '%s\n' '{1}'
+  printf '%s\n' '{run_done_line}'
   exit 0
 fi
-COUNT_FILE="{0}"
+COUNT_FILE="$ROOT/blip-count.txt"
 N=0
 if [ -f "$COUNT_FILE" ]; then
   N=$(cat "$COUNT_FILE")
@@ -665,13 +684,9 @@ elif [ "$N" -le 35 ]; then
 else
   printf '{{"schema":"af-board/1","project":{{"id":"%s"}},"runs":[{{"run":"af-run-blip","desired":"done","branch":"af/blip","worktree":"/tmp/wt-blip"}}]}}\n' "$proj"
 fi
-"#,
-        count_file.display(),
-        run_done_line,
-        state_root = root.join("state-root").display(),
+"#
     );
-    fs::write(&fake_af, script).expect("write fake af");
-    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    super::fake_provider::write_executable(&fake_af, &script);
     fs::write(
         data_dir.join("tools.lock.json"),
         serde_json::to_string_pretty(&json!({
@@ -1479,23 +1494,19 @@ async fn p1_4_floating_session_account_switch_does_not_reuse_old_resume_token() 
     fs::create_dir_all(&calls_dir).expect("calls dir");
 
     let fake_claude = root.join("fake-claude.sh");
-    let script = format!(
-        r#"#!/bin/sh
+    let script = r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
-CALLS_DIR="{}"
+CALLS_DIR="$(dirname "$0")/calls"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
 N=$((N + 1))
 printf '%s\n' "$@" > "$CALLS_DIR/call-$N.args"
-printf '%s\n' "${{CLAUDE_CONFIG_DIR:-}}" > "$CALLS_DIR/call-$N.env"
+printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" > "$CALLS_DIR/call-$N.env"
 TOK="tok-call-$N"
-printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$TOK"
-printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-%s"}}\n' "$TOK" "$N"
-"#,
-        calls_dir.display()
-    );
-    fs::write(&fake_claude, script).expect("write fake claude");
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).expect("chmod");
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$TOK"
+printf '{"type":"result","subtype":"success","session_id":"%s","result":"reply-%s"}\n' "$TOK" "$N"
+"#;
+    super::fake_provider::write_executable(&fake_claude, script);
 
     let srv = spawn_test_server(root, Some(fake_claude)).await;
     let port = srv.port();
@@ -1643,20 +1654,16 @@ async fn p2_3_handoff_caps_giant_assistant_and_preserves_latest_user_and_prior_t
     fs::create_dir_all(&calls_dir).expect("calls dir");
 
     let fake_claude = root.join("fake-claude-handoff.sh");
-    let script = format!(
-        r#"#!/bin/sh
+    let script = r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 set -eu
-CALLS_DIR="{}"
+CALLS_DIR="$(dirname "$0")/calls"
 N=$(ls "$CALLS_DIR" 2>/dev/null | grep -c '^call-[0-9]\+\.args$' || true)
 N=$((N + 1))
 printf '%s\n' "$@" > "$CALLS_DIR/call-$N.args"
-printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
-"#,
-        calls_dir.display()
-    );
-    fs::write(&fake_claude, script).expect("write fake claude");
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).expect("chmod");
+printf '{"type":"result","subtype":"success","result":"ok-%s"}\n' "$N"
+"#;
+    super::fake_provider::write_executable(&fake_claude, script);
 
     let srv = spawn_test_server(root, Some(fake_claude)).await;
     let port = srv.port();
@@ -3013,19 +3020,59 @@ struct GitTemplate {
     main_oid: String,
 }
 
-fn init_git_template(root: &Path) -> GitTemplate {
-    let repo = root.join("repo");
-    let origin = root.join("origin.git");
-    init_git_repo(&repo);
-    run_git_sync(&repo, &["branch", "-M", "main"]);
-    let origin_str = origin.to_str().expect("origin");
-    run_git_sync(&repo, &["init", "--bare", origin_str]);
-    run_git_sync(&repo, &["push", origin_str, "main"]);
-    let main_oid = git_stdout_sync(&repo, &["rev-parse", "main"]);
-    GitTemplate {
-        repo,
-        origin,
-        main_oid,
+fn shared_git_template() -> GitTemplate {
+    static TEMPLATE: OnceLock<GitTemplate> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let git_cache = super::fake_provider::shared_cache_subdir("git");
+            let key = format!(
+                "{:x}",
+                Sha256::digest(
+                    b"audit-cleanup-tpl-v1\0main\0README.md\0hello\n\x002026-01-01T00:00:00+0000"
+                )
+            );
+            let target = git_cache.join(&key);
+            if !target.join("repo").is_dir() || !target.join("origin.git").is_dir() {
+                let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = git_cache.join(format!(".tmp.{key}.{}.{seq}", std::process::id()));
+                let repo = tmp.join("repo");
+                let origin = tmp.join("origin.git");
+                init_git_repo(&repo);
+                run_git_sync(&repo, &["branch", "-M", "main"]);
+                let origin_str = origin.to_str().expect("origin");
+                run_git_sync(&repo, &["init", "--bare", origin_str]);
+                run_git_sync(&repo, &["push", origin_str, "main"]);
+                let main_oid = git_stdout_sync(&repo, &["rev-parse", "main"]);
+                fs::write(tmp.join("main.oid"), format!("{main_oid}\n")).expect("write main oid");
+                if let Err(err) = fs::rename(&tmp, &target) {
+                    let _ = fs::remove_dir_all(&tmp);
+                    if !target.join("repo").is_dir() || !target.join("origin.git").is_dir() {
+                        panic!("publish cleanup git template {}: {err}", target.display());
+                    }
+                }
+            }
+            let repo = target.join("repo");
+            let origin = target.join("origin.git");
+            let main_oid = fs::read_to_string(target.join("main.oid"))
+                .expect("read main oid")
+                .trim()
+                .to_string();
+            GitTemplate {
+                repo,
+                origin,
+                main_oid,
+            }
+        })
+        .clone()
+}
+
+impl Clone for GitTemplate {
+    fn clone(&self) -> Self {
+        Self {
+            repo: self.repo.clone(),
+            origin: self.origin.clone(),
+            main_oid: self.main_oid.clone(),
+        }
     }
 }
 
@@ -3034,7 +3081,6 @@ struct CleanupLab {
     db: Arc<DeskDb>,
     gh: PathBuf,
     provider: &'static str,
-    template: OnceLock<GitTemplate>,
 }
 
 impl CleanupLab {
@@ -3044,8 +3090,7 @@ impl CleanupLab {
             fs::create_dir_all(tmp.path().join(dir)).expect("lab dir");
         }
         let gh = tmp.path().join("gh/gh");
-        fs::write(&gh, FAKE_GH).expect("fake gh");
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod gh");
+        super::fake_provider::write_executable(&gh, FAKE_GH);
         let db = DeskDb::open(
             &tmp.path().join("data/agentflow.db"),
             Some(&migrations_dir()),
@@ -3056,7 +3101,6 @@ impl CleanupLab {
             db: Arc::new(db),
             gh,
             provider,
-            template: OnceLock::new(),
         }
     }
 
@@ -3085,9 +3129,7 @@ impl CleanupLab {
     }
 
     fn folder_for_provider(&self, name: &str, provider: &str) -> WorkFolder {
-        let tmpl = self
-            .template
-            .get_or_init(|| init_git_template(&self.tmp.path().join("_git-template")));
+        let tmpl = shared_git_template();
         let root = self.tmp.path().join(name);
         let (repo, origin, path) = (root.join("repo"), root.join("origin.git"), root.join("wt"));
         copy_dir_all(&tmpl.repo, &repo);
@@ -3166,8 +3208,7 @@ impl CleanupLab {
         let bin = self.tmp.path().join("bin");
         fs::create_dir_all(&bin).expect("bot cli dir");
         let cli = bin.join("codex");
-        fs::write(&cli, FAKE_BOT_CLI).expect("fake bot cli");
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod bot cli");
+        super::fake_provider::write_executable(&cli, FAKE_BOT_CLI);
         fs::write(
             self.data_dir().join("settings.json"),
             r#"{"models":{"custom":{"codex":["gpt-6.2"]}}}"#,
@@ -3632,8 +3673,7 @@ async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgr
     }
 
     let silent = lab.tmp.path().join("gh/silent");
-    fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").expect("silent gh");
-    fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).expect("chmod silent gh");
+    super::fake_provider::write_executable(&silent, "#!/bin/sh\nexec sleep 30\n");
     let silent = GhCli::with_bin(silent).with_timeout(Duration::from_millis(50));
     assert_eq!(lab.sweep(silent).await, 0);
 

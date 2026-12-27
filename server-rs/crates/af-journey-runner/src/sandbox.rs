@@ -580,6 +580,57 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_cache_subdir(name: &str) -> Result<PathBuf, String> {
+    let temp_base = std::env::temp_dir();
+    let uid = current_uid(&temp_base)?;
+    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
+    ensure_private_dir(&cache_root, uid)?;
+    let sub = cache_root.join(name);
+    ensure_private_dir(&sub, uid)?;
+    Ok(sub)
+}
+
+fn write_cached_wrapper(path: &Path, body: &str) -> Result<(), String> {
+    let wrappers_dir = ensure_cache_subdir("journey-wrappers")?;
+    let digest = sha256_lower_hex(body.as_bytes());
+    let cached = wrappers_dir.join(&digest);
+    if !cached.is_file() {
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = wrappers_dir.join(format!(".tmp.{digest}.{}.{seq}", std::process::id()));
+        write_mode(&tmp, body.as_bytes(), Some(0o555))?;
+        if let Err(err) = fs::rename(&tmp, &cached) {
+            let _ = fs::remove_file(&tmp);
+            if !cached.is_file() {
+                return Err(format!(
+                    "publish cached wrapper {}: {err}",
+                    cached.display()
+                ));
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(s)?;
+    }
+    let _ = fs::remove_file(path);
+    if fs::hard_link(&cached, path).is_err() {
+        fs::copy(&cached, path).map_err(s)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).map_err(s)?;
+    }
+    Ok(())
+}
+
+fn sandbox_wrapper_script(runner_bin: &Path, subcommand: &str, pass_provider: bool) -> String {
+    let rq = sh_quote(&runner_bin.display().to_string());
+    let provider_arg = if pass_provider {
+        " --provider \"${0##*/}\""
+    } else {
+        ""
+    };
+    format!(
+        "#!/bin/sh\ncase \"$0\" in\n  /*/*) d=${{0%/*}}; r=${{d%/*}} ;;\n  *) d=${{0%/*}}; [ \"$d\" = \"$0\" ] && d=.; r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127 ;;\nesac\nexec {rq} {subcommand}{provider_arg} --state-dir \"$r/fake\" -- \"$@\"\n"
+    )
+}
+
 fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut guard = git_template_cache()
         .lock()
@@ -590,12 +641,7 @@ fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     {
         return Ok((cache.skeleton_git.clone(), cache.empty_commit_git.clone()));
     }
-    let temp_base = std::env::temp_dir();
-    let uid = current_uid(&temp_base)?;
-    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
-    ensure_private_dir(&cache_root, uid)?;
-    let journey_git_dir = cache_root.join("journey-git");
-    ensure_private_dir(&journey_git_dir, uid)?;
+    let journey_git_dir = ensure_cache_subdir("journey-git")?;
     let key = sha256_lower_hex(git_bin.to_string_lossy().as_bytes());
     let target_dir = journey_git_dir.join(&key);
     let skeleton_git = target_dir.join("skeleton.git");
@@ -960,16 +1006,11 @@ impl OutOfProcessSandbox {
             None,
         )?;
         write_mode(&fake.join("invocations.jsonl"), b"", None)?;
-        let (rq, sq) = (
-            sh_quote(&cfg.paths.runner_bin.display().to_string()),
-            sh_quote(&fake.display().to_string()),
-        );
-        for p in cfg.stubbed_providers.keys() {
-            let sh = format!(
-                "#!/bin/sh\nexec {rq} fake-cli --provider {} --state-dir {sq} -- \"$@\"\n",
-                sh_quote(p)
-            );
-            write_mode(&bin.join(p), sh.as_bytes(), Some(0o755))?;
+        if !cfg.stubbed_providers.is_empty() {
+            let cli_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-cli", true);
+            for p in cfg.stubbed_providers.keys() {
+                write_cached_wrapper(&bin.join(p), &cli_sh)?;
+            }
         }
         if cfg.fake_af {
             for sub in ["af-state", "af-wt"] {
@@ -984,8 +1025,8 @@ impl OutOfProcessSandbox {
                 )?;
             }
             let af_bin = bin.join("af");
-            let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
-            write_mode(&af_bin, af_sh.as_bytes(), Some(0o755))?;
+            let af_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-af", false);
+            write_cached_wrapper(&af_bin, &af_sh)?;
             let lock = json!({"schema": 1, "af": {"path": af_bin.display().to_string()}});
             let lock_bytes = serde_json::to_vec(&lock).map_err(s)?;
             write_mode(&root.join("data/tools.lock.json"), &lock_bytes, None)?;
@@ -1003,8 +1044,8 @@ impl OutOfProcessSandbox {
                 None,
             )?;
             let gh_bin = bin.join("gh");
-            let gh_sh = format!("#!/bin/sh\nexec {rq} fake-gh --state-dir {sq} -- \"$@\"\n");
-            write_mode(&gh_bin, gh_sh.as_bytes(), Some(0o755))?;
+            let gh_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-gh", false);
+            write_cached_wrapper(&gh_bin, &gh_sh)?;
         }
         let staged_skills =
             stage_skill_fixtures(cfg.paths.fixtures_dir.as_deref(), &root, &cfg.stage_skills)?;
