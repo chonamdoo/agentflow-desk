@@ -4965,7 +4965,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **세션·스냅숏 안정 필드 (`GET /api/sessions/:id`, `GET /api/sessions/:id/snapshot`)**:
   - Class B 활성 상태에서 응답(또는 페이지) 내 `turns` 배열에 `running`·`starting`·`queued` 턴이 있을 때만 `turnTiming`을 포함한다.
-  - 강한 `ETag`/`304 Not Modified` 보존을 위해 매 조회마다 변하는 `elapsedMs`·`remainingMs`·`nearingBudget`를 포함하지 않으며 강제 `Cache-Control: no-store`를 설정하지 않는다.
+  - `GET /api/sessions/:id`의 강한 `ETag`/`304 Not Modified` 보존을 위해 매 조회마다 변하는 `elapsedMs`·`remainingMs`·`nearingBudget`를 포함하지 않으며 강제 `Cache-Control: no-store`를 설정하지 않는다(`/api/sessions/:id/snapshot`도 강제 `no-store`를 추가하지 않으며 ETag는 붙이지 않는다).
   - 필드: `turnId`, `startedAtMs`, `startedAtSource`(`agent.turn.started` | `turn.started_at`), `budgetMs`(`AFDESK_TURN_TIMEOUT_SECS` 또는 기본 `turn_timeout_duration()`, `queued` 턴은 `null`), `inactivityBudgetMs`(무활동 600초 기본 조기 종료 상한·`budgetMs` 이하, `queued` 턴은 `null`), `budgetSource`(`default_turn_timeout` | `env:AFDESK_TURN_TIMEOUT_SECS` | `queued_not_started`), `isRunDoneTruth`(`false` 고정).
   - `running`·`starting` 턴의 `startedAtMs`는 `agent.turn.started` 이벤트 시각을 우선 사용해 큐 대기 시간을 실행 경과에 합산하지 않으며, 이벤트가 없을 때만 `turns.started_at`으로 폴백한다.
 - **읽기 전용 환경·하네스 진단 (`GET`/`HEAD /api/diagnostics/harness`)**:
@@ -4982,7 +4982,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 2026-12-27 · CD-G6 코딩 턴 시간 메타데이터 및 읽기 전용 진단 (`ADR-0002` §2.3 · `ADR-0023` §2.5/§2.6)
 
-`§60`을 추가했다. Class B 격리 모듈(`turn_budget_diagnostics.rs`)에서 세션·스냅숏 경로는 `ETag`/`304` 보존을 위해 안정 필드(`turnId`, `startedAtMs`, `startedAtSource`, `budgetMs`, `inactivityBudgetMs`, `budgetSource`, `isRunDoneTruth`)만 내보내고, 실시간 `elapsedMs`·`remainingMs`·`nearingBudget`는 `Cache-Control: no-store` 소유자 전용 `GET`/`HEAD /api/diagnostics/harness`에서만 제공한다. `running`·`starting` 턴은 `agent.turn.started` 이벤트 시각을 우선 사용하며 `queued` 턴에는 예산을 부여하지 않는다. `afCli` 프로브는 실패·빈 캐시 배제, 단일 2초 데드라인, 프로세스 그룹 정리, 허용 버전 토큰 추출로 경로·비밀 노출을 차단하고, 디스크 `low` 임계값은 `MIN_FREE_DISK_BYTES`(2 GiB)에 맞췄다.
+`§60`을 추가했다. Class B 격리 모듈(`turn_budget_diagnostics.rs`)에서 세션·스냅숏 경로는 `GET /api/sessions/:id`의 `ETag`/`304` 보존을 위해 안정 필드(`turnId`, `startedAtMs`, `startedAtSource`, `budgetMs`, `inactivityBudgetMs`, `budgetSource`, `isRunDoneTruth`)만 내보내고 강제 `no-store`를 설정하지 않으며(`/snapshot`도 강제 `no-store` 없음), 실시간 `elapsedMs`·`remainingMs`·`nearingBudget`는 `Cache-Control: no-store` 소유자 전용 `GET`/`HEAD /api/diagnostics/harness`에서만 제공한다. `running`·`starting` 턴은 `agent.turn.started` 이벤트 시각을 우선 사용하며 `queued` 턴에는 예산을 부여하지 않는다. `afCli` 프로브는 실패·빈 캐시 배제, 단일 2초 데드라인, `spawn_blocking` 실행·프로세스 그룹 정리, 절단 시 fail-closed, 엄격 SemVer 2.0 + `af_redact` 거부로 경로·비밀 노출을 차단하고, 디스크 `low` 임계값은 `MIN_FREE_DISK_BYTES`(2 GiB)에 맞췄다.
 
 ### 2026-12-27 · #3360 에이전트의 끝냄 보고 `doneReport`
 

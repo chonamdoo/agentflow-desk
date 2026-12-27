@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use af_desk_db::{DeskDb, TurnRecord};
@@ -423,6 +424,26 @@ pub fn collect_provider_diagnostics(
         .collect()
 }
 
+fn is_strict_numeric_ident(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
+}
+
+fn is_strict_prerelease_ident(part: &str) -> bool {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    if part.bytes().all(|b| b.is_ascii_digit()) {
+        return part.len() == 1 || !part.starts_with('0');
+    }
+    true
+}
+
+fn is_strict_build_ident(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn is_valid_version_token(token: &str) -> bool {
     if token.is_empty() || token.len() > MAX_VERSION_TOKEN_BYTES {
         return false;
@@ -437,48 +458,45 @@ fn is_valid_version_token(token: &str) -> bool {
         .strip_prefix('v')
         .or_else(|| token.strip_prefix('V'))
         .unwrap_or(token);
-    let bytes = body.as_bytes();
-    let mut idx = 0usize;
-    let major_start = idx;
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx == major_start || idx >= bytes.len() || bytes[idx] != b'.' {
+    let (without_build, build) = match body.split_once('+') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (body, None),
+    };
+    if let Some(build_str) = build
+        && (build_str.is_empty()
+            || build_str.contains('+')
+            || !build_str.split('.').all(is_strict_build_ident))
+    {
         return false;
     }
-    idx += 1;
-    let minor_start = idx;
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx == minor_start {
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    if let Some(pre_str) = prerelease
+        && (pre_str.is_empty() || !pre_str.split('.').all(is_strict_prerelease_ident))
+    {
         return false;
     }
-    if idx < bytes.len() && bytes[idx] == b'.' {
-        idx += 1;
-        let patch_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx == patch_start {
-            return false;
-        }
-    }
-    if idx == bytes.len() {
-        return true;
-    }
-    if !matches!(bytes[idx], b'-' | b'+') {
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(is_strict_numeric_ident(major)
+        && is_strict_numeric_ident(minor)
+        && is_strict_numeric_ident(patch))
+    {
         return false;
     }
-    idx += 1;
-    let suffix = &bytes[idx..];
-    if suffix.is_empty() {
+    if af_redact::contains_known_plaintext_secret_prefix(token)
+        || af_redact::redact_sensitive_text(token) != token
+        || af_redact::redact_sensitive_text_untruncated(token) != token
+    {
         return false;
     }
-    suffix
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'+'))
-        && suffix.last().is_some_and(u8::is_ascii_alphanumeric)
+    true
 }
 
 fn extract_version_token(raw: &str) -> (Option<String>, bool) {
@@ -536,9 +554,48 @@ async fn probe_af_cli_version_exec_until(
         &mut cmd,
         isolation_active,
     );
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_spawn = Arc::clone(&cancelled);
+    let handle = tokio::runtime::Handle::current();
+    let spawn_res = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let _enter = handle.enter();
+            let spawned = cmd.spawn();
+            match spawned {
+                Ok(mut child) => {
+                    if cancelled_spawn.load(Ordering::Acquire) {
+                        let pgid = child.id();
+                        let _pg_guard = af_desk_routes::process_group::ProcessGroupGuard::new(
+                            pgid,
+                            KILL_REAP_WAIT_TIMEOUT,
+                        );
+                        let _ = child.start_kill();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "spawn cancelled",
+                        ));
+                    }
+                    Ok(child)
+                }
+                Err(err) => Err(err),
+            }
+        }),
+    )
+    .await;
+    let mut child = match spawn_res {
+        Ok(Ok(Ok(child))) => child,
         Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            return AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: true,
+                truncated: false,
+            };
+        }
+        _ => {
             return AfCliDiagnostic {
                 available: false,
                 version: None,
@@ -549,8 +606,11 @@ async fn probe_af_cli_version_exec_until(
         }
     };
     let pgid = child.id();
+    let mut pg_guard =
+        af_desk_routes::process_group::ProcessGroupGuard::new(pgid, KILL_REAP_WAIT_TIMEOUT);
     let Some(mut stdout) = child.stdout.take() else {
         kill_and_reap_version_probe(&mut child, pgid).await;
+        pg_guard.disarm();
         return AfCliDiagnostic {
             available: false,
             version: None,
@@ -575,6 +635,7 @@ async fn probe_af_cli_version_exec_until(
     match tokio::time::timeout_at(deadline, read_fut).await {
         Err(_) => {
             kill_and_reap_version_probe(&mut child, pgid).await;
+            pg_guard.disarm();
             AfCliDiagnostic {
                 available: false,
                 version: None,
@@ -584,6 +645,16 @@ async fn probe_af_cli_version_exec_until(
             }
         }
         Ok((Ok(_), status_opt, buf, byte_truncated)) => {
+            pg_guard.disarm();
+            if byte_truncated {
+                return AfCliDiagnostic {
+                    available: false,
+                    version: None,
+                    source: "unavailable",
+                    timed_out: false,
+                    truncated: true,
+                };
+            }
             if let Some(Ok(status)) = status_opt
                 && !status.success()
             {
@@ -592,7 +663,7 @@ async fn probe_af_cli_version_exec_until(
                     version: None,
                     source: "unavailable",
                     timed_out: false,
-                    truncated: byte_truncated,
+                    truncated: false,
                 };
             }
             if matches!(status_opt, Some(Err(_))) {
@@ -601,26 +672,35 @@ async fn probe_af_cli_version_exec_until(
                     version: None,
                     source: "unavailable",
                     timed_out: false,
-                    truncated: byte_truncated,
+                    truncated: false,
                 };
             }
-            let capped = if byte_truncated {
-                &buf[..max_bytes]
-            } else {
-                &buf[..]
-            };
-            let text = String::from_utf8_lossy(capped);
+            let text = String::from_utf8_lossy(&buf);
             let (version, line_truncated) = extract_version_token(&text);
+            if line_truncated {
+                return AfCliDiagnostic {
+                    available: false,
+                    version: None,
+                    source: "unavailable",
+                    timed_out: false,
+                    truncated: true,
+                };
+            }
             AfCliDiagnostic {
                 available: version.is_some(),
                 version,
-                source: "version_probe",
+                source: if version_is_present_source(&text) {
+                    "version_probe"
+                } else {
+                    "unavailable"
+                },
                 timed_out: false,
-                truncated: byte_truncated || line_truncated,
+                truncated: false,
             }
         }
         Ok(_) => {
             kill_and_reap_version_probe(&mut child, pgid).await;
+            pg_guard.disarm();
             AfCliDiagnostic {
                 available: false,
                 version: None,
@@ -632,6 +712,10 @@ async fn probe_af_cli_version_exec_until(
     }
 }
 
+fn version_is_present_source(text: &str) -> bool {
+    extract_version_token(text).0.is_some()
+}
+
 pub async fn probe_af_cli_readonly(
     data_dir: &std::path::Path,
     cached_version: Option<&str>,
@@ -639,20 +723,29 @@ pub async fn probe_af_cli_readonly(
 ) -> AfCliDiagnostic {
     if let Some(raw_ver) = cached_version {
         let (version, truncated) = extract_version_token(raw_ver);
+        if truncated {
+            return AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: false,
+                truncated: true,
+            };
+        }
         return match version {
             Some(ver) => AfCliDiagnostic {
                 available: true,
                 version: Some(ver),
                 source: "cached_probe",
                 timed_out: false,
-                truncated,
+                truncated: false,
             },
             None => AfCliDiagnostic {
                 available: false,
                 version: None,
                 source: "unavailable",
                 timed_out: false,
-                truncated,
+                truncated: false,
             },
         };
     }
@@ -854,7 +947,7 @@ pub struct HarnessDiagnosticsOptions<'a> {
     pub cached_af_version: Option<&'a str>,
     pub isolation_active: bool,
     pub class_b_disabled: bool,
-    pub now_ms: i64,
+    pub now_ms: Option<i64>,
     pub budget: TurnBudgetConfig,
 }
 
@@ -888,8 +981,10 @@ pub async fn collect_harness_diagnostics_with_options(
     } else {
         run_db(opts.db, load_active_turn_rows).await?
     };
-    let turn_budget =
-        build_turn_budget_summary(&rows, opts.now_ms, opts.budget, opts.class_b_disabled);
+    let now_ms = opts
+        .now_ms
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let turn_budget = build_turn_budget_summary(&rows, now_ms, opts.budget, opts.class_b_disabled);
     Ok(HarnessDiagnosticsReport {
         schema: SCHEMA_ID,
         read_only: true,
@@ -941,7 +1036,7 @@ pub async fn handle_http(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         cached_af_version: cached_af_version.as_deref(),
         isolation_active,
         class_b_disabled,
-        now_ms: chrono::Utc::now().timestamp_millis(),
+        now_ms: None,
         budget,
     })
     .await
@@ -1168,6 +1263,16 @@ mod tests {
         let (secret, _) = extract_version_token("af sk-ant-api03-1234567890abcdef1234567890abcdef");
         assert_eq!(secret, None);
 
+        let (two_part, _) = extract_version_token("af 1.2");
+        assert_eq!(two_part, None);
+
+        let (leading_zero, _) = extract_version_token("af 01.2.3");
+        assert_eq!(leading_zero, None);
+
+        let (build_secret, _) =
+            extract_version_token("1.2.3+sk-ant-api03-1234567890abcdef1234567890abcdef");
+        assert_eq!(build_secret, None);
+
         let long = format!("af 1.2.3 {}", "x".repeat(MAX_PROBE_VERSION_BYTES + 40));
         let (capped, long_trunc) = extract_version_token(&long);
         assert!(long_trunc);
@@ -1247,10 +1352,10 @@ mod tests {
             true,
         )
         .await;
-        assert!(fast.available);
+        assert!(!fast.available);
         assert!(fast.truncated);
         assert!(!fast.timed_out);
-        assert_eq!(fast.version.as_deref(), Some("9.9.9-v"));
+        assert!(fast.version.is_none());
 
         let slow_script = dir.join("slow.sh");
         fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").expect("write slow");
@@ -1343,7 +1448,7 @@ mod tests {
             cached_af_version: Some("af 1.0.0 (/Users/example/bin/af)"),
             isolation_active: true,
             class_b_disabled: false,
-            now_ms: base_ms + 3_600_000,
+            now_ms: Some(base_ms + 3_600_000),
             budget: test_budget(3_600_000, DEFAULT_BUDGET_SOURCE),
         })
         .await
@@ -1380,7 +1485,7 @@ mod tests {
             cached_af_version: Some("af 1.0.0"),
             isolation_active: true,
             class_b_disabled: true,
-            now_ms: base_ms + 3_600_000,
+            now_ms: Some(base_ms + 3_600_000),
             budget: test_budget(3_600_000, DEFAULT_BUDGET_SOURCE),
         })
         .await
