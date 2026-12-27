@@ -9461,9 +9461,24 @@ impl DeskApp {
             self.sync_swarm_submit_guard();
             cx.notify();
         }
-        if msg.is_from_previous_quota_connection(generation)
-            || self.backend.superseded_quota_request(&msg)
-        {
+        let previous_connection = msg.is_from_previous_quota_connection(generation);
+        if previous_connection || self.backend.superseded_quota_request(&msg) {
+            if !previous_connection {
+                let done_request = match &msg {
+                    BackendMsg::AccountLoginCommandLoaded(_, request, _)
+                    | BackendMsg::DismissAccountLoginCommand(_, request) => Some(
+                        thread_pane::login_again::LoginOpenRequest::LoginCommand(*request),
+                    ),
+                    BackendMsg::SetupStatusLoaded(_, request, _) => Some(
+                        thread_pane::login_again::LoginOpenRequest::SetupStatus(*request),
+                    ),
+                    _ => None,
+                };
+                if let Some(request) = done_request {
+                    self.thread_pane
+                        .update(cx, |pane, cx| pane.finish_login_again_request(request, cx));
+                }
+            }
             if let BackendMsg::SetupCompleted(_, _, dispatch, res) = &msg {
                 dispatch.finish_record(res.as_ref().err());
             }

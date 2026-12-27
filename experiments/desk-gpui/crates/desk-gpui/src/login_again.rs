@@ -74,7 +74,17 @@ impl LoginAgain {
 
     fn finish_open_request(&mut self, request: LoginOpenRequest) -> bool {
         let before = self.opening.len();
-        self.opening.retain(|_, pending| *pending != request);
+        self.opening.retain(|_, pending| match (*pending, request) {
+            (
+                LoginOpenRequest::LoginCommand(pending_id),
+                LoginOpenRequest::LoginCommand(done_id),
+            )
+            | (
+                LoginOpenRequest::SetupStatus(pending_id),
+                LoginOpenRequest::SetupStatus(done_id),
+            ) => pending_id > done_id,
+            _ => true,
+        });
         self.opening.len() != before
     }
 
@@ -221,13 +231,7 @@ fn mask_secrets(text: &str) -> String {
             }
         } else {
             for ch in part.chars() {
-                if ch == '\n' {
-                    hide = Hide::Nothing;
-                    named = None;
-                    masked_quote = false;
-                    escaped = false;
-                    out.push(ch);
-                } else if let Hide::Quoted(quote) = hide {
+                if let Hide::Quoted(quote) = hide {
                     if escaped {
                         escaped = false;
                         if !masked_quote {
@@ -248,6 +252,12 @@ fn mask_secrets(text: &str) -> String {
                         out.push_str(SECRET_MASK);
                         masked_quote = true;
                     }
+                } else if matches!(ch, '\n' | '\r') {
+                    hide = Hide::Nothing;
+                    named = None;
+                    masked_quote = false;
+                    escaped = false;
+                    out.push(ch);
                 } else if let Some(scope) = named
                     && hide != Hide::Line
                     && matches!(ch, ':' | '=')
@@ -263,7 +273,10 @@ fn mask_secrets(text: &str) -> String {
                 } else if hide == Hide::Value && (ch.is_whitespace() || "\"',;{}".contains(ch)) {
                     hide = Hide::Nothing;
                     out.push(ch);
-                } else if hide == Hide::Value && !ch.is_ascii() {
+                } else if matches!(hide, Hide::Next | Hide::Value | Hide::Line) && !ch.is_ascii() {
+                    if hide == Hide::Next {
+                        hide = Hide::Value;
+                    }
                     out.push_str(SECRET_MASK);
                 } else {
                     if matches!(ch, ',' | ';' | '{' | '}') {
@@ -644,15 +657,27 @@ mod tests {
         assert!(state.opening.contains_key("s1"));
         assert!(state.opening.contains_key("s2"));
 
+        assert!(state.begin_open("s3"));
+        assert!(state.track_open_request("s3", LoginOpenRequest::LoginCommand(12)));
+        assert!(state.begin_open("s4"));
+
+        assert!(state.finish_open_request(LoginOpenRequest::LoginCommand(11)));
+        assert!(!state.opening.contains_key("s1"));
+        assert!(state.opening.contains_key("s2"));
+        assert!(state.opening.contains_key("s3"));
+        assert!(state.opening.contains_key("s4"));
+
         assert!(state.finish_open_request(LoginOpenRequest::SetupStatus(10)));
-        assert!(state.opening.contains_key("s1"));
         assert!(!state.opening.contains_key("s2"));
+        assert!(state.opening.contains_key("s3"));
+        assert!(state.opening.contains_key("s4"));
 
-        assert!(state.finish_open_request(LoginOpenRequest::LoginCommand(10)));
-        assert!(state.opening.is_empty());
+        assert!(state.finish_open_request(LoginOpenRequest::LoginCommand(12)));
+        assert!(!state.opening.contains_key("s3"));
+        assert!(state.opening.contains_key("s4"));
 
-        assert!(state.begin_open("s1"));
         assert!(state.clear_opening());
+        assert!(state.opening.is_empty());
         assert!(!state.clear_opening());
     }
 
@@ -664,6 +689,9 @@ mod tests {
             r#"{"password":"first zzhidden"}"#,
             r#"{"password":"비밀번호 zzhidden 값"}"#,
             r#"{"password":"escaped \"quote\" zzhidden"}"#,
+            "password=\"first\nzzhidden\"",
+            "password=비밀번호",
+            "Cookie: 비밀값",
             "token='single quote zzhidden'",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zzsig",
             "x-api-key: zzhidden",
@@ -676,6 +704,7 @@ mod tests {
             assert!(!shown.contains("zzhidden"), "{raw} -> {shown}");
             assert!(!shown.contains("zzsig"), "{raw} -> {shown}");
             assert!(!shown.contains("비밀번호"), "{raw} -> {shown}");
+            assert!(!shown.contains("비밀값"), "{raw} -> {shown}");
         }
         let plain = "401 Unauthorized: your token has expired, sign in again";
         assert_eq!(mask_secrets(plain), plain);
