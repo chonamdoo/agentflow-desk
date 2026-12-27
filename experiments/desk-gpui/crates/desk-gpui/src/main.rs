@@ -7589,7 +7589,22 @@ impl DeskApp {
         };
     }
 
+    fn active_session_af_run(&self, session_id: Option<&str>) -> Option<String> {
+        let sid = session_id?;
+        self.projects
+            .iter()
+            .flat_map(|p| p.tasks.iter())
+            .find(|t| t.session_id.as_deref() == Some(sid))
+            .and_then(|t| t.af_run.clone())
+    }
+
     fn sync_swarm_active_project(&mut self, project_id: Option<String>) {
+        let _ = self
+            .backend
+            .ui_tx
+            .try_send(BackendMsg::SwarmReviseCloseIfProjectChanged(
+                project_id.clone(),
+            ));
         let prev_pid = self
             .swarm_batches_state
             .active_project_id()
@@ -9486,8 +9501,10 @@ impl DeskApp {
         }
         self.reset_live_surface_for_transition(Some(sid.to_owned()), cx);
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
+        let session_af_run = self.active_session_af_run(Some(sid));
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
+            pane.set_af_run_id(session_af_run, cx);
             pane.set_workspace_context(repo_label, branch, worktree_path);
             cx.notify();
             pane.scope
@@ -12300,6 +12317,11 @@ impl DeskApp {
                 }
                 self.sync_swarm_submit_guard();
                 cx.notify();
+            }
+            BackendMsg::SwarmReviseCloseIfProjectChanged(active_project) => {
+                self.swarm_revise_editor.update(cx, |editor, cx| {
+                    editor.close_if_project_changed(active_project.as_deref(), cx);
+                });
             }
             BackendMsg::SwarmBatchRevised {
                 project_id,
@@ -19724,21 +19746,7 @@ impl DeskApp {
         self.connections_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
-        let current_sid = self.session_slot.lock().expect("sid").clone();
-        let active_af_run = self.active_qa_run.clone().or_else(|| {
-            self.active_project().and_then(|p| {
-                p.tasks
-                    .iter()
-                    .find(|t| {
-                        current_sid
-                            .as_deref()
-                            .is_some_and(|sid| t.session_id.as_deref() == Some(sid))
-                    })
-                    .and_then(|t| t.af_run.clone())
-            })
-        });
         self.diff_pane.update(cx, |p, cx| {
-            p.set_af_run_id(active_af_run, cx);
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.live_surface_panel.update(cx, |p, cx| {
@@ -19842,6 +19850,11 @@ impl DeskApp {
             self.sync_self_improvement_project_scope();
         }
         self.prune_swarm_question_drafts();
+        let current_sid = self.session_slot.lock().expect("sid").clone();
+        let active_af_run = self.active_session_af_run(current_sid.as_deref());
+        self.diff_pane.update(cx, |p, cx| {
+            p.set_af_run_id(active_af_run, cx);
+        });
         if let Some((pid, project_gen, epoch)) = self.swarm_batches_state.sync_open_questions(
             &self.swarm_inbox_snapshot,
             self.surface_state.connection.connected,

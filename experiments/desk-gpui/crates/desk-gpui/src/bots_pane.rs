@@ -4855,6 +4855,7 @@ impl BotsPane {
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
         self.close_composer_tools();
+        self.skill_release_form.clear_focus();
         let prev_selected = self.selection.selected_bot_id_owned();
         let changed = self.selection.active_room_id().is_some()
             || self.selection.selected_bot_id() != Some(bot_id.as_str());
@@ -5634,6 +5635,7 @@ impl BotsPane {
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
         self.close_composer_tools();
+        self.skill_release_form.clear_focus();
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.close_room_members_editor();
@@ -8501,6 +8503,7 @@ impl BotsPane {
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skill_release_form.clear_focus();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -8636,6 +8639,7 @@ impl BotsPane {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.skill_release_form.clear_focus();
         self.search_open = true;
         self.search_focused = true;
         CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
@@ -8728,6 +8732,17 @@ impl BotsPane {
 
     fn handle_cut_selection(&mut self, cx: &mut Context<Self>) {
         if self.text_selection.borrow().has_selection() {
+            return;
+        }
+        if self.skill_release_form.focused.is_some() {
+            if let Some(cut) = self
+                .skill_release_form
+                .active_buffer_mut()
+                .and_then(ComposerBuffer::cut_selected)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                cx.notify();
+            }
             return;
         }
         let in_search = self.search_open && self.search_focused;
@@ -9500,14 +9515,19 @@ impl BotsPane {
                 "tab" => {
                     if !composing {
                         use crate::bot_skill_release::BotSkillReleaseField;
-                        self.skill_release_form.focused = Some(match (focused_field, ks.modifiers.shift) {
-                            (BotSkillReleaseField::Id, false) => BotSkillReleaseField::Version,
-                            (BotSkillReleaseField::Version, false) => BotSkillReleaseField::Sha256,
-                            (BotSkillReleaseField::Sha256, false) => BotSkillReleaseField::Id,
-                            (BotSkillReleaseField::Id, true) => BotSkillReleaseField::Sha256,
-                            (BotSkillReleaseField::Version, true) => BotSkillReleaseField::Id,
-                            (BotSkillReleaseField::Sha256, true) => BotSkillReleaseField::Version,
-                        });
+                        self.skill_release_form.focused =
+                            Some(match (focused_field, ks.modifiers.shift) {
+                                (BotSkillReleaseField::Id, false) => BotSkillReleaseField::Version,
+                                (BotSkillReleaseField::Version, false) => {
+                                    BotSkillReleaseField::Sha256
+                                }
+                                (BotSkillReleaseField::Sha256, false) => BotSkillReleaseField::Id,
+                                (BotSkillReleaseField::Id, true) => BotSkillReleaseField::Sha256,
+                                (BotSkillReleaseField::Version, true) => BotSkillReleaseField::Id,
+                                (BotSkillReleaseField::Sha256, true) => {
+                                    BotSkillReleaseField::Version
+                                }
+                            });
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -9574,9 +9594,7 @@ impl BotsPane {
                     }
                     cx.stop_propagation();
                 }
-                _ => {
-                    cx.stop_propagation();
-                }
+                _ => {}
             }
             return;
         }
@@ -12261,6 +12279,7 @@ impl BotsPane {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    this.skill_release_form.clear_focus();
                                     this.search_focused = true;
                                     CursorBlink::touch(this, |v| &mut v.search_cursor_blink, cx);
                                     this.focus_handle.focus(window);

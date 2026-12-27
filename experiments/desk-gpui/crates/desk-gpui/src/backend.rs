@@ -479,6 +479,7 @@ pub enum BackendMsg {
         req: desk_protocol::SwarmBatchReviseRequest,
         generation: u64,
     },
+    SwarmReviseCloseIfProjectChanged(Option<String>),
     SwarmBatchRevised {
         project_id: String,
         batch_id: String,

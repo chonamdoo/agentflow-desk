@@ -582,6 +582,7 @@ impl DiffPane {
         self.session_turn_running = false;
         self.session_id = None;
         self.displayed_session_id = None;
+        self.af_run_id = None;
         self.repo_label = None;
         self.session_branch = None;
         self.worktree_path = None;

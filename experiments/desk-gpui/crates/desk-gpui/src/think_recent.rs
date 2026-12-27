@@ -104,7 +104,7 @@ impl StudiosThinkPane {
         self.busy = true;
         self.error_message = None;
         self.status_message = Some(format!("{label}로 저장하는 중…"));
-        let req_gen = self.read_generation;
+        let req_gen = self.context_generation;
         let req_config = self.loaded_config.clone();
         cx.notify();
         let req = PromoteSessionRequest::for_target(target);
@@ -119,7 +119,7 @@ impl StudiosThinkPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.read_generation != req_gen || pane.loaded_config != req_config {
+                    if pane.context_generation != req_gen || pane.loaded_config != req_config {
                         return;
                     }
                     pane.busy = false;
