@@ -10,6 +10,16 @@ pub enum SubagentFormat {
     None,
 }
 
+impl SubagentFormat {
+    pub const fn extension(self) -> Option<&'static str> {
+        match self {
+            Self::MarkdownFrontmatter => Some("md"),
+            Self::Toml => Some("toml"),
+            Self::None => None,
+        }
+    }
+}
+
 /// Where a provider records that the user switched one of its skills off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillOverrideStore {

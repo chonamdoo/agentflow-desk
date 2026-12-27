@@ -2201,7 +2201,7 @@ fn pretty_json_with_newline(val: &Value) -> String {
 }
 
 static AGENT_CONFIG_MCP_LOCK: Mutex<()> = Mutex::new(());
-const SHARED_MCP_PROVIDER: &str = SupportedProvider::Claude.id();
+const SHARED_MCP_PROVIDER: &str = af_protocol::providers::DEFAULT_MCP_PROVIDER_ID;
 const STORED_MCP_FILE_NAME: &str = "agent-config-mcp.json";
 
 fn validate_mcp_provider(raw: &str) -> Result<&'static str, String> {
@@ -2509,7 +2509,7 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         }
         return apply_scoped_mcp_remove(
             old_val,
-            text("provider").unwrap_or(SupportedProvider::Claude.id()),
+            text("provider").unwrap_or(SHARED_MCP_PROVIDER),
             text("scope").unwrap_or("user"),
             text("projectId"),
             name,

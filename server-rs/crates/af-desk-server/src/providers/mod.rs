@@ -141,6 +141,202 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn supports_manual_home_env(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_MANUAL_HOME_ENV),+
+                }
+            }
+
+            pub const fn tracks_host_usage_in_setup_cache(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TRACKS_HOST_USAGE_IN_SETUP_CACHE),+
+                }
+            }
+
+            pub const fn effort_gated_by_class_b(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::EFFORT_GATED_BY_CLASS_B),+
+                }
+            }
+
+            pub const fn requires_exact_profile_dir(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::REQUIRES_EXACT_PROFILE_DIR),+
+                }
+            }
+
+            pub const fn uses_legacy_token_reseed(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::USES_LEGACY_TOKEN_RESEED),+
+                }
+            }
+
+            pub const fn marks_stale_on_probe_failure(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MARKS_STALE_ON_PROBE_FAILURE),+
+                }
+            }
+
+            pub fn resolve_manual_home_env(
+                self,
+                data_dir: &Path,
+                home_dir: &Path,
+                account: Option<&Value>,
+            ) -> Option<ManualHomeEnv> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.resolve_manual_home_env(data_dir, home_dir, account)
+                    }),+
+                }
+            }
+
+            pub async fn probe_subscription_account_for_route(
+                self,
+                input: &RouteSubscriptionProbeInput<'_>,
+            ) -> Option<RouteSubscriptionProbeOutcome> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.probe_subscription_account_for_route(input).await
+                    }),+
+                }
+            }
+
+            pub async fn acquire_logout_guard(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+            ) -> AccountLogoutGuard {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.acquire_logout_guard(data_dir, account_id).await
+                    }),+
+                }
+            }
+
+            pub async fn logout_account_for_route(
+                self,
+                req: &RouteAccountLogoutRequest<'_>,
+            ) -> RouteAccountLogoutOutcome {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.logout_account_for_route(req).await
+                    }),+
+                }
+            }
+
+            pub async fn preflight_turn_account(
+                self,
+                data_dir: &Path,
+                account_id: Option<&str>,
+            ) -> Result<Option<i64>, (&'static str, String)> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.preflight_turn_account(data_dir, account_id).await
+                    }),+
+                }
+            }
+
+            pub fn reconcile_turn_error(
+                self,
+                data_dir: &Path,
+                account_id: Option<&str>,
+                started_generation: i64,
+                code: &'static str,
+                message: &str,
+            ) -> (&'static str, String) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.reconcile_turn_error(data_dir, account_id, started_generation, code, message)
+                    }),+
+                }
+            }
+
+            pub fn should_preflight_subscription_turn(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                env: &BTreeMap<String, String>,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.should_preflight_subscription_turn(data_dir, account_id, env)
+                    }),+
+                }
+            }
+
+            pub fn allows_subscription_turn_auth(
+                self,
+                env: &BTreeMap<String, String>,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.allows_subscription_turn_auth(env)
+                    }),+
+                }
+            }
+
+            pub fn default_host_account_value(self) -> Option<Value> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.default_host_account_value()),+
+                }
+            }
+
+            pub async fn preflight_subscription_turn(
+                self,
+                account: &Value,
+                data_dir: &Path,
+                probe_env: &SetupProbeEnv,
+            ) -> Result<Option<u64>, SubscriptionTurnPreflightError> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.preflight_subscription_turn(account, data_dir, probe_env).await
+                    }),+
+                }
+            }
+
+            pub fn reconcile_subscription_turn_failure(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                started_gen: u64,
+                code: &'static str,
+                message: &str,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.reconcile_subscription_turn_failure(
+                            data_dir,
+                            account_id,
+                            started_gen,
+                            code,
+                            message,
+                        )
+                    }),+
+                }
+            }
+
+            pub fn format_headless_worker_args(
+                self,
+                args: &mut Vec<String>,
+                input: Option<String>,
+                exec_args: &[String],
+            ) -> Result<(), &'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.format_headless_worker_args(args, input, exec_args)),+
+                }
+            }
+
+            pub async fn check_post_update_account_auth(
+                self,
+                input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.check_post_update_account_auth(input).await
+                    }),+
+                }
+            }
+
             pub fn reset_bound_identity_for_rebind(
                 self,
                 data_dir: &Path,
@@ -273,10 +469,18 @@ pub fn agy_read_only_unavailable_message() -> String {
 }
 
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
-    match read_only_lock_state(SupportedProvider::Agy, data_dir) {
-        Some((_, crate::capability::State::Unavailable(reason))) => reason,
-        _ => crate::capability::Reason::Disabled,
-    }
+    let target = af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly;
+    SupportedProvider::ALL
+        .into_iter()
+        .find_map(|provider| match read_only_lock_state(provider, data_dir) {
+            Some((spec, crate::capability::State::Unavailable(reason)))
+                if spec.capability == target =>
+            {
+                Some(reason)
+            }
+            _ => None,
+        })
+        .unwrap_or(crate::capability::Reason::Disabled)
 }
 
 pub fn read_only_capability_error(
@@ -532,7 +736,19 @@ pub fn ensure_provider_supports_bot_turn(
 }
 
 fn is_agy_provider_str(raw: &str) -> bool {
-    SupportedProvider::from_id(raw).ok() == Some(SupportedProvider::Agy)
+    SupportedProvider::from_id(raw).ok().is_some_and(|provider| {
+        matches!(
+            provider.descriptor().capabilities.read_only,
+            ReadOnlySupport::Locked(spec)
+                if spec.capability == af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly
+        )
+    })
+}
+
+pub fn host_usage_provider() -> Option<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.tracks_host_usage_in_setup_cache())
 }
 
 pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
@@ -1825,6 +2041,86 @@ pub trait QuotaProbe {
     ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 }
 
+pub struct PostUpdateAuthCheckInput {
+    pub bin: PathBuf,
+    pub probe_env: SetupProbeEnv,
+    pub extra_env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+    pub profile_env_key: &'static str,
+    pub isolated: bool,
+    pub resolved_profile_dir: Option<PathBuf>,
+}
+
+pub struct ManualHomeEnv {
+    pub home_dir: String,
+    pub env: BTreeMap<String, String>,
+    pub legacy_fallback_used: bool,
+}
+
+pub struct AccountLogoutGuard {
+    inner: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl AccountLogoutGuard {
+    pub fn none() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn holding<T: Send + Sync + 'static>(guard: T) -> Self {
+        Self {
+            inner: Some(Box::new(guard)),
+        }
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.as_deref()?.downcast_ref::<T>()
+    }
+}
+
+pub struct RouteAccountLogoutRequest<'a> {
+    pub data_dir: &'a Path,
+    pub account_id: &'a str,
+    pub account: &'a Value,
+    pub isolated: bool,
+    pub profile_dir: Option<&'a Path>,
+    pub probe_env: &'a SetupProbeEnv,
+    pub guard: &'a AccountLogoutGuard,
+}
+
+pub enum RouteAccountLogoutOutcome {
+    LoggedOut {
+        auth_generation: Option<i64>,
+        snapshot: Box<crate::provider_secrets_store::AccountProbeSnapshot>,
+    },
+    Unsupported(String),
+    Failed {
+        status: http::StatusCode,
+        code: &'static str,
+        message: String,
+    },
+}
+
+pub struct RouteSubscriptionProbeInput<'a> {
+    pub account: &'a Value,
+    pub data_dir: &'a Path,
+    pub env: &'a SetupProbeEnv,
+    pub profile_dir: Option<&'a Path>,
+    pub previous_snapshot: Option<&'a crate::provider_secrets_store::AccountProbeSnapshot>,
+    pub quota_status: Option<&'a str>,
+    pub refresh_token: bool,
+}
+
+pub struct SubscriptionTurnPreflightError {
+    pub code: &'static str,
+    pub message: String,
+    pub clears_existing_login: bool,
+}
+
+pub struct RouteSubscriptionProbeOutcome {
+    pub snapshot: crate::provider_secrets_store::AccountProbeSnapshot,
+    pub should_persist: bool,
+}
+
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
@@ -1836,7 +2132,146 @@ pub trait ProviderAdapter:
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability::UNKNOWN_FAIL_CLOSED;
     const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
+    const SUPPORTS_MANUAL_HOME_ENV: bool = false;
+    const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = false;
+    const EFFORT_GATED_BY_CLASS_B: bool = false;
+    const REQUIRES_EXACT_PROFILE_DIR: bool = false;
+    const USES_LEGACY_TOKEN_RESEED: bool = false;
+    const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn format_headless_worker_args(
+        &self,
+        _args: &mut Vec<String>,
+        _input: Option<String>,
+        _exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        Err("unsupported")
+    }
+
+    fn check_post_update_account_auth(
+        &self,
+        input: PostUpdateAuthCheckInput,
+    ) -> impl Future<Output = crate::provider_update_auto::AccountAuthCheckState> + Send;
+
+    fn resolve_manual_home_env(
+        &self,
+        _data_dir: &Path,
+        _home_dir: &Path,
+        _account: Option<&Value>,
+    ) -> Option<ManualHomeEnv> {
+        None
+    }
+
+    fn probe_subscription_account_for_route(
+        &self,
+        _input: &RouteSubscriptionProbeInput<'_>,
+    ) -> impl Future<Output = Option<RouteSubscriptionProbeOutcome>> + Send {
+        async { None }
+    }
+
+    fn acquire_logout_guard(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+    ) -> impl Future<Output = AccountLogoutGuard> + Send {
+        async { AccountLogoutGuard::none() }
+    }
+
+    fn logout_account_for_route(
+        &self,
+        req: &RouteAccountLogoutRequest<'_>,
+    ) -> impl Future<Output = RouteAccountLogoutOutcome> + Send
+    where
+        Self: Sync,
+    {
+        let logout_ctx = AccountLogoutContext {
+            data_dir: req.data_dir,
+            account_id: req.account_id,
+            account: req.account,
+            profile_dir: req.profile_dir,
+            probe_env: req.probe_env,
+        };
+        async move {
+            match self.logout_isolated_account(&logout_ctx).await {
+                Ok(_) => RouteAccountLogoutOutcome::LoggedOut {
+                    auth_generation: None,
+                    snapshot: Box::new(
+                        crate::provider_secrets_store::AccountProbeSnapshot::needs_login(
+                            None,
+                            None,
+                            "Account logged out".to_string(),
+                        ),
+                    ),
+                },
+                Err(AccountLogoutError::Unsupported) => RouteAccountLogoutOutcome::Unsupported(
+                    "Individual official CLI logout is not supported for this provider account"
+                        .to_string(),
+                ),
+                Err(AccountLogoutError::Failed(msg)) => RouteAccountLogoutOutcome::Failed {
+                    status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "account_logout_failed",
+                    message: msg,
+                },
+            }
+        }
+    }
+
+    fn preflight_turn_account(
+        &self,
+        _data_dir: &Path,
+        _account_id: Option<&str>,
+    ) -> impl Future<Output = Result<Option<i64>, (&'static str, String)>> + Send {
+        async { Ok(None) }
+    }
+
+    fn reconcile_turn_error(
+        &self,
+        _data_dir: &Path,
+        _account_id: Option<&str>,
+        _started_generation: i64,
+        code: &'static str,
+        message: &str,
+    ) -> (&'static str, String) {
+        (code, message.to_string())
+    }
+
+    fn should_preflight_subscription_turn(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _env: &BTreeMap<String, String>,
+    ) -> bool {
+        false
+    }
+
+    fn allows_subscription_turn_auth(&self, _env: &BTreeMap<String, String>) -> bool {
+        false
+    }
+
+    fn default_host_account_value(&self) -> Option<Value> {
+        None
+    }
+
+    fn preflight_subscription_turn(
+        &self,
+        _account: &Value,
+        _data_dir: &Path,
+        _probe_env: &SetupProbeEnv,
+    ) -> impl Future<Output = Result<Option<u64>, SubscriptionTurnPreflightError>> + Send {
+        async { Ok(None) }
+    }
+
+    fn reconcile_subscription_turn_failure(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _started_gen: u64,
+        _code: &'static str,
+        _message: &str,
+    ) -> bool {
+        false
+    }
 
     fn resolve_model_orchestration(
         &self,
@@ -3713,6 +4148,15 @@ pub(crate) mod tests {
             ) -> OrchestrationCapability {
                 OrchestrationCapability::UNKNOWN_FAIL_CLOSED
             }
+
+            async fn check_post_update_account_auth(
+                &self,
+                _input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                    reason_code: "account_auth_check_unavailable".to_string(),
+                }
+            }
         }
 
         struct FourthMultiAdapter;
@@ -3802,6 +4246,15 @@ pub(crate) mod tests {
                 _query: &ModelOrchestrationQuery<'_>,
             ) -> OrchestrationCapability {
                 OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+            }
+
+            async fn check_post_update_account_auth(
+                &self,
+                _input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                    reason_code: "account_auth_check_unavailable".to_string(),
+                }
             }
         }
 
@@ -4725,5 +5178,73 @@ pub(crate) mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("--token=[REDACTED]"));
         assert!(dbg.contains("visible-value"));
+    }
+
+    #[test]
+    fn provider_descriptor_helpers_resolve_without_name_branching_and_ignore_unknown_ids() {
+        assert_eq!(host_usage_provider(), Some(SupportedProvider::Agy));
+        assert!(SupportedProvider::Agy.supports_manual_home_env());
+        assert!(!SupportedProvider::Claude.supports_manual_home_env());
+        assert!(!SupportedProvider::Codex.supports_manual_home_env());
+        assert!(SupportedProvider::Codex.marks_stale_on_probe_failure());
+        assert!(!SupportedProvider::Claude.marks_stale_on_probe_failure());
+        assert!(!SupportedProvider::Agy.marks_stale_on_probe_failure());
+        assert!(is_agy_provider_str("agy"));
+        assert!(is_agy_provider_str("antigravity"));
+        assert!(!is_agy_provider_str("claude"));
+        assert!(!is_agy_provider_str("codex"));
+        assert!(!is_agy_provider_str("kimi"));
+        assert!(!is_agy_provider_str("custom-cli"));
+        assert_eq!(
+            SupportedProvider::ALL
+                .into_iter()
+                .filter(|p| p.provider_id().registration().in_default_review_pool)
+                .map(SupportedProvider::id)
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            SupportedProvider::ALL
+                .into_iter()
+                .filter(|p| p.provider_id().registration().requires_review_opt_in)
+                .map(SupportedProvider::id)
+                .collect::<Vec<_>>(),
+            vec!["agy"]
+        );
+        assert_eq!(
+            SupportedProvider::Agy.format_headless_worker_args(&mut Vec::new(), None, &[]),
+            Err("unsupported")
+        );
+        assert!(
+            SupportedProvider::Claude
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
+                .is_none()
+        );
+        assert!(
+            SupportedProvider::Codex
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
+                .is_none()
+        );
+        assert!(
+            SupportedProvider::Agy
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
+                .is_some()
+        );
+        assert!(
+            !SupportedProvider::Codex.reconcile_subscription_turn_failure(
+                Path::new("/tmp"),
+                "acc-1",
+                1,
+                "auth_required",
+                "expired",
+            )
+        );
+        assert!(!SupportedProvider::Agy.reconcile_subscription_turn_failure(
+            Path::new("/tmp"),
+            "acc-1",
+            1,
+            "auth_required",
+            "expired",
+        ));
     }
 }

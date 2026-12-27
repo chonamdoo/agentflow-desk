@@ -87,10 +87,11 @@ async fn reports_failing_provider(paths: &RunnerPaths) -> Result<(), String> {
         mode: FakeAction::FailExit17,
         response_text: None,
     };
-    let map = BTreeMap::from([("claude".into(), spec)]);
+    let first = SESSION_PROVIDERS[0];
+    let map = BTreeMap::from([(first.into(), spec)]);
     let fail_box =
         OutOfProcessSandbox::start(SandboxLaunchConfig::minimal("fail", paths, map)).await?;
-    let snap = run_turn(&fail_box, "claude", "simulate fail").await?;
+    let snap = run_turn(&fail_box, first, "simulate fail").await?;
     fail_box.shutdown().await;
     check!(snap["turns"][0]["status"] == "failed", "fail17: {snap}");
     Ok(())

@@ -2033,7 +2033,7 @@ impl RunningServer {
                 &self.state.batch3_state.env,
                 db,
                 data_dir,
-                crate::providers::SupportedProvider::Agy.id(),
+                <crate::providers::agy::AgyAdapter as crate::providers::ProviderAdapter>::DESCRIPTOR.id,
                 None,
                 None,
             )

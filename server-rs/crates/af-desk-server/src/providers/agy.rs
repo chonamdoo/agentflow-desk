@@ -94,6 +94,16 @@ pub struct AcpPermission {
 /// Adapter implementation for the `agy` (Antigravity ACP) provider.
 pub struct AgyAdapter;
 
+pub const AGY_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[super::CliInstallMethodSpec {
+    method: super::CliInstallMethod::Native,
+    version_source: super::OfficialVersionSource::None,
+    channel: "stable",
+    self_update_supported: true,
+    update_argv: &["update"],
+    min_compatible_version: Some("0.1.0"),
+    max_compatible_major: None,
+}];
+
 const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
 
 pub const AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS: [&str; 3] = [
@@ -304,9 +314,143 @@ impl ProviderAdapter for AgyAdapter {
             update_argv: &["update"],
             disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
             latest_version_source: None,
-            install_methods: crate::provider_update::AGY_INSTALL_METHODS,
+            install_methods: AGY_INSTALL_METHODS,
         },
     };
+
+    const SUPPORTS_MANUAL_HOME_ENV: bool = true;
+    const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = true;
+    const EFFORT_GATED_BY_CLASS_B: bool = true;
+    const REQUIRES_EXACT_PROFILE_DIR: bool = true;
+
+    fn resolve_manual_home_env(
+        &self,
+        data_dir: &Path,
+        home_dir: &Path,
+        account: Option<&Value>,
+    ) -> Option<super::ManualHomeEnv> {
+        let env_agy_home = std::env::var("AGY_HOME").ok();
+        let resolved =
+            resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), account);
+        Some(super::ManualHomeEnv {
+            home_dir: resolved.agy_home,
+            env: resolved.env,
+            legacy_fallback_used: resolved.legacy_fallback_used,
+        })
+    }
+
+    async fn probe_subscription_account_for_route(
+        &self,
+        input: &super::RouteSubscriptionProbeInput<'_>,
+    ) -> Option<super::RouteSubscriptionProbeOutcome> {
+        let desc = &Self::DESCRIPTOR;
+        if find_executable(desc.binary_name, input.env).is_none() {
+            return Some(super::RouteSubscriptionProbeOutcome {
+                snapshot: crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                    format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+                )),
+                should_persist: true,
+            });
+        }
+        let env_agy_home = if super::drivers::isolated_bin_dir_from_env().is_some()
+            || !input.env.use_enriched_home_dirs
+        {
+            None
+        } else {
+            std::env::var("AGY_HOME").ok()
+        };
+        let resolved = resolve_agy_account_env(
+            input.data_dir,
+            &input.env.home,
+            env_agy_home.as_deref(),
+            Some(input.account),
+        );
+        let agy_path = PathBuf::from(&resolved.agy_home);
+        let isolated = resolved
+            .env
+            .contains_key(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV);
+        let initialized = if isolated {
+            agy_path.parent() == Some(input.data_dir.join("profiles").as_path())
+                && crate::agy_account::is_agy_dir_initialized(
+                    &agy_path,
+                    crate::agy_account::AgyDir::IsolatedCli,
+                )
+        } else {
+            crate::agy_account::is_agy_dir_initialized(&agy_path, crate::agy_account::AgyDir::Host)
+        };
+        let snapshot = if !initialized {
+            crate::provider_secrets_store::AccountProbeSnapshot {
+                auth_state: "needs_login".to_string(),
+                last_checked_at: af_desk_db::write::now_iso(),
+                error_message: Some(if isolated {
+                    "이 계정의 격리 로그인 명령을 복사해 다시 로그인해 주세요".to_string()
+                } else {
+                    "Antigravity 로그인이 필요합니다".to_string()
+                }),
+                quota_status: Some("manual_only".to_string()),
+                verification_state: Some("needs_login".to_string()),
+                isolation_status: Some(if isolated {
+                    "isolated_verified".to_string()
+                } else {
+                    "host_shared".to_string()
+                }),
+                failure_class: Some("cli_auth_expired".to_string()),
+                ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+            }
+        } else {
+            crate::provider_secrets_store::AccountProbeSnapshot {
+                auth_state: "unknown".to_string(),
+                last_checked_at: af_desk_db::write::now_iso(),
+                error_message: Some("세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                verification_state: Some("unverified".to_string()),
+                isolation_status: Some(if isolated {
+                    "isolated_verified".to_string()
+                } else {
+                    "host_shared".to_string()
+                }),
+                identity_source: Some("none".to_string()),
+                ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+            }
+        };
+        Some(super::RouteSubscriptionProbeOutcome {
+            snapshot,
+            should_persist: true,
+        })
+    }
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run =
+            crate::setup_status::run_cli_command(&input.bin, &["--version"], &input.probe_env)
+                .await;
+        if run.timed_out || run.code != Some(0) {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "agy_version_probe_failed".to_string(),
+            }
+        } else {
+            let initialized = if input.isolated {
+                input.resolved_profile_dir.as_deref().is_some_and(|p| {
+                    crate::agy_account::is_agy_dir_initialized(
+                        p,
+                        crate::agy_account::AgyDir::IsolatedCli,
+                    )
+                })
+            } else {
+                crate::agy_account::is_agy_dir_initialized(
+                    &input.probe_env.home,
+                    crate::agy_account::AgyDir::Host,
+                )
+            };
+            if initialized {
+                crate::provider_update_auto::AccountAuthCheckState::Authenticated { identity: None }
+            } else {
+                crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

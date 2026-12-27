@@ -602,7 +602,9 @@ pub(crate) fn validate_candidate(
     catalog: &ReviewSupportCatalog,
 ) -> Result<ReviewCandidate, ReviewPolicyError> {
     let provider = normalize_provider_key(&candidate.provider);
-    if provider.is_empty() || (provider == "agy" && !catalog.allow_agy_review) {
+    let requires_opt_in = crate::providers::ProviderId::resolve(&provider)
+        .is_some_and(|p| p.registration().requires_review_opt_in);
+    if provider.is_empty() || (requires_opt_in && !catalog.allow_agy_review) {
         return Err(ReviewPolicyError::new(
             ReviewPolicyErrorCode::InvalidProvider,
             format!("Unsupported review provider: {}", candidate.provider),
@@ -790,7 +792,9 @@ pub fn validate_legacy_review_config(
 
     for slot in &config.slots {
         let provider = normalize_provider_key(&slot.provider);
-        if provider.is_empty() || (provider == "agy" && !catalog.allow_agy_review) {
+        let requires_opt_in = crate::providers::ProviderId::resolve(&provider)
+            .is_some_and(|p| p.registration().requires_review_opt_in);
+        if provider.is_empty() || (requires_opt_in && !catalog.allow_agy_review) {
             return Err(ReviewPolicyError::new(
                 ReviewPolicyErrorCode::InvalidProvider,
                 format!("Unsupported review provider: {}", slot.provider),

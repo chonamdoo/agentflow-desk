@@ -44,8 +44,12 @@ pub use af_protocol::review_policy::{
     AFDESK_REVIEW_CAPABILITY,
 };
 
-const DEFAULT_POOL_PROVIDERS: [SupportedProvider; 2] =
-    [SupportedProvider::Claude, SupportedProvider::Codex];
+fn default_pool_providers() -> Vec<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| p.provider_id().registration().in_default_review_pool)
+        .collect()
+}
 
 pub type DeclaredReviewSlot = LegacyReviewSlot;
 pub type DeclaredReviewConfig = LegacyReviewConfig;
@@ -99,7 +103,8 @@ pub fn evaluate_provider_usability(
     if input.logged_in != Some(true) {
         return (false, Some("logged_out"));
     }
-    if SupportedProvider::from_id(input.provider).is_ok_and(|p| p == SupportedProvider::Agy)
+    if SupportedProvider::from_id(input.provider)
+        .is_ok_and(|p| p.provider_id().registration().requires_review_opt_in)
         && !input.allow_agy_review
     {
         return (false, Some("unknown"));
@@ -751,13 +756,14 @@ async fn build_review_status_bundle(
         }
     }
 
-    let mut ordered_providers: Vec<String> = DEFAULT_POOL_PROVIDERS
-        .iter()
+    let mut ordered_providers: Vec<String> = default_pool_providers()
+        .into_iter()
         .map(|p| p.descriptor().id.to_string())
         .collect();
     for p in raw_units_by_provider.keys() {
         let is_blocked_agy = !allow_agy_review
-            && SupportedProvider::from_id(p).is_ok_and(|sp| sp == SupportedProvider::Agy);
+            && SupportedProvider::from_id(p)
+                .is_ok_and(|sp| sp.provider_id().registration().requires_review_opt_in);
         if !ordered_providers.contains(p) && !is_blocked_agy {
             ordered_providers.push(p.clone());
         }

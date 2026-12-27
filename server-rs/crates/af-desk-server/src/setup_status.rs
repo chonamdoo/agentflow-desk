@@ -288,7 +288,7 @@ impl SetupStatusCache {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if provider == SupportedProvider::Agy {
+        if provider.tracks_host_usage_in_setup_cache() {
             guard.host_agy_usage = None;
         }
         guard.invalidation_seq += 1;
@@ -334,8 +334,9 @@ impl SetupStatusCache {
             (env, previous, fresh_since, guard.stale_providers.clone())
         };
 
-        let agy_disabled =
-            af_desk_db::is_provider_disabled("agy", &af_desk_db::read_disabled_providers(data_dir));
+        let disabled_providers = af_desk_db::read_disabled_providers(data_dir);
+        let agy_disabled = crate::providers::host_usage_provider()
+            .is_some_and(|p| af_desk_db::is_provider_disabled(p.id(), &disabled_providers));
         env.agy_usage_probe_enabled &= refresh && !agy_disabled;
         env.host_agy_usage.take();
         env.previous_agy_usage = self.host_agy_usage();
@@ -371,7 +372,7 @@ impl SetupStatusCache {
             && !guard
                 .stale_providers
                 .iter()
-                .any(|(p, _)| *p == SupportedProvider::Agy)
+                .any(|(p, _)| p.tracks_host_usage_in_setup_cache())
         {
             guard.host_agy_usage = env.host_agy_usage.take();
         }

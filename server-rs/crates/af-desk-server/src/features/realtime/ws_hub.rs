@@ -12,7 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_account::resolve_user_home_dir;
 use crate::event_hub::{Batch4State, EVENT_DRAIN_PAGE_SIZE};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::{parse_query_map, run_db};
@@ -688,52 +688,76 @@ pub(super) async fn resolve_pty_ready_payload(
             .copied()
     });
 
-    let agy_provider = SupportedProvider::Agy;
-    let is_agy_provider_str = |raw: &str| SupportedProvider::from_id(raw) == Ok(agy_provider);
+    let is_manual_home_provider_str = |raw: &str| {
+        SupportedProvider::from_id(raw).is_ok_and(SupportedProvider::supports_manual_home_env)
+    };
 
-    let is_agy_requested = requested_provider_enum == Some(agy_provider)
-        || requested_account_id.as_deref().is_some_and(|aid| {
-            agy_provider
-                .descriptor()
-                .setup
-                .matches_legacy_account_alias(aid)
+    let matched_manual_provider_for_alias = |aid: &str| {
+        SupportedProvider::ALL.into_iter().find(|p| {
+            p.supports_manual_home_env() && p.descriptor().setup.matches_legacy_account_alias(aid)
         })
-        || requested_exact
-            .and_then(|acc| acc.get("providerKind").and_then(Value::as_str))
-            .is_some_and(is_agy_provider_str);
+    };
 
-    let active_agy = enabled_accounts
+    let active_manual_account = enabled_accounts
         .iter()
         .find(|acc| {
             acc.get("providerKind")
                 .and_then(Value::as_str)
-                .is_some_and(is_agy_provider_str)
+                .is_some_and(is_manual_home_provider_str)
         })
         .copied();
 
-    let use_agy = if requested_provider_enum.is_some() || requested_provider.is_some() {
-        requested_provider_enum == Some(agy_provider)
-    } else {
-        is_agy_requested || (requested_account_id.is_none() && active_agy.is_some())
-    };
+    let manual_target_provider =
+        if requested_provider_enum.is_some() || requested_provider.is_some() {
+            requested_provider_enum.filter(|p| p.supports_manual_home_env())
+        } else if let Some(acc) = requested_exact
+            && let Some(prov) = acc
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .and_then(|raw| SupportedProvider::from_id(raw).ok())
+                .filter(|p| p.supports_manual_home_env())
+        {
+            Some(prov)
+        } else if let Some(prov) = requested_account_id
+            .as_deref()
+            .and_then(matched_manual_provider_for_alias)
+        {
+            Some(prov)
+        } else if requested_account_id.is_none() {
+            active_manual_account
+                .and_then(|acc| acc.get("providerKind").and_then(Value::as_str))
+                .and_then(|raw| SupportedProvider::from_id(raw).ok())
+                .filter(|p| p.supports_manual_home_env())
+        } else {
+            None
+        };
 
-    let matched_account: Option<&Value> = if use_agy {
+    let matched_account: Option<&Value> = if let Some(target_prov) = manual_target_provider {
         if let Some(acc) = requested_exact
             && acc
                 .get("providerKind")
                 .and_then(Value::as_str)
-                .is_some_and(is_agy_provider_str)
+                .is_some_and(|raw| SupportedProvider::from_id(raw).ok() == Some(target_prov))
         {
             Some(acc)
         } else if requested_account_id.as_deref().is_some_and(|aid| {
-            agy_provider
+            target_prov
                 .descriptor()
                 .setup
                 .matches_legacy_account_alias(aid)
         }) {
             None
         } else {
-            active_agy
+            enabled_accounts
+                .iter()
+                .find(|acc| {
+                    acc.get("providerKind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|raw| {
+                            SupportedProvider::from_id(raw).ok() == Some(target_prov)
+                        })
+                })
+                .copied()
         }
     } else if let Some(ref prov) = requested_provider {
         if let Some(acc) = requested_exact
@@ -766,9 +790,9 @@ pub(super) async fn resolve_pty_ready_payload(
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string)
         .or_else(|| {
-            if use_agy
+            if let Some(target_prov) = manual_target_provider
                 && requested_account_id.as_deref().is_some_and(|aid| {
-                    agy_provider
+                    target_prov
                         .descriptor()
                         .setup
                         .matches_legacy_account_alias(aid)
@@ -783,17 +807,14 @@ pub(super) async fn resolve_pty_ready_payload(
         ready.insert("accountId".to_string(), json!(aid));
     }
 
-    if use_agy {
+    if let Some(target_prov) = manual_target_provider {
         let effective_data_dir = data_dir.cloned().unwrap_or_else(std::env::temp_dir);
         let home_dir = resolve_user_home_dir(&effective_data_dir);
-        let env_agy_home = std::env::var("AGY_HOME").ok();
-        let resolved = resolve_agy_account_env(
-            &effective_data_dir,
-            &home_dir,
-            env_agy_home.as_deref(),
-            matched_account,
-        );
-        ready.insert("env".to_string(), json!(resolved.env));
+        if let Some(resolved) =
+            target_prov.resolve_manual_home_env(&effective_data_dir, &home_dir, matched_account)
+        {
+            ready.insert("env".to_string(), json!(resolved.env));
+        }
     }
 
     Value::Object(ready)

@@ -135,6 +135,8 @@ pub struct ProviderRegistration {
     pub effort_suffixes: &'static [&'static str],
     pub model_aliases: &'static [&'static str],
     pub unsplit_cache_writes_are_5m: bool,
+    pub in_default_review_pool: bool,
+    pub requires_review_opt_in: bool,
 }
 
 impl ProviderRegistration {
@@ -222,6 +224,8 @@ provider_registry! {
             "default", "best", "opusplan", "fable", "opus", "sonnet", "haiku",
         ],
         unsplit_cache_writes_are_5m: true,
+        in_default_review_pool: true,
+        requires_review_opt_in: false,
     },
     Codex => ProviderRegistration {
         id: "codex",
@@ -243,6 +247,8 @@ provider_registry! {
         effort_suffixes: &[],
         model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
+        in_default_review_pool: true,
+        requires_review_opt_in: false,
     },
     Agy => ProviderRegistration {
         id: "agy",
@@ -264,6 +270,8 @@ provider_registry! {
         effort_suffixes: &["low", "medium", "high", "xhigh"],
         model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
+        in_default_review_pool: false,
+        requires_review_opt_in: true,
     },
     #[cfg(feature = "synthetic-provider")]
     Synthetic => ProviderRegistration {
@@ -286,6 +294,8 @@ provider_registry! {
         effort_suffixes: &[],
         model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
+        in_default_review_pool: false,
+        requires_review_opt_in: false,
     },
     #[cfg(feature = "synthetic-provider")]
     SyntheticLocal => ProviderRegistration {
@@ -308,8 +318,16 @@ provider_registry! {
         effort_suffixes: &[],
         model_aliases: &["default"],
         unsplit_cache_writes_are_5m: false,
+        in_default_review_pool: false,
+        requires_review_opt_in: false,
     },
 }
+
+pub const DEFAULT_SESSION_PROVIDER_ID: &str = ProviderId::Claude.id();
+pub const DEFAULT_BOT_PROVIDER_ID: &str = ProviderId::Codex.id();
+pub const DEFAULT_AUTOMATION_PROVIDER_ID: &str = ProviderId::Claude.id();
+pub const DEFAULT_ACTIVE_ENV_PROVIDER_ID: &str = ProviderId::Agy.id();
+pub const DEFAULT_MCP_PROVIDER_ID: &str = ProviderId::Claude.id();
 
 pub const HOST_DEFAULT_ACCOUNT_ID: &str = "default";
 pub const HOST_ALIAS_ACCOUNT_ID: &str = "host";

@@ -260,6 +260,47 @@ fn is_codex_orchestration_alias(raw: &str) -> bool {
     matches!(raw.to_ascii_lowercase().as_str(), "default" | "auto")
 }
 
+pub const CODEX_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Npm,
+        version_source: super::OfficialVersionSource::NpmRegistry {
+            package: "@openai/codex",
+            github_release_repo: Some(("openai", "codex", &["rust-v", "v"])),
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Native,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "openai",
+            repo: "codex",
+            tag_prefixes: &["rust-v", "v"],
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Homebrew,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "openai",
+            repo: "codex",
+            tag_prefixes: &["rust-v", "v"],
+        },
+        channel: "stable",
+        self_update_supported: false,
+        update_argv: &[],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+];
+
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
@@ -434,9 +475,213 @@ impl ProviderAdapter for CodexAdapter {
             update_argv: &["update"],
             disable_auto_update_env: None,
             latest_version_source: Some("https://registry.npmjs.org/@openai/codex/latest"),
-            install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
+            install_methods: CODEX_INSTALL_METHODS,
         },
     };
+
+    const MARKS_STALE_ON_PROBE_FAILURE: bool = true;
+
+    async fn probe_subscription_account_for_route(
+        &self,
+        input: &super::RouteSubscriptionProbeInput<'_>,
+    ) -> Option<super::RouteSubscriptionProbeOutcome> {
+        let desc = &Self::DESCRIPTOR;
+        let Some(bin) = crate::setup_status::find_executable(desc.binary_name, input.env) else {
+            return Some(super::RouteSubscriptionProbeOutcome {
+                snapshot: crate::provider_secrets_store::AccountProbeSnapshot::not_connected(Some(
+                    format!("{} CLI가 설치되지 않았습니다", desc.display_name),
+                )),
+                should_persist: true,
+            });
+        };
+        let out = super::codex_auth::probe_codex_account_for_route(
+            super::codex_auth::CodexRouteProbeInput {
+                bin: &bin,
+                data_dir: input.data_dir,
+                account: input.account,
+                profile_dir: input.profile_dir,
+                probe_env: input.env,
+                previous_snapshot: input.previous_snapshot,
+                quota_status: input.quota_status,
+                refresh_token: input.refresh_token,
+            },
+        )
+        .await;
+        Some(super::RouteSubscriptionProbeOutcome {
+            snapshot: out.snapshot,
+            should_persist: out.should_persist,
+        })
+    }
+
+    async fn acquire_logout_guard(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+    ) -> super::AccountLogoutGuard {
+        super::AccountLogoutGuard::holding(
+            super::codex_auth::global_codex_coordinator()
+                .lock_account_for_logout(data_dir, account_id)
+                .await,
+        )
+    }
+
+    async fn logout_account_for_route(
+        &self,
+        req: &super::RouteAccountLogoutRequest<'_>,
+    ) -> super::RouteAccountLogoutOutcome {
+        let Some(bin) =
+            crate::setup_status::find_executable(Self::DESCRIPTOR.binary_name, req.probe_env)
+        else {
+            return super::RouteAccountLogoutOutcome::Unsupported(
+                "Codex CLI가 설치되지 않아 개별 로그아웃을 실행할 수 없습니다".to_string(),
+            );
+        };
+        let codex_req = super::codex_auth::CodexProbeRequest {
+            bin: &bin,
+            data_dir: req.data_dir,
+            account_id: req.account_id,
+            isolated: req.isolated,
+            profile_dir: req.profile_dir,
+            probe_env: req.probe_env,
+            previous_bound: None,
+        };
+        let Some(exclusive_guard) = req
+            .guard
+            .downcast_ref::<super::codex_auth::CodexAccountExclusiveGuard>()
+        else {
+            return super::RouteAccountLogoutOutcome::Failed {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "account_logout_failed",
+                message: "Missing exclusive Codex logout guard".to_string(),
+            };
+        };
+        match super::codex_auth::global_codex_coordinator()
+            .logout_account_with_lock(&codex_req, exclusive_guard)
+            .await
+        {
+            Ok(result) => super::RouteAccountLogoutOutcome::LoggedOut {
+                auth_generation: Some(result.auth_generation),
+                snapshot: Box::new(crate::provider_secrets_store::AccountProbeSnapshot {
+                    auth_state: "needs_login".to_string(),
+                    last_checked_at: af_desk_db::write::now_iso(),
+                    error_message: Some(
+                        "Codex 로그아웃이 완료되었습니다. 다시 로그인하세요".to_string(),
+                    ),
+                    verification_state: Some(result.verification_state.as_str().to_string()),
+                    isolation_status: Some(
+                        super::codex_auth::CodexIsolationStatus::IsolatedVerified
+                            .as_str()
+                            .to_string(),
+                    ),
+                    identity_source: Some(
+                        super::codex_auth::CodexIdentitySource::None
+                            .as_str()
+                            .to_string(),
+                    ),
+                    auth_generation: Some(result.auth_generation),
+                    failure_class: Some(
+                        super::codex_auth::CodexAuthFailureClass::CliAuthExpired
+                            .as_str()
+                            .to_string(),
+                    ),
+                    ..crate::provider_secrets_store::AccountProbeSnapshot::default()
+                }),
+            },
+            Err(super::codex_auth::CodexLogoutError::Unsupported(msg)) => {
+                super::RouteAccountLogoutOutcome::Unsupported(msg)
+            }
+            Err(super::codex_auth::CodexLogoutError::Failed(msg)) => {
+                super::RouteAccountLogoutOutcome::Failed {
+                    status: http::StatusCode::BAD_GATEWAY,
+                    code: "account_logout_failed",
+                    message: msg,
+                }
+            }
+        }
+    }
+
+    async fn preflight_turn_account(
+        &self,
+        data_dir: &Path,
+        account_id: Option<&str>,
+    ) -> Result<Option<i64>, (&'static str, String)> {
+        super::codex_auth::preflight_codex_turn_account(data_dir, account_id)
+            .await
+            .map(|preflight| Some(preflight.started_generation))
+    }
+
+    fn reconcile_turn_error(
+        &self,
+        data_dir: &Path,
+        account_id: Option<&str>,
+        started_generation: i64,
+        code: &'static str,
+        message: &str,
+    ) -> (&'static str, String) {
+        let rec = super::codex_auth::reconcile_codex_turn_error(
+            data_dir,
+            account_id,
+            started_generation,
+            code,
+            message,
+        );
+        if rec.persist_needs_login
+            && let (Some(acct_id), Some(snap)) = (account_id, rec.updated_snapshot.as_ref())
+        {
+            crate::account_selection::persist_probe_entry(data_dir, acct_id, snap);
+        }
+        (rec.code, rec.message)
+    }
+
+    fn format_headless_worker_args(
+        &self,
+        args: &mut Vec<String>,
+        input: Option<String>,
+        exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        if let Some(text) = input {
+            args.pop();
+            args.push(text);
+        }
+        let exec_pos = args.iter().position(|arg| arg == "exec").unwrap_or(0);
+        args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
+        Ok(())
+    }
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run = crate::setup_status::run_account_cli_command(
+            &input.bin,
+            &["login", "status"],
+            &input.probe_env,
+            &input.extra_env,
+            &input.env_remove,
+            input.profile_env_key,
+        )
+        .await;
+        if run.timed_out {
+            return crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "codex_login_status_timeout".to_string(),
+            };
+        }
+        let combined = format!("{}\n{}", run.stdout, run.stderr);
+        let parsed = crate::setup_status::parse_codex_login(run.code, &combined);
+        let lower = combined.to_ascii_lowercase();
+        if parsed.logged_in {
+            crate::provider_update_auto::AccountAuthCheckState::Authenticated { identity: None }
+        } else if lower.contains("not logged in")
+            || lower.contains("login required")
+            || lower.contains("please login")
+        {
+            crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+        } else {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "codex_login_status_failed".to_string(),
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

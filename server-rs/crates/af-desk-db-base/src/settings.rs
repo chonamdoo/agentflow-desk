@@ -45,11 +45,15 @@ enum DefaultProviderSource {
 
 const fn default_provider_source(kind: DefaultProviderKind) -> DefaultProviderSource {
     match kind {
-        DefaultProviderKind::Session => {
-            DefaultProviderSource::SettingsDefault { fallback: "claude" }
+        DefaultProviderKind::Session => DefaultProviderSource::SettingsDefault {
+            fallback: af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID,
+        },
+        DefaultProviderKind::Bot => {
+            DefaultProviderSource::Fixed(af_protocol::providers::DEFAULT_BOT_PROVIDER_ID)
         }
-        DefaultProviderKind::Bot => DefaultProviderSource::Fixed("codex"),
-        DefaultProviderKind::Automation => DefaultProviderSource::Fixed("claude"),
+        DefaultProviderKind::Automation => {
+            DefaultProviderSource::Fixed(af_protocol::providers::DEFAULT_AUTOMATION_PROVIDER_ID)
+        }
     }
 }
 
@@ -3122,7 +3126,7 @@ pub fn default_settings_json() -> Value {
         },
         "providers": {
             "disabled": [],
-            "default": "claude",
+            "default": af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID,
             "roles": {},
             "accountFailover": serde_json::to_value(AccountFailoverSettingsData::default()).unwrap_or_else(|_| json!({}))
         },

@@ -246,6 +246,15 @@ impl ProviderAdapter for SyntheticAdapter {
         },
     };
 
+    async fn check_post_update_account_auth(
+        &self,
+        _input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+            reason_code: "account_auth_check_unavailable".to_string(),
+        }
+    }
+
     fn resolve_model_orchestration(
         &self,
         query: &ModelOrchestrationQuery<'_>,
@@ -426,6 +435,15 @@ impl ProviderAdapter for SyntheticLocalAdapter {
         },
         ..WITH_LOGIN
     };
+
+    async fn check_post_update_account_auth(
+        &self,
+        _input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+            reason_code: "account_auth_check_unavailable".to_string(),
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

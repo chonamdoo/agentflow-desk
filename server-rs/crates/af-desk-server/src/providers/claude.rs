@@ -1153,6 +1153,47 @@ fn is_claude_orchestration_alias(raw: &str) -> bool {
     )
 }
 
+pub const CLAUDE_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Native,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "anthropics",
+            repo: "claude-code",
+            tag_prefixes: &["v"],
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Npm,
+        version_source: super::OfficialVersionSource::NpmRegistry {
+            package: "@anthropic-ai/claude-code",
+            github_release_repo: Some(("anthropics", "claude-code", &["v"])),
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Homebrew,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "anthropics",
+            repo: "claude-code",
+            tag_prefixes: &["v"],
+        },
+        channel: "stable",
+        self_update_supported: false,
+        update_argv: &[],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+];
+
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
@@ -1334,9 +1375,169 @@ impl ProviderAdapter for ClaudeAdapter {
             latest_version_source: Some(
                 "https://api.github.com/repos/anthropics/claude-code/releases/latest",
             ),
-            install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
+            install_methods: CLAUDE_INSTALL_METHODS,
         },
     };
+
+    const USES_LEGACY_TOKEN_RESEED: bool = true;
+
+    fn format_headless_worker_args(
+        &self,
+        args: &mut Vec<String>,
+        input: Option<String>,
+        exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        let text_pos = args
+            .iter()
+            .position(|arg| arg == "-p")
+            .map_or(0, |index| index + 1);
+        args.splice(text_pos..text_pos, input);
+        args.extend(exec_args.iter().cloned());
+        Ok(())
+    }
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run = crate::setup_status::run_account_cli_command(
+            &input.bin,
+            &["auth", "status", "--json"],
+            &input.probe_env,
+            &input.extra_env,
+            &input.env_remove,
+            input.profile_env_key,
+        )
+        .await;
+        if run.timed_out {
+            return crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_timeout".to_string(),
+            };
+        }
+        let combined = format!("{}\n{}", run.stdout, run.stderr);
+        if let Some(parsed) = super::claude_auth::parse_claude_auth_status(&run.stdout)
+            .or_else(|| super::claude_auth::parse_claude_auth_status(&combined))
+        {
+            if parsed.logged_in {
+                let non_sub = parsed.auth_method.as_deref().is_some_and(|m| {
+                    matches!(
+                        m.to_ascii_lowercase().as_str(),
+                        "api_key" | "console" | "bedrock" | "vertex" | "foundry"
+                    )
+                });
+                if non_sub {
+                    crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+                } else {
+                    crate::provider_update_auto::AccountAuthCheckState::Authenticated {
+                        identity: parsed.account_id.or(parsed.email),
+                    }
+                }
+            } else {
+                crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+            }
+        } else if run.code != Some(0) {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_failed".to_string(),
+            }
+        } else {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_unparseable".to_string(),
+            }
+        }
+    }
+
+    fn should_preflight_subscription_turn(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        self.allows_subscription_turn_auth(env)
+            && super::claude_auth::should_run_live_claude_preflight(data_dir, account_id)
+    }
+
+    fn allows_subscription_turn_auth(
+        &self,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        !env.contains_key("ANTHROPIC_API_KEY")
+    }
+
+    fn default_host_account_value(&self) -> Option<Value> {
+        Some(super::claude_auth::host_default_claude_account_value())
+    }
+
+    async fn preflight_subscription_turn(
+        &self,
+        account: &Value,
+        data_dir: &Path,
+        probe_env: &SetupProbeEnv,
+    ) -> Result<Option<u64>, super::SubscriptionTurnPreflightError> {
+        super::claude_auth::preflight_claude_subscription_turn(account, data_dir, probe_env)
+            .await
+            .map(|preflight| Some(preflight.auth_generation))
+            .map_err(|pre_err| super::SubscriptionTurnPreflightError {
+                clears_existing_login: pre_err.code == "account_login_required"
+                    || pre_err.failure_class.clears_existing_login(),
+                code: pre_err.code,
+                message: pre_err.message,
+            })
+    }
+
+    fn reconcile_subscription_turn_failure(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        started_gen: u64,
+        code: &'static str,
+        message: &str,
+    ) -> bool {
+        let failure_class = super::claude_auth::classify_claude_turn_error(code, message, None);
+        let disposition = super::claude_auth::record_claude_turn_auth_failure(
+            data_dir,
+            account_id,
+            started_gen,
+            failure_class,
+        );
+        failure_class.clears_existing_login()
+            && disposition
+                != super::claude_auth::ClaudeStaleErrorDisposition::IgnoredStaleGeneration
+    }
+
+    async fn logout_account_for_route(
+        &self,
+        req: &super::RouteAccountLogoutRequest<'_>,
+    ) -> super::RouteAccountLogoutOutcome {
+        match super::claude_auth::logout_claude_isolated_account(
+            req.account,
+            req.data_dir,
+            req.probe_env,
+        )
+        .await
+        {
+            Ok(logged_out) => super::RouteAccountLogoutOutcome::LoggedOut {
+                auth_generation: Some(logged_out.auth_generation as i64),
+                snapshot: Box::new(
+                    crate::provider_secrets_store::AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        "Claude Code 로그인이 필요합니다".to_string(),
+                    ),
+                ),
+            },
+            Err(super::claude_auth::ClaudeLogoutError::Unsupported(msg)) => {
+                super::RouteAccountLogoutOutcome::Unsupported(msg)
+            }
+            Err(
+                super::claude_auth::ClaudeLogoutError::NotInstalled(msg)
+                | super::claude_auth::ClaudeLogoutError::Failed(msg),
+            ) => super::RouteAccountLogoutOutcome::Failed {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "account_logout_failed",
+                message: msg,
+            },
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,
