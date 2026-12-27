@@ -7887,6 +7887,13 @@ async fn run_bot_passes(
 
     if !turn.is_deep_drill() {
         let base_instructions = single_base_instructions.expect("single pass instructions");
+        let base_instructions = match crate::session_genui::maybe_a2ui_express_prompt_section(
+            &turn.prompt,
+            crate::mcp_schema_compat::is_class_b_disabled(),
+        ) {
+            Some(snippet) => base_instructions.with_section(&snippet),
+            None => base_instructions,
+        };
         let single_label = bot_progress_label(&display_name, "single");
         emit_bot_progress(
             runtime,

@@ -9660,3 +9660,1237 @@ pub fn is_secret_field_hint(text: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| SECRET_FIELD_WHOLE_WORDS.contains(&word))
 }
+
+pub const A2UI_DEFAULT_PROGRESSIVE_KEYS: [&str; 5] =
+    ["text", "label", "title", "subtitle", "description"];
+
+pub fn generate_a2ui_express_prompt_snippet(profile: A2UiCatalogProfile) -> String {
+    let mut components: Vec<String> = A2UI_CORE_CATALOG_COMPONENTS
+        .iter()
+        .map(|name| {
+            let sig = component_positional_signature(name);
+            format!("{name}({})", sig.join(","))
+        })
+        .collect();
+    if matches!(profile, A2UiCatalogProfile::ExtendedV1) {
+        for name in A2UI_EXTENDED_CATALOG_COMPONENTS {
+            let sig = component_positional_signature(name);
+            components.push(format!("{name}({})", sig.join(",")));
+        }
+    }
+    let funcs = A2UI_ALLOWED_EXPRESSION_FUNCTIONS.join(",");
+    let actions = A2UI_ALLOWED_MODEL_REPLY_ACTIONS.join(",");
+    let rejected = A2UI_REJECTED_CATALOG_COMPONENTS.join(",");
+    format!(
+        "<a2ui> Express (no JSON/surface()):\n{}\n$/p=v; root=C(..); _ omit; action=Event(n,ctx?)\n?fn:{funcs}\nAct:{actions}\nNo:{rejected};no secret/trust/approval\nEx:<a2ui>$/s=\"\";root=Card(ChoicePicker([{{id:\"a\",label:\"A\"}}],$/s))</a2ui>",
+        components.join(" ")
+    )
+}
+
+fn is_express_bare_ident_key(key: &str) -> bool {
+    if key.is_empty() || RESERVED_KEYWORDS.contains(&key) {
+        return false;
+    }
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_express_binding_ident(id: &str) -> bool {
+    is_express_bare_ident_key(id) && id != "_"
+}
+
+fn format_express_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn encode_express_pointer(segments: &[String]) -> Result<String, A2UiExpressError> {
+    let mut out = String::from("$");
+    for seg in segments {
+        let escaped = seg.replace('~', "~0").replace('/', "~1");
+        if escaped.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'(' | b')'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'}'
+                        | b','
+                        | b'='
+                        | b':'
+                        | b';'
+                        | b'"'
+                        | b'\''
+                )
+        }) {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidSyntax,
+                format!("data model key '{seg}' cannot be encoded as A2UI Express $/pointer"),
+            ));
+        }
+        out.push('/');
+        out.push_str(&escaped);
+    }
+    validate_json_pointer(&out[1..])?;
+    Ok(out)
+}
+
+fn format_express_object_key(key: &str) -> String {
+    if is_express_bare_ident_key(key) {
+        key.to_string()
+    } else {
+        format_express_string(key)
+    }
+}
+
+fn format_express_call_args(
+    positional: Vec<Option<String>>,
+    keyword: Vec<(String, String)>,
+) -> String {
+    let last_present = positional.iter().rposition(Option::is_some);
+    let mut parts = Vec::new();
+    if let Some(last) = last_present {
+        for item in positional.into_iter().take(last + 1) {
+            parts.push(item.unwrap_or_else(|| "_".to_string()));
+        }
+    }
+    for (k, v) in keyword {
+        parts.push(format!("{k}={v}"));
+    }
+    parts.join(", ")
+}
+
+fn decompile_value_expr(
+    value: &Value,
+    allow_express_nodes: bool,
+) -> Result<String, A2UiExpressError> {
+    match value {
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(format_express_string(s)),
+        Value::Array(items) => {
+            let mut rendered = Vec::with_capacity(items.len());
+            for item in items {
+                rendered.push(decompile_value_expr(item, allow_express_nodes)?);
+            }
+            Ok(format!("[{}]", rendered.join(", ")))
+        }
+        Value::Object(map) => {
+            if allow_express_nodes
+                && map.len() == 1
+                && let Some(ptr) = map.get("@path").and_then(Value::as_str)
+            {
+                validate_json_pointer(ptr)?;
+                let pointer_str = format!("${ptr}");
+                if pointer_str[1..].bytes().any(|b| {
+                    b.is_ascii_whitespace()
+                        || matches!(
+                            b,
+                            b'(' | b')'
+                                | b'['
+                                | b']'
+                                | b'{'
+                                | b'}'
+                                | b','
+                                | b'='
+                                | b':'
+                                | b';'
+                                | b'"'
+                                | b'\''
+                        )
+                }) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::InvalidSyntax,
+                        format!("pointer '{ptr}' cannot be encoded in A2UI Express"),
+                    ));
+                }
+                return Ok(pointer_str);
+            }
+            if allow_express_nodes
+                && let Some(func) = map.get("@call").and_then(Value::as_str)
+                && map.len() <= 2
+            {
+                if !A2UI_ALLOWED_EXPRESSION_FUNCTIONS.contains(&func) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::UnregisteredFunction,
+                        format!("expression function '{func}' is not registered"),
+                    ));
+                }
+                let args_map = map.get("args").and_then(Value::as_object);
+                let sig = check_function_signature(func);
+                let mut positional = Vec::with_capacity(sig.len());
+                let mut consumed = HashSet::new();
+                for &key in sig {
+                    if let Some(arg_val) = args_map.and_then(|m| m.get(key)) {
+                        positional.push(Some(decompile_value_expr(arg_val, true)?));
+                        consumed.insert(key);
+                    } else {
+                        positional.push(None);
+                    }
+                }
+                let mut keyword = Vec::new();
+                if let Some(m) = args_map {
+                    let sorted: BTreeMap<&String, &Value> = m.iter().collect();
+                    for (k, v) in sorted {
+                        if consumed.contains(k.as_str()) {
+                            continue;
+                        }
+                        if !is_express_bare_ident_key(k) {
+                            return Err(A2UiExpressError::new(
+                                A2UiRejectionCode::InvalidProps,
+                                format!("invalid keyword argument '{k}' in ?{func}(...)"),
+                            ));
+                        }
+                        keyword.push((k.clone(), decompile_value_expr(v, true)?));
+                    }
+                }
+                let args_str = format_express_call_args(positional, keyword);
+                return Ok(format!("?{func}({args_str})"));
+            }
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            let mut entries = Vec::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                entries.push(format!(
+                    "{}: {}",
+                    format_express_object_key(k),
+                    decompile_value_expr(v, allow_express_nodes)?
+                ));
+            }
+            Ok(format!("{{{}}}", entries.join(", ")))
+        }
+    }
+}
+
+fn decompile_event_expr(action: &Value) -> Result<String, A2UiExpressError> {
+    let name = extract_wire_action_name(action).ok_or_else(|| {
+        A2UiExpressError::new(
+            A2UiRejectionCode::InvalidAction,
+            "action payload missing event name",
+        )
+    })?;
+    if let Some(ctx) = wire_action_context(action) {
+        let ctx_map = ctx.as_object().ok_or_else(|| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::InvalidAction,
+                "action event context must be an object",
+            )
+        })?;
+        if !ctx_map.is_empty() {
+            let ctx_str = decompile_value_expr(ctx, true)?;
+            return Ok(format!(
+                "Event({}, {ctx_str})",
+                format_express_string(&name)
+            ));
+        }
+    }
+    Ok(format!("Event({})", format_express_string(&name)))
+}
+
+fn collect_data_bindings(
+    value: &Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<String>,
+) -> Result<(), A2UiExpressError> {
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                if !path.is_empty() {
+                    let ptr = encode_express_pointer(path)?;
+                    out.push(format!("{ptr} = {{}}"));
+                }
+                return Ok(());
+            }
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            for (k, v) in sorted {
+                path.push(k.clone());
+                collect_data_bindings(v, path, out)?;
+                path.pop();
+            }
+            Ok(())
+        }
+        other => {
+            if path.is_empty() {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidLegacyRecord,
+                    "dataModel root must be an object",
+                ));
+            }
+            let ptr = encode_express_pointer(path)?;
+            let rhs = decompile_value_expr(other, false)?;
+            out.push(format!("{ptr} = {rhs}"));
+            Ok(())
+        }
+    }
+}
+
+struct DecompileCtx<'a> {
+    by_id: HashMap<&'a str, &'a A2UiWireComponent>,
+    hoisted: HashSet<&'a str>,
+    ident_map: HashMap<&'a str, String>,
+}
+
+impl<'a> DecompileCtx<'a> {
+    fn render_child(&self, id: &str) -> Result<String, A2UiExpressError> {
+        if self.hoisted.contains(id) {
+            self.ident_map.get(id).cloned().ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::DanglingComponentRef,
+                    format!("missing hoisted identifier for '{id}'"),
+                )
+            })
+        } else {
+            let node = self.by_id.get(id).copied().ok_or_else(|| {
+                A2UiExpressError::new(
+                    A2UiRejectionCode::DanglingComponentRef,
+                    format!("missing child component '{id}'"),
+                )
+            })?;
+            self.render_component_call(node)
+        }
+    }
+
+    fn render_component_call(&self, node: &A2UiWireComponent) -> Result<String, A2UiExpressError> {
+        let sig = component_positional_signature(&node.component);
+        let mut positional = Vec::with_capacity(sig.len());
+        let mut consumed_props = HashSet::new();
+        let mut keyword = Vec::new();
+
+        for &slot in sig {
+            match slot {
+                "child" => {
+                    if let Some(cid) = node.child.as_deref() {
+                        positional.push(Some(self.render_child(cid)?));
+                    } else if node.component == "Button"
+                        && let Some(lbl) = node.props.get("label")
+                    {
+                        positional.push(Some(decompile_value_expr(lbl, true)?));
+                        consumed_props.insert("label");
+                    } else {
+                        positional.push(None);
+                    }
+                }
+                "children" => {
+                    if !node.children.is_empty() {
+                        let mut rendered = Vec::with_capacity(node.children.len());
+                        for cid in &node.children {
+                            rendered.push(self.render_child(cid)?);
+                        }
+                        positional.push(Some(format!("[{}]", rendered.join(", "))));
+                    } else if matches!(node.component.as_str(), "Row" | "Column" | "List") {
+                        positional.push(Some("[]".to_string()));
+                    } else {
+                        positional.push(None);
+                    }
+                }
+                "action" => {
+                    if let Some(action_val) = node.props.get("action") {
+                        keyword.push(("action".to_string(), decompile_event_expr(action_val)?));
+                        consumed_props.insert("action");
+                    }
+                    positional.push(None);
+                }
+                other => {
+                    if let Some(val) = node.props.get(other) {
+                        positional.push(Some(decompile_value_expr(val, true)?));
+                        consumed_props.insert(other);
+                    } else {
+                        positional.push(None);
+                    }
+                }
+            }
+        }
+
+        for (k, v) in &node.props {
+            if consumed_props.contains(k.as_str()) {
+                continue;
+            }
+            if !is_express_bare_ident_key(k) {
+                return Err(A2UiExpressError::new(
+                    A2UiRejectionCode::InvalidProps,
+                    format!(
+                        "property '{k}' on '{}' cannot be encoded as keyword argument",
+                        node.component
+                    ),
+                ));
+            }
+            let rendered = if k == "action" {
+                decompile_event_expr(v)?
+            } else {
+                decompile_value_expr(v, true)?
+            };
+            keyword.push((k.clone(), rendered));
+        }
+
+        let args_str = format_express_call_args(positional, keyword);
+        Ok(format!("{}({args_str})", node.component))
+    }
+}
+
+pub fn decompile_a2ui_wire_to_express(messages: &[Value]) -> Result<String, A2UiExpressError> {
+    let options = A2UiCompileOptions::default();
+    let validated = validate_wire_messages(messages, &options, A2UiReplayMode::ReadOnlyReplay)?;
+    let surface = &validated.surface;
+
+    let mut data_lines = Vec::new();
+    let mut path_buf = Vec::new();
+    collect_data_bindings(&surface.data_model, &mut path_buf, &mut data_lines)?;
+
+    let mut by_id: HashMap<&str, &A2UiWireComponent> = HashMap::new();
+    let mut ref_counts: HashMap<&str, usize> = HashMap::new();
+    for node in &surface.components {
+        by_id.insert(node.id.as_str(), node);
+        ref_counts.entry(node.id.as_str()).or_insert(0);
+    }
+    *ref_counts.entry(surface.root.as_str()).or_insert(0) += 1;
+    for node in &surface.components {
+        for cid in node.child_ids() {
+            *ref_counts.entry(cid).or_insert(0) += 1;
+        }
+    }
+
+    let mut hoisted: HashSet<&str> = HashSet::new();
+    for node in &surface.components {
+        let count = ref_counts.get(node.id.as_str()).copied().unwrap_or(0);
+        if node.id == surface.root || count != 1 {
+            hoisted.insert(node.id.as_str());
+        }
+    }
+
+    let mut used_idents: HashSet<String> = HashSet::new();
+    let mut ident_map: HashMap<&str, String> = HashMap::new();
+    used_idents.insert("root".to_string());
+    ident_map.insert(surface.root.as_str(), "root".to_string());
+
+    let mut next_id = 1usize;
+    let mut ordered_hoisted: Vec<&str> = surface
+        .components
+        .iter()
+        .map(|n| n.id.as_str())
+        .filter(|id| hoisted.contains(id) && *id != surface.root.as_str())
+        .collect();
+    ordered_hoisted.sort_unstable();
+
+    for id in &ordered_hoisted {
+        let chosen = if is_express_binding_ident(id) && !used_idents.contains(*id) {
+            (*id).to_string()
+        } else {
+            loop {
+                let candidate = format!("n{next_id}");
+                next_id += 1;
+                if !used_idents.contains(&candidate) {
+                    break candidate;
+                }
+            }
+        };
+        used_idents.insert(chosen.clone());
+        ident_map.insert(*id, chosen);
+    }
+
+    let ctx = DecompileCtx {
+        by_id,
+        hoisted,
+        ident_map,
+    };
+
+    let mut comp_lines = Vec::new();
+    for id in ordered_hoisted {
+        let node = ctx.by_id[id];
+        let ident = &ctx.ident_map[id];
+        comp_lines.push(format!("{ident} = {}", ctx.render_component_call(node)?));
+    }
+    let root_node = ctx
+        .by_id
+        .get(surface.root.as_str())
+        .copied()
+        .ok_or_else(|| {
+            A2UiExpressError::new(
+                A2UiRejectionCode::MissingRoot,
+                format!("missing root component '{}'", surface.root),
+            )
+        })?;
+    comp_lines.push(format!("root = {}", ctx.render_component_call(root_node)?));
+
+    let mut body = Vec::with_capacity(data_lines.len() + comp_lines.len());
+    body.extend(data_lines);
+    body.extend(comp_lines);
+    Ok(format!("<a2ui>\n{}\n</a2ui>", body.join("\n")))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum A2UiStreamPart {
+    TextDelta(String),
+    SurfaceSnapshot {
+        block_index: usize,
+        complete: bool,
+        surface: Box<A2UiCompiledSurface>,
+    },
+    BlockFallback {
+        block_index: usize,
+        fallback: A2UiCardFallback,
+    },
+}
+
+enum StreamState {
+    Prose,
+    InBlock,
+}
+
+pub struct A2UiExpressStream {
+    options: A2UiCompileOptions,
+    progressive_keys: HashSet<String>,
+    state: StreamState,
+    prose_pending: String,
+    at_line_start: bool,
+    in_md_fence: Option<(char, usize)>,
+    block_buf: String,
+    block_index: usize,
+    block_refused: bool,
+    last_emitted_json: Option<String>,
+}
+
+pub fn open_a2ui_express_stream(
+    options: A2UiCompileOptions,
+    progressive_keys: Option<Vec<String>>,
+) -> A2UiExpressStream {
+    let keys = progressive_keys.unwrap_or_else(A2UiExpressStream::default_progressive_keys);
+    A2UiExpressStream::new(options, keys)
+}
+
+impl A2UiExpressStream {
+    pub fn default_progressive_keys() -> Vec<String> {
+        A2UI_DEFAULT_PROGRESSIVE_KEYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    pub fn new(options: A2UiCompileOptions, progressive_keys: Vec<String>) -> Self {
+        Self {
+            options,
+            progressive_keys: progressive_keys.into_iter().collect(),
+            state: StreamState::Prose,
+            prose_pending: String::new(),
+            at_line_start: true,
+            in_md_fence: None,
+            block_buf: String::new(),
+            block_index: 0,
+            block_refused: false,
+            last_emitted_json: None,
+        }
+    }
+
+    fn current_block_options(&self) -> A2UiCompileOptions {
+        let mut opts = self.options.clone();
+        if self.block_index > 0 {
+            opts.surface_id = format!("{}-{}", self.options.surface_id, self.block_index);
+        }
+        opts
+    }
+
+    fn reset_block(&mut self) {
+        self.block_buf.clear();
+        self.block_refused = false;
+        self.last_emitted_json = None;
+        self.block_index = self.block_index.saturating_add(1);
+        self.state = StreamState::Prose;
+        self.at_line_start = false;
+    }
+
+    pub fn push_chunk(&mut self, chunk: &str) -> Vec<A2UiStreamPart> {
+        let mut parts = Vec::new();
+        let mut remaining = chunk;
+        while !remaining.is_empty() {
+            match self.state {
+                StreamState::Prose => {
+                    remaining = self.consume_prose(remaining, &mut parts);
+                }
+                StreamState::InBlock => {
+                    remaining = self.consume_block(remaining, &mut parts);
+                }
+            }
+        }
+        parts
+    }
+
+    pub fn finish(mut self) -> Vec<A2UiStreamPart> {
+        let mut parts = Vec::new();
+        match self.state {
+            StreamState::Prose => {
+                if !self.prose_pending.is_empty() {
+                    parts.push(A2UiStreamPart::TextDelta(std::mem::take(
+                        &mut self.prose_pending,
+                    )));
+                }
+            }
+            StreamState::InBlock => {
+                if !self.block_refused {
+                    if let Some(code) = detect_raw_refusal_reason(
+                        &self.block_buf,
+                        self.options.input_limits.max_string_len,
+                    ) {
+                        if let Some(fallback) = refused_card_resolution(code).fallback {
+                            parts.push(A2UiStreamPart::BlockFallback {
+                                block_index: self.block_index,
+                                fallback,
+                            });
+                        }
+                    } else if let Some(fallback) = malformed_card_resolution(
+                        A2UiRejectionCode::UnclosedTag,
+                        extract_plain_text_from_malformed(&self.block_buf),
+                    )
+                    .fallback
+                    {
+                        parts.push(A2UiStreamPart::BlockFallback {
+                            block_index: self.block_index,
+                            fallback,
+                        });
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    fn consume_prose<'a>(&mut self, input: &'a str, parts: &mut Vec<A2UiStreamPart>) -> &'a str {
+        self.prose_pending.push_str(input);
+        let mut emit_buf = String::new();
+        let mut open_found = false;
+
+        while !self.prose_pending.is_empty() {
+            if self.at_line_start {
+                if let Some(nl_idx) = self.prose_pending.find('\n') {
+                    let line = self.prose_pending[..nl_idx].to_string();
+                    let trimmed = line.trim_start();
+                    if let Some((fc, flen)) = self.in_md_fence {
+                        if is_md_fence_close(trimmed, fc, flen) {
+                            self.in_md_fence = None;
+                        }
+                        emit_buf.push_str(&self.prose_pending[..=nl_idx]);
+                        self.prose_pending.drain(..=nl_idx);
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    if let Some((fc, flen)) = parse_md_fence_open(trimmed) {
+                        self.in_md_fence = Some((fc, flen));
+                        emit_buf.push_str(&self.prose_pending[..=nl_idx]);
+                        self.prose_pending.drain(..=nl_idx);
+                        self.at_line_start = true;
+                        continue;
+                    }
+                    self.at_line_start = false;
+                } else {
+                    let trimmed = self.prose_pending.trim_start();
+                    let could_be_fence = trimmed.is_empty()
+                        || trimmed.chars().all(|c| c == '`')
+                        || trimmed.chars().all(|c| c == '~');
+                    if could_be_fence {
+                        break;
+                    }
+                    if self.in_md_fence.is_some() {
+                        emit_buf.push_str(&std::mem::take(&mut self.prose_pending));
+                        break;
+                    }
+                    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                        break;
+                    }
+                    self.at_line_start = false;
+                }
+            }
+
+            if self.in_md_fence.is_some() {
+                if let Some(nl_idx) = self.prose_pending.find('\n') {
+                    emit_buf.push_str(&self.prose_pending[..=nl_idx]);
+                    self.prose_pending.drain(..=nl_idx);
+                    self.at_line_start = true;
+                    continue;
+                }
+                emit_buf.push_str(&std::mem::take(&mut self.prose_pending));
+                break;
+            }
+
+            let open_tag = "<a2ui>";
+            if let Some(idx) = self.prose_pending.find(open_tag) {
+                if let Some(nl_idx) = self.prose_pending[..idx].find('\n') {
+                    emit_buf.push_str(&self.prose_pending[..=nl_idx]);
+                    self.prose_pending.drain(..=nl_idx);
+                    self.at_line_start = true;
+                    continue;
+                }
+                emit_buf.push_str(&self.prose_pending[..idx]);
+                self.prose_pending.drain(..idx + open_tag.len());
+                open_found = true;
+                break;
+            }
+
+            if let Some(nl_idx) = self.prose_pending.find('\n') {
+                emit_buf.push_str(&self.prose_pending[..=nl_idx]);
+                self.prose_pending.drain(..=nl_idx);
+                self.at_line_start = true;
+                continue;
+            }
+
+            let hold = trailing_tag_prefix_len(&self.prose_pending, open_tag);
+            let flush_len = self.prose_pending.len() - hold;
+            if flush_len > 0 {
+                emit_buf.push_str(&self.prose_pending[..flush_len]);
+                self.prose_pending.drain(..flush_len);
+            }
+            break;
+        }
+
+        if !emit_buf.is_empty() {
+            parts.push(A2UiStreamPart::TextDelta(emit_buf));
+        }
+
+        if open_found {
+            let leftover = std::mem::take(&mut self.prose_pending);
+            self.state = StreamState::InBlock;
+            self.block_buf.clear();
+            self.block_refused = false;
+            self.last_emitted_json = None;
+            if self.block_index >= A2UI_MAX_BLOCKS_PER_DOCUMENT {
+                self.block_refused = true;
+                if let Some(fallback) =
+                    malformed_card_resolution(A2UiRejectionCode::SizeLimitExceeded, String::new())
+                        .fallback
+                {
+                    parts.push(A2UiStreamPart::BlockFallback {
+                        block_index: self.block_index,
+                        fallback,
+                    });
+                }
+            }
+            self.consume_block(&leftover, parts);
+            return "";
+        }
+
+        ""
+    }
+
+    fn consume_block<'a>(&mut self, input: &'a str, parts: &mut Vec<A2UiStreamPart>) -> &'a str {
+        let close_tag = "</a2ui>";
+        let search_base = self.block_buf.len();
+        self.block_buf.push_str(input);
+
+        if self.block_buf.len() > self.options.input_limits.max_source_bytes && !self.block_refused
+        {
+            self.block_refused = true;
+            if let Some(fallback) = malformed_card_resolution(
+                A2UiRejectionCode::SizeLimitExceeded,
+                extract_plain_text_from_malformed(&self.block_buf),
+            )
+            .fallback
+            {
+                parts.push(A2UiStreamPart::BlockFallback {
+                    block_index: self.block_index,
+                    fallback,
+                });
+            }
+        }
+
+        let scan_start = search_base.saturating_sub(close_tag.len());
+        let mut aligned_start = scan_start;
+        while aligned_start > 0 && !self.block_buf.is_char_boundary(aligned_start) {
+            aligned_start -= 1;
+        }
+        if let Some(rel_end) = self.block_buf[aligned_start..].find(close_tag) {
+            let end_idx = aligned_start + rel_end;
+            let body = self.block_buf[..end_idx].to_string();
+            let after = self.block_buf[end_idx + close_tag.len()..].to_string();
+            let was_refused = self.block_refused;
+            let block_index = self.block_index;
+            let block_opts = self.current_block_options();
+            self.reset_block();
+
+            if !was_refused {
+                if body.contains("<a2ui>") {
+                    if let Some(fallback) = malformed_card_resolution(
+                        A2UiRejectionCode::InvalidSyntax,
+                        extract_plain_text_from_malformed(&body),
+                    )
+                    .fallback
+                    {
+                        parts.push(A2UiStreamPart::BlockFallback {
+                            block_index,
+                            fallback,
+                        });
+                    }
+                } else {
+                    let res = resolve_a2ui_express_card(&body, &block_opts);
+                    match res.kind {
+                        A2UiFallbackKind::Rendered => {
+                            if let Some(surface) = res.surface {
+                                parts.push(A2UiStreamPart::SurfaceSnapshot {
+                                    block_index,
+                                    complete: true,
+                                    surface: Box::new(surface),
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some(fallback) = res.fallback {
+                                parts.push(A2UiStreamPart::BlockFallback {
+                                    block_index,
+                                    fallback,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !after.is_empty() {
+                let mut rem = after.as_str();
+                while !rem.is_empty() {
+                    rem = match self.state {
+                        StreamState::Prose => self.consume_prose(rem, parts),
+                        StreamState::InBlock => self.consume_block(rem, parts),
+                    };
+                }
+            }
+            return "";
+        }
+
+        if self.block_refused {
+            return "";
+        }
+
+        if self.block_buf.contains("<a2ui>") {
+            self.block_refused = true;
+            if let Some(fallback) = malformed_card_resolution(
+                A2UiRejectionCode::InvalidSyntax,
+                extract_plain_text_from_malformed(&self.block_buf),
+            )
+            .fallback
+            {
+                parts.push(A2UiStreamPart::BlockFallback {
+                    block_index: self.block_index,
+                    fallback,
+                });
+            }
+            return "";
+        }
+
+        let hold = trailing_tag_prefix_len(&self.block_buf, close_tag);
+        let candidate = &self.block_buf[..self.block_buf.len() - hold];
+        if candidate.trim().is_empty() {
+            return "";
+        }
+
+        if let Some(code) =
+            detect_raw_refusal_reason(candidate, self.options.input_limits.max_string_len)
+        {
+            if code == A2UiRejectionCode::PrivilegedActionForbidden
+                && has_open_allowed_event_prefix(candidate)
+            {
+                return "";
+            }
+            self.block_refused = true;
+            if let Some(fallback) = refused_card_resolution(code).fallback {
+                parts.push(A2UiStreamPart::BlockFallback {
+                    block_index: self.block_index,
+                    fallback,
+                });
+            }
+            return "";
+        }
+
+        if let Some(healed) = heal_express_stream_source(candidate, &self.progressive_keys) {
+            let block_opts = self.current_block_options();
+            match compile_a2ui_express(&healed, &block_opts) {
+                Ok(compiled) => {
+                    match validate_wire_messages(
+                        &compiled.to_wire_json_messages(),
+                        &block_opts,
+                        A2UiReplayMode::Live,
+                    ) {
+                        Ok(validated) => {
+                            if let Ok(json_sig) = validated.surface.to_deterministic_json()
+                                && self.last_emitted_json.as_deref() != Some(json_sig.as_str())
+                            {
+                                self.last_emitted_json = Some(json_sig);
+                                parts.push(A2UiStreamPart::SurfaceSnapshot {
+                                    block_index: self.block_index,
+                                    complete: false,
+                                    surface: Box::new(validated.surface),
+                                });
+                            }
+                        }
+                        Err(err) if is_rule3_refusal_code(err.code) => {
+                            self.block_refused = true;
+                            if let Some(fallback) = refused_card_resolution(err.code).fallback {
+                                parts.push(A2UiStreamPart::BlockFallback {
+                                    block_index: self.block_index,
+                                    fallback,
+                                });
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(err) if is_rule3_refusal_code(err.code) => {
+                    self.block_refused = true;
+                    if let Some(fallback) = refused_card_resolution(err.code).fallback {
+                        parts.push(A2UiStreamPart::BlockFallback {
+                            block_index: self.block_index,
+                            fallback,
+                        });
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        ""
+    }
+}
+
+fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let max_len = text.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && text[start..] == tag[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+fn has_open_allowed_event_prefix(candidate: &str) -> bool {
+    let mut in_string: Option<u8> = None;
+    let mut string_start = 0usize;
+    let mut escape = false;
+    let bytes = candidate.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(quote) = in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == quote {
+                in_string = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_string = Some(b);
+            string_start = i + 1;
+        }
+    }
+    if in_string.is_none() {
+        return false;
+    }
+    let before = candidate[..string_start.saturating_sub(1)].trim_end();
+    let Some(before_paren) = before.strip_suffix('(') else {
+        return false;
+    };
+    let before_event = before_paren.trim_end();
+    let Some(event_prefix) = before_event.strip_suffix("Event") else {
+        return false;
+    };
+    if event_prefix
+        .chars()
+        .next_back()
+        .is_some_and(is_ascii_ident_char)
+    {
+        return false;
+    }
+    if detect_privileged_event_in_raw(event_prefix).is_some() {
+        return false;
+    }
+    let prefix = &candidate[string_start..];
+    !prefix.is_empty()
+        && A2UI_ALLOWED_MODEL_REPLY_ACTIONS
+            .iter()
+            .any(|allowed| allowed.starts_with(prefix))
+}
+
+enum HealFrame {
+    Paren {
+        name: String,
+        arg_index: usize,
+        current_kw: Option<String>,
+    },
+    Bracket,
+    Brace {
+        last_key: Option<String>,
+        expect_value: bool,
+    },
+}
+
+fn active_progressive_key(frames: &[HealFrame], data_binding_key: Option<&str>) -> Option<String> {
+    if let Some(frame) = frames.last() {
+        return match frame {
+            HealFrame::Brace {
+                last_key,
+                expect_value,
+            } => {
+                if *expect_value {
+                    last_key.clone()
+                } else {
+                    None
+                }
+            }
+            HealFrame::Paren {
+                name,
+                arg_index,
+                current_kw,
+            } => {
+                if let Some(kw) = current_kw {
+                    return Some(kw.clone());
+                }
+                if name == "Button" && *arg_index == 0 {
+                    return Some("label".to_string());
+                }
+                let sig = if name == "Event" {
+                    &["name", "context"][..]
+                } else if let Some(fn_name) = name.strip_prefix('?') {
+                    check_function_signature(fn_name)
+                } else {
+                    component_positional_signature(name)
+                };
+                sig.get(*arg_index).map(|s| (*s).to_string())
+            }
+            HealFrame::Bracket => {
+                if frames.len() == 1 {
+                    return data_binding_key.map(ToString::to_string);
+                }
+                None
+            }
+        };
+    }
+    data_binding_key.map(ToString::to_string)
+}
+
+fn heal_express_stream_source(
+    candidate: &str,
+    progressive_keys: &HashSet<String>,
+) -> Option<String> {
+    let bytes = candidate.as_bytes();
+    let mut frames: Vec<HealFrame> = Vec::new();
+    let mut i = 0usize;
+    let mut last_ident = String::new();
+    let mut in_string: Option<u8> = None;
+    let mut escape = false;
+    let mut data_binding_key: Option<String> = None;
+    let mut saw_equals_for_data = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(quote) = in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == quote {
+                in_string = None;
+            } else if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_string = Some(b);
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'/') => {
+                let start = i + 2;
+                let mut end = start;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[end],
+                        b'(' | b')'
+                            | b'['
+                            | b']'
+                            | b'{'
+                            | b'}'
+                            | b','
+                            | b'='
+                            | b':'
+                            | b';'
+                            | b'"'
+                            | b'\''
+                    )
+                {
+                    end += 1;
+                }
+                if frames.is_empty() && !saw_equals_for_data {
+                    let ptr = &candidate[start..end];
+                    let leaf = ptr.rsplit('/').next().unwrap_or(ptr);
+                    data_binding_key = (!leaf.is_empty()).then(|| leaf.to_string());
+                }
+                i = end;
+            }
+            b'(' => {
+                let name = std::mem::take(&mut last_ident);
+                frames.push(HealFrame::Paren {
+                    name,
+                    arg_index: 0,
+                    current_kw: None,
+                });
+                i += 1;
+            }
+            b')' => {
+                match frames.pop() {
+                    Some(HealFrame::Paren { .. }) => {}
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b'[' => {
+                last_ident.clear();
+                frames.push(HealFrame::Bracket);
+                i += 1;
+            }
+            b']' => {
+                match frames.pop() {
+                    Some(HealFrame::Bracket) => {}
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b'{' => {
+                last_ident.clear();
+                frames.push(HealFrame::Brace {
+                    last_key: None,
+                    expect_value: false,
+                });
+                i += 1;
+            }
+            b'}' => {
+                match frames.pop() {
+                    Some(HealFrame::Brace { .. }) => {}
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b',' => {
+                last_ident.clear();
+                match frames.last_mut() {
+                    Some(HealFrame::Paren {
+                        arg_index,
+                        current_kw,
+                        ..
+                    }) => {
+                        *arg_index += 1;
+                        *current_kw = None;
+                    }
+                    Some(HealFrame::Brace {
+                        last_key,
+                        expect_value,
+                    }) => {
+                        *last_key = None;
+                        *expect_value = false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(HealFrame::Brace {
+                    last_key,
+                    expect_value,
+                }) = frames.last_mut()
+                {
+                    if !last_ident.is_empty() {
+                        *last_key = Some(std::mem::take(&mut last_ident));
+                    }
+                    *expect_value = true;
+                }
+                i += 1;
+            }
+            b'=' => {
+                if let Some(HealFrame::Paren { current_kw, .. }) = frames.last_mut() {
+                    if !last_ident.is_empty() {
+                        *current_kw = Some(std::mem::take(&mut last_ident));
+                    }
+                } else if frames.is_empty() && data_binding_key.is_some() {
+                    saw_equals_for_data = true;
+                    last_ident.clear();
+                } else {
+                    last_ident.clear();
+                }
+                i += 1;
+            }
+            b'\n' | b';' => {
+                last_ident.clear();
+                if frames.is_empty() {
+                    data_binding_key = None;
+                    saw_equals_for_data = false;
+                }
+                i += 1;
+            }
+            b'?' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                last_ident = candidate[start..i].to_string();
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                last_ident = candidate[start..i].to_string();
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            _ => {
+                last_ident.clear();
+                i += 1;
+            }
+        }
+    }
+
+    let mut healed = candidate.to_string();
+    if let Some(quote) = in_string {
+        let active_key = active_progressive_key(&frames, data_binding_key.as_deref());
+        let is_progressive = active_key
+            .as_deref()
+            .is_some_and(|k| progressive_keys.contains(k));
+        if !is_progressive {
+            return None;
+        }
+        if escape {
+            healed.pop();
+        }
+        healed.push(quote as char);
+    }
+
+    for frame in frames.iter().rev() {
+        match frame {
+            HealFrame::Paren { .. } => healed.push(')'),
+            HealFrame::Bracket => healed.push(']'),
+            HealFrame::Brace { .. } => healed.push('}'),
+        }
+    }
+
+    Some(healed)
+}

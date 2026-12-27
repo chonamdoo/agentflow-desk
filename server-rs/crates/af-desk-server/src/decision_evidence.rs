@@ -42,14 +42,14 @@ pub const DECISION_EVIDENCE_GUIDANCE: &str = "Decision cards: when you offer the
 
 macro_rules! prose_guidance {
     ($evidence_tail:literal) => {
-        concat!("When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, ", $evidence_tail, " Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. If you emit an inline `choice_list` JSON block, attach `impact`, `pros`, `cons` (each with `evidence[]`), card-level `recommendation`, and `unverified` in the same schema; the host moves unsupported claims to [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.")
+        concat!("When you ask the user to choose between options, structure the message per option as: 영향 범위, 장점, 단점. End every claim with its evidence in backticks: `path:line`, `$ command -> output`, a measured value, ", $evidence_tail, " Put claims you could not verify under a separate [미확인] heading. Finish with one 추천 line naming the option, the reason, and its evidence; omit it if you have no evidence. When emitting an inline interactive card, use `<a2ui>...</a2ui>` Express (or the attached host MCP tool) instead of raw JSON blocks, keeping unsupported claims under [미확인]. Write only claims you can attach evidence to, and put the rest under the [미확인] heading.")
     };
 }
 
 pub const DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!("or a URL.");
 
 pub const SESSION_DECISION_EVIDENCE_PROSE_GUIDANCE: &str = prose_guidance!(
-    "a URL, or the user's exact words from this conversation as a quote (`conversation_ref` with `quote` in a `choice_list` block; add `messageId` only if you saw it in the conversation record)."
+    "a URL, or the user's exact words from this conversation as a quote (add `messageId` only if you saw it in the conversation record)."
 );
 
 pub const ROOM_MCP_PROPOSAL_EVIDENCE_GUIDANCE: &str = "Every option in `propose_next_actions` should carry evidence-backed `impact`, `pros`, and `cons`; put anything you could not verify in `unverified`.";

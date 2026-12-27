@@ -54,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 99);
+    assert_eq!(releases.len(), 100);
     let retired_ids = [
         "tdd",
         "solid-architecture-review",

@@ -318,43 +318,39 @@ confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("ch
         .first()?
         .create_surface
         .as_ref()?;
-    let mut legacy = serde_json::to_value(initial).ok()?;
-    legacy.as_object_mut()?.remove("surfaceId");
-    Some(legacy)
+    serde_json::to_value(initial).ok()
 }
 
 pub fn form_a2ui_surface(
     block: &Value,
 ) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
-    let Some(mut surface) = compile_form_a2ui_express("session-form", block)? else {
-        return Ok(None);
-    };
-    if let Some(obj) = surface.as_object_mut() {
-        obj.remove("surfaceId");
-    }
-    Ok(Some(surface))
+    compile_form_a2ui_express("session-form", block)
 }
 
 fn non_decision_a2ui_surface(
     kind: DecisionKind,
     block: &Value,
 ) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
-    let compiled = match kind {
+    match kind {
         DecisionKind::ToggleGroup => compile_toggle_group_a2ui_express("session-toggle", block),
         DecisionKind::Table => compile_table_a2ui_express("session-table", block),
         DecisionKind::PreviewCard => compile_preview_card_a2ui_express("session-preview", block),
         DecisionKind::ProgressGroup => {
             compile_progress_group_a2ui_express("session-progress", block)
         }
-        DecisionKind::ChoiceList | DecisionKind::Form => return Ok(None),
-    }?;
-    let Some(mut surface) = compiled else {
-        return Ok(None);
-    };
-    if let Some(obj) = surface.as_object_mut() {
-        obj.remove("surfaceId");
+        DecisionKind::ChoiceList | DecisionKind::Form => Ok(None),
     }
-    Ok(Some(surface))
+}
+
+pub const A2UI_EXPRESS_PROMPT_UNSHIP_TRIGGER: &str = "Remove when all configured provider CLIs emit valid v1.0 A2UI Express natively without host prompt synthesis.";
+
+pub fn maybe_a2ui_express_prompt_section(prompt: &str, class_b_off: bool) -> Option<String> {
+    if class_b_off || !af_skill_bundle::choice_card_request::requests_choice_card(prompt) {
+        return None;
+    }
+    Some(af_protocol::generate_a2ui_express_prompt_snippet(
+        af_protocol::A2UiCatalogProfile::CoreV1,
+    ))
 }
 
 fn cap_unverified_text(text: String) -> String {
@@ -3016,7 +3012,15 @@ root = Card(Column([
         let cb_blocks = build(checkbox_only_form);
         assert_eq!(cb_blocks.len(), 1);
         assert_eq!(cb_blocks[0]["block"]["kind"], "form");
-        assert!(cb_blocks[0].get("a2ui").is_none());
+        assert_eq!(cb_blocks[0]["a2ui"]["surfaceId"], "session-form");
+        assert_eq!(cb_blocks[0]["a2ui"]["catalogId"], A2UI_CATALOG_ID);
+        assert!(
+            cb_blocks[0]["a2ui"]["components"]
+                .as_array()
+                .expect("components")
+                .iter()
+                .any(|c| c["component"] == "CheckBox")
+        );
 
         let non_decision_doc = concat!(
             "```a2ui\n",

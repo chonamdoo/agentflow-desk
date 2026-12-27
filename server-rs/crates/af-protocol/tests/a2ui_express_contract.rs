@@ -2489,3 +2489,320 @@ fn r4_broken_json_key_nested_call_precedence_and_dedup_regressions() {
     let nested_res = resolve_a2ui_express_card(&nested_input, &opts);
     assert_ne!(nested_res.kind, A2UiFallbackKind::Rendered);
 }
+
+fn normalized_surface_tree(
+    surface: &af_protocol::A2UiCompiledSurface,
+    id: &str,
+) -> serde_json::Value {
+    let node = surface
+        .components
+        .iter()
+        .find(|c| c.id == id)
+        .expect("node exists");
+    let child = node
+        .child
+        .as_deref()
+        .map(|cid| normalized_surface_tree(surface, cid));
+    let children: Vec<serde_json::Value> = node
+        .children
+        .iter()
+        .map(|cid| normalized_surface_tree(surface, cid))
+        .collect();
+    json!({
+        "component": node.component,
+        "child": child,
+        "children": children,
+        "props": node.props,
+    })
+}
+
+#[test]
+fn prompt_generator_derives_all_catalog_contracts_compactly() {
+    use af_protocol::{
+        A2UI_ALLOWED_EXPRESSION_FUNCTIONS, A2UI_ALLOWED_MODEL_REPLY_ACTIONS,
+        A2UI_EXTENDED_CATALOG_COMPONENTS, generate_a2ui_express_prompt_snippet,
+    };
+
+    let core = generate_a2ui_express_prompt_snippet(A2UiCatalogProfile::CoreV1);
+    assert!(
+        core.len() < 1024,
+        "core prompt too large: {} bytes",
+        core.len()
+    );
+    assert!(!core.contains("$schema"));
+    assert!(!core.contains("\"type\":\"object\""));
+    for comp in A2UI_CORE_CATALOG_COMPONENTS {
+        assert!(core.contains(&format!("{comp}(")), "missing core {comp}");
+    }
+    for ext in A2UI_EXTENDED_CATALOG_COMPONENTS {
+        assert!(!core.contains(&format!("{ext}(")), "unexpected ext {ext}");
+    }
+    for func in A2UI_ALLOWED_EXPRESSION_FUNCTIONS {
+        assert!(core.contains(func), "missing fn {func}");
+    }
+    for action in A2UI_ALLOWED_MODEL_REPLY_ACTIONS {
+        assert!(core.contains(action), "missing action {action}");
+    }
+    for rejected in A2UI_REJECTED_CATALOG_COMPONENTS {
+        assert!(core.contains(rejected), "missing rejected {rejected}");
+    }
+    let start = core.find("<a2ui>$").expect("embedded example start");
+    let end =
+        core[start..].find("</a2ui>").expect("embedded example end") + start + "</a2ui>".len();
+    let example = &core[start..end];
+    compile_a2ui_express(example, &A2UiCompileOptions::default()).expect("example compiles");
+
+    let ext = generate_a2ui_express_prompt_snippet(A2UiCatalogProfile::ExtendedV1);
+    for comp in A2UI_EXTENDED_CATALOG_COMPONENTS {
+        assert!(ext.contains(&format!("{comp}(")), "missing ext {comp}");
+    }
+}
+
+#[test]
+fn decompile_round_trips_all_17_core_components_nested_data_events_and_v091() {
+    use af_protocol::decompile_a2ui_wire_to_express;
+
+    let express = r#"
+<a2ui>
+  $/note = ""
+  $/agree = false
+  $/volume = 50
+  $/choice = "a"
+  $/when = "2026-12-28"
+  $/progress = 60
+  $/meta = {
+    carrier: "Nara",
+    tags: ["fast", "safe"],
+    nested: { ok: true, empty: {}, count: 3, missing: null }
+  }
+  $/escape = "literal \u003c/a2ui> tag"
+  shared = Divider("horizontal")
+  root = Card(
+    Column([
+      Row([
+        Text(?formatString("Hi ${who} ${/meta/carrier}", who="Owner"), "h2"),
+        Icon("info", "sm")
+      ], "center", "spaceBetween"),
+      List([
+        Text($/escape, _, "bold"),
+        Image("https://example.com/a.png", "preview", "cover"),
+        Video("https://example.com/v.mp4", "demo"),
+        AudioPlayer("https://example.com/a.mp3", "clip")
+      ], "vertical"),
+      shared,
+      TextField("Memo", $/note, "shortText", "Type note"),
+      CheckBox("Accept terms", $/agree),
+      Slider($/volume, 0, 100, 5, "Volume"),
+      ChoicePicker([
+        { id: "a", label: "Alpha" },
+        { id: "b", label: "Beta" }
+      ], $/choice, "Option"),
+      DateTimeInput($/when, true, false, "Date"),
+      ProgressBar($/progress, "Status", 100),
+      shared,
+      Button(
+        Text(?pluralize($/meta/nested/count, zero="None", one="One", other="Submit")),
+        action=Event("card.reply", {
+          note: $/note,
+          choice: $/choice,
+          nested: { list: [1, 2], flag: true }
+        })
+      )
+    ])
+  )
+</a2ui>
+"#;
+
+    let opts = A2UiCompileOptions::for_untrusted_model("roundtrip-17");
+    let first = compile_a2ui_express(express, &opts).expect("compile original");
+    let wire = first.to_wire_json_messages();
+    let decompiled = decompile_a2ui_wire_to_express(&wire).expect("decompile v1 wire");
+    assert!(decompiled.starts_with("<a2ui>\n"));
+    assert!(decompiled.ends_with("\n</a2ui>"));
+    assert!(decompiled.contains("action=Event(\"card.reply\""));
+    assert!(decompiled.contains("$/note"));
+    assert!(decompiled.contains("?formatString("));
+    assert!(decompiled.contains("?pluralize("));
+    assert!(decompiled.contains("\\u003c/a2ui>"));
+
+    let mut seen_components: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for node in &first.components {
+        seen_components.insert(node.component.as_str());
+    }
+    for comp in A2UI_CORE_CATALOG_COMPONENTS {
+        assert!(seen_components.contains(comp), "test missing {comp}");
+    }
+
+    let second = compile_a2ui_express(&decompiled, &opts).expect("recompile decompiled");
+    assert_eq!(first.data_model, second.data_model);
+    assert_eq!(
+        normalized_surface_tree(&first, &first.root),
+        normalized_surface_tree(&second, &second.root)
+    );
+    let decompiled_again =
+        decompile_a2ui_wire_to_express(&second.to_wire_json_messages()).expect("decompile 2");
+    assert_eq!(decompiled, decompiled_again);
+
+    let v091 = vec![
+        json!({
+            "version": "0.9.1",
+            "createSurface": { "surfaceId": "v091-rt", "root": "root" }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateComponents": {
+                "surfaceId": "v091-rt",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["lbl", "btn"] },
+                    { "id": "lbl", "component": "Text", "text": { "@path": "/msg" } },
+                    { "id": "btn", "component": "Button", "label": "Continue", "action": { "event": { "name": "choice.submit", "context": { "pick": { "@path": "/pick" } } } } }
+                ]
+            }
+        }),
+        json!({
+            "version": "0.9.1",
+            "updateDataModel": { "surfaceId": "v091-rt", "value": { "msg": "Ready", "pick": "x" } }
+        }),
+    ];
+    let v091_express = decompile_a2ui_wire_to_express(&v091).expect("decompile v0.9.1");
+    let v091_recompiled = compile_a2ui_express(&v091_express, &opts).expect("compile v0.9.1 dsl");
+    assert_eq!(
+        v091_recompiled.data_model,
+        json!({ "msg": "Ready", "pick": "x" })
+    );
+    assert_eq!(
+        v091_recompiled.wire_format,
+        A2UiWireFormat::V1BundledCreateSurface
+    );
+
+    let hostile = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "bad",
+            "root": "root",
+            "components": [{ "id": "root", "component": "Tabs" }]
+        }
+    })];
+    assert_eq!(
+        decompile_a2ui_wire_to_express(&hostile)
+            .expect_err("hostile wire rejected")
+            .code,
+        A2UiRejectionCode::RejectedCatalogComponent
+    );
+}
+
+#[test]
+fn express_stream_heals_progressive_strings_interleaves_prose_and_fails_closed() {
+    use af_protocol::{
+        A2UiExpressStream, A2UiFallbackKind, A2UiStreamPart, open_a2ui_express_stream,
+    };
+
+    let opts = A2UiCompileOptions::for_untrusted_model("stream-1");
+    let mut stream = open_a2ui_express_stream(opts.clone(), None);
+    let mut prose = String::new();
+    let mut partials = Vec::new();
+    let mut completes = Vec::new();
+
+    for chunk in [
+        "앞 설명 ",
+        "<a2",
+        "ui>\n$/s = \"\"\nroot = Card(Column([Text(\"안녕",
+        "하세요\"), Button(\"계",
+        "속\", action=Event(\"choice.sub",
+        "mit\", {selected: $/s}))]))\n</a2",
+        "ui> 뒷 설명\n```text\n<a2ui>root = Text(\"literal\")</a2ui>\n```\n",
+    ] {
+        for part in stream.push_chunk(chunk) {
+            match part {
+                A2UiStreamPart::TextDelta(t) => prose.push_str(&t),
+                A2UiStreamPart::SurfaceSnapshot {
+                    complete: false,
+                    surface,
+                    ..
+                } => partials.push(surface),
+                A2UiStreamPart::SurfaceSnapshot {
+                    complete: true,
+                    surface,
+                    ..
+                } => completes.push(surface),
+                A2UiStreamPart::BlockFallback { fallback, .. } => {
+                    panic!("unexpected fallback: {fallback:?}");
+                }
+            }
+        }
+    }
+    for part in stream.finish() {
+        match part {
+            A2UiStreamPart::TextDelta(t) => prose.push_str(&t),
+            other => panic!("unexpected finish part: {other:?}"),
+        }
+    }
+
+    assert!(prose.starts_with("앞 설명 "));
+    assert!(prose.contains(" 뒷 설명"));
+    assert!(prose.contains("<a2ui>root = Text(\"literal\")</a2ui>"));
+    assert!(
+        partials.iter().any(|s| s
+            .evaluated_display
+            .values()
+            .any(|m| m.get("text").map(String::as_str) == Some("안녕"))),
+        "expected healed Korean partial snapshot"
+    );
+    assert!(
+        !partials.iter().any(|s| s.components.iter().any(|c| {
+            c.props
+                .get("action")
+                .and_then(|a| a.get("event"))
+                .and_then(|e| e.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("choice.sub")
+        })),
+        "non-progressive Event name must not emit healed partial"
+    );
+    assert_eq!(completes.len(), 1);
+    assert!(
+        completes[0]
+            .evaluated_display
+            .values()
+            .any(|m| m.get("text").map(String::as_str) == Some("안녕하세요"))
+    );
+
+    let mut hostile_stream =
+        A2UiExpressStream::new(opts.clone(), A2UiExpressStream::default_progressive_keys());
+    let mut fallbacks = Vec::new();
+    let mut hostile_snapshots = 0usize;
+    for chunk in ["<a2ui>\nroot = Card(Tabs(Text(\"x\")))", "\n</a2ui>"] {
+        for part in hostile_stream.push_chunk(chunk) {
+            match part {
+                A2UiStreamPart::BlockFallback { fallback, .. } => fallbacks.push(fallback),
+                A2UiStreamPart::SurfaceSnapshot { .. } => hostile_snapshots += 1,
+                A2UiStreamPart::TextDelta(_) => {}
+            }
+        }
+    }
+    assert!(hostile_stream.finish().is_empty());
+    assert_eq!(hostile_snapshots, 0);
+    assert_eq!(fallbacks.len(), 1);
+    assert_eq!(fallbacks[0].kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        fallbacks[0].rejection_code,
+        Some(A2UiRejectionCode::RejectedCatalogComponent)
+    );
+
+    let mut unclosed_stream = open_a2ui_express_stream(opts, None);
+    let _ = unclosed_stream.push_chunk("<a2ui>\nroot = Card(Text(\"절반만 도착");
+    let finished = unclosed_stream.finish();
+    assert_eq!(finished.len(), 1);
+    match &finished[0] {
+        A2UiStreamPart::BlockFallback { fallback, .. } => {
+            assert_eq!(fallback.kind, A2UiFallbackKind::MalformedPlainText);
+            assert_eq!(
+                fallback.rejection_code,
+                Some(A2UiRejectionCode::UnclosedTag)
+            );
+            assert!(fallback.text.contains("절반만 도착"));
+        }
+        other => panic!("expected unclosed fallback, got {other:?}"),
+    }
+}

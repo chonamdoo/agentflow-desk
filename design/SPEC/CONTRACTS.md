@@ -3197,7 +3197,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
      앱은 `comparison`·`progress` 막대를 그릴 때 `dataModel.report.items[]`와 `barBps[]`만 사용하며 `block.rows` 문자열에서 숫자를 다시 파싱하지 않는다.
    - **표시 순서·묶기·혼합 금지·구버전 대체.** `report.v1` 블록은 답변 본문 **위**에 표시한다. 도구 호출 1회가 만든 1~4개 블록은 화면에서 하나의 보고서 묶음으로 보여 준다. MVP에서는 한 답변에 보고서와 결정 카드를 섞지 않으며, 보고서 전용 턴은 `fenceIndex`를 0부터 연속 발급하고 본문 펜스 제거 대상에서 제외한다(모델이 같은 답변에 별도 A2UI 결정 블록을 작성하면 기존 결정 경로를 우선한다). 알 수 없는 `presentation`(예: `report.v2`)이나 알 수 없는 `role`을 받은 앱은 메시지를 버리거나 크래시하지 않고 `block.kind: "table"` 일반 표와 본문 문장으로 안전하게 대체한다. `presentation`이 `"report."`로 시작하면 대체 표도 본문 **위**에 배치하고, `presentation`이 없는 기존·결정 블록은 기존 위치 규칙(펜스 위치 또는 본문 아래)을 따른다.
-6. **인라인 시각 보고서 보안·오류 코드·재생·Class A/B 경계 (D17 S0).**
+10. **인라인 시각 보고서 보안·오류 코드·재생·Class A/B 경계 (D17 S0).**
    - **허용 금지 요소.** 실행 가능한 HTML·CSS·JS, 모델이 지정한 외부 URL·이미지·파일 경로, 보고서 내부 버튼·입력·이벤트·제출 콜백을 허용하지 않는다(각 0건). 위조 필드(`surfaceTrust`, `trustLevel`, `approvalId`, `approvalToken`, `action`, `status` 등), 승인·병합·설치·권한 화면 모방, 공식 비용·토큰 계량 모방은 즉시 차단한다.
    - **일반 데이터 셀 오탐 방지.** `authority_mimicry` 검사는 제목·권한 표시·동작 모방과 일반 데이터 문구를 구분한다. 일반 표 셀이나 라벨의 평범한 `"확인"` 같은 단어만으로 정상 보고서를 일괄 차단하지 않는다.
    - **검증 우선순위.** 먼저 실패한 항목의 오류 코드 1건을 반환한다: ① 기능 표지·턴 상태(`capability_unavailable` → `turn_closed`) → ② 전체 compact UTF-8 입력 16 KiB 상한(`report_too_large`, 셀·필드 개별 검사보다 먼저 수행) → ③ 재시도 소진(`report_retry_limit_exceeded`) → ④ JSON 구문·중복 키·`version`·알 수 없는 키·필수 필드·빈 보고서(`invalid_report`) 및 위조 권한 필드(`authority_mimicry`) → ⑤ 비밀정보·권한 화면 모방(`sensitive_content` → `authority_mimicry`) → ⑥ 섹션별 수치·교차 필드(`invalid_progress` / `invalid_comparison` / `invalid_table` / `invalid_report`) → ⑦ 동일 턴 중복 내용(`report_already_staged`) → ⑧ Express 컴파일·카탈로그 검증(`report_compile_failed`) 및 컴파일 결과 96 KiB 초과(`report_too_large`).
