@@ -174,6 +174,29 @@ impl SendOutbox {
         Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection }), None))
     }
 
+    pub fn record_preserved_with_failure(
+        &mut self,
+        origin: Origin,
+        text: String,
+        failure: SendFailure,
+    ) -> Option<u64> {
+        if text.trim().is_empty() && failure.reason().trim().is_empty() {
+            return None;
+        }
+        let content = Arc::new(SendContent {
+            text: gpui::SharedString::from(text),
+            files: Vec::new(),
+            start: None,
+            model_selection: None,
+        });
+        let intent = self.enqueue(origin, content, None);
+        let id = intent.id;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.failure = Some(failure);
+        }
+        Some(id)
+    }
+
     fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>, recall: Option<desk_protocol::recall::RecallSelection>) -> Arc<SendIntent> {
         self.next_request += 1;
         let intent = Arc::new(SendIntent {
