@@ -79,7 +79,9 @@ class SessionDerivedActionsTest {
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(effectiveAutonomy = "read_only")))
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(autonomy = "read_only")))
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(afRun = "run-1")))
+        assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession().copy(sessionId = "af:run-1")))
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(forkKind = "side_chat")))
+        assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(forkKind = "review")))
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(sessionMode = "ideation")))
         assertNotNull(SessionRestoreGate.blockReasonKo(MobileScope.MOBILE_STANDARD.wire, fullCaps, false, codingSession(worktreeRemovedAt = "2026-12-01T00:00:00Z")))
 
@@ -132,6 +134,9 @@ class SessionDerivedActionsTest {
                 SessionDto(id = "c1", sessionMode = "code"),
                 SessionDto(id = "a1", sessionMode = "general", archivedAt = "2026-12-01T00:00:00Z"),
                 SessionDto(id = "sc1", sessionMode = "general", forkedFrom = SessionForkedFromDto(kind = "side_chat")),
+                SessionDto(id = "af:1", sessionMode = "general"),
+                SessionDto(id = "ar1", sessionMode = "general", afRun = "run-1"),
+                SessionDto(id = "pm1", sessionMode = "general", role = "pm"),
             ),
         )
         assertEquals(listOf("e2", "e1"), everyday.map { it.sessionId })
@@ -192,11 +197,35 @@ class SessionDerivedActionsTest {
             assertEquals("""{"target":"note"}""", promoteReq.body.readUtf8())
             assertEquals("idea.md", promoted.fileName)
 
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"db_error","message":"boom"}}"""))
+            val listErr = repo.sessionCheckpoints(current, "s1")
+            assertTrue(listErr.isFailure)
+            assertEquals("체크포인트 목록을 불러오지 못했습니다: boom", listErr.exceptionOrNull()?.message)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(403).setBody(""))
+            val list403 = repo.sessionCheckpoints(current, "s1")
+            assertTrue(list403.isFailure)
+            assertEquals("보기 전용 연결에서는 체크포인트 목록을 볼 수 없어요.", list403.exceptionOrNull()?.message)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(403).setBody("forbidden"))
+            val restore403 = repo.restoreSessionFiles(current, "s1", SessionRestoreRequest.forIndex(0))
+            assertTrue(restore403.isFailure)
+            assertEquals("보기 전용 연결에서는 파일을 되돌릴 수 없어요.", restore403.exceptionOrNull()?.message)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setResponseCode(403).setBody(""))
+            val promote403 = repo.promoteSession(current, "e1", SessionPromoteRequest(SessionPromoteTarget.NOTE))
+            assertTrue(promote403.isFailure)
+            assertEquals("보기 전용 연결에서는 생각 메모를 서버에 저장할 수 없어요.", promote403.exceptionOrNull()?.message)
+            server.takeRequest()
+
             val reader = current.copy(scope = MobileScope.MOBILE_READONLY.wire)
             hosts.activeProfile.value = reader
             assertTrue(repo.restoreSessionFiles(reader, "s1", SessionRestoreRequest.forIndex(0)).isFailure)
             assertTrue(repo.promoteSession(reader, "e1", SessionPromoteRequest(SessionPromoteTarget.NOTE)).isFailure)
-            assertEquals(4, server.requestCount)
+            assertEquals(8, server.requestCount)
         }
     }
 }

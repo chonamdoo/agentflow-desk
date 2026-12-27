@@ -135,7 +135,8 @@ class WorkspaceRepository @Inject constructor(
         if (!response.isSuccessful) {
             if (response.code() == 401) throw UnauthorizedSessionException()
             val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
-            throw Rejected(SessionRestoreGate.errorMessageKo(detail?.code, detail?.message))
+            val code = detail?.code?.takeIf { it.isNotBlank() } ?: if (response.code() == 403) "forbidden" else null
+            throw Rejected(SessionRestoreGate.listErrorMessageKo(code, detail?.message))
         }
         val body = response.body() ?: throw Rejected("체크포인트 목록을 받지 못했습니다.")
         SessionDerivedActionMapper.mapCheckpoints(id, body.checkpoints)
@@ -160,7 +161,8 @@ class WorkspaceRepository @Inject constructor(
         if (!response.isSuccessful) {
             if (response.code() == 401) throw UnauthorizedSessionException()
             val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
-            throw Rejected(SessionRestoreGate.errorMessageKo(detail?.code, detail?.message))
+            val code = detail?.code?.takeIf { it.isNotBlank() } ?: if (response.code() == 403) "forbidden" else null
+            throw Rejected(SessionRestoreGate.errorMessageKo(code, detail?.message))
         }
         val payload = response.body() ?: throw Rejected("되돌리기 결과를 받지 못했습니다.")
         SessionDerivedActionMapper.mapRestoreOutcome(payload)
@@ -183,7 +185,8 @@ class WorkspaceRepository @Inject constructor(
         if (!response.isSuccessful) {
             if (response.code() == 401) throw UnauthorizedSessionException()
             val detail = response.errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }?.let(::parseRawApiError)
-            throw Rejected(SessionPromoteGate.errorMessageKo(detail?.code, detail?.message))
+            val code = detail?.code?.takeIf { it.isNotBlank() } ?: if (response.code() == 403) "forbidden" else null
+            throw Rejected(SessionPromoteGate.errorMessageKo(code, detail?.message))
         }
         val payload = response.body() ?: throw Rejected("저장된 파일 경로를 확인하지 못했어요. 다시 시도해 주세요.")
         SessionDerivedActionMapper.mapPromoteOutcome(request.target, payload)

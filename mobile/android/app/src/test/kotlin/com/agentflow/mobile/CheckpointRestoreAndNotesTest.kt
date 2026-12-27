@@ -213,7 +213,112 @@ class CheckpointRestoreAndNotesTest {
         compose.onNodeWithTag("project-note-delete").performClick()
         compose.onNodeWithText("삭제").performClick()
         compose.waitUntil(5_000) { saved.isEmpty() }
+        compose.onNodeWithText("메모를 지웠습니다").assertExists()
+        compose.onNodeWithText("저장했습니다").assertDoesNotExist()
         compose.onNodeWithTag("project-note-delete").assertIsNotEnabled()
+    }
+
+    @Test
+    fun checkpointRestoreRefetchesWhenTurnEndsOrRefreshKeyChanges() {
+        var fetchCount = 0
+        val fake = FakeWorkspace(
+            checkpointsProvider = { _, sid ->
+                fetchCount += 1
+                Result.success(listOf(SessionCheckpoint(sid, 1, "refs/1", "2222222bbbbbbb")))
+            },
+        )
+        var session by mutableStateOf(
+            ProjectSessionSummary("s1", "p1", "작업", "running", autonomy = "supervised", effectiveAutonomy = "supervised"),
+        )
+        var refreshKey by mutableStateOf(0)
+        val viewModel = vm(fake)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                CheckpointRestoreSection(
+                    host = ownerHost,
+                    workspace = viewModel,
+                    session = session,
+                    checkpointsAvailable = true,
+                    refreshKey = refreshKey,
+                )
+            }
+        }
+        compose.onNodeWithTag("checkpoint-restore-blocked-note").assertExists()
+        assertEquals(0, fetchCount)
+
+        session = session.copy(status = "idle", updatedAt = "2026-12-28T01:00:00Z")
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasTestTag("checkpoint-item-1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(1, fetchCount)
+
+        refreshKey += 1
+        compose.waitForIdle()
+        compose.waitUntil(5_000) {
+            compose.waitForIdle()
+            fetchCount == 2
+        }
+    }
+
+    @Test
+    fun promoteSectionShowsSingleTitleRetriesFailureSkipsDuplicateSnapshotAndFailsClosed() {
+        var contextCalls = 0
+        val everyday = ProjectSessionSummary("e1", "", "아이디어 메모", "idle", sessionMode = "ideation")
+        val fake = FakeWorkspace(
+            contextProvider = {
+                contextCalls += 1
+                if (contextCalls == 1) {
+                    Result.failure(IllegalStateException("임시 오류"))
+                } else {
+                    Result.success(
+                        SessionDerivedContext(
+                            capabilities = SessionDerivedCapabilities(supportsCheckpoints = true, supportsPromote = true),
+                            everydaySessions = listOf(everyday),
+                        ),
+                    )
+                }
+            },
+        )
+        val viewModel = vm(fake)
+        var useSnapshot by mutableStateOf(false)
+        var currentHost by mutableStateOf(ownerHost)
+        var uiScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspacePromoteSection(
+                    host = currentHost,
+                    workspace = viewModel,
+                    scope = uiScope,
+                    online = true,
+                    promoteAvailable = if (useSnapshot) true else null,
+                    everydaySessions = if (useSnapshot) listOf(everyday) else null,
+                )
+            }
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasTestTag("project-promote-load-failed")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("다시 시도").performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasTestTag("project-promote-target-title")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("대상 대화: 아이디어 메모").assertExists()
+        assertEquals(2, contextCalls)
+
+        useSnapshot = true
+        currentHost = ownerHost.copy(pairedAtEpochMs = 2L)
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasTestTag("project-promote-target-title")).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(2, contextCalls)
+
+        currentHost = ownerHost.copy(scope = MobileScope.MOBILE_READONLY.wire, pairedAtEpochMs = 3L)
+        uiScope = MobileScope.MOBILE_STANDARD.wire
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasTestTag("project-promote-blocked-note")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("보기 전용 연결에서는 생각 메모를 서버에 저장할 수 없어요.", substring = true).assertExists()
+        assertEquals(2, contextCalls)
     }
 
     @Test

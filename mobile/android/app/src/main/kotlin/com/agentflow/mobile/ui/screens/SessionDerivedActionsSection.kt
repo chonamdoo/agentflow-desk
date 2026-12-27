@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,6 +64,18 @@ private sealed interface PromoteContextState {
     data class Failed(val reason: String) : PromoteContextState
 }
 
+private fun resolveEffectiveScope(hostScope: String?, uiScope: String?): String {
+    val hostResolved = MobileScope.fromWire(hostScope)
+    val uiResolved = MobileScope.fromWire(uiScope)
+    return when {
+        hostResolved == MobileScope.MOBILE_READONLY || uiResolved == MobileScope.MOBILE_READONLY ->
+            MobileScope.MOBILE_READONLY.wire
+        hostResolved != MobileScope.MOBILE_STANDARD || uiResolved != MobileScope.MOBILE_STANDARD ->
+            "unknown"
+        else -> MobileScope.MOBILE_STANDARD.wire
+    }
+}
+
 @Composable
 internal fun CheckpointRestoreSection(
     host: HostProfile,
@@ -70,6 +83,7 @@ internal fun CheckpointRestoreSection(
     session: ProjectSessionSummary,
     isDisconnected: Boolean = false,
     checkpointsAvailable: Boolean? = null,
+    refreshKey: Int = 0,
     onRestored: () -> Unit = {},
 ) {
     val scopeKey = remember(
@@ -84,28 +98,46 @@ internal fun CheckpointRestoreSection(
     }
     val currentScopeKey by rememberUpdatedState(scopeKey)
     val currentSession by rememberUpdatedState(session)
+    val currentOnRestored by rememberUpdatedState(onRestored)
     val coroutine = rememberCoroutineScope()
+    val generation = remember { mutableIntStateOf(0) }
     var capabilities by remember(scopeKey, checkpointsAvailable) {
         mutableStateOf(checkpointsAvailable?.let { SessionDerivedCapabilities(supportsCheckpoints = it) })
     }
     var loadState by remember(scopeKey) { mutableStateOf<CheckpointsState>(CheckpointsState.Loading) }
     var refreshNonce by remember(scopeKey) { mutableIntStateOf(0) }
-    var generation by remember(scopeKey) { mutableIntStateOf(0) }
     var pending by remember(scopeKey) { mutableStateOf<SessionCheckpoint?>(null) }
     var restoring by remember(scopeKey) { mutableStateOf(false) }
     var notice by remember(scopeKey) { mutableStateOf<ActionNotice?>(null) }
 
-    LaunchedEffect(scopeKey, isDisconnected, checkpointsAvailable, refreshNonce) {
+    DisposableEffect(scopeKey) {
+        onDispose { generation.intValue += 1 }
+    }
+
+    val resolvedCaps = checkpointsAvailable?.let { SessionDerivedCapabilities(supportsCheckpoints = it) } ?: capabilities
+    val blockReason = resolvedCaps?.let { SessionRestoreGate.blockReasonKo(host.scope, it, isDisconnected, session) }
+    val isBlocked = blockReason != null
+
+    LaunchedEffect(
+        scopeKey,
+        isDisconnected,
+        checkpointsAvailable,
+        isBlocked,
+        session.status,
+        session.updatedAt,
+        refreshNonce,
+        refreshKey,
+    ) {
         val capturedScopeKey = scopeKey
         val capturedSessionId = session.sessionId
         if (isDisconnected) {
             loadState = CheckpointsState.Failed("서버 연결이 끊겨 파일을 되돌릴 수 없어요.")
             return@LaunchedEffect
         }
-        loadState = CheckpointsState.Loading
-        val resolvedCaps = if (checkpointsAvailable != null) {
+        val activeCaps = if (checkpointsAvailable != null) {
             SessionDerivedCapabilities(supportsCheckpoints = checkpointsAvailable)
         } else {
+            loadState = CheckpointsState.Loading
             val ctxResult = workspace.sessionDerivedContext(host)
             if (currentScopeKey != capturedScopeKey) return@LaunchedEffect
             val ctx = ctxResult.getOrNull()
@@ -118,12 +150,12 @@ internal fun CheckpointRestoreSection(
             }
             ctx.capabilities
         }
-        capabilities = resolvedCaps
-        val block = SessionRestoreGate.blockReasonKo(host.scope, resolvedCaps, isDisconnected, session)
-        if (block != null) {
+        capabilities = activeCaps
+        if (SessionRestoreGate.blockReasonKo(host.scope, activeCaps, isDisconnected, currentSession) != null) {
             loadState = CheckpointsState.Ready(emptyList())
             return@LaunchedEffect
         }
+        loadState = CheckpointsState.Loading
         val cpResult = workspace.sessionCheckpoints(host, capturedSessionId)
         if (currentScopeKey != capturedScopeKey) return@LaunchedEffect
         loadState = cpResult.fold(
@@ -147,13 +179,13 @@ internal fun CheckpointRestoreSection(
             )
             return
         }
-        val block = SessionRestoreGate.blockReasonKo(host.scope, capabilities, isDisconnected, currentSession)
+        val block = SessionRestoreGate.blockReasonKo(host.scope, resolvedCaps, isDisconnected, currentSession)
         if (block != null) {
             pending = null
             notice = ActionNotice(title = "복구 오류", detail = block, isError = true)
             return
         }
-        val capturedGeneration = ++generation
+        val capturedGeneration = ++generation.intValue
         val capturedScopeKey = scopeKey
         val capturedSessionId = checkpoint.sessionId
         pending = null
@@ -166,7 +198,7 @@ internal fun CheckpointRestoreSection(
                     sessionId = capturedSessionId,
                     request = SessionRestoreRequest.forIndex(checkpoint.index),
                 )
-                if (currentScopeKey != capturedScopeKey || generation != capturedGeneration) return@launch
+                if (currentScopeKey != capturedScopeKey || generation.intValue != capturedGeneration) return@launch
                 result.onSuccess { outcome ->
                     notice = ActionNotice(
                         title = "복구 완료",
@@ -174,7 +206,7 @@ internal fun CheckpointRestoreSection(
                         isError = false,
                     )
                     refreshNonce++
-                    onRestored()
+                    currentOnRestored()
                 }.onFailure { error ->
                     notice = ActionNotice(
                         title = "복구 오류",
@@ -185,7 +217,7 @@ internal fun CheckpointRestoreSection(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                if (currentScopeKey == capturedScopeKey && generation == capturedGeneration) {
+                if (currentScopeKey == capturedScopeKey && generation.intValue == capturedGeneration) {
                     restoring = false
                 }
             }
@@ -198,12 +230,6 @@ internal fun CheckpointRestoreSection(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         SectionLabel("체크포인트 되돌리기")
-        val resolvedCaps = capabilities
-        val blockReason = if (resolvedCaps != null) {
-            SessionRestoreGate.blockReasonKo(host.scope, resolvedCaps, isDisconnected, session)
-        } else {
-            null
-        }
         when {
             isDisconnected -> {
                 NaraNote(
@@ -314,10 +340,10 @@ internal fun WorkspacePromoteSection(
     workspace: WorkspaceViewModel,
     scope: String,
     online: Boolean,
+    promoteAvailable: Boolean? = null,
+    everydaySessions: List<ProjectSessionSummary>? = null,
 ) {
-    val effectiveScope = remember(host.scope, scope) {
-        if (MobileScope.fromWire(scope) == MobileScope.fromWire(host.scope)) host.scope else scope
-    }
+    val effectiveScope = remember(host.scope, scope) { resolveEffectiveScope(host.scope, scope) }
     val scopeKey = remember(
         host.id,
         host.baseUrl,
@@ -330,15 +356,28 @@ internal fun WorkspacePromoteSection(
     }
     val currentScopeKey by rememberUpdatedState(scopeKey)
     val coroutine = rememberCoroutineScope()
+    val generation = remember { mutableIntStateOf(0) }
+    var refreshNonce by remember(scopeKey) { mutableIntStateOf(0) }
     var contextState by remember(scopeKey) { mutableStateOf<PromoteContextState>(PromoteContextState.Loading) }
     var selectedSessionId by remember(scopeKey) { mutableStateOf<String?>(null) }
-    var generation by remember(scopeKey) { mutableIntStateOf(0) }
     var activeTarget by remember(scopeKey) { mutableStateOf<SessionPromoteTarget?>(null) }
     var notice by remember(scopeKey) { mutableStateOf<ActionNotice?>(null) }
 
-    LaunchedEffect(scopeKey) {
+    DisposableEffect(scopeKey) {
+        onDispose { generation.intValue += 1 }
+    }
+
+    LaunchedEffect(scopeKey, promoteAvailable, everydaySessions, refreshNonce) {
         if (!online) {
             contextState = PromoteContextState.Ready(SessionDerivedCapabilities(), emptyList())
+            return@LaunchedEffect
+        }
+        if (refreshNonce == 0 && promoteAvailable != null && everydaySessions != null) {
+            val caps = SessionDerivedCapabilities(supportsPromote = promoteAvailable)
+            if (selectedSessionId == null || everydaySessions.none { it.sessionId == selectedSessionId }) {
+                selectedSessionId = everydaySessions.firstOrNull()?.sessionId
+            }
+            contextState = PromoteContextState.Ready(caps, everydaySessions)
             return@LaunchedEffect
         }
         val capturedScopeKey = scopeKey
@@ -369,7 +408,7 @@ internal fun WorkspacePromoteSection(
             notice = ActionNotice(title = "저장하지 못했어요", detail = block, isError = true)
             return
         }
-        val capturedGeneration = ++generation
+        val capturedGeneration = ++generation.intValue
         val capturedScopeKey = scopeKey
         activeTarget = target
         notice = null
@@ -380,7 +419,7 @@ internal fun WorkspacePromoteSection(
                     sessionId = session.sessionId,
                     request = SessionPromoteRequest(target = target),
                 )
-                if (currentScopeKey != capturedScopeKey || generation != capturedGeneration) return@launch
+                if (currentScopeKey != capturedScopeKey || generation.intValue != capturedGeneration) return@launch
                 result.onSuccess { outcome ->
                     val (title, detail) = SessionPromoteGate.successMessageKo(outcome)
                     notice = ActionNotice(title = title, detail = detail, isError = false)
@@ -394,7 +433,7 @@ internal fun WorkspacePromoteSection(
             } catch (ce: CancellationException) {
                 throw ce
             } finally {
-                if (currentScopeKey == capturedScopeKey && generation == capturedGeneration) {
+                if (currentScopeKey == capturedScopeKey && generation.intValue == capturedGeneration) {
                     activeTarget = null
                 }
             }
@@ -419,6 +458,8 @@ internal fun WorkspacePromoteSection(
                     title = "승격 정보를 불러오지 못했어요",
                     reason = state.reason,
                     isError = true,
+                    actionLabel = "다시 시도",
+                    onAction = { refreshNonce++ },
                     modifier = Modifier.testTag("project-promote-load-failed"),
                 )
             }
@@ -444,6 +485,13 @@ internal fun WorkspacePromoteSection(
                                 }
                             },
                             modifier = Modifier.testTag("project-promote-session-picker"),
+                        )
+                    } else {
+                        Text(
+                            "대상 대화: ${selected.title.ifBlank { "제목 없는 대화" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AgentFlowTokens.colors.fg2,
+                            modifier = Modifier.testTag("project-promote-target-title"),
                         )
                     }
                     FlowRow(

@@ -13,6 +13,7 @@ internal data class NoteState(
     val text: String = "",
     val busy: Boolean = false,
     val saved: Boolean = false,
+    val deleted: Boolean = false,
     val failure: String? = null,
 )
 
@@ -32,7 +33,7 @@ internal class ProjectNoteEditor(
 
     fun edit(text: String) {
         val previous = mutable.value
-        if (!previous.busy && previous.original != null) mutable.value = previous.copy(text = text, saved = false)
+        if (!previous.busy && previous.original != null) mutable.value = previous.copy(text = text, saved = false, deleted = false)
     }
 
     fun save() {
@@ -49,13 +50,14 @@ internal class ProjectNoteEditor(
     }
 
     private fun submit(change: ProjectQuery.Note, previous: NoteState) {
-        mutable.value = previous.copy(busy = true, failure = null, saved = false)
+        mutable.value = previous.copy(busy = true, failure = null, saved = false, deleted = false)
         pending = scope.launch {
             val response = access(change)
             val stored = response.getOrNull() as? ProjectRecord.Note
+            val isDelete = change.text?.isEmpty() == true && previous.original.orEmpty().isNotEmpty()
             mutable.value = when {
                 stored == null -> previous.copy(failure = response.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "메모를 확인할 수 없습니다.")
-                change.text != null -> NoteState(stored.text, stored.text, saved = true)
+                change.text != null -> NoteState(stored.text, stored.text, saved = !isDelete, deleted = isDelete)
                 previous.original != null -> NoteState(stored.text, previous.text)
                 else -> NoteState(stored.text, stored.text)
             }

@@ -80,7 +80,11 @@ internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
                 minLines = 4,
                 maxLines = 8,
             )
-            if (state.saved) Text("저장했습니다")
+            if (state.deleted) {
+                Text("메모를 지웠습니다")
+            } else if (state.saved) {
+                Text("저장했습니다")
+            }
             if (writable) {
                 Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     TextButton(
@@ -186,6 +190,7 @@ internal fun SessionRecords(
                 workspace = workspace,
                 session = session,
                 checkpointsAvailable = checkpointsAvailable,
+                refreshKey = retry,
                 onRestored = { retry++ },
             )
         }

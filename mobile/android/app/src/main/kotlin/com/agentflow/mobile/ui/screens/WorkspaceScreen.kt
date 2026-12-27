@@ -440,7 +440,14 @@ internal fun WorkspaceScreen(
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
                                     else -> {
                                         WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
-                                        WorkspacePromoteSection(host, workspace, scope, online)
+                                        WorkspacePromoteSection(
+                                            host = host,
+                                            workspace = workspace,
+                                            scope = scope,
+                                            online = online,
+                                            promoteAvailable = snapshot.sessionsPromoteAvailable,
+                                            everydaySessions = snapshot.everydaySessions,
+                                        )
                                     }
                                 }
                             }

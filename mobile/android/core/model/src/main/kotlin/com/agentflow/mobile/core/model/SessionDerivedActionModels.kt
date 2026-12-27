@@ -171,8 +171,13 @@ object SessionRestoreGate {
         }
         if (session == null) return "확인할 대화를 선택하세요."
         if (session.isEverydayMode) return "Git 저장소가 없는 대화라 파일을 되돌릴 수 없어요."
-        if (!session.afRun.isNullOrBlank()) return "실행 관리 대화는 직접 되돌릴 수 없어요."
+        if (session.sessionId.startsWith("af:") || !session.afRun.isNullOrBlank()) {
+            return "실행 관리 대화는 직접 되돌릴 수 없어요."
+        }
         if (session.isSideChat) return "곁가지 대화에서는 파일을 되돌릴 수 없어요."
+        if (session.forkKind.equals("review", ignoreCase = true)) {
+            return "리뷰 대화에서는 파일을 되돌릴 수 없어요."
+        }
         if (session.isArchived) return "보관된 대화에서는 파일을 되돌릴 수 없어요."
         if (!session.worktreeRemovedAt.isNullOrBlank()) return "작업 폴더가 삭제되어 되돌릴 수 없어요."
         if (session.isActiveTurn || session.status.trim().lowercase() == "waiting") {
@@ -193,6 +198,19 @@ object SessionRestoreGate {
             else -> "파일 ${count}개를 되돌렸어요"
         }
         return if (outcome.lessonCaptureFailed) "$base (기록 저장은 실패했어요)" else base
+    }
+
+    fun listErrorMessageKo(code: String?, serverMessage: String?): String {
+        val normalized = code?.trim()?.lowercase()
+        val trimmed = serverMessage?.trim()?.takeIf { it.isNotEmpty() }
+        return when (normalized) {
+            "mobile_readonly", "readonly_forbidden", "mobile_scope_denied", "forbidden", "owner_required" ->
+                "보기 전용 연결에서는 체크포인트 목록을 볼 수 없어요."
+            "session_read_only", "session_archived", "turn_running",
+            "af_session_unsupported", "everyday_session_no_git", "not_a_git_repo", "worktree_removed", ->
+                errorMessageKo(normalized, trimmed)
+            else -> if (trimmed == null) "체크포인트 목록을 불러오지 못했습니다" else "체크포인트 목록을 불러오지 못했습니다: $trimmed"
+        }
     }
 
     fun errorMessageKo(code: String?, serverMessage: String?): String {

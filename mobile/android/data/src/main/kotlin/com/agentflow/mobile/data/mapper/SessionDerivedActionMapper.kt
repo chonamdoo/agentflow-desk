@@ -33,9 +33,14 @@ object SessionDerivedActionMapper {
         return sessions.mapNotNull { dto ->
             val archived = dto.archivedAt?.trim().orEmpty()
             val projectId = dto.projectId?.trim().orEmpty()
+            val afRun = (dto.afRun ?: dto.afRunCamel)?.trim().orEmpty()
+            val role = dto.role?.trim().orEmpty()
             if (archived.isNotEmpty() ||
                 dto.status.trim().equals("archived", ignoreCase = true) ||
                 projectId.isNotEmpty() ||
+                dto.id.startsWith("af:") ||
+                afRun.isNotEmpty() ||
+                (role.isNotEmpty() && !role.equals("agent", ignoreCase = true)) ||
                 dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
             ) {
                 return@mapNotNull null
