@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex};
+use af_desk_db::projection::{ProjectionPrShaLookup, ProjectionReader};
+use af_desk_db::write::{QaArtifactInput, is_valid_qa_commit_sha, new_uuid, sha256_lower_hex};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb,
     validate_usage_budget, validate_usage_percent, validate_usage_price,
@@ -3381,6 +3382,196 @@ fn parse_qa_attempt_segment(
     })
 }
 
+const QA_COMMIT_SHA_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum QaRequestCommitPlan {
+    Done(CreateQaRequestOutcome),
+    NeedsGitHead(String),
+}
+
+enum QaCommitShaError {
+    Unavailable(String),
+    Timeout,
+    SpawnFailed(String),
+}
+
+impl QaCommitShaError {
+    fn into_response(self, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+        match self {
+            Self::Unavailable(message) => json_error_opts(
+                StatusCode::CONFLICT,
+                "commit_sha_unavailable",
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Self::Timeout => json_error_opts(
+                StatusCode::GATEWAY_TIMEOUT,
+                "commit_sha_timeout",
+                "Timed out resolving git HEAD commit SHA for project",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Self::SpawnFailed(detail) => json_error_opts(
+                StatusCode::BAD_GATEWAY,
+                "commit_sha_resolution_failed",
+                &format!("Failed to execute git to resolve project HEAD: {detail}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        }
+    }
+}
+
+fn prepare_qa_request_body(
+    body: &mut Value,
+) -> Result<(String, Option<String>, bool), (&'static str, String)> {
+    let Some(obj) = body.as_object_mut() else {
+        return Err(("invalid_request", "Expected JSON object body".to_string()));
+    };
+    let project_id = obj
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ("invalid_request", "projectId is required".to_string()))?
+        .to_string();
+    let af_run = match obj.get("afRun") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(("invalid_request", "afRun must be a string".to_string()));
+        }
+    };
+    if af_run
+        .as_deref()
+        .is_some_and(|run| run.starts_with(af_desk_db::qa_oncall_repro::ONCALL_REPRO_AF_RUN_PREFIX))
+    {
+        return Err((
+            "invalid_request",
+            "afRun must be an af run id, not an on-call repro key".to_string(),
+        ));
+    }
+    let needs_server_sha = match obj.get("commitSha") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            obj.remove("commitSha");
+            true
+        }
+        Some(Value::String(s)) if is_valid_qa_commit_sha(s.trim()) => false,
+        Some(_) => {
+            return Err((
+                "invalid_request",
+                "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
+            ));
+        }
+    };
+    Ok((project_id, af_run, needs_server_sha))
+}
+
+async fn resolve_qa_git_head_sha(repo_path: &str) -> Result<String, QaCommitShaError> {
+    resolve_qa_git_head_sha_with_timeout(repo_path, QA_COMMIT_SHA_GIT_TIMEOUT).await
+}
+
+async fn resolve_qa_git_head_sha_with_timeout(
+    repo_path: &str,
+    timeout: Duration,
+) -> Result<String, QaCommitShaError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path is empty or invalid; cannot resolve commitSha".to_string(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path must be an absolute server directory; cannot resolve commitSha"
+                .to_string(),
+        ));
+    }
+    let canonical = tokio::fs::canonicalize(path).await.map_err(|_| {
+        QaCommitShaError::Unavailable(
+            "Project directory does not exist on server; cannot resolve commitSha".to_string(),
+        )
+    })?;
+    let meta = tokio::fs::metadata(&canonical).await.map_err(|_| {
+        QaCommitShaError::Unavailable(
+            "Project directory does not exist on server; cannot resolve commitSha".to_string(),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path is not a directory on server; cannot resolve commitSha".to_string(),
+        ));
+    }
+    let mut cmd = crate::git_env::git_tokio_command();
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.current_dir(&canonical)
+        .stdin(Stdio::null())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove(crate::config::TOKEN_ENV_VAR)
+        .kill_on_drop(true)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| QaCommitShaError::Timeout)?
+        .map_err(|err| QaCommitShaError::SpawnFailed(err.to_string()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        let message = if lower.contains("not a git repository") {
+            "Project path is not a git repository; cannot resolve commitSha".to_string()
+        } else if lower.contains("needed a single revision")
+            || lower.contains("unknown revision")
+            || lower.contains("ambiguous argument")
+        {
+            "Project git repository has no commits; cannot resolve commitSha".to_string()
+        } else {
+            let trimmed_err = stderr.trim();
+            if trimmed_err.is_empty() {
+                "Failed to resolve git HEAD commit SHA for project".to_string()
+            } else {
+                format!("Failed to resolve git HEAD commit SHA for project: {trimmed_err}")
+            }
+        };
+        return Err(QaCommitShaError::Unavailable(message));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !is_valid_qa_commit_sha(&sha) {
+        return Err(QaCommitShaError::Unavailable(
+            "Resolved git HEAD is not a valid non-zero commit SHA".to_string(),
+        ));
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
 async fn handle_qa(
     method: &Method,
     path: &str,
@@ -3453,25 +3644,119 @@ async fn handle_qa(
                 })
             }
             Method::POST => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let mut body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let (project_id, af_run, needs_server_sha) =
+                    match prepare_qa_request_body(&mut body) {
+                        Ok(parsed) => parsed,
+                        Err((code, message)) => {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                code,
+                                &message,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
                 let data_dir = ctx.data_dir.to_path_buf();
-                let res = run_db(ctx.db, move |db| {
-                    let project_visible = scope.project_filter(db)?;
-                    if body["projectId"]
-                        .as_str()
-                        .is_some_and(|project_id| !project_visible(project_id.trim()))
-                    {
+                let scope_first = scope.clone();
+                let project_id_first = project_id.clone();
+                let af_run_first = af_run.clone();
+                let body_first = body.clone();
+                let data_dir_first = data_dir.clone();
+                let plan = run_db(ctx.db, move |db| {
+                    let project_visible = scope_first.project_filter(db)?;
+                    if !project_visible(project_id_first.trim()) {
                         return Err(DbError::Forbidden {
                             code: "forbidden",
                             message: "Project access denied for QA request".to_string(),
                         });
                     }
-                    db.create_or_group_qa_request_with_projection(&body, &data_dir)
+                    if !needs_server_sha {
+                        return Ok(QaRequestCommitPlan::Done(
+                            db.create_or_group_qa_request_with_projection(
+                                &body_first,
+                                &data_dir_first,
+                            )?,
+                        ));
+                    }
+                    let project = match db.get_project(&project_id_first) {
+                        Ok(proj) => Some(proj),
+                        Err(DbError::NotFound { .. }) => None,
+                        Err(err) => return Err(err),
+                    };
+                    let project_path = project.as_ref().map(|proj| proj.path.as_str());
+                    match ProjectionReader::for_data_dir(&data_dir_first).lookup_pr_commit_sha(
+                        &project_id_first,
+                        project_path,
+                        af_run_first.as_deref(),
+                    )? {
+                        ProjectionPrShaLookup::Found(proj_sha) => {
+                            let mut resolved = body_first;
+                            if let Some(obj) = resolved.as_object_mut() {
+                                obj.insert("commitSha".to_string(), Value::String(proj_sha));
+                            }
+                            Ok(QaRequestCommitPlan::Done(
+                                db.create_or_group_qa_request(&resolved)?,
+                            ))
+                        }
+                        ProjectionPrShaLookup::NoPrForRun => {
+                            let run_label = af_run_first.as_deref().unwrap_or("");
+                            Err(DbError::Conflict {
+                                code: "pr_required",
+                                message: format!(
+                                    "No pull request commit SHA found in af projection for run '{run_label}'"
+                                ),
+                            })
+                        }
+                        ProjectionPrShaLookup::ProjectionUnavailable => {
+                            let Some(proj) = project else {
+                                return Err(DbError::NotFound {
+                                    code: "project_not_found",
+                                    message: format!(
+                                        "Project not found; cannot resolve commitSha for '{project_id_first}'"
+                                    ),
+                                });
+                            };
+                            if proj.archived_at.is_some() {
+                                return Err(DbError::Conflict {
+                                    code: "project_archived",
+                                    message: "Project is archived; cannot resolve commitSha"
+                                        .to_string(),
+                                });
+                            }
+                            Ok(QaRequestCommitPlan::NeedsGitHead(proj.path))
+                        }
+                    }
                 })
                 .await;
+                let res = match plan {
+                    Ok(QaRequestCommitPlan::Done(outcome)) => Ok(outcome),
+                    Ok(QaRequestCommitPlan::NeedsGitHead(project_path)) => {
+                        let resolved_sha = match resolve_qa_git_head_sha(&project_path).await {
+                            Ok(sha) => sha,
+                            Err(err) => return Some(err.into_response(ctx)),
+                        };
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.insert("commitSha".to_string(), Value::String(resolved_sha));
+                        }
+                        run_db(ctx.db, move |db| {
+                            let project_visible = scope.project_filter(db)?;
+                            if !project_visible(project_id.trim()) {
+                                return Err(DbError::Forbidden {
+                                    code: "forbidden",
+                                    message: "Project access denied for QA request".to_string(),
+                                });
+                            }
+                            db.create_or_group_qa_request_with_projection(&body, &data_dir)
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
                 Some(match res {
                     Ok(CreateQaRequestOutcome::Created(req)) => {
                         json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
