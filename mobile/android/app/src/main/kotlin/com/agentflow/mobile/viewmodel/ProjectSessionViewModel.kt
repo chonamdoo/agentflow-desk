@@ -1182,6 +1182,7 @@ class ProjectSessionViewModel internal constructor(
                                 turnStartedAtEpochMs = null,
                                 errorMessage = "다른 기기에서 삭제된 대화예요.",
                                 subagents = cleared,
+                                failoverNotice = null,
                             )
                             effectChannel.trySend("다른 기기에서 삭제된 대화예요.")
                         }

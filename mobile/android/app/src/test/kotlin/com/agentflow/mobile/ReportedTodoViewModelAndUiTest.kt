@@ -402,7 +402,7 @@ class ReportedTodoViewModelAndUiTest {
     )
 
     @Test
-    fun failoverNoticeStaysInItsOwnSessionAndClearsOnReconnectAndSwitch() = runTest(testDispatcher) {
+    fun failoverNoticeStaysInItsOwnSessionAndClearsOnReconnectSwitchAndDelete() = runTest(testDispatcher) {
         val realtime = FakeRealtimeRepo()
         val vm = ProjectSessionViewModel(repository = FakeSessionRepo(), realtimeRepository = realtime, idlePollIntervalMs = 60_000L)
         vm.openSession("s1", "Project")
@@ -430,6 +430,15 @@ class ReportedTodoViewModelAndUiTest {
         runCurrent()
         vm.openSession("s2", "Project")
         runCurrent()
+        assertNull(vm.state.value.failoverNotice)
+
+        val second = failover("session", "s2")
+        realtime.events.emit(second)
+        runCurrent()
+        assertEquals(second, vm.state.value.failoverNotice?.event)
+        realtime.events.emit(DeskRealtimeEvent.SessionDeleted(sessionId = "s2", projectId = null, timestampEpochMs = 3L))
+        runCurrent()
+        assertTrue(vm.state.value.isDeleted)
         assertNull(vm.state.value.failoverNotice)
         vm.closeSession("s2")
     }
