@@ -2857,7 +2857,7 @@ fn verify_live_language_layout_and_switching(
     Ok(())
 }
 
-#[path = "mobile_account_management_real_server_journey.rs"]
+#[path = "support/mobile_account_management_real_server_journey.rs"]
 mod mobile_account_management_real_server_journey;
 
 struct ProbeRoot;

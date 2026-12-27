@@ -360,3 +360,105 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
         "formatted error must not leak protocol error prefix: {formatted}"
     );
 }
+
+#[tokio::test]
+async fn mobile_allow_account_management_roundtrips_against_real_server() {
+    let (server_bin, migrations_dir) = resolve_server_and_migrations();
+    let tmp = TempDirGuard::new();
+    let data_dir = tmp.path().join("data");
+    let home_dir = tmp.path().join("home");
+    let lock_home = tmp.path().join("lock");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    fs::create_dir_all(&home_dir).expect("create home_dir");
+    fs::create_dir_all(&lock_home).expect("create lock_home");
+
+    let port = pick_free_port();
+    let token = "test-mobile-acct-mgmt-token-1234567890";
+    let token_file = tmp.path().join("token");
+    fs::write(&token_file, token).expect("write token file");
+    let mut tok_perms = fs::metadata(&token_file).expect("tok meta").permissions();
+    tok_perms.set_mode(0o600);
+    fs::set_permissions(&token_file, tok_perms).expect("chmod 0600");
+
+    let child = Command::new(&server_bin)
+        .args(["--host", "127.0.0.1", "--version", "0.1.0-mobile-e2e"])
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--token-file")
+        .arg(&token_file)
+        .arg("--lock-home")
+        .arg(&lock_home)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .arg("--instance-id")
+        .arg(format!("mobile-acct-mgmt-e2e-{}", std::process::id()))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", tmp.path().join("xdg-state"))
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let _guard = ChildGuard(child);
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if DeskClient::probe_health(&base_url)
+            .await
+            .is_ok_and(|health| health.ok)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not become healthy");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    let http = reqwest::Client::new();
+
+    let initial_settings = client
+        .get_settings_document()
+        .await
+        .expect("initial GET /api/settings");
+    assert!(!initial_settings.mobile.allow_account_management);
+
+    let enabled_settings = client
+        .patch_settings_document(&json!({ "mobile": { "allowAccountManagement": true } }))
+        .await
+        .expect("PATCH mobile.allowAccountManagement=true");
+    assert!(enabled_settings.mobile.allow_account_management);
+    let rechecked_on = client
+        .get_settings_document()
+        .await
+        .expect("recheck GET /api/settings after enable");
+    assert!(rechecked_on.mobile.allow_account_management);
+    let accts_on: serde_json::Value = http
+        .get(format!("{base_url}/api/provider-accounts"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /api/provider-accounts after enable")
+        .json()
+        .await
+        .expect("parse /api/provider-accounts after enable");
+    assert_eq!(accts_on["mobileAllowAccountManagement"], json!(true));
+
+    let restored_settings = client
+        .patch_settings_document(&json!({ "mobile": { "allowAccountManagement": false } }))
+        .await
+        .expect("PATCH mobile.allowAccountManagement=false");
+    assert!(!restored_settings.mobile.allow_account_management);
+    let rechecked_off = client
+        .get_settings_document()
+        .await
+        .expect("recheck GET /api/settings after restore");
+    assert!(!rechecked_off.mobile.allow_account_management);
+}
