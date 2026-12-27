@@ -2,9 +2,11 @@ use crate::models::ProjectRecord;
 use crate::post_merge_watch::LimitsWriter;
 pub(crate) use af_desk_db_delivery::factory::ensure_factory_spot_check_schema;
 pub use af_desk_db_delivery::factory::{
-    FACTORY_AUTONOMY_MODES, FactoryInboxNoticeInput, FactoryItemStateRow, FactoryLoopRow,
-    FactoryPassOutcome, FactoryRevertScan, FactoryReviewGateReportInput,
-    SpotCheckFilingReservation, is_factory_autonomy_mode,
+    DEFAULT_FACTORY_LESSONS_IN_BRIEF, FACTORY_AUTONOMY_MODES, FactoryInboxNoticeInput,
+    FactoryItemStateRow, FactoryLoopRow, FactoryPassOutcome, FactoryRevertScan,
+    FactoryReviewGateReportInput, FactoryTuningPatch, MAX_FACTORY_LESSON_CHARS,
+    MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
+    factory_learn_from_reviews_enabled, is_factory_autonomy_mode,
     migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
 };
 use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
@@ -56,6 +58,25 @@ impl DeskDb {
             mode,
             limits,
             spot_check_percent,
+            enabled_at_ts,
+            writer,
+        )
+    }
+
+    pub fn set_project_factory_mode_with_tuning_at(
+        &self,
+        project_id: &str,
+        mode: &str,
+        limits: Option<&Value>,
+        tuning_patch: FactoryTuningPatch,
+        enabled_at_ts: i64,
+        writer: LimitsWriter,
+    ) -> Result<Value, crate::DbError> {
+        DeliveryDb(&self.handle).set_project_factory_mode_with_tuning_at(
+            project_id,
+            mode,
+            limits,
+            tuning_patch,
             enabled_at_ts,
             writer,
         )
@@ -313,6 +334,29 @@ impl DeskDb {
         item: &Value,
     ) -> Result<Value, crate::DbError> {
         DeliveryDb(&self.handle).upsert_factory_item(project_id, item_id, stage, work_key, item)
+    }
+
+    pub fn record_factory_review_lessons(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        pr_number: Option<u64>,
+        raw_lessons: &[String],
+    ) -> Result<usize, crate::DbError> {
+        DeliveryDb(&self.handle).record_factory_review_lessons(
+            project_id,
+            item_id,
+            pr_number,
+            raw_lessons,
+        )
+    }
+
+    pub fn list_factory_lessons_for_brief(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, crate::DbError> {
+        DeliveryDb(&self.handle).list_factory_lessons_for_brief(project_id, limit)
     }
 
     pub fn remove_factory_lesson(

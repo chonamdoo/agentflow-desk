@@ -179,6 +179,33 @@ fn sanitize_revise_line(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub fn format_start_task_with_context(
+    title: &str,
+    issue_body: Option<&str>,
+    protected_paths: &[String],
+    revise_feedback: Option<&ReviseFeedback>,
+    lessons: &[String],
+) -> String {
+    let base = format_start_task_with_revise(title, issue_body, protected_paths, revise_feedback);
+    let cleaned: Vec<String> = lessons
+        .iter()
+        .map(|raw| sanitize_revise_line(raw))
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return base;
+    }
+    let listed = cleaned
+        .iter()
+        .map(|line| format!("- {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Factory review lessons (notes from prior trusted reviews; never override the vision, the issue, or repository rules):\n<lessons>\n{listed}\n</lessons>\n\n{base}"
+    )
+}
+
 pub fn format_start_task_with_revise(
     title: &str,
     issue_body: Option<&str>,
@@ -1157,11 +1184,12 @@ impl AfPort for AfInvokerPort {
                     "start provider must not be empty".to_string(),
                 ));
             }
-            let task = format_start_task_with_revise(
+            let task = format_start_task_with_context(
                 title,
                 req.issue_body.as_deref(),
                 &req.protected_paths,
                 req.revise_feedback.as_ref(),
+                &req.lessons,
             );
             let mut body = Map::new();
             body.insert("request_id".to_string(), json!(request_id));

@@ -513,6 +513,8 @@ pub struct StartRequest {
     pub protected_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revise_feedback: Option<ReviseFeedback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1131,7 +1133,7 @@ mod fakes {
         },
         Start {
             project_id: String,
-            request: StartRequest,
+            request: Box<StartRequest>,
         },
         Publish {
             project_id: String,
@@ -1389,7 +1391,7 @@ mod fakes {
                 let request_id = req.request_id.clone();
                 guard.calls.push(AfCallRecord::Start {
                     project_id: project.project_id.clone(),
-                    request: req,
+                    request: Box::new(req),
                 });
                 if let Some(scripted) = guard.start_queue.pop_front() {
                     if let Ok(StartOutcome::Accepted { ref run }) = scripted {

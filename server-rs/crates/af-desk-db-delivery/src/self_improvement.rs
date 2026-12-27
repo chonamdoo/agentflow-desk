@@ -171,7 +171,7 @@ pub fn validate_proposal_status_or_stage(raw: &str) -> Result<&'static str, DbEr
     }
 }
 
-fn truncate_preserving_redacted_markers(text: &str, max_chars: usize) -> &str {
+pub(crate) fn truncate_preserving_redacted_markers(text: &str, max_chars: usize) -> &str {
     let prefix = truncate_utf8_chars(text, max_chars);
     if prefix.len() == text.len() {
         return prefix;

@@ -351,3 +351,125 @@ fn factory_schema_upgrades_previous_schema_with_existing_factory_rows() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn factory_review_lessons_roundtrip_dedup_redact_cap_and_respect_forget() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let created = db
+        .create_project(&serde_json::json!({
+            "name": "Lessons",
+            "path": "/tmp/lessons-project"
+        }))
+        .expect("create project");
+    let pid = created.0.id;
+
+    let saved = db
+        .set_project_factory_mode_with_tuning_at(
+            &pid,
+            "software_factory",
+            Some(&serde_json::json!({ "dailyBudgetUsd": 10.0 })),
+            af_desk_db::factory::FactoryTuningPatch {
+                spot_check_percent: Some(Some(15)),
+                learn_from_reviews: Some(Some(false)),
+            },
+            100,
+            af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+        )
+        .expect("save tuning");
+    assert_eq!(saved["loop"]["tuning"]["spotCheckPercent"], 15);
+    assert_eq!(saved["loop"]["tuning"]["learnFromReviews"], false);
+
+    let updated = db
+        .set_project_factory_mode_with_tuning_at(
+            &pid,
+            "software_factory",
+            None,
+            af_desk_db::factory::FactoryTuningPatch {
+                spot_check_percent: None,
+                learn_from_reviews: Some(Some(true)),
+            },
+            100,
+            af_desk_db::post_merge_watch::LimitsWriter::OWNER,
+        )
+        .expect("update learnFromReviews");
+    assert_eq!(updated["loop"]["tuning"]["spotCheckPercent"], 15);
+    assert_eq!(updated["loop"]["tuning"]["learnFromReviews"], true);
+
+    let long_lesson = "x".repeat(af_desk_db::factory::MAX_FACTORY_LESSON_CHARS + 40);
+    let count = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-1",
+            Some(42),
+            &[
+                "Use bearer token sk-1234567890abcdef1234567890 safely.".to_string(),
+                "  use   bearer token sk-1234567890abcdef1234567890 safely! ".to_string(),
+                long_lesson,
+                "Third distinct rule".to_string(),
+                "Fourth rule exceeds per-verdict cap".to_string(),
+            ],
+        )
+        .expect("record lessons");
+    assert_eq!(count, 3);
+
+    let brief = db
+        .list_factory_lessons_for_brief(&pid, 20)
+        .expect("list brief lessons");
+    assert_eq!(brief.len(), 3);
+    assert!(
+        brief
+            .iter()
+            .all(|l| !l.contains("sk-1234567890abcdef1234567890"))
+    );
+    assert!(
+        brief
+            .iter()
+            .all(|l| !l.contains("Fourth rule exceeds per-verdict cap"))
+    );
+    assert!(
+        brief
+            .iter()
+            .any(|l| l.chars().count() == af_desk_db::factory::MAX_FACTORY_LESSON_CHARS)
+    );
+
+    let dup_count = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-2",
+            Some(43),
+            &["Third distinct rule.".to_string()],
+        )
+        .expect("record dup");
+    assert_eq!(dup_count, 1);
+    let state = db.get_factory_project_state(&pid).expect("factory state");
+    let third = state["lessons"]
+        .as_array()
+        .expect("lessons array")
+        .iter()
+        .find(|row| row["lesson"]["text"] == "Third distinct rule")
+        .expect("third lesson");
+    assert_eq!(third["lesson"]["times"], 2);
+    let third_id = third["id"].as_str().expect("id").to_string();
+
+    assert!(
+        db.remove_factory_lesson(&pid, &third_id)
+            .expect("forget lesson")
+    );
+    let relearn = db
+        .record_factory_review_lessons(
+            &pid,
+            "item-3",
+            Some(44),
+            &["THIRD DISTINCT RULE!".to_string()],
+        )
+        .expect("relearn forgotten");
+    assert_eq!(relearn, 0);
+    let brief_after = db
+        .list_factory_lessons_for_brief(&pid, 20)
+        .expect("brief after forget");
+    assert!(
+        brief_after
+            .iter()
+            .all(|l| !l.contains("Third distinct rule"))
+    );
+}

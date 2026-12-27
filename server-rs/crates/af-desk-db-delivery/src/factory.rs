@@ -6,8 +6,10 @@ use af_factory_core::{
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{
-    SpotCheckVerdict, filter_known_factory_limit_keys, pending_spot_check_sample,
+    SpotCheckVerdict, filter_known_factory_limit_keys, filter_known_factory_tuning_keys,
+    pending_spot_check_sample,
 };
+use af_redact::{MarkerStyle, redact_spans};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -457,13 +459,75 @@ fn prepare_item_for_api_with_meta(item: &mut Value, stage: &str, max_fix_attempt
 
 fn filter_loop_limits_for_response(loop_obj: &Value) -> Value {
     let mut filtered = loop_obj.clone();
-    if let Some(limits) = filtered
-        .as_object_mut()
-        .and_then(|map| map.get_mut("limits"))
-    {
-        *limits = filter_known_factory_limit_keys(limits);
+    if let Some(map) = filtered.as_object_mut() {
+        if let Some(limits) = map.get_mut("limits") {
+            *limits = filter_known_factory_limit_keys(limits);
+        }
+        if let Some(tuning) = map.get_mut("tuning") {
+            *tuning = filter_known_factory_tuning_keys(tuning);
+        }
     }
     filtered
+}
+
+pub const MAX_FACTORY_LESSON_CHARS: usize = 300;
+pub const MAX_FACTORY_LESSONS_PER_VERDICT: usize = 3;
+pub const DEFAULT_FACTORY_LESSONS_IN_BRIEF: usize = 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FactoryTuningPatch {
+    pub spot_check_percent: Option<Option<u8>>,
+    pub learn_from_reviews: Option<Option<bool>>,
+}
+
+pub fn factory_learn_from_reviews_enabled(loop_obj: Option<&Value>) -> bool {
+    loop_obj
+        .and_then(|v| v.get("tuning"))
+        .and_then(|t| t.get("learnFromReviews"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn normalize_factory_lesson_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|ch: char| ch == '.' || ch == '!' || ch.is_whitespace())
+        .to_lowercase()
+}
+
+fn sanitize_factory_lesson_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
+    let redacted = redact_spans(&cleaned, MarkerStyle::Static);
+    let collapsed = redacted
+        .as_str()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let capped = crate::self_improvement::truncate_preserving_redacted_markers(
+        &collapsed,
+        MAX_FACTORY_LESSON_CHARS,
+    )
+    .trim()
+    .to_string();
+    (!capped.is_empty()).then_some(capped)
+}
+
+fn extract_factory_lesson_text(raw: &str) -> Option<String> {
+    let candidate = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => map
+            .get("text")
+            .or_else(|| map.get("lesson"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)?,
+        Ok(Value::String(text)) => text,
+        Ok(_) => return None,
+        Err(_) => raw.to_string(),
+    };
+    sanitize_factory_lesson_text(&candidate)
 }
 
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
@@ -1144,6 +1208,28 @@ impl crate::DeliveryDb<'_> {
         enabled_at_ts: i64,
         writer: LimitsWriter,
     ) -> Result<Value, DbError> {
+        self.set_project_factory_mode_with_tuning_at(
+            project_id,
+            mode,
+            limits,
+            FactoryTuningPatch {
+                spot_check_percent,
+                learn_from_reviews: None,
+            },
+            enabled_at_ts,
+            writer,
+        )
+    }
+
+    pub fn set_project_factory_mode_with_tuning_at(
+        &self,
+        project_id: &str,
+        mode: &str,
+        limits: Option<&Value>,
+        tuning_patch: FactoryTuningPatch,
+        enabled_at_ts: i64,
+        writer: LimitsWriter,
+    ) -> Result<Value, DbError> {
         let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
             return Err(DbError::InvalidInput {
                 code: "invalid_autonomy_mode",
@@ -1189,12 +1275,27 @@ impl crate::DeliveryDb<'_> {
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 if let Some(map) = loop_obj.as_object_mut() {
                     map.insert("mode".to_string(), Value::String(canonical_mode.to_string()));
-                    if let Some(percent) = spot_check_percent {
+                    if tuning_patch.spot_check_percent.is_some()
+                        || tuning_patch.learn_from_reviews.is_some()
+                    {
                         let tuning = map.entry("tuning").or_insert_with(|| json!({}));
+                        if !tuning.is_object() {
+                            *tuning = json!({});
+                        }
                         if let Some(object) = tuning.as_object_mut() {
-                            object.insert("spotCheckPercent".into(), json!(percent));
-                        } else {
-                            *tuning = json!({ "spotCheckPercent": percent });
+                            if let Some(percent) = tuning_patch.spot_check_percent {
+                                object.insert("spotCheckPercent".into(), json!(percent));
+                            }
+                            if let Some(learn) = tuning_patch.learn_from_reviews {
+                                match learn {
+                                    Some(enabled) => {
+                                        object.insert("learnFromReviews".into(), json!(enabled));
+                                    }
+                                    None => {
+                                        object.remove("learnFromReviews");
+                                    }
+                                }
+                            }
                         }
                     }
                     match new_limits {
@@ -2292,6 +2393,145 @@ impl crate::DeliveryDb<'_> {
                 )?;
                 Ok(json!({ "id": id, "projectId": pid, "stage": st, "workKey": wk, "item": item_val }))
             })
+        })
+    }
+
+    pub fn record_factory_review_lessons(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        pr_number: Option<u64>,
+        raw_lessons: &[String],
+    ) -> Result<usize, DbError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cleaned = Vec::new();
+        for raw in raw_lessons {
+            if cleaned.len() >= MAX_FACTORY_LESSONS_PER_VERDICT {
+                break;
+            }
+            let Some(text) = sanitize_factory_lesson_text(raw) else {
+                continue;
+            };
+            let key = normalize_factory_lesson_key(&text);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            cleaned.push((key, text));
+        }
+        if cleaned.is_empty() {
+            return Ok(0);
+        }
+        let pid = project_id.to_string();
+        let item = item_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut recorded = 0usize;
+                for (key, text) in &cleaned {
+                    let existing: Option<(String, String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT id, lesson, removed_at FROM factory_lessons \
+                             WHERE project_id = ?1 AND key = ?2 LIMIT 1",
+                            params![pid, key],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some((_, _, Some(_))) => {}
+                        Some((id, raw_existing, None)) => {
+                            let mut payload = serde_json::from_str::<Value>(&raw_existing)
+                                .ok()
+                                .and_then(|v| v.as_object().cloned())
+                                .unwrap_or_else(|| {
+                                    let mut map = serde_json::Map::new();
+                                    map.insert("createdAt".to_string(), json!(now));
+                                    map
+                                });
+                            let times = payload
+                                .get("times")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1)
+                                .saturating_add(1);
+                            payload.insert("times".to_string(), json!(times));
+                            payload
+                                .entry("text".to_string())
+                                .or_insert_with(|| json!(text));
+                            payload
+                                .entry("itemId".to_string())
+                                .or_insert_with(|| json!(item));
+                            if let Some(pr) = pr_number {
+                                payload
+                                    .entry("prNumber".to_string())
+                                    .or_insert_with(|| json!(pr));
+                            }
+                            payload
+                                .entry("createdAt".to_string())
+                                .or_insert_with(|| json!(now));
+                            let encoded = serde_json::to_string(&Value::Object(payload))?;
+                            tx.execute(
+                                "UPDATE factory_lessons SET lesson = ?2, last_seen_at = ?3 WHERE id = ?1",
+                                params![id, encoded, now],
+                            )?;
+                            append_event_on_conn(
+                                tx,
+                                None,
+                                "factory.lesson.updated",
+                                &json!({ "projectId": pid, "lessonId": id, "removed": false }),
+                            )?;
+                            recorded += 1;
+                        }
+                        None => {
+                            let id = new_uuid();
+                            let encoded = serde_json::to_string(&json!({
+                                "text": text,
+                                "itemId": item,
+                                "prNumber": pr_number,
+                                "times": 1,
+                                "createdAt": now,
+                            }))?;
+                            tx.execute(
+                                "INSERT INTO factory_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                                params![id, pid, key, encoded, now],
+                            )?;
+                            append_event_on_conn(
+                                tx,
+                                None,
+                                "factory.lesson.updated",
+                                &json!({ "projectId": pid, "lessonId": id, "removed": false }),
+                            )?;
+                            recorded += 1;
+                        }
+                    }
+                }
+                Ok(recorded)
+            })
+        })
+    }
+
+    pub fn list_factory_lessons_for_brief(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pid = project_id.to_string();
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT lesson FROM factory_lessons \
+                 WHERE project_id = ?1 AND removed_at IS NULL \
+                 ORDER BY last_seen_at DESC, id DESC LIMIT ?2",
+            )?;
+            let raws = stmt
+                .query_map(params![pid, cap], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(raws
+                .into_iter()
+                .filter_map(|raw| extract_factory_lesson_text(&raw))
+                .collect())
         })
     }
 
@@ -3943,6 +4183,11 @@ mod tests {
                 "dailyBudgetUsd": 25.0,
                 "maxConcurrent": 2,
                 "autoMerge": true
+            },
+            "tuning": {
+                "spotCheckPercent": 15,
+                "learnFromReviews": false,
+                "watchTimeoutMin": 45
             }
         });
         assert_eq!(
@@ -3951,8 +4196,45 @@ mod tests {
                 "mode": "software_factory",
                 "limits": {
                     "dailyBudgetUsd": 25.0
+                },
+                "tuning": {
+                    "spotCheckPercent": 15,
+                    "learnFromReviews": false
                 }
             })
+        );
+    }
+
+    #[test]
+    fn learn_from_reviews_defaults_true_and_sanitizes_lesson_keys_and_secrets() {
+        assert!(factory_learn_from_reviews_enabled(None));
+        assert!(factory_learn_from_reviews_enabled(Some(&json!({}))));
+        assert!(factory_learn_from_reviews_enabled(Some(&json!({
+            "tuning": { "spotCheckPercent": 20 }
+        }))));
+        assert!(factory_learn_from_reviews_enabled(Some(&json!({
+            "tuning": { "learnFromReviews": null }
+        }))));
+        assert!(!factory_learn_from_reviews_enabled(Some(&json!({
+            "tuning": { "learnFromReviews": false }
+        }))));
+        assert_eq!(
+            normalize_factory_lesson_key("  Always   check inputs.! "),
+            "always check inputs"
+        );
+        let sanitized = sanitize_factory_lesson_text(
+            "Avoid hardcoded token sk-1234567890abcdef1234567890\n  in tests",
+        )
+        .expect("sanitized");
+        assert!(!sanitized.contains("sk-1234567890abcdef1234567890"));
+        assert!(!sanitized.contains('\n'));
+        let long = "a".repeat(MAX_FACTORY_LESSON_CHARS + 50);
+        assert_eq!(
+            sanitize_factory_lesson_text(&long)
+                .expect("capped")
+                .chars()
+                .count(),
+            MAX_FACTORY_LESSON_CHARS
         );
     }
 }
