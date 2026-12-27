@@ -910,3 +910,75 @@ fn a_forgotten_secret_returns_to_disk_even_when_the_key_cannot_be_read() {
     );
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn compare_and_replace_is_atomic_and_falls_back_to_memory_on_disk_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "af-vault-cas-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let ks = Arc::new(InMemoryKeyStore::new());
+    let env = Arc::new(MapEnvLookup::default());
+    let vault = SecretVault::new_with_backends(Some(dir.clone()), ks, env);
+
+    vault
+        .set_secret("k.mem", "mem-v1", PersistenceMode::MemoryOnly)
+        .expect("seed mem");
+    assert!(matches!(
+        vault
+            .compare_and_replace_with_memory_fallback("k.mem", "wrong", "mem-v2")
+            .expect("cas mismatch"),
+        af_vault::vault::CompareReplaceOutcome::ConflictOrMissing
+    ));
+    assert_eq!(
+        vault.get_secret("k.mem").as_deref().map(String::as_str),
+        Some("mem-v1")
+    );
+    assert!(matches!(
+        vault
+            .compare_and_replace_with_memory_fallback("k.mem", "mem-v1", "mem-v2")
+            .expect("cas match"),
+        af_vault::vault::CompareReplaceOutcome::UpdatedMemory(_)
+    ));
+    assert_eq!(
+        vault.get_secret("k.mem").as_deref().map(String::as_str),
+        Some("mem-v2")
+    );
+    vault.delete_secret("k.mem").expect("delete mem");
+    assert!(matches!(
+        vault
+            .compare_and_replace_with_memory_fallback("k.mem", "mem-v2", "ghost")
+            .expect("cas deleted"),
+        af_vault::vault::CompareReplaceOutcome::ConflictOrMissing
+    ));
+    assert!(vault.get_secret("k.mem").is_none());
+
+    vault
+        .set_secret("k.disk", "disk-v1", PersistenceMode::Remember)
+        .expect("seed disk");
+    assert!(matches!(
+        vault
+            .compare_and_replace_with_memory_fallback("k.disk", "disk-v1", "disk-v2")
+            .expect("cas disk ok"),
+        af_vault::vault::CompareReplaceOutcome::UpdatedPersisted(_)
+    ));
+    let path = vault.vault_path().expect("path").to_path_buf();
+    fs::remove_file(&path).expect("rm file");
+    fs::create_dir(&path).expect("block with dir");
+    assert!(matches!(
+        vault
+            .compare_and_replace_with_memory_fallback("k.disk", "disk-v2", "disk-v3")
+            .expect("cas disk fallback"),
+        af_vault::vault::CompareReplaceOutcome::UpdatedMemoryFallback(_)
+    ));
+    assert_eq!(
+        vault.get_secret("k.disk").as_deref().map(String::as_str),
+        Some("disk-v3")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

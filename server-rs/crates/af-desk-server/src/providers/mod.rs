@@ -3025,6 +3025,46 @@ fn is_redacted_process_env_key(key: &str) -> bool {
         || upper.contains("APIKEY")
 }
 
+fn sensitive_process_arg_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--append-system-prompt"
+            | "--system-prompt"
+            | "--resume"
+            | "--token"
+            | "--password"
+            | "--api-key"
+            | "--secret"
+            | "-H"
+            | "--header"
+    )
+}
+
+fn redact_process_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if sensitive_process_arg_option(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if let Some((opt, _)) = arg.split_once('=')
+            && sensitive_process_arg_option(opt)
+        {
+            out.push(format!("{opt}=[REDACTED]"));
+            continue;
+        }
+        out.push(af_redact::redact_sensitive_text(arg));
+    }
+    out
+}
+
 impl std::fmt::Debug for ProcessSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redacted_env: BTreeMap<&str, std::borrow::Cow<'_, str>> = self
@@ -3039,11 +3079,7 @@ impl std::fmt::Debug for ProcessSpec {
                 (k.as_str(), display)
             })
             .collect();
-        let redacted_args: Vec<String> = self
-            .args
-            .iter()
-            .map(|a| af_redact::redact_sensitive_text(a))
-            .collect();
+        let redacted_args = redact_process_args(&self.args);
         f.debug_struct("ProcessSpec")
             .field("input", &self.input.as_ref().map(|_| "[REDACTED]"))
             .field("args", &redacted_args)
@@ -4513,6 +4549,25 @@ pub(crate) mod tests {
                 "-c".to_string(),
                 "mcp_servers.remote.bearer_token_env_var=\"AFDESK_EXT_MCP_TOKEN_0_REMOTE\""
                     .to_string(),
+                "--append-system-prompt".to_string(),
+                "secret-append-prompt-xyz".to_string(),
+                "--system-prompt".to_string(),
+                "secret-system-prompt-xyz".to_string(),
+                "--resume".to_string(),
+                "secret-resume-token-xyz".to_string(),
+                "--token".to_string(),
+                "secret-cli-token-xyz".to_string(),
+                "--password".to_string(),
+                "secret-cli-password-xyz".to_string(),
+                "--api-key".to_string(),
+                "secret-cli-apikey-xyz".to_string(),
+                "--secret".to_string(),
+                "secret-cli-val-xyz".to_string(),
+                "-H".to_string(),
+                "X-Custom: secret-short-hdr-xyz".to_string(),
+                "--header".to_string(),
+                "Authorization: Bearer secret-long-hdr-xyz".to_string(),
+                "--token=secret-inline-eq-xyz".to_string(),
             ],
             env,
             env_remove: Vec::new(),
@@ -4520,12 +4575,27 @@ pub(crate) mod tests {
             settings_at: None,
         };
         let dbg = format!("{spec:?}");
-        assert!(!dbg.contains("oauth-access-token-secret-xyz"));
-        assert!(!dbg.contains("custom-header-secret-xyz"));
-        assert!(!dbg.contains("af-mcp-secret-xyz"));
-        assert!(!dbg.contains("auth-header-secret-xyz"));
-        assert!(!dbg.contains("prompt-secret-input-xyz"));
+        for secret in [
+            "oauth-access-token-secret-xyz",
+            "custom-header-secret-xyz",
+            "af-mcp-secret-xyz",
+            "auth-header-secret-xyz",
+            "prompt-secret-input-xyz",
+            "secret-append-prompt-xyz",
+            "secret-system-prompt-xyz",
+            "secret-resume-token-xyz",
+            "secret-cli-token-xyz",
+            "secret-cli-password-xyz",
+            "secret-cli-apikey-xyz",
+            "secret-cli-val-xyz",
+            "secret-short-hdr-xyz",
+            "secret-long-hdr-xyz",
+            "secret-inline-eq-xyz",
+        ] {
+            assert!(!dbg.contains(secret), "leaked {secret} in {dbg}");
+        }
         assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("--token=[REDACTED]"));
         assert!(dbg.contains("visible-value"));
     }
 }

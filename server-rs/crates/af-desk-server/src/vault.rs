@@ -6,8 +6,9 @@ pub use af_vault::keystore::{
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
-    ForgottenSecret, PersistenceMode, SecretStorageState, SecretUndo, SecretVault,
-    SecretWriteOutcome, VaultEntryMeta, VaultLoadReport, VaultWarning, VaultWarningCode,
+    CompareReplaceOutcome, ForgottenSecret, PersistenceMode, SecretStorageState, SecretUndo,
+    SecretVault, SecretWriteOutcome, VaultEntryMeta, VaultLoadReport, VaultWarning,
+    VaultWarningCode,
 };
 pub use af_vault::{
     AFDESK_VAULT_KEY_ENV, VAULT_FILE_NAME, VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE,
@@ -90,6 +91,16 @@ impl ServerVault {
 
     pub fn replace_in_memory(&self, key: &str, value: &str) -> Result<SecretUndo, VaultError> {
         self.inner.replace_in_memory(key, value)
+    }
+
+    pub fn compare_and_replace_with_memory_fallback(
+        &self,
+        key: &str,
+        expected: &str,
+        value: &str,
+    ) -> Result<CompareReplaceOutcome, VaultError> {
+        self.inner
+            .compare_and_replace_with_memory_fallback(key, expected, value)
     }
 
     pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {
