@@ -1467,6 +1467,22 @@ pub(crate) fn is_incident_publish_supported(
         && store.is_some_and(|s| s.publish_supported)
 }
 
+fn apply_incident_connection_reset(
+    incidents_store: &mut Option<IncidentsStoreResponse>,
+    selected_incident_id: &mut Option<String>,
+    busy: &mut bool,
+    incident_action_gen: &mut u64,
+) {
+    *incidents_store = None;
+    *selected_incident_id = None;
+    *busy = false;
+    *incident_action_gen = incident_action_gen.wrapping_add(1);
+}
+
+fn should_apply_incident_action_response(current_gen: u64, asked_gen: u64) -> bool {
+    current_gen == asked_gen
+}
+
 const INCIDENT_TRIAGE_ACTIONS: [(&str, &str); 9] = [
     ("forward-diagnostic", "진단 전달"),
     ("reassign", "담당자 변경"),
@@ -1893,6 +1909,33 @@ impl FactoryIncidentsPane {
         is_incident_publish_supported(self.capabilities.as_ref(), self.incidents_store.as_ref())
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
+    fn clear_incident_connection_state(&mut self) {
+        apply_incident_connection_reset(
+            &mut self.incidents_store,
+            &mut self.selected_incident_id,
+            &mut self.busy,
+            &mut self.incident_action_gen,
+        );
+        self.clear_draft_detail();
+    }
+
+    pub fn reset_for_connection_change(&mut self, cx: &mut Context<Self>) {
+        self.capabilities = None;
+        self.client = None;
+        self.clear_incident_connection_state();
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.loading = false;
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
@@ -2022,10 +2065,7 @@ impl FactoryIncidentsPane {
         let server_changed = self.client.as_ref().map(|c| c.config().base_url())
             != client.as_ref().map(|c| c.config().base_url());
         if self.client.is_some() && server_changed {
-            self.incidents_store = None;
-            self.selected_incident_id = None;
-            self.clear_draft_detail();
-            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+            self.clear_incident_connection_state();
         }
         self.factory_state = None;
         self.scorecard = None;
@@ -3374,7 +3414,7 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.incident_action_gen != asked {
+                    if !should_apply_incident_action_response(pane.incident_action_gen, asked) {
                         return;
                     }
                     pane.busy = false;
@@ -8171,5 +8211,60 @@ mod tests {
         }
         let banner = super::format_factory_error(super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
         assert_eq!(banner.message, super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
+    }
+
+    #[test]
+    fn incident_connection_reset_clears_publish_store_and_releases_busy_guard() {
+        use std::collections::BTreeMap;
+
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+            IncidentsStoreResponse,
+        };
+
+        let available = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfIncidentPublish.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        };
+        let mut store = Some(IncidentsStoreResponse {
+            publish_supported: true,
+            ..IncidentsStoreResponse::default()
+        });
+        let mut selected_incident_id = Some("inc-old".to_string());
+        let mut busy = true;
+        let mut action_gen = 7u64;
+        let asked_before_reset = action_gen;
+
+        assert!(super::is_incident_publish_supported(
+            Some(&available),
+            store.as_ref()
+        ));
+
+        super::apply_incident_connection_reset(
+            &mut store,
+            &mut selected_incident_id,
+            &mut busy,
+            &mut action_gen,
+        );
+
+        assert!(store.is_none());
+        assert!(selected_incident_id.is_none());
+        assert!(!busy);
+        assert_eq!(action_gen, asked_before_reset + 1);
+        assert!(!super::should_apply_incident_action_response(
+            action_gen,
+            asked_before_reset
+        ));
+        assert!(super::should_apply_incident_action_response(
+            action_gen, action_gen
+        ));
+        assert!(!super::is_incident_publish_supported(
+            Some(&available),
+            store.as_ref()
+        ));
+        assert!(!super::is_incident_publish_supported(None, store.as_ref()));
     }
 }

@@ -1130,7 +1130,7 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
 }
 
 #[path = "support/incident_values.rs"]
-mod incident_values;
+pub(crate) mod incident_values;
 
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,

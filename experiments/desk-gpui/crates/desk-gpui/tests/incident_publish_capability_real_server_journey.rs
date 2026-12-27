@@ -1,0 +1,450 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
+    IncidentsStoreResponse, is_capability_available,
+};
+use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, point, px, size};
+use serde_json::{Value, json};
+
+use crate::factory_incidents_pane::{FactoryIncidentsPane, INCIDENT_PUBLISH_UNSUPPORTED_NOTICE};
+use crate::ui_components::factory_stop::FactoryStopControl;
+
+use crate::scenarios::af_start_nav_real_server_journey::incident_values;
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cleanup_guards(
+    server_guard: &Arc<Mutex<Option<ChildGuard>>>,
+    tmp_guard: &Arc<Mutex<Option<TempDirGuard>>>,
+) {
+    if let Ok(mut guard) = server_guard.lock() {
+        guard.take();
+    }
+    if let Ok(mut guard) = tmp_guard.lock() {
+        guard.take();
+    }
+}
+
+fn setup_fake_git_repo(repo_dir: &Path) {
+    std::fs::create_dir_all(repo_dir).expect("create repo_dir");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Incident Journey"],
+        vec!["config", "user.email", "incident@example.test"],
+    ] {
+        let status = Command::new("git")
+            .current_dir(repo_dir)
+            .args(&args)
+            .status()
+            .expect("run git setup");
+        assert!(status.success(), "git setup failed: {args:?}");
+    }
+    std::fs::write(repo_dir.join("README.md"), "# incident journey\n").expect("write README");
+    for args in [vec!["add", "README.md"], vec!["commit", "-m", "init"]] {
+        let status = Command::new("git")
+            .current_dir(repo_dir)
+            .args(&args)
+            .status()
+            .expect("run git commit");
+        assert!(status.success(), "git commit failed: {args:?}");
+    }
+}
+
+fn write_fake_af(root: &Path, bin_dir: &Path, data_dir: &Path, repo_dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(bin_dir).expect("create bin_dir");
+    let state_root = root.join("af-state-root");
+    std::fs::create_dir_all(&state_root).expect("create state_root");
+    let af_bin = bin_dir.join("af");
+    let state_root_str = state_root.display();
+    let repo_dir_str = repo_dir.display();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{state_root_str}"}}\n'
+  exit 0
+fi
+if [ "$1" = "host" ] && [ "$2" = "id" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-0000000000aa\n'
+  exit 0
+fi
+if [ "$1" = "project" ] && [ "$2" = "add" ]; then
+  printf '{{"project":{{"id":"proj-nav-1","path":"{repo_dir_str}"}},"added":true,"kit":{{"action":"unchanged","version":"2.0.0","capabilities":[]}}}}\n'
+  exit 0
+fi
+if [ "$1" = "status" ]; then
+  case "$*" in
+    *--all*) printf '{{"schema":"af-board/1","projects":[{{"id":"proj-nav-1","path":"{repo_dir_str}","board":{{"cards":[],"runs":[],"requests":[]}}}}]}}\n' ;;
+    *) printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n' ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "board" ]; then
+  printf '{{"projects":[]}}\n'
+  exit 0
+fi
+printf '{{"ok":true}}\n'
+"#
+    );
+    std::fs::write(&af_bin, script).expect("write fake af");
+    std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake af");
+    std::fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": af_bin.display().to_string() },
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+    af_bin
+}
+
+fn start_isolated_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    af_bin: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = crate::test_server_bin::af_desk_server_bin();
+    let lock_dir = root.join("lock");
+    std::fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let migrations_dir = crate::test_server_bin::migrations_dir();
+    let mut child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", data_dir)
+        .env("AF_DESK_HOME", data_dir)
+        .env("AF_BIN", af_bin)
+        .env("HOME", fake_host_home)
+        .env("PATH", incident_values::path_with_fake_gh(root))
+        .env("AFDESK_TEST_GH_BIN", incident_values::fake_gh())
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(n > 0, "af-desk-server exited before emitting ready JSON");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, ChildGuard(Some(child)))
+}
+
+fn spawn_stalling_server() -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
+    let addr = listener.local_addr().expect("stalling local_addr");
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            let body =
+                r#"{"ok":true,"id":"stale-inc","record":{"id":"stale-inc","action":"report"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), release_tx, handle)
+}
+
+async fn verify_connection_reset_and_server_switch(
+    cx: &mut gpui::AsyncApp,
+    pane: gpui::WindowHandle<FactoryIncidentsPane>,
+    real_client: DeskClient,
+    live_caps: Option<Capabilities>,
+) {
+    let (stall_url, release_tx, stall_thread) = spawn_stalling_server();
+    let stall_client =
+        DeskClient::new(DeskConfig::new(&stall_url, "stall-token").expect("stall DeskConfig"))
+            .expect("stall DeskClient");
+    let optimistic_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([(
+            CapabilityId::AfIncidentPublish.id().to_string(),
+            CapabilityState::Available,
+        )]),
+    };
+
+    pane.update(cx, |p, _, cx| {
+        p.set_context(
+            Some(stall_client.clone()),
+            Some("proj-nav-1".into()),
+            Some("Stall".into()),
+            Some("manual"),
+            cx,
+        );
+        p.seed_fixtures(
+            None,
+            None,
+            "",
+            Some(IncidentsStoreResponse {
+                publish_supported: true,
+                ..IncidentsStoreResponse::default()
+            }),
+        );
+        p.set_capabilities(Some(optimistic_caps.clone()), cx);
+        assert!(p.incident_publish_supported());
+        p.type_incident("stale in-flight report", "");
+        p.submit_incident_action("report", None, cx);
+        assert!(p.is_busy(), "in-flight action must set busy=true");
+        p.reset_for_connection_change(cx);
+        assert!(!p.has_client(), "connection reset must clear client");
+        assert!(!p.is_busy(), "connection reset must release busy");
+        assert!(
+            p.incident_entries().is_empty(),
+            "connection reset must clear incidents_store"
+        );
+        assert!(p.selected_incident_id().is_none());
+        assert!(!p.incident_publish_supported());
+        p.set_capabilities(Some(optimistic_caps.clone()), cx);
+        assert!(
+            !p.incident_publish_supported(),
+            "available capability without new server store must stay blocked"
+        );
+        p.submit_incident_action("approve", Some("stale-inc".into()), cx);
+        assert!(
+            p.error_banner()
+                .map(|e| e.message.as_str())
+                .is_some_and(|m| m.contains("연결되지 않았습니다"))
+        );
+    })
+    .expect("verify reset_for_connection_change");
+
+    let _ = release_tx.send(());
+    let _ = stall_thread.join();
+
+    let (stall_url2, release_tx2, stall_thread2) = spawn_stalling_server();
+    let stall_client2 =
+        DeskClient::new(DeskConfig::new(&stall_url2, "stall-token-2").expect("stall DeskConfig 2"))
+            .expect("stall DeskClient 2");
+    pane.update(cx, |p, _, cx| {
+        p.clear_error(cx);
+        p.set_context(
+            Some(stall_client2),
+            Some("proj-nav-1".into()),
+            Some("Same Project".into()),
+            Some("manual"),
+            cx,
+        );
+        p.seed_fixtures(
+            None,
+            None,
+            "",
+            Some(IncidentsStoreResponse {
+                publish_supported: true,
+                ..IncidentsStoreResponse::default()
+            }),
+        );
+        p.set_capabilities(Some(optimistic_caps), cx);
+        p.type_incident("old server report", "");
+        p.submit_incident_action("report", None, cx);
+        assert!(
+            p.is_busy(),
+            "in-flight action on server A must set busy=true"
+        );
+        p.set_context(
+            Some(real_client),
+            Some("proj-nav-1".into()),
+            Some("Same Project".into()),
+            Some("manual"),
+            cx,
+        );
+        assert!(
+            !p.is_busy(),
+            "server switch on same project_id must release busy"
+        );
+        assert!(
+            p.incident_entries().is_empty(),
+            "server switch on same project_id must clear stale incidents_store"
+        );
+        assert!(!p.incident_publish_supported());
+        p.set_capabilities(live_caps, cx);
+        assert!(!p.incident_publish_supported());
+        p.clear_error(cx);
+        p.submit_incident_action("approve", Some("stale-inc".into()), cx);
+        assert_eq!(
+            p.error_banner().map(|e| e.message.as_str()),
+            Some(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE)
+        );
+    })
+    .expect("verify same-project server switch releases busy");
+
+    let _ = release_tx2.send(());
+    let _ = stall_thread2.join();
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+    pane.read_with(cx, |p, _| {
+        assert!(!p.is_busy(), "late stale response must not leave busy=true");
+        assert!(
+            !p.incident_entries().iter().any(|e| e.id == "stale-inc"),
+            "late stale response must be ignored after generation bump"
+        );
+    })
+    .expect("verify stale in-flight response ignored");
+}
+
+pub fn run() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-incident-cap-journey-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = root.join("data");
+    let fake_host_home = root.join("fake-host-home");
+    let repo_dir = root.join("repo");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
+    setup_fake_git_repo(&repo_dir);
+    let af_bin = write_fake_af(&root, &bin_dir, &data_dir, &repo_dir);
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+    let token = "incident-cap-journey-token-0123456789abcdef";
+    let (base_url, server_guard) =
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, &af_bin, token);
+    let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        cleanup_guards(&panic_server_guard, &panic_tmp_guard);
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("DeskConfig"))
+        .expect("DeskClient");
+    let (live_caps, live_store) = runtime.block_on(async {
+        let health = DeskClient::probe_health(&base_url)
+            .await
+            .expect("probe_health");
+        assert!(health.ok, "server health not ok: {health:?}");
+        client
+            .add_project_by_path_detailed(repo_dir.to_str().expect("repo_dir utf8"))
+            .await
+            .expect("add project");
+        let snapshot = client.get_snapshot().await.expect("get_snapshot");
+        let store = client
+            .get_incidents_store()
+            .await
+            .expect("get_incidents_store");
+        (snapshot.capabilities, store)
+    });
+    assert!(
+        live_caps.is_some(),
+        "real af-desk-server snapshot must include capabilities"
+    );
+    assert!(
+        !is_capability_available(live_caps.as_ref(), CapabilityId::AfIncidentPublish),
+        "real af-desk-server must report af.incident_publish unavailable"
+    );
+    assert!(
+        !live_store.publish_supported,
+        "real af-desk-server /api/af/incidents must report publishSupported=false"
+    );
+
+    let server_for_app = incident_values::Server {
+        client: client.clone(),
+        runtime: Arc::clone(&runtime),
+    };
+    let app_server_guard = Arc::clone(&server_guard);
+    let app_tmp_guard = Arc::clone(&tmp_guard);
+    Application::new().run(move |cx| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let pane_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let stop = cx.new(|_| FactoryStopControl::new(|_| true));
+                    cx.new(|cx| {
+                        let mut pane =
+                            FactoryIncidentsPane::new(cx, Arc::clone(&runtime), stop);
+                        pane.set_capabilities(None, cx);
+                        assert!(!pane.incident_publish_supported());
+                        pane.set_capabilities(live_caps.clone(), cx);
+                        assert!(!pane.incident_publish_supported());
+                        pane
+                    })
+                },
+            )
+            .expect("open FactoryIncidentsPane window");
+        cx.spawn(async move |cx| {
+            verify_connection_reset_and_server_switch(cx, pane_win, client, live_caps).await;
+            incident_values::verify(cx, pane_win, &server_for_app).await;
+            cleanup_guards(&app_server_guard, &app_tmp_guard);
+            println!(
+                "incident_publish_capability_real_server_journey: PASSED af_incident_publish=unavailable publishSupported=false reset_and_server_switch=ok"
+            );
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    cleanup_guards(&server_guard, &tmp_guard);
+}

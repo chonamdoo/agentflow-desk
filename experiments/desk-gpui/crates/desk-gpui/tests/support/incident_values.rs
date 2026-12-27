@@ -9,9 +9,9 @@ const UNREPORTED: &str = "아직 등록하지 않은 다른 장애";
 
 static FAKE_GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-pub(super) struct Server {
-    pub(super) client: DeskClient,
-    pub(super) runtime: Arc<tokio::runtime::Runtime>,
+pub(crate) struct Server {
+    pub(crate) client: DeskClient,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl Server {
@@ -26,7 +26,7 @@ impl Server {
     }
 }
 
-pub(super) fn fake_gh() -> PathBuf {
+pub(crate) fn fake_gh() -> PathBuf {
     FAKE_GH.get().expect("fake gh is written first").clone()
 }
 
@@ -38,7 +38,7 @@ fn gh_calls() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
+pub(crate) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
     let dir = root.join("fake-gh");
     let gh = FAKE_GH.get_or_init(|| dir.join("gh"));
     std::fs::create_dir_all(&dir).expect("create fake gh folder");
@@ -57,7 +57,7 @@ pub(super) fn path_with_fake_gh(root: &Path) -> std::ffi::OsString {
         .expect("PATH with fake gh")
 }
 
-pub(super) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server) {
+pub(crate) async fn verify(cx: &mut gpui::AsyncApp, pane: Pane, server: &Server) {
     let kept = report(server, KEPT_SUMMARY);
     let other = report(server, "답이 두 번 보임");
     pane.update(cx, |pane, _, cx| {

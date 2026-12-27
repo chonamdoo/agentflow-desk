@@ -9118,7 +9118,7 @@ impl DeskApp {
             self.automations_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.factory_incidents_pane
-                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+                .update(cx, |pane, cx| pane.reset_for_connection_change(cx));
             self.settings_pane
                 .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
             self.health_studio_pane
@@ -9951,8 +9951,24 @@ impl DeskApp {
                         });
                     }
                     CenterMode::FactoryIncidents => {
+                        let client = self.backend.current_desk_client();
+                        let pid = self.active_project_id.clone();
+                        let pname = self.active_project().map(|p| p.name.clone());
+                        let has_snap_proj = pid
+                            .as_deref()
+                            .is_some_and(|p| self.workflow_records.has_project(p));
+                        let mode = pid
+                            .as_deref()
+                            .and_then(|p| self.workflow_records.project_mode(p));
+                        let limits = pid
+                            .as_deref()
+                            .and_then(|p| self.workflow_records.project_factory_limits(p))
+                            .cloned();
                         self.factory_incidents_pane.update(cx, |pane, cx| {
-                            pane.reload(cx);
+                            pane.set_context(client, pid, pname, mode, cx);
+                            if has_snap_proj {
+                                pane.sync_snapshot_autonomy(mode, limits, cx);
+                            }
                         });
                     }
                     CenterMode::Settings => {
