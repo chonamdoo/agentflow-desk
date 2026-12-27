@@ -39,8 +39,10 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { rereadAccountFailover } from "./account-rotation";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { mobileAccessKey } from "./api/mobile-access-api";
@@ -414,6 +416,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     lastHelloConnectionId = null;
     client.clearConnectionId?.();
     useTranscriptsStore.getState().clearSubagentControls();
+    useFailoverNoticesStore.getState().clear();
   };
   const refreshPersonalAssistCapability = (refetchEpoch: number) => {
     if (stopped || restartInProgress) return;
@@ -495,6 +498,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       clearLiveControls();
     } else if (hostInstanceChanged) {
       useTranscriptsStore.getState().clearSubagentControls();
+      useFailoverNoticesStore.getState().clear();
     }
     if (prev.auth === "ok" && next.auth !== "ok") {
       blockPersonalAssistCapability();
@@ -533,6 +537,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (reconnected && !stopped) {
       useTranscriptsStore.getState().clearSubagentControls();
+      useFailoverNoticesStore.getState().clear();
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -768,6 +773,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);
       if (env.type === "settings.updated") {
+        void rereadAccountFailover(queryClient);
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
@@ -1032,6 +1038,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         case "resync":
           useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
+          if (msg.reason !== "projection_updated") useFailoverNoticesStore.getState().clear();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
             if (!restartInProgress) {

@@ -1090,6 +1090,39 @@ export const enSettings = {
   "settings.utility.job.handoffSummaries.label": "Handoff summaries",
   "settings.utility.job.handoffSummaries.help":
     "What a session did, in the brief of a handoff. Off: its last reply.",
+  "settings.autoRotate.title": "Switch automatically at the subscription limit",
+  "settings.autoRotate.summary": "When a limit is reached, continue with another of my accounts",
+  "settings.autoRotate.proactiveTitle": "Switch early",
+  "settings.autoRotate.proactiveSummary": "Based on remaining usage",
+  "settings.autoRotate.atLimit": "At 0%",
+  "settings.autoRotate.remaining": "{percent}% left",
+  "settings.autoRotate.terms":
+    "Only the owner's own accounts are switched, within what the subscription terms allow",
+  "settings.autoRotate.phoneStarted":
+    "Work started from a phone never switches automatically. It stops at the limit.",
+  "settings.autoRotate.changeOnComputer": "You can change the rest on the computer.",
+  "settings.autoRotate.ownerOnly": "Only the owner can change this. You can only view it here.",
+  "settings.autoRotate.accessUnknown":
+    "Couldn't check whether this device can change it. Check the connection and open this again.",
+  "settings.autoRotate.singleAccount":
+    "There is only one account. Add another account for the same AI to switch.",
+  "settings.autoRotate.sameProviderOnly": "It never switches to another company's AI.",
+  "settings.autoRotate.loading": "Loading the automatic switch setting.",
+  "settings.autoRotate.loadFailed": "Couldn't load the automatic switch setting.",
+  "settings.autoRotate.retry": "Try again",
+  "settings.autoRotate.saveFailed": "Couldn't save. Showing the value saved on the server.",
+  "settings.autoRotate.noUsableTitle": "No usable {provider} account",
+  "settings.autoRotate.noUsableKept": "Your work stopped and is kept as it was.",
+  "settings.autoRotate.noUsableReset": "The first account resets {when}.",
+  "settings.autoRotate.billingBadge": "Payment stopped",
+  "settings.autoRotate.billingBlocked": "Payment stopped, so it can't be used",
+  "settings.autoRotate.billingExcluded": "Left out of automatic switching",
+  "settings.autoRotate.billingContinues":
+    "Left out of automatic switching · continues with the remaining accounts",
+  "settings.autoRotate.sectionOff":
+    "Nara never switches to another account or a paid API by itself. You choose the account.",
+  "settings.autoRotate.sectionOn":
+    "Only AIs with automatic switching on continue with another of my accounts. Nara never switches to a paid API by itself.",
   "settings.mobileAccounts.label": "Allow AI account sign-in and management from phones",
   "settings.mobileAccounts.help":
     "Connected phones can sign in to AI accounts and add, edit, remove and reorder them. API key accounts still change only on the computer. Read-only phones can't.",

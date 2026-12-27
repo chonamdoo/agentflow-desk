@@ -866,19 +866,19 @@ export const AGENT_EVENT_PREFIX = "agent.";
  * in the same transaction as the projections they update.
  */
 export const ProviderFailoverEndpoint = z.object({
-  provider: ProviderId,
-  accountId: ProviderAccountId.optional(),
-  accountLabel: z.string().optional(),
-  model: z.string().optional(),
+  provider: z.string().min(1),
+  accountId: z.string().nullable().optional(),
+  accountLabel: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
 });
 export type ProviderFailoverEndpoint = z.infer<typeof ProviderFailoverEndpoint>;
 
 export const ProviderFailoverPayload = z.object({
   scope: z.enum(["role", "bot", "session", "af_prestart"]),
-  reason: z.enum(["usage_limit", "proactive_quota", "limit_reset", "all_exhausted"]),
+  reason: z.string().min(1),
   from: ProviderFailoverEndpoint,
   to: ProviderFailoverEndpoint.nullable(),
-  resetsAt: Timestamp.nullable(),
+  resetsAt: z.string().nullable(),
   targetId: z.string().min(1),
   projectId: Id.nullable(),
 });

@@ -1,7 +1,78 @@
 import { describe, expect, it } from "vitest";
-import { AccountQuotaSnapshot, AccountUsageMeta, CreateProviderAccountRequest } from "../src/index";
+import {
+  AccountQuotaSnapshot,
+  AccountUsageMeta,
+  CreateProviderAccountRequest,
+  EventEnvelope,
+  OwnerAutoRotatePolicy,
+  ProviderAccountsListResponse,
+  supportsProviderMultiAccount,
+} from "../src/index";
 
 describe("provider-accounts and quota failover contracts", () => {
+  it("reads the owner auto-rotate policy strictly and never promotes the legacy flag", () => {
+    const off = { ownerAutoRotate: false, proactiveSwitchRemainingPct: null };
+    expect(OwnerAutoRotatePolicy.parse({})).toEqual(off);
+    expect(OwnerAutoRotatePolicy.parse({ autoSwitchOnLimit: true })).toEqual(off);
+    expect(OwnerAutoRotatePolicy.parse({ ownerAutoRotate: "true" })).toEqual(off);
+    for (const [wire, read] of [
+      [1, 1],
+      [50, 50],
+      [0, null],
+      [51, null],
+      [12.5, null],
+      ["15", null],
+      [null, null],
+    ]) {
+      expect(
+        OwnerAutoRotatePolicy.parse({ ownerAutoRotate: true, proactiveSwitchRemainingPct: wire }),
+      ).toEqual({ ownerAutoRotate: true, proactiveSwitchRemainingPct: read });
+    }
+  });
+
+  it("keeps the served account capabilities of a provider it has never heard of", () => {
+    const list = ProviderAccountsListResponse.parse({
+      accounts: [],
+      hostKind: "local_mac",
+      isBOff: false,
+      accountCapabilitiesByProvider: {
+        fourth_cli: { officialLogin: true, identityVerification: true, isolatedMultiProfile: true },
+        other: { officialLogin: true },
+      },
+    });
+    const served = Object.entries(list.accountCapabilitiesByProvider ?? {});
+    expect(served.map(([id, caps]) => [id, supportsProviderMultiAccount(caps)])).toEqual([
+      ["fourth_cli", true],
+      ["other", false],
+    ]);
+  });
+
+  it("accepts the failover event the server really sends", () => {
+    const event = {
+      seq: 9,
+      sessionId: null,
+      ts: "2026-12-28T00:00:00.000Z",
+      type: "provider.failover",
+      payload: {
+        scope: "session",
+        reason: "usage_limit_reached",
+        from: { provider: "claude", accountId: "acc-work", accountLabel: "업무 계정", model: null },
+        to: { provider: "claude", accountId: null, accountLabel: null, model: null },
+        resetsAt: null,
+        targetId: "s-1",
+        projectId: null,
+        title: "title",
+        body: "body",
+      },
+    };
+    expect(EventEnvelope.safeParse(event).success).toBe(true);
+    const exhausted = { ...event.payload, reason: "all_exhausted", to: null };
+    for (const resetsAt of [null, "2026-12-28T05:00:00Z", "5pm (UTC)", "Apr 1 at 3pm (UTC)"]) {
+      const payload = { ...exhausted, resetsAt };
+      expect(EventEnvelope.safeParse({ ...event, payload }).success).toBe(true);
+    }
+  });
+
   it("validates CreateProviderAccountRequest apiKey rules", () => {
     expect(() =>
       CreateProviderAccountRequest.parse({

@@ -655,7 +655,7 @@ export function AmbientStatusFooter({
         }
         return;
       }
-      if (env.type === "provider.failover") {
+      if (env.type === "provider.failover" && env.payload.scope !== "session") {
         setLastFailover(env.payload);
       }
     });

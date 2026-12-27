@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ProviderId, ReasoningEffort, Timestamp } from "./common";
+import { ProviderAccountCapabilities } from "./provider-login";
 import {
   OptionalLimitingWindowSummaryShape,
   RateLimitWindow,
@@ -64,6 +65,7 @@ export const AccountFailureClass = z.enum([
   "workspace_permission_denied",
   "subscription_limit_exhausted",
   "usage_api_failed",
+  "billing_inactive",
 ]);
 export type AccountFailureClass = z.infer<typeof AccountFailureClass>;
 
@@ -194,8 +196,23 @@ export const ProviderAccountsListResponse = z.object({
   hostKind: HostDeploymentKind,
   isBOff: z.boolean(),
   loginSessionSupported: z.boolean().optional(),
+  accountCapabilitiesByProvider: z.record(z.string(), ProviderAccountCapabilities).optional(),
 });
 export type ProviderAccountsListResponse = z.infer<typeof ProviderAccountsListResponse>;
+
+export const PROACTIVE_SWITCH_REMAINING_PCT_MIN = 1;
+export const PROACTIVE_SWITCH_REMAINING_PCT_MAX = 50;
+
+export const OwnerAutoRotatePolicy = z.object({
+  ownerAutoRotate: z.boolean().catch(false),
+  proactiveSwitchRemainingPct: z
+    .int()
+    .min(PROACTIVE_SWITCH_REMAINING_PCT_MIN)
+    .max(PROACTIVE_SWITCH_REMAINING_PCT_MAX)
+    .nullable()
+    .catch(null),
+});
+export type OwnerAutoRotatePolicy = z.infer<typeof OwnerAutoRotatePolicy>;
 
 export const CreateProviderAccountRequest = z
   .object({

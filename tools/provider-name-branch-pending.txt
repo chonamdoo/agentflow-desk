@@ -14,7 +14,7 @@ app/apps/web/src/lib/api/mock/index.ts 1
 app/apps/web/src/lib/api/mock/orchestration.ts 1
 app/apps/web/src/lib/api/mock/skills.ts 1
 app/apps/web/src/lib/api/mock/workbench-api.ts 6
-app/apps/web/src/lib/api/provider-accounts-api.ts 22
+app/apps/web/src/lib/api/provider-accounts-api.ts 7
 app/packages/contracts/src/agent-config.ts 6
 app/packages/contracts/src/api.ts 2
 app/packages/contracts/src/harness-progress.ts 5

@@ -9,6 +9,7 @@ import { useState } from "react";
 import { Segmented } from "@/components/settings/settings-ui";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
+import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
@@ -51,7 +52,12 @@ function runnable(descriptors: readonly SnapshotProviderDescriptor[], provider: 
 }
 
 function isLive({ account, status }: ProviderAccountWithStatus) {
-  return account.enabled && account.archivedAt === null && status.authState !== "missing_key";
+  return (
+    account.enabled &&
+    account.archivedAt === null &&
+    status.authState !== "missing_key" &&
+    !isBillingInactive({ status })
+  );
 }
 
 function accountState(
@@ -59,7 +65,7 @@ function accountState(
   accounts: readonly ProviderAccountWithStatus[],
   descriptors: readonly SnapshotProviderDescriptor[],
   disabled: readonly string[],
-): "live" | "gone" | "unverified" | "noReadOnly" {
+): "live" | "gone" | "billingInactive" | "unverified" | "noReadOnly" {
   const provider = canonicalId(descriptors, spec.harness);
   if (disabled.includes(provider)) return "gone";
   const own = accounts.filter(
@@ -68,7 +74,13 @@ function accountState(
   const live = spec.accountId
     ? own.some((entry) => entry.account.id === spec.accountId && isLive(entry))
     : own.length === 0 || own.some(isLive);
-  if (!live) return "gone";
+  if (!live) {
+    const payable = own.filter(({ account }) => account.enabled && account.archivedAt === null);
+    const chosen = spec.accountId
+      ? payable.filter(({ account }) => account.id === spec.accountId)
+      : payable;
+    return chosen.length > 0 && chosen.every(isBillingInactive) ? "billingInactive" : "gone";
+  }
   if (!runnable(descriptors, provider)) return "unverified";
   return supportsReadOnly(descriptorOf(descriptors, provider)) ? "live" : "noReadOnly";
 }
@@ -239,6 +251,7 @@ function HelpersBody({ botId, readOnly, onSaved }: BotHelpersPanelProps) {
   const stateNotes = {
     live: [],
     gone: ["bots.helpers.accountGone"],
+    billingInactive: ["settings.autoRotate.billingBlocked"],
     unverified: ["bots.helpers.providerUnverified"],
     noReadOnly: ["composer.noReadOnly", "bots.helpers.pickAgain"],
   } as const;
