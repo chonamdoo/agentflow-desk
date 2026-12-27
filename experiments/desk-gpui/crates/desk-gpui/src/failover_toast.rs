@@ -19,19 +19,48 @@ pub struct FailoverToastState {
     pub timer: HoverPausableTimer,
 }
 
+fn format_local_reset_suffix(resets_at: Option<&str>) -> Option<String> {
+    let raw = resets_at.map(str::trim).filter(|s| !s.is_empty())?;
+    crate::ui_components::quota_reset_label(raw, None)
+}
+
+pub fn format_failover_timeline_line(event: &ProviderFailoverEvent) -> Option<String> {
+    let from_name = event.from.display_label();
+    if event.reason == "all_exhausted" || event.to.is_none() {
+        let reset_suffix = format_local_reset_suffix(event.resets_at.as_deref())
+            .map(|r| format!(" · 초기화 예상 {r}"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{from_name} 한도 도달 · 전환 가능한 계정 없음{reset_suffix}"
+        ));
+    }
+    let to = event.to.as_ref()?;
+    let to_name = to.display_label();
+    let line = match event.reason.as_str() {
+        "usage_limit_reached" | "usage_limit_reached_next_turn_reseed" => {
+            format!("{from_name} 한도 도달 → {to_name}로 이어서 실행")
+        }
+        "proactive_threshold" => {
+            format!("{from_name} 잔여 한도 기준 도달 → {to_name}로 선제 전환")
+        }
+        "account_unavailable_fallback" => {
+            format!("{from_name} 사용 불가 → {to_name}로 이어서 실행")
+        }
+        "reseed_target_revalidated" => {
+            format!("{from_name} 재검증 전환 → {to_name}로 이어서 실행")
+        }
+        _ => format!("{from_name} → {to_name}로 계정 전환"),
+    };
+    Some(line)
+}
+
 impl FailoverToastState {
     pub fn from_event(event: ProviderFailoverEvent, now_ms: u64) -> Self {
-        let from_name = event
-            .from
-            .account_label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&event.from.provider);
+        let from_name = event.from.display_label();
+        let local_reset = format_local_reset_suffix(event.resets_at.as_deref());
 
         let (title, detail, tone) = if event.reason == "all_exhausted" || event.to.is_none() {
-            let reset_part = event
-                .resets_at
-                .as_deref()
+            let reset_part = local_reset
                 .map(|r| format!(" · 초기화 예상 {r}"))
                 .unwrap_or_default();
             (
@@ -42,18 +71,21 @@ impl FailoverToastState {
                 StatusTone::Needs,
             )
         } else if let Some(to) = &event.to {
-            let to_name = to
-                .account_label
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&to.provider);
-            let reset_part = event
-                .resets_at
-                .as_deref()
+            let to_name = to.display_label();
+            let reset_part = local_reset
                 .map(|r| format!(" (초기화: {r})"))
                 .unwrap_or_default();
+            let toast_title = match event.reason.as_str() {
+                "usage_limit_reached" | "usage_limit_reached_next_turn_reseed" | "usage_limit" => {
+                    "사용량 한도로 자동 전환됨"
+                }
+                "proactive_threshold" => "잔여 한도 기준으로 선제 전환됨",
+                "account_unavailable_fallback" => "사용 불가 계정에서 자동 전환됨",
+                "reseed_target_revalidated" => "계정 재검증 후 전환됨",
+                _ => "계정 전환됨",
+            };
             (
-                "사용량 한도로 자동 전환됨".to_string(),
+                toast_title.to_string(),
                 format!("{from_name} → {to_name}{reset_part}"),
                 StatusTone::Running,
             )
@@ -235,5 +267,130 @@ mod tests {
         hovered.set_hovered(false, 25_000);
         assert!(!hovered.is_expired(29_000));
         assert!(hovered.is_expired(32_000));
+    }
+
+    #[test]
+    fn format_failover_timeline_line_handles_all_reasons_fallbacks_and_local_reset() {
+        let base = ProviderFailoverEvent {
+            scope: "session".to_string(),
+            reason: "usage_limit_reached".to_string(),
+            from: ProviderFailoverEndpoint {
+                provider: "claude".to_string(),
+                account_id: Some("a1".to_string()),
+                account_label: Some("계정 A".to_string()),
+                model: None,
+            },
+            to: Some(ProviderFailoverEndpoint {
+                provider: "claude".to_string(),
+                account_id: Some("a2".to_string()),
+                account_label: Some("계정 B".to_string()),
+                model: None,
+            }),
+            resets_at: None,
+            target_id: "sess-1".to_string(),
+            project_id: None,
+        };
+        assert_eq!(
+            format_failover_timeline_line(&base).as_deref(),
+            Some("계정 A 한도 도달 → 계정 B로 이어서 실행")
+        );
+
+        let reseed = ProviderFailoverEvent {
+            reason: "usage_limit_reached_next_turn_reseed".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_failover_timeline_line(&reseed).as_deref(),
+            Some("계정 A 한도 도달 → 계정 B로 이어서 실행")
+        );
+
+        let proactive = ProviderFailoverEvent {
+            reason: "proactive_threshold".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_failover_timeline_line(&proactive).as_deref(),
+            Some("계정 A 잔여 한도 기준 도달 → 계정 B로 선제 전환")
+        );
+        assert_eq!(
+            FailoverToastState::from_event(proactive, 1_000).title,
+            "잔여 한도 기준으로 선제 전환됨"
+        );
+
+        let fallback_reason = ProviderFailoverEvent {
+            reason: "account_unavailable_fallback".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_failover_timeline_line(&fallback_reason).as_deref(),
+            Some("계정 A 사용 불가 → 계정 B로 이어서 실행")
+        );
+        assert_eq!(
+            FailoverToastState::from_event(fallback_reason, 1_000).title,
+            "사용 불가 계정에서 자동 전환됨"
+        );
+
+        let revalidated = ProviderFailoverEvent {
+            reason: "reseed_target_revalidated".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_failover_timeline_line(&revalidated).as_deref(),
+            Some("계정 A 재검증 전환 → 계정 B로 이어서 실행")
+        );
+        assert_eq!(
+            FailoverToastState::from_event(revalidated, 1_000).title,
+            "계정 재검증 후 전환됨"
+        );
+
+        let unknown = ProviderFailoverEvent {
+            reason: "future_reason".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            format_failover_timeline_line(&unknown).as_deref(),
+            Some("계정 A → 계정 B로 계정 전환")
+        );
+        assert_eq!(
+            FailoverToastState::from_event(unknown, 1_000).title,
+            "계정 전환됨"
+        );
+
+        let label_fallback = ProviderFailoverEvent {
+            from: ProviderFailoverEndpoint {
+                provider: "fourth_cli".to_string(),
+                account_id: Some("id-a".to_string()),
+                account_label: Some("  ".to_string()),
+                model: None,
+            },
+            to: Some(ProviderFailoverEndpoint {
+                provider: "fourth_cli".to_string(),
+                account_id: None,
+                account_label: None,
+                model: None,
+            }),
+            ..base
+        };
+        assert_eq!(
+            format_failover_timeline_line(&label_fallback).as_deref(),
+            Some("id-a 한도 도달 → fourth_cli로 이어서 실행")
+        );
+
+        let rfc3339 = "2026-12-27T03:30:00Z";
+        let expected_local = crate::ui_components::quota_reset_label(rfc3339, None).unwrap();
+        let exhausted = ProviderFailoverEvent {
+            reason: "all_exhausted".to_string(),
+            to: None,
+            resets_at: Some(rfc3339.to_string()),
+            ..label_fallback
+        };
+        let line = format_failover_timeline_line(&exhausted).unwrap();
+        assert!(line.contains("전환 가능한 계정 없음"), "{line}");
+        assert!(line.contains(&expected_local), "{line}");
+        assert!(!line.contains(rfc3339), "{line}");
+
+        let exhausted_toast = FailoverToastState::from_event(exhausted, 1_000);
+        assert!(exhausted_toast.detail.contains(&expected_local));
+        assert!(!exhausted_toast.detail.contains(rfc3339));
     }
 }
