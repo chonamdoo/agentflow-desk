@@ -286,9 +286,8 @@ export function buildStartRequest(
     input,
     autonomy: resolved.autonomy,
     ...(resolved.planMode ? { planMode: true } : {}),
-    ...(resolved.untilChecksPass
-      ? { untilChecksPass: true, checkRounds: resolved.checkRounds }
-      : {}),
+    untilChecksPass: resolved.untilChecksPass,
+    ...(resolved.untilChecksPass ? { checkRounds: resolved.checkRounds } : {}),
     ...(resolved.provider ? { provider: resolved.provider.id } : {}),
     ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
     ...(resolved.model ? { model: resolved.model } : {}),

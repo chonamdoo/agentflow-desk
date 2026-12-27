@@ -3165,6 +3165,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var userQuestions: [SessionUserQuestion]
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
+    public var compactedSessionId: String? = nil
     public var followups: SessionFollowups? = nil
     public var dismissedFollowupItemId: String? = nil
     public var followupIndex: Int = 0
@@ -3458,6 +3459,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
+    case compactSucceeded(sessionId: String, sendToken: Int)
     case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
         sessionId: String,
@@ -3510,6 +3512,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
 
 public enum ProjectSessionEffect: Sendable, Equatable {
     case fetchSession(sessionId: String, generation: Int)
+    case compactSession(sessionId: String, focus: String?, sendToken: Int)
     case postMessage(
         sessionId: String,
         text: String,
@@ -3583,6 +3586,7 @@ public struct ProjectSessionReducer: MviReducer {
         case .open(let sessionId, let projectName, let cachedSession):
             let switchingSession = next.sessionId != sessionId
             if switchingSession {
+                next.compactedSessionId = nil
                 if !next.sessionId.isEmpty {
                     let currentDraft = ComposerDraftSnapshot(
                         text: next.composerText,
@@ -4106,6 +4110,10 @@ public struct ProjectSessionReducer: MviReducer {
                   !next.isSendBusy else {
                 return ReduceResult(state: next)
             }
+            next.compactedSessionId = nil
+            if let command = SessionCompactCommand(trimmed) {
+                return Self.reduceCompact(command, text: trimmed, state: next)
+            }
             next.nextSendToken += 1
             let token = next.nextSendToken
             let isDefaultReset = next.selectedModel?.isDefaultReset == true
@@ -4210,6 +4218,10 @@ public struct ProjectSessionReducer: MviReducer {
                   (!trimmed.isEmpty || !next.attachments.isEmpty),
                   !next.isSendBusy else {
                 return ReduceResult(state: next)
+            }
+            next.compactedSessionId = nil
+            if let command = SessionCompactCommand(trimmed) {
+                return Self.reduceCompact(command, text: trimmed, state: next)
             }
             next.nextSendToken += 1
             let token = next.nextSendToken
@@ -4414,6 +4426,19 @@ public struct ProjectSessionReducer: MviReducer {
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])
+
+        case .compactSucceeded(let compactedSessionId, let sendToken):
+            _ = Self.reconcileSubmittedSessionDraft(in: &next, sessionId: compactedSessionId, sendToken: sendToken)
+            guard next.sessionId == compactedSessionId, next.activeSendToken == sendToken else {
+                return ReduceResult(state: next)
+            }
+            next.activeSendToken = nil
+            next.isSending = false
+            next.errorMessage = nil
+            next.compactedSessionId = compactedSessionId
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: compactedSessionId, generation: next.loadGeneration)])
 
         case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
@@ -4714,6 +4739,43 @@ public struct ProjectSessionReducer: MviReducer {
     }
 
     @discardableResult
+    private static func reduceCompact(
+        _ command: SessionCompactCommand,
+        text: String,
+        state: ProjectSessionState
+    ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
+        var next = state
+        if !next.attachments.isEmpty || next.attachedMaterial != nil || !next.attachedQuotes.isEmpty {
+            next.errorMessage = "/compact에는 첨부·자료·인용을 함께 보낼 수 없습니다."
+        } else if next.isTurnInFlight {
+            next.errorMessage = "답변이 진행 중일 때는 문맥 압축을 실행할 수 없습니다."
+        } else if command.exceedsFocusLimit {
+            next.errorMessage = "/compact 뒤에 적는 내용은 \(SessionCompactCommand.maxFocusBytes)바이트까지 쓸 수 있습니다."
+        } else {
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
+            next.activeSendIsChoice = false
+            next.activeSendDefaultReset = false
+            next.activeSendModel = nil
+            next.isSending = true
+            next.sendingAttachmentCount = 0
+            next.errorMessage = nil
+            next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
+                PendingComposerSubmission(
+                    sendToken: token,
+                    text: text,
+                    attachmentIds: [],
+                    materialRef: nil,
+                    sentDefaultReset: false,
+                    sentModel: nil
+                )
+            )
+            return ReduceResult(state: next, effects: [.compactSession(sessionId: next.sessionId, focus: command.focus, sendToken: token)])
+        }
+        return ReduceResult(state: next)
+    }
+
     private static func reconcileSubmittedSessionDraft(
         in state: inout ProjectSessionState,
         sessionId: String,

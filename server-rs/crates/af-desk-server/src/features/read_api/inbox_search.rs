@@ -52,9 +52,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 status.as_deref(),
                 db_project_filter.as_deref(),
                 session_id.as_deref(),
-                scope
-                    .allowed_ids(project_id.as_deref(), &registry)
-                    .as_deref(),
+                scope.owned_ids(project_id.as_deref(), &registry).as_deref(),
                 limit,
             )?;
             for item in &mut items {
@@ -84,7 +82,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let mut counts = if scope.is_restricted() {
                 let registry = Registry::aliases(db)?;
                 computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
-                db.inbox_counts_in_projects(scope.allowed_ids(None, &registry).as_deref())?
+                db.inbox_counts_in_projects(scope.owned_ids(None, &registry).as_deref())?
             } else {
                 db.inbox_counts()?
             };
@@ -147,13 +145,21 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let item_id = id.to_string();
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
-            let mut item = db.get_inbox_item(&item_id)?;
+            let mut item = db.get_inbox_item(&item_id).map_err(|err| match err {
+                af_desk_db::DbError::NotFound { .. } if scope.is_restricted() => {
+                    af_desk_db::DbError::NotFound {
+                        code: "inbox_item_not_found",
+                        message: format!("Inbox item {item_id} not found"),
+                    }
+                }
+                other => other,
+            })?;
             if scope.is_restricted()
                 && !crate::mobile_project_scope::inbox_item_in_scope(db, &aliases, &scope, &item)?
             {
                 return Err(af_desk_db::DbError::NotFound {
-                    code: "inbox_not_found",
-                    message: format!("No inbox item {item_id}"),
+                    code: "inbox_item_not_found",
+                    message: format!("Inbox item {item_id} not found"),
                 });
             }
             if let Some(id) = &mut item.project_id {

@@ -1047,6 +1047,10 @@ impl SessionsDb<'_> {
         self.with_conn(|conn| ensure_session_worktree_available_on_conn(conn, session_id))
     }
 
+    pub fn worktree_was_replaced(&self, session: &SessionRecord) -> Result<bool, DbError> {
+        self.with_conn(|conn| worktree_was_replaced_on_conn(conn, session))
+    }
+
     pub fn get_session_worktree_origin(&self, session_id: &str) -> Result<WorktreeOrigin, DbError> {
         self.with_conn(|conn| {
             let raw: Option<String> = conn

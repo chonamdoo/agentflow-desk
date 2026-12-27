@@ -1611,7 +1611,15 @@ fn refused_new_session_shows_the_words_the_server_sent() {
 
     let (tx, rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime.clone(), tx));
-    backend.connect_client(client.clone());
+    backend.connect_client_with_host_state(
+        client.clone(),
+        crate::backend::ConnectionMode::Local {
+            is_standalone: false,
+            identity: None,
+        },
+        Some(desk_protocol::HostMode::Normal),
+        None,
+    );
     backend.start_session(NewSessionSubmit {
         project_id: None,
         provider: None,

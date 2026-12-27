@@ -824,6 +824,15 @@ impl DeskDb {
             .evaluate_and_gate_bot_tool_action_with_schema(input, input_schema)
     }
 
+    pub fn evaluate_non_interactive_bot_tool_action_with_schema(
+        &self,
+        input: ProposeBotToolInput<'_>,
+        input_schema: Option<&Value>,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .evaluate_non_interactive_bot_tool_action_with_schema(input, input_schema)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn record_bot_tool_intent(
         &self,

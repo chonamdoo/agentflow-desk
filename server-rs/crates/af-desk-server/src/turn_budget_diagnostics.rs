@@ -165,8 +165,9 @@ pub fn current_turn_budget_config() -> TurnBudgetConfig {
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .is_some_and(|secs| secs > 0);
-    let budget_ms = u64::try_from(crate::cli_turn_types::turn_timeout_duration().as_millis())
-        .unwrap_or(u64::MAX);
+    let budget_ms =
+        u64::try_from(af_desk_routes::cli_turn_types::turn_timeout_duration().as_millis())
+            .unwrap_or(u64::MAX);
     let raw_inactivity_ms =
         u64::try_from(af_desk_routes::cli_output::inactivity_timeout_duration().as_millis())
             .unwrap_or(u64::MAX);

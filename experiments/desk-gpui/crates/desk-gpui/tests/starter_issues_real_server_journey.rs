@@ -235,8 +235,16 @@ fn verify_code19_issue_link_persisted(
     )?;
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(env.rt), ui_tx));
+    backend.connect_client_with_host_state(
+        env.client.clone(),
+        crate::backend::ConnectionMode::Local {
+            is_standalone: false,
+            identity: None,
+        },
+        Some(desk_protocol::HostMode::Normal),
+        None,
+    );
     let conn_gen = backend.connection_generation();
-    *backend.client_slot.lock().expect("client slot") = Some(env.client.clone());
 
     let backend_submit = Arc::clone(&backend);
     let backend_list = Arc::clone(&backend);

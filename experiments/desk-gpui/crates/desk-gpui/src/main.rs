@@ -41,6 +41,7 @@ mod gallery;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;
+pub mod host_pool;
 pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
@@ -3686,18 +3687,16 @@ impl DeskApp {
                         return;
                     }
                     let tunnel = attached.tunnel;
-                    let backend_for_tunnel = backend.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend_for_tunnel.set_remote_tunnel(Some(tunnel));
-                    })
-                    .await;
-                    backend.connect_client_with_mode(
+                    let remote_mode = ConnectionMode::Remote {
+                        destination: attached.destination.clone(),
+                        instance_id: attached.instance_id.clone(),
+                        local_port: attached.local_port,
+                    };
+                    backend.connect_client_with_host_state(
                         attached.client,
-                        ConnectionMode::Remote {
-                            destination: attached.destination.clone(),
-                            instance_id: attached.instance_id.clone(),
-                            local_port: attached.local_port,
-                        },
+                        remote_mode,
+                        attached.host_mode,
+                        Some(tunnel),
                     );
                     let generation = backend.connection_generation();
                     let _ = ev_tx
@@ -10435,7 +10434,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RemoteTunnelExited { reason } => {
-                if self.backend.has_live_remote_tunnel() {
+                self.backend
+                    .reap_revoked_remote_tunnels(Some(reason.clone()));
+                if !self.connection_mode.is_remote() || self.backend.has_live_remote_tunnel() {
                     return;
                 }
                 self.previous_problems.reset_connection();
@@ -10483,6 +10484,10 @@ impl DeskApp {
                 destination,
                 reason,
             } => {
+                if let Some(host_id) = crate::host_pool::HostId::remote(&destination) {
+                    self.backend
+                        .disconnect_pool_host(&host_id, Some(reason.clone()));
+                }
                 self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
@@ -10728,6 +10733,8 @@ impl DeskApp {
                     );
                     self.schedule_host_alert_expiry(cx);
                     if !(self.surface_state.host_mode.restarting && st.mode == HostMode::BootHold) {
+                        self.backend
+                            .update_active_host_mode_if_current(connection, st.mode);
                         self.surface_state
                             .set_host_mode(st.mode, st.headless_host, st.reason);
                         self.sync_safety_gates(cx);
@@ -10736,6 +10743,8 @@ impl DeskApp {
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
+                self.backend
+                    .update_active_host_mode_if_current(generation, mode);
                 let host_epoch = self.backend.bump_host_status_epoch();
                 self.host_status_revision_guard
                     .advance_resync_epoch(generation, host_epoch);
@@ -10748,6 +10757,8 @@ impl DeskApp {
             BackendMsg::HostResumeResult(res) => {
                 match res {
                     Ok(resp) => {
+                        self.backend
+                            .update_active_host_mode_if_current(generation, resp.mode);
                         let host_epoch = self.backend.bump_host_status_epoch();
                         self.host_status_revision_guard
                             .advance_resync_epoch(generation, host_epoch);
@@ -13455,6 +13466,7 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::HostSessionStarted { .. } => {}
             BackendMsg::SessionStarted(result) => match result {
                 Ok(StartSessionOutcome::Started { session_id, .. })
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
@@ -17918,7 +17930,10 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let snap_caps = snap.capabilities.clone();
+            self.backend
+                .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
                 p.sync_from_snapshot(
@@ -17992,6 +18007,8 @@ impl DeskApp {
                 self.backend.load_provider_cli_updates(gen_id, cli_ids);
             }
             if let Some(mode) = snap.host_mode {
+                self.backend
+                    .update_active_host_mode_if_current(gen_id, mode);
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_snapshot_host_mode(mode, headless);
@@ -27629,13 +27646,17 @@ pub fn run() -> Result<()> {
         match resolved {
             StartupBootstrapOutcome::RemoteConnected(attached) => {
                 bench.lock().expect("bench").mark_auto_discovered(false);
-                backend.set_remote_tunnel(Some(attached.tunnel));
                 let mode = ConnectionMode::Remote {
                     destination: attached.destination,
                     instance_id: attached.instance_id,
                     local_port: attached.local_port,
                 };
-                backend.connect_client_with_mode(attached.client, mode.clone());
+                backend.connect_client_with_host_state(
+                    attached.client,
+                    mode.clone(),
+                    attached.host_mode,
+                    Some(attached.tunnel),
+                );
                 (None, mode, attached.host_mode, None)
             }
             StartupBootstrapOutcome::RemoteFailed(failure) => {
@@ -27667,8 +27688,12 @@ pub fn run() -> Result<()> {
                         .expect("bench")
                         .mark_auto_discovered(conn.auto_discovered);
                     backend.set_managed_server_supervised(conn.managed_server, args.clone());
-                    backend.set_remote_tunnel(conn.remote_tunnel);
-                    backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
+                    backend.connect_client_with_host_state(
+                        conn.client,
+                        conn.connection_mode.clone(),
+                        conn.initial_host_mode,
+                        conn.remote_tunnel,
+                    );
                     (None, conn.connection_mode, conn.initial_host_mode, None)
                 }
                 ResolvedConnection::DiscoveryFailed { error } => {

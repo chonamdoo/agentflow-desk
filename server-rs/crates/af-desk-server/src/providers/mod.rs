@@ -1376,6 +1376,10 @@ pub struct Capabilities {
     pub live_subagent_stream: StructuredProgressSupport,
     pub live_tool_approval: bool,
     pub interactive_question: bool,
+    pub subagents: bool,
+    pub fork_handoff: bool,
+    pub images: bool,
+    pub plan_mode: bool,
     pub subagent_stop: bool,
     pub history_hide: bool,
     pub hooks: bool,
@@ -2391,6 +2395,10 @@ impl ResolvedPermission {
                         ))
             }
         }
+    }
+
+    pub const fn allows_mutating_external_mcp(self) -> bool {
+        self.allows_mutating_external_mcp
     }
 
     pub const fn allows_mutating_external_mcp_for_provider(
