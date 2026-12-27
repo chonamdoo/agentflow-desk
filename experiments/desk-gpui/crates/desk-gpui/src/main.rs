@@ -12,6 +12,7 @@ pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
 pub mod bot_avatars;
+mod first_run_af;
 pub use desk_pane_bots;
 pub use desk_pane_chat;
 pub use desk_pane_ops;
@@ -2971,6 +2972,7 @@ pub struct DeskApp {
     pending_diff_loaded: Option<(usize, usize)>,
     pub(crate) active_session_id: Option<String>,
     last_session_path: Option<std::path::PathBuf>,
+    first_run_af: first_run_af::FirstRunAfState,
     pending_startup_restore_session_id: Option<String>,
     startup_restore_applied: bool,
     preserved_session_id: Option<String>,
@@ -3153,6 +3155,14 @@ impl DeskApp {
         self.connection_mode.is_remote()
             || self.remote_attach_progress.is_some()
             || self.args.is_remote_mode()
+    }
+
+    fn sync_first_run_af_notice(&mut self) {
+        if !self.is_cloud_target_selected() {
+            let report = server_host::latest_bundled_af_sync_report();
+            self.first_run_af
+                .set_notice(report.as_ref().and_then(first_run_af::notice_from_report));
+        }
     }
 
     fn current_target_pill_label(&self) -> String {
@@ -6041,6 +6051,15 @@ impl DeskApp {
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let last_session_path = resolve_last_session_path(args.home.as_deref());
+        let first_run_af_prefs_path = first_run_af::resolve_prefs_path(
+            std::env::var_os(DESK_STATE_DIR_ENV).as_deref(),
+            args.home.as_deref(),
+        );
+        let first_run_af_report = server_host::latest_bundled_af_sync_report();
+        let first_run_af = first_run_af::FirstRunAfState::from_startup(
+            first_run_af_prefs_path,
+            first_run_af_report.as_ref(),
+        );
         let pending_startup_restore_session_id = if args.session_id.is_some() {
             None
         } else {
@@ -6343,6 +6362,7 @@ impl DeskApp {
             pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
             last_session_path,
+            first_run_af,
             pending_startup_restore_session_id,
             startup_restore_applied,
             preserved_session_id: None,
@@ -10289,6 +10309,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.sync_first_run_af_notice();
                 let device_id = self.host_alert_device_id();
                 self.surface_state.set_host_resources(
                     &device_id,
@@ -10439,6 +10460,7 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
+                self.sync_first_run_af_notice();
                 self.surface_state.on_transport_closed(err);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
@@ -26756,6 +26778,81 @@ impl Render for DeskApp {
             },
         ) {
             workspace_col = workspace_col.child(host_banner);
+        }
+
+        let is_remote_target = self.is_cloud_target_selected();
+        self.first_run_af
+            .observe_window_active(window.is_window_active(), is_remote_target);
+        if let Some(af_banner) = first_run_af::render_first_run_af_banner(
+            &self.first_run_af,
+            is_remote_target,
+            self.display_lang,
+            palette,
+            first_run_af::FirstRunAfCallbacks {
+                on_copy_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |line, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::Path);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            if let Err(err) = this.first_run_af.dismiss_path() {
+                                let msg = match this.display_lang {
+                                    ui_components::nara::NaraDisplayLang::Ko => {
+                                        format!("PATH 안내 닫기 저장에 실패했습니다: {err}")
+                                    }
+                                    ui_components::nara::NaraDisplayLang::En => {
+                                        format!("Could not save PATH notice dismissal: {err}")
+                                    }
+                                };
+                                this.action_notice = Some((msg, true));
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_copy_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            first_run_af::SCOPE_INIT_COMMAND.to_string(),
+                        ));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::ScopeInit);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_recheck_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.refresh_scope_status();
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_error: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.dismiss_error();
+                            cx.notify();
+                        });
+                    }
+                }),
+            },
+        ) {
+            workspace_col = workspace_col.child(af_banner);
         }
 
         let host_device_id = self.host_alert_device_id();
