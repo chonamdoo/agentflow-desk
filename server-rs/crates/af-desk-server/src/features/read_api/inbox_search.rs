@@ -146,10 +146,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             let mut item = db.get_inbox_item(&item_id).map_err(|err| match err {
-                af_desk_db::DbError::NotFound { .. } => af_desk_db::DbError::NotFound {
-                    code: "inbox_item_not_found",
-                    message: format!("Inbox item {item_id} not found"),
-                },
+                af_desk_db::DbError::NotFound { .. } if scope.is_restricted() => {
+                    af_desk_db::DbError::NotFound {
+                        code: "inbox_item_not_found",
+                        message: format!("Inbox item {item_id} not found"),
+                    }
+                }
                 other => other,
             })?;
             if scope.is_restricted()

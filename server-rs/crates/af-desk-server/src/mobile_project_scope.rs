@@ -2308,8 +2308,19 @@ fn check_inbox_bound(
     session_id: Option<&str>,
     payload: &Value,
 ) -> bool {
+    let linked_session = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty_pointer(payload, "/item/sessionId"))
+        .or_else(|| non_empty_pointer(payload, "/sessionId"));
     if let Some(pid) = payload_first_project_id(payload, &["/item/projectId", "/projectId"]) {
-        return scope.allows(Some(pid), aliases);
+        if !scope.allows(Some(pid), aliases) {
+            return false;
+        }
+        return linked_session.is_none_or(|sid| {
+            session_binding(db, aliases, scope, sid)
+                .is_ok_and(|binding| binding != Binding::Foreign)
+        });
     }
     if payload.pointer("/item/projectId").is_some() || payload.pointer("/projectId").is_some() {
         return false;
@@ -2321,12 +2332,7 @@ fn check_inbox_bound(
     {
         return inbox_item_in_scope(db, aliases, scope, &item).unwrap_or(false);
     }
-    if let Some(sid) = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| non_empty_pointer(payload, "/item/sessionId"))
-        .or_else(|| non_empty_pointer(payload, "/sessionId"))
-    {
+    if let Some(sid) = linked_session {
         return session_binding(db, aliases, scope, sid)
             .is_ok_and(|binding| binding == Binding::Visible);
     }

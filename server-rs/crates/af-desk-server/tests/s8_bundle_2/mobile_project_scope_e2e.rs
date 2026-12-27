@@ -5592,6 +5592,18 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
         ),
         ("inbox.updated", None, json!({"id": "inbox-free"}), false),
         (
+            "inbox.updated",
+            None,
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"projectId": "pub-alpha"}),
+            false,
+        ),
+        (
             "session.updated",
             Some(free),
             json!({"sessionId": free}),
@@ -7035,6 +7047,12 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
+        let (miss_status, miss_body, miss_raw) = fx.get(token, "/api/inbox/missing-2616").await;
+        assert_eq!(miss_status, StatusCode::NOT_FOUND, "{token}: {miss_raw}");
+        assert_eq!(
+            miss_body["error"]["code"], "inbox_not_found",
+            "{token}: {miss_raw}"
+        );
         for id in [foreign, "inbox-free", empty_project, null_alpha_session] {
             let (status, _, raw) = fx.get(token, &format!("/api/inbox/{id}")).await;
             assert_eq!(status, StatusCode::OK, "{token} GET {id}: {raw}");

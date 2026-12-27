@@ -1654,7 +1654,7 @@ impl DeskDb {
     pub fn activity_summary_scoped(
         &self,
         mut project_visible: impl FnMut(Option<&str>) -> bool,
-        mut budget_alert_visible: impl FnMut(Option<&str>) -> bool,
+        mut inbox_project_visible: impl FnMut(Option<&str>) -> bool,
     ) -> Result<ActivitySummary, DbError> {
         self.with_conn(|conn| {
             let mut starting = 0i64;
@@ -1693,11 +1693,11 @@ impl DeskDb {
             })?;
             for row in inbox_rows {
                 let (project_id, session_project_id) = row?;
-                let visible = budget_alert_visible(project_id.as_deref())
+                let visible = inbox_project_visible(project_id.as_deref())
                     && (session_project_id
                         .as_deref()
                         .is_none_or(|sp| sp.trim().is_empty())
-                        || budget_alert_visible(session_project_id.as_deref()));
+                        || inbox_project_visible(session_project_id.as_deref()));
                 if visible {
                     inbox += 1;
                 }
