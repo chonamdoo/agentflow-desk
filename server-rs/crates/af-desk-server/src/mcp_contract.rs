@@ -92,15 +92,16 @@ impl ToolAnnotations {
     }
 }
 
-/// Returns the strict nullable error object schema `{code, message} | null` for unified envelopes.
+/// Returns the strict nullable error object schema `{code, message, missing} | null` for unified envelopes.
 pub fn envelope_error_schema() -> Value {
     json!({
         "type": ["object", "null"],
         "properties": {
             "code": { "type": "string", "minLength": 1 },
             "message": { "type": "string", "minLength": 1 },
+            "missing": { "type": ["string", "null"], "minLength": 1 },
         },
-        "required": ["code", "message"],
+        "required": ["code", "message", "missing"],
         "additionalProperties": false,
     })
 }
@@ -131,17 +132,28 @@ pub fn ok_envelope(schema_id: &str, data: Value) -> Value {
     })
 }
 
-/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message}, data: null}`.
-pub fn err_envelope(schema_id: &str, code: &str, message: &str) -> Value {
+/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message, missing}, data: null}`.
+pub fn err_envelope_with_missing(
+    schema_id: &str,
+    code: &str,
+    message: &str,
+    missing: Option<&str>,
+) -> Value {
     json!({
         "schema": schema_id,
         "ok": false,
         "error": {
             "code": code,
             "message": message,
+            "missing": missing,
         },
         "data": Value::Null,
     })
+}
+
+/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message}, data: null}`.
+pub fn err_envelope(schema_id: &str, code: &str, message: &str) -> Value {
+    err_envelope_with_missing(schema_id, code, message, None)
 }
 
 /// Builds a dual-payload MCP `CallToolResult` carrying both `structuredContent` and identical JSON in `content[0].text`.
@@ -159,9 +171,22 @@ pub fn ok_tool_call_result(schema_id: &str, data: Value) -> Value {
     dual_payload_tool_result(ok_envelope(schema_id, data), false)
 }
 
+/// Builds a dual-payload MCP `CallToolResult` (`isError: true`) wrapping a unified error envelope with optional `missing`.
+pub fn err_tool_call_result_with_missing(
+    schema_id: &str,
+    code: &str,
+    message: &str,
+    missing: Option<&str>,
+) -> Value {
+    dual_payload_tool_result(
+        err_envelope_with_missing(schema_id, code, message, missing),
+        true,
+    )
+}
+
 /// Builds a dual-payload MCP `CallToolResult` (`isError: true`) wrapping a unified error envelope.
 pub fn err_tool_call_result(schema_id: &str, code: &str, message: &str) -> Value {
-    dual_payload_tool_result(err_envelope(schema_id, code, message), true)
+    err_tool_call_result_with_missing(schema_id, code, message, None)
 }
 
 /// Validates that a `tools/list` descriptor declares honest 4-hint boolean `annotations`.

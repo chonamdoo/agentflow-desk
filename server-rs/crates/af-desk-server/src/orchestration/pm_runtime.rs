@@ -64,6 +64,14 @@ pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
 
+fn dispatch_error_json(err: &PmToolError) -> serde_json::Value {
+    let mut obj = json!({ "code": err.code, "message": err.message });
+    if let Some(missing) = err.missing.as_deref() {
+        obj["missing"] = json!(missing);
+    }
+    obj
+}
+
 fn db_error(err: DbError) -> PmToolError {
     match &err {
         DbError::NotFound { code, message }
@@ -1597,7 +1605,7 @@ impl DeskPmBackend {
         .map_err(db_error)?;
         self.publish_swarm_batch_frame("approved", plan_id, plan_sha, "partial_failure")
             .await;
-        Ok(json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}))
+        Ok(json!({"slices":outcomes,"dispatchError":dispatch_error_json(&err)}))
     }
 
     async fn publish_swarm_batch_frame(
@@ -2539,7 +2547,7 @@ impl DeskPmBackend {
                         "preserved": preserved,
                         "unknown": unknown,
                         "excludedCancelled": excluded_cancelled,
-                        "dispatchError": {"code": err.code, "message": err.message},
+                        "dispatchError": dispatch_error_json(&err),
                     }));
                 }
             }
@@ -5024,5 +5032,27 @@ mod tests {
             assert_eq!(desk.turns(&waiting), 1, "{provider}");
             assert_eq!(desk.view(&waiting)["state"], "scheduled", "{provider}");
         }
+    }
+
+    #[test]
+    fn dispatch_error_json_preserves_missing_when_present() {
+        let plain = PmToolError::new("provider_disabled", "disabled");
+        assert_eq!(
+            dispatch_error_json(&plain),
+            json!({ "code": "provider_disabled", "message": "disabled" })
+        );
+        let with_missing = PmToolError {
+            code: "unsupported_af_coding_provider".to_string(),
+            message: "no attached".to_string(),
+            missing: Some("attached".to_string()),
+        };
+        assert_eq!(
+            dispatch_error_json(&with_missing),
+            json!({
+                "code": "unsupported_af_coding_provider",
+                "message": "no attached",
+                "missing": "attached",
+            })
+        );
     }
 }

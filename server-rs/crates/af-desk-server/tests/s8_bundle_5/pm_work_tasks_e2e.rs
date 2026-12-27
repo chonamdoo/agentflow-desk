@@ -3745,3 +3745,169 @@ async fn a_task_status_notice_wakes_only_the_pm_conversation_that_created_it() {
         "{settled_new_detail:#}"
     );
 }
+
+#[tokio::test]
+async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
+    let fx = Fx::start("disabled-after-approve").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
+        .into_client_request()
+        .expect("ws request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("ws");
+
+    fx.rule(
+        "# gate",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "Approve gate",
+                "options": [
+                    { "title": "Go", "content": "go" },
+                    { "title": "Wait", "content": "wait" }
+                ]
+            })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "gate",
+                    "claude",
+                    json!({ "kind": "design", "completion": "human_choice" })
+                ),
+                slice(
+                    "app",
+                    "codex",
+                    json!({
+                        "kind": "dev",
+                        "completion": "checks",
+                        "dependsOn": ["gate"],
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert!(fx.af_calls("start").is_empty());
+
+    let review = fx
+        .until_status(&desk, &[("gate", "needs_review", Some("result"))])
+        .await;
+    assert_eq!(task(&review, "app")["status"], "waiting");
+    assert_eq!(task(&review, "app")["reason"], "dependency");
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": ["codex"] } })),
+    )
+    .await;
+
+    let gate = task(&review, "gate");
+    let first_option = gate["request"]["options"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, answered) = fx
+        .answer(
+            &gate,
+            json!({ "kind": "answer", "answers": { "choice": [first_option] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+
+    let paused = fx
+        .until_status(
+            &desk,
+            &[
+                ("gate", "done", None),
+                ("app", "paused", Some("provider_disabled")),
+            ],
+        )
+        .await;
+    let app = task(&paused, "app");
+    assert_eq!(app["canPause"], false, "{app}");
+    assert_eq!(app["canResume"], false, "{app}");
+    assert!(
+        app["activity"]
+            .as_str()
+            .is_some_and(|text| text.contains("Codex")),
+        "{app}"
+    );
+    assert!(fx.af_calls("start").is_empty());
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&app, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_disabled"),
+    )
+    .await;
+    assert!(fx.af_calls("start").is_empty());
+
+    let paused_revision = paused["revision"].as_str().expect("revision").to_string();
+    tokio::time::timeout(TIMEOUT, async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg
+                && let Ok(frame) = serde_json::from_str::<Value>(&text)
+                && frame["type"] == "work_tasks"
+                && frame["sessionId"] == desk.pm
+                && frame["revision"] == paused_revision
+            {
+                return;
+            }
+        }
+        panic!("ws closed before paused work_tasks frame");
+    })
+    .await
+    .expect("paused work_tasks frame");
+
+    let mut work_frames = 0usize;
+    let quiet_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    while tokio::time::Instant::now() < quiet_deadline {
+        let remaining = quiet_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(frame) = serde_json::from_str::<Value>(&text)
+                    && frame["type"] == "work_tasks"
+                    && frame["sessionId"] == desk.pm
+                {
+                    work_frames += 1;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(
+        work_frames, 0,
+        "unexpected repeated work_tasks frames: {work_frames}"
+    );
+    assert!(fx.af_calls("start").is_empty());
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": [] } })),
+    )
+    .await;
+    fx.until_status(&desk, &[("app", "running", None)]).await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("af start after re-enabling provider");
+    assert_eq!(fx.af_calls("start").len(), 1);
+}

@@ -4771,7 +4771,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `af providers --json`의 `start_authorities`에 `approved-plan`이 없으면 코어가 이 근거를 읽지 못하는 것이다. Desk는 인자를 보내지 않는다. 이때 `unattended_start`가 `any`인 프로바이더는 지금처럼 시작하고, 나머지는 `af_too_old`로 거절한다. `af start`와 프로바이더 프로세스는 0회다.
 - 그 run의 진행 루프 호출은 `ci`다. 자동으로 이어도 되는지는 §53.8의 약관 확인 뒤에 정한다. 그전에는 사람이 잇는다.
 - 약관이 이 시작을 사람의 시작으로 보는지는 확인하지 않았다(`[미확인]`). §53.8의 약관 확인에 이 항목을 넣는다. 이 규칙만으로 새로 열리는 프로바이더는 없다.
-- 구현하는 곳: 근거의 판정은 `#2630`이 §53.3의 선택 함수와 함께 배선한다. 코어의 인자와 답은 `#2606`이다. 그전까지 `af start`의 인자와 결과는 지금과 같다.
+- 구현하는 곳: PM 프로바이더 선택(`select_coding_worker`)은 `#2630`이 배선했다. 승인 근거의 `owner_start_required`/`start_authorities` 판정과 코어 인자·답은 `#2606`이 남았다. 그전까지 `af start`의 인자와 결과는 지금과 같다.
 
 ### 54.4 상태
 
@@ -4897,7 +4897,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 승인, 시작 근거, 한 번 시작, 사람만 완료, 정지, 발송 한 번은 Class A다. 표지를 끄면 새 시작과 새 턴이 0이고 이미 있는 행은 남는다.
 - 모델은 `pm_work_tasks_model`이다. 모델이 보지 않는 것: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈(코어의 보류 검사가 받는다), 커넥터 상대편의 중복 처리, 자리 계산의 정확성(`swarm_board_model` 17b, `#2579`), 대화·작업 세션·프로젝트의 보관(§54.7, 실제 서버 시험이 받는다), 화면.
-- 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8).
+- 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8), 승인 근거의 `owner_start_required`/`start_authorities` 배선(§54.3, `#2606`). (`#2630` PM 프로바이더 선택 동등성은 배선됨.)
 - **D22 S0-Models 형식 검증 근거 (Option A, `#3727`, `b4aafd72c6`, `ADR-0041`).** `abort_model`(`d22_orchestration.rs`: 상태 `965`, 전이 `2,028`, 도달 `6/6`, 변이 `12/12`), `gates_model`(`d22_gates.rs`: 상태 `254`, 전이 `465`, 도달 `5/5`, 변이 `10/10`), `policy_model`(`d22_policy.rs`: 입력 `368,640`, 성질 `8/8`, 변이 `12/12`), `swarm_board_model`(`d22_board.rs`: 상태 `840`, 전이 `3,338`, 도달 `6/6`, 변이 `9/9`), `pm_work_tasks_model`(`d22_work_tasks.rs`: 상태 `1,541`, 전이 `3,711`, 도달 `6/6`, 변이 `10/10`) 5개 모델 모두 반례 `0`, 변이 검출 `53/53`(`100%`)이다.
 
 ---

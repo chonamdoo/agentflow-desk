@@ -3908,4 +3908,136 @@ async fn c53_universal_coding_provider_plan_journey_and_refusals_e2e() {
             "{done}"
         );
     }
+
+    let retry_provider = coding_providers
+        .iter()
+        .find(|p| p.id() != "claude")
+        .unwrap_or(&coding_providers[0]);
+    let rpid = retry_provider.id();
+    let retry_path_a = "src/c.rs";
+    let retry_path_b = "src/d.rs";
+    let retry_plan = ok_plan_data(
+        &fx.run_plan_slices_args(
+            &seeded,
+            json!({
+                "baseOid": base_oid,
+                "slices": [
+                    slice_spec("ra", retry_path_a, rpid, "sample-model", "Retry slice a"),
+                    slice_spec("rb", retry_path_b, rpid, "sample-model", "Retry slice b"),
+                ],
+            }),
+        )
+        .await,
+    );
+    let rplan_id = retry_plan["plan_id"].as_str().unwrap();
+    let rplan_sha = retry_plan["plan_sha"].as_str().unwrap();
+    let rbatch_path = format!(
+        "/api/projects/{}/swarm/batches/{rplan_id}",
+        seeded.project_id
+    );
+    if let Some(non_coding) = non_coding_providers.first() {
+        let (st, revise_missing) = fx
+            .api(
+                Method::PATCH,
+                &rbatch_path,
+                Some(json!({
+                    "planSha": rplan_sha,
+                    "slices": [
+                        slice_spec("ra", retry_path_a, non_coding.id(), "sample-model", "Missing cap"),
+                        slice_spec("rb", retry_path_b, rpid, "sample-model", "Valid sibling"),
+                    ],
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{revise_missing}");
+        assert_eq!(
+            revise_missing["error"]["code"], "unsupported_af_coding_provider",
+            "{revise_missing}"
+        );
+        assert_eq!(
+            revise_missing["error"]["missing"], "attached",
+            "{revise_missing}"
+        );
+    }
+    let fail_n = total_starts + 2;
+    fs::write(fx.sub(&format!("fail-start-{fail_n}")), "").unwrap();
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("{rbatch_path}/approve"),
+            Some(json!({ "planSha": rplan_sha })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let starts_after_fail = fx.af_start_lines().len();
+    let rstored = fx
+        .db()
+        .list_pm_plan_slices(&seeded.project_id, rplan_id)
+        .unwrap();
+    let rwt_a = fx.add_worktree(&seeded.repo_dir, "wt-retry-a", &base_oid);
+    let run_a = rstored[0].af_run_id.clone().expect("run a");
+    let card_a = format!("card:{}", rstored[0].slice_id);
+    completed_cards.push(json!({
+        "key": card_a,
+        "origin": card_a,
+        "card_state": "DONE",
+        "run": run_a,
+        "provider": rpid,
+    }));
+    completed_runs.push(json!({
+        "run": run_a,
+        "origin": card_a,
+        "desired": "done",
+        "card_state": "DONE",
+        "provider": rpid,
+        "model_observed": "sample-model",
+        "completed_at": "2026-12-27T10:05:00Z",
+        "worktree": rwt_a.display().to_string(),
+    }));
+    let card_b = format!("card:{}", rstored[1].slice_id);
+    completed_cards.push(json!({
+        "key": card_b,
+        "origin": card_b,
+        "card_state": "FAILED",
+        "run": Value::Null,
+        "provider": rpid,
+    }));
+    fx.write_board(json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": seeded.project_id,
+            "path": seeded.repo_dir.display().to_string(),
+            "cards": completed_cards,
+            "runs": completed_runs,
+            "requests": []
+        }],
+        "global": {}
+    }));
+    let (st, patched) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [rpid] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    let (st, retry_refused) = fx
+        .api(
+            Method::POST,
+            &format!("{rbatch_path}/retry"),
+            Some(json!({ "planSha": rplan_sha, "sliceRefs": ["rb"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{retry_refused}");
+    assert_eq!(
+        retry_refused["error"]["code"], "provider_disabled",
+        "{retry_refused}"
+    );
+    assert!(
+        retry_refused["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(retry_provider.descriptor().display_name)),
+        "{retry_refused}"
+    );
+    assert_eq!(fx.af_start_lines().len(), starts_after_fail);
 }

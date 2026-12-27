@@ -4,6 +4,7 @@ use af_desk_db::{
     COMPOSITION_CHANGED, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
     START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
 };
+use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
 
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
@@ -53,6 +54,8 @@ pub struct WorkSnapshot {
     pub project_id: String,
     pub tasks: Vec<PmWorkTask>,
     pub notes: HashMap<String, WorkSessionNotes>,
+    pub session_providers: HashMap<String, String>,
+    pub provider_refusals: HashMap<String, FactoryWorkerRefusal>,
     pub runs: HashMap<String, RunFacts>,
     pub answers: PmAnswerSummary,
     pub estop: bool,
@@ -160,6 +163,8 @@ impl WorkSnapshot {
             project_id: String::new(),
             tasks,
             notes: HashMap::new(),
+            session_providers: HashMap::new(),
+            provider_refusals: HashMap::new(),
             runs,
             answers: PmAnswerSummary::default(),
             estop,
@@ -175,6 +180,8 @@ impl WorkSnapshot {
             project_id: self.project_id.clone(),
             tasks: vec![task],
             notes: HashMap::new(),
+            session_providers: HashMap::new(),
+            provider_refusals: HashMap::new(),
             runs,
             answers: PmAnswerSummary::default(),
             estop: false,
@@ -276,6 +283,39 @@ impl WorkSnapshot {
         }
     }
 
+    pub fn is_mcp_unsupported(&self, task: &PmWorkTask) -> bool {
+        task.runs_in_session()
+            && !task.has_active_turn()
+            && task.request.is_none()
+            && task.session_id.is_some()
+            && task.outbox.is_empty()
+            && task.turn.as_ref().map(|turn| turn.status.as_str()) == Some("completed")
+            && self.session_lacks_mcp(task)
+    }
+
+    pub fn can_resume_task(&self, task: &PmWorkTask) -> bool {
+        let standing = self.standing(task);
+        self.can_resume_standing(task, &standing)
+    }
+
+    fn session_lacks_mcp(&self, task: &PmWorkTask) -> bool {
+        let effective_provider = self
+            .session_providers
+            .get(&task.slice.slice_id)
+            .map(String::as_str)
+            .unwrap_or(&task.slice.pinned_provider);
+        SupportedProvider::from_id(effective_provider)
+            .is_ok_and(|provider| provider.skill_transport() == SkillTransport::Host)
+    }
+
+    fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
+        !self.provider_refusals.contains_key(&task.slice.slice_id)
+            && self.is_unfinished(task)
+            && !self.estop
+            && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
+                || standing.is(WorkStatus::NeedsReview, "no_result"))
+    }
+
     fn session_standing(&self, task: &PmWorkTask) -> Standing {
         let sending = task
             .request
@@ -291,18 +331,14 @@ impl WorkSnapshot {
             return self.queued(task);
         }
         match task.turn.as_ref().map(|turn| turn.status.as_str()) {
-            Some("completed") => {
-                let lacks_mcp = SupportedProvider::from_id(&task.slice.pinned_provider)
-                    .is_ok_and(|provider| provider.skill_transport() == SkillTransport::Host);
-                Standing::new(
-                    WorkStatus::NeedsReview,
-                    if lacks_mcp {
-                        PROVIDER_MCP_UNSUPPORTED
-                    } else {
-                        "no_result"
-                    },
-                )
-            }
+            Some("completed") => Standing::new(
+                WorkStatus::NeedsReview,
+                if self.session_lacks_mcp(task) {
+                    PROVIDER_MCP_UNSUPPORTED
+                } else {
+                    "no_result"
+                },
+            ),
             Some("interrupted") => Standing::new(WorkStatus::Paused, PAUSED_BY_INTERRUPT),
             Some(_) => Standing::new(WorkStatus::Failed, "turn_failed"),
             None => self.queued(task),
@@ -311,7 +347,10 @@ impl WorkSnapshot {
 
     fn run_standing(&self, task: &PmWorkTask) -> Standing {
         match (task.slice.state, self.run(task).map(|run| run.status)) {
-            (SliceState::Approved, _) => self.queued(task),
+            (SliceState::Approved, _) => match self.provider_refusals.get(&task.slice.slice_id) {
+                Some(refusal) => Standing::new(WorkStatus::Paused, &refusal.code),
+                None => self.queued(task),
+            },
             (_, Some(RunStatus::NeedsYou)) => {
                 Standing::new(WorkStatus::NeedsReview, "run_needs_you")
             }
@@ -335,6 +374,9 @@ impl WorkSnapshot {
                 .and_then(one_line);
         }
         if !task.runs_in_session() {
+            if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
+                return one_line(&refusal.message);
+            }
             if was_refused(task) {
                 return one_line(WORKFLOW_REFUSED);
             }
@@ -400,15 +442,13 @@ impl WorkSnapshot {
         let (started_at, ended_at) = self.times(task, &standing);
         let unfinished = self.is_unfinished(task);
         let can_pause = unfinished
+            && !self.provider_refusals.contains_key(&task.slice.slice_id)
             && !matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
             && !standing.is(WorkStatus::NeedsReview, "no_result")
             && !standing.is(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)
             && !standing.is(WorkStatus::NeedsReview, "start_unknown")
             && !standing.is(WorkStatus::NeedsReview, "run_blocked");
-        let can_resume = unfinished
-            && !self.estop
-            && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
-                || standing.is(WorkStatus::NeedsReview, "no_result"));
+        let can_resume = self.can_resume_standing(task, &standing);
         json!({
             "id": task.slice.slice_id,
             "ref": task.slice_ref,

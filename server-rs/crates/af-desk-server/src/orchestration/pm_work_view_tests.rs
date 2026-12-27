@@ -91,6 +91,8 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         project_id: "project".to_string(),
         tasks,
         notes: HashMap::new(),
+        session_providers: HashMap::new(),
+        provider_refusals: HashMap::new(),
         runs: HashMap::new(),
         answers: PmAnswerSummary::default(),
         estop: false,
@@ -523,4 +525,65 @@ fn completed_work_session_without_mcp_transport_reports_explicit_reason() {
             assert_eq!(view["canResume"], true, "{}", provider.id());
         }
     }
+
+    let mcp_provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| provider.skill_transport() != SkillTransport::Host)
+        .expect("mcp provider");
+    let host_provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| provider.skill_transport() == SkillTransport::Host);
+    if let Some(host_provider) = host_provider {
+        let switched_to_mcp = with(session_task(Some("completed")), |task| {
+            task.slice.pinned_provider = host_provider.id().to_string();
+        });
+        let mut snap = snapshot(vec![switched_to_mcp]);
+        snap.session_providers
+            .insert("slice-poster".to_string(), mcp_provider.id().to_string());
+        let view = first(&snap);
+        assert_eq!(view["reason"], "no_result");
+        assert_eq!(view["canResume"], true);
+        assert!(snap.can_resume_task(&snap.tasks[0]));
+        assert!(!snap.is_mcp_unsupported(&snap.tasks[0]));
+
+        let switched_to_host = with(session_task(Some("completed")), |task| {
+            task.slice.pinned_provider = mcp_provider.id().to_string();
+        });
+        let mut snap = snapshot(vec![switched_to_host]);
+        snap.session_providers
+            .insert("slice-poster".to_string(), host_provider.id().to_string());
+        let view = first(&snap);
+        assert_eq!(view["reason"], "provider_mcp_unsupported");
+        assert_eq!(view["canResume"], false);
+        assert!(!snap.can_resume_task(&snap.tasks[0]));
+        assert!(snap.is_mcp_unsupported(&snap.tasks[0]));
+    }
+}
+
+#[test]
+fn approved_check_run_with_provider_refusal_reports_refusal_instead_of_waiting_slot() {
+    let approved = with(task("app", WorkCompletion::Checks), |task| {
+        task.slice.state = SliceState::Approved;
+        task.session_id = None;
+    });
+    let mut snap = snapshot(vec![approved]);
+    snap.provider_refusals.insert(
+        "slice-app".to_string(),
+        FactoryWorkerRefusal {
+            provider: Some("codex".to_string()),
+            code: "provider_disabled".to_string(),
+            missing: None,
+            message: "Codex이(가) 꺼져 있어요. 설정에서 켤 수 있어요.".to_string(),
+        },
+    );
+    let view = first(&snap);
+    assert_eq!(view["status"], "paused");
+    assert_eq!(view["reason"], "provider_disabled");
+    assert_eq!(
+        view["activity"],
+        "Codex이(가) 꺼져 있어요. 설정에서 켤 수 있어요."
+    );
+    assert_eq!(view["canPause"], false);
+    assert_eq!(view["canResume"], false);
+    assert!(!snap.can_resume_task(&snap.tasks[0]));
 }

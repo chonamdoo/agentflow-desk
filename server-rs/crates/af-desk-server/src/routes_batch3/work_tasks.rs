@@ -143,6 +143,23 @@ pub(crate) async fn handle_work_tasks(
         };
         return Some(ctx.err(StatusCode::CONFLICT, code, message));
     }
+    if !pause {
+        let task_id = task.slice.slice_id.clone();
+        if let Err(err) = run_db(ctx.db, move |db| db.check_pm_work_task_resumable(&task_id)).await
+        {
+            return Some(db_error_response(err, &ctx.as_batch1()));
+        }
+        if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
+            return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
+        }
+        if snapshot.is_mcp_unsupported(task) {
+            return Some(ctx.err(
+                StatusCode::CONFLICT,
+                "provider_mcp_unsupported",
+                "This task's provider does not support MCP tools to submit results",
+            ));
+        }
+    }
     if let Err(err) = change_pause(ctx, task, pause).await {
         return Some(db_error_response(err, &ctx.as_batch1()));
     }
