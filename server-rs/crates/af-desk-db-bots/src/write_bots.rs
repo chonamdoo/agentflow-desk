@@ -7240,23 +7240,45 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
-                let existing_by_watch: Option<String> = tx
+                let existing_by_watch: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT watermark_json FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                        "SELECT bot_id, watermark_json FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
                         [&watch_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                let existing_by_routine: Option<String> = tx
-                    .query_row(
-                        "SELECT watermark_json FROM bot_watch_cursors \
-                         WHERE bot_id = ?1 AND routine_id IN (?2, ?3) LIMIT 1",
-                        params![bid, routine_id, format!("{bid}:{routine_id}")],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let existing_wm_raw = existing_by_watch.as_deref().or(existing_by_routine.as_deref());
-                if !is_owner && existing_wm_raw.is_some_and(routine_wm_has_precheck) {
+                if let Some((owner_bot_id, _)) = &existing_by_watch
+                    && owner_bot_id != &bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "watch_bot_mismatch",
+                        message: format!("Watch cursor {watch_id} belongs to another bot"),
+                    });
+                }
+                let prefix = format!("{bid}:");
+                let bare_rid = routine_id
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&routine_id)
+                    .to_string();
+                let scoped_rid = format!("{bid}:{bare_rid}");
+                let mut stmt = tx.prepare(
+                    "SELECT watermark_json FROM bot_watch_cursors \
+                     WHERE bot_id = ?1 AND routine_id IN (?2, ?3)",
+                )?;
+                let existing_by_routine: Vec<String> = stmt
+                    .query_map(params![bid, bare_rid, scoped_rid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut existing_wms: Vec<&str> =
+                    Vec::with_capacity(1 + existing_by_routine.len());
+                if let Some((_, ref watch_wm)) = existing_by_watch {
+                    existing_wms.push(watch_wm.as_str());
+                }
+                for row_wm in &existing_by_routine {
+                    existing_wms.push(row_wm.as_str());
+                }
+                if !is_owner && existing_wms.iter().any(|raw| routine_wm_has_precheck(raw)) {
                     return Err(DbError::Forbidden {
                         code: "owner_required",
                         message: "Only the owner can modify a routine with precheck configured."
@@ -7264,27 +7286,40 @@ impl BotsDb<'_> {
                     });
                 }
                 let mut precheck_changed = false;
-                if let Some(prev_raw) = existing_wm_raw {
+                let mut max_prev_rev = 0i64;
+                let mut had_rev_field = false;
+                for prev_raw in &existing_wms {
                     let prev_wm: Value =
                         serde_json::from_str(prev_raw).unwrap_or_else(|_| json!({}));
-                    let prev_rev = prev_wm
-                        .get("precheckConfigRev")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
+                    if let Some(rev) = prev_wm.get("precheckConfigRev").and_then(Value::as_i64) {
+                        had_rev_field = true;
+                        max_prev_rev = max_prev_rev.max(rev);
+                    } else if prev_wm.get("precheckConfigRev").is_some() {
+                        had_rev_field = true;
+                    }
                     let prev_precheck = prev_wm
                         .get("routineMeta")
                         .and_then(Value::as_object)
                         .and_then(|m| validate_routine_precheck_meta(m).ok().flatten());
-                    precheck_changed =
-                        !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref());
-                    let next_rev = if precheck_changed {
-                        prev_rev.saturating_add(1)
-                    } else {
-                        prev_rev
+                    if !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref()) {
+                        precheck_changed = true;
+                    }
+                }
+                let next_rev = if precheck_changed {
+                    max_prev_rev.saturating_add(1)
+                } else {
+                    max_prev_rev
+                };
+                if next_rev > 0 || had_rev_field || next_precheck.is_some() {
+                    let Some(wm_obj) = watermark.as_object_mut() else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_watch_watermark",
+                            message:
+                                "watermark must be a JSON object when precheck metadata is present"
+                                    .to_string(),
+                        });
                     };
-                    if (next_rev > 0 || prev_wm.get("precheckConfigRev").is_some())
-                        && let Some(wm_obj) = watermark.as_object_mut()
-                    {
+                    if next_rev > 0 || had_rev_field {
                         wm_obj.insert("precheckConfigRev".to_string(), json!(next_rev));
                     }
                 }
@@ -7314,6 +7349,12 @@ impl BotsDb<'_> {
                 )?;
                 if precheck_changed {
                     let next_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "UPDATE trigger_routine_state \
+                         SET last_precheck_sha256 = NULL, consecutive_precheck_failures = 0, state = ?3 \
+                         WHERE (bot_id = ?1 OR bot_id IS NULL) AND routine_id IN (?2, ?4)",
+                        params![bid, bare_rid, next_state, scoped_rid],
+                    )?;
                     tx.execute(
                         "INSERT INTO trigger_routine_state \
                          (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \

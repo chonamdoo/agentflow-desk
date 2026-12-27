@@ -2207,6 +2207,73 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
         "owner watch upsert changing precheck must clear last_precheck_sha256"
     );
 
+    let (plain_watch_st, plain_watch_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "plain-repoint-watch",
+            "routineId": "plain-repoint-rt",
+            "watermark": { "routineMeta": { "title": "plain" } }
+        })),
+    )
+    .await;
+    assert!(plain_watch_st.is_success(), "{plain_watch_body}");
+
+    let (repoint_st, repoint_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "plain-repoint-watch",
+            "routineId": "slow-rt",
+            "watermark": { "routineMeta": { "title": "repointed" } }
+        })),
+    )
+    .await;
+    assert_eq!(repoint_st, StatusCode::FORBIDDEN, "{repoint_body}");
+    assert_eq!(repoint_body["error"]["code"], "owner_required");
+
+    let other_bot_id =
+        create_bot_for_precheck(port, "r4-other-bot", SupportedProvider::ALL[0]).await;
+    let (xbot_st, xbot_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": other_bot_id,
+            "watchId": slow_watch_id,
+            "routineId": "stolen-rt",
+            "watermark": { "routineMeta": { "title": "stolen" } }
+        })),
+    )
+    .await;
+    assert_eq!(xbot_st, StatusCode::CONFLICT, "{xbot_body}");
+    assert_eq!(xbot_body["error"]["code"], "watch_bot_mismatch");
+
+    let (null_wm_st, null_wm_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": aba_watch_id,
+            "routineId": aba_full_id,
+            "watermark": Value::Null
+        })),
+    )
+    .await;
+    assert_eq!(null_wm_st, StatusCode::BAD_REQUEST, "{null_wm_body}");
+    assert_eq!(null_wm_body["error"]["code"], "invalid_watch_watermark");
+    let (cfg_after_null_wm, _) = db
+        .read_routine_precheck_state(&bot_id, &aba_full_id)
+        .expect("read after null wm")
+        .expect("precheck must remain after rejected null watermark");
+    assert_eq!(cfg_after_null_wm.rev, cfg_after_chg_upsert.rev);
+
     let toggle_flag = root.join("toggle-fail.flag");
     let toggle_precheck = root.join("toggle-pc.sh");
     write_fake_cli(
