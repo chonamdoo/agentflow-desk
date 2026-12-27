@@ -2496,3 +2496,35 @@ async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
         }))
     );
 }
+
+#[tokio::test]
+async fn delegate_af_timeout_maps_to_timed_out_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    let client = make_client(&format!("http://127.0.0.1:{}", addr.port()), TEST_TOKEN);
+    let err = client
+        .delegate_bot_af_with_timeout(
+            "bot-slow",
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Slow call".to_string(),
+                project_id: "proj-1".to_string(),
+                composition: None,
+                conversation_id: None,
+            },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("delayed server should trigger reqwest timeout");
+    match err {
+        DeskError::Transport(msg) => assert!(
+            msg.contains("timed out"),
+            "expected 'timed out' in transport error, got: {msg}"
+        ),
+        other => panic!("expected Transport timeout error, got {other:?}"),
+    }
+    let _ = server.await;
+}

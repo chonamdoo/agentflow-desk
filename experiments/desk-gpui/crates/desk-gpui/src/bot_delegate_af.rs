@@ -118,6 +118,7 @@ impl DelegateAfState {
 
     pub fn clear_focus(&mut self) {
         self.task_focused = false;
+        self.task_input.unmark_text();
     }
 
     fn reset_compositions(&mut self) {
@@ -128,7 +129,12 @@ impl DelegateAfState {
         self.compositions_request_gen = self.compositions_request_gen.wrapping_add(1);
     }
 
-    pub fn sync_projects(&mut self, projects: Vec<DelegateAfProjectOption>) {
+    pub fn sync_projects(
+        &mut self,
+        projects: Vec<DelegateAfProjectOption>,
+        bot_project_id: Option<&str>,
+        can_load_compositions: bool,
+    ) -> Option<(String, u64)> {
         self.projects = projects;
         let chosen_missing = self
             .chosen_project_id
@@ -145,6 +151,17 @@ impl DelegateAfState {
             }
             self.reset_compositions();
         }
+        if !self.open || !can_load_compositions {
+            return None;
+        }
+        let next_project = self.effective_project_id(bot_project_id)?;
+        if self.compositions_project_id.as_deref() == Some(next_project.as_str()) {
+            return None;
+        }
+        self.chosen_project_id = Some(next_project.clone());
+        self.chosen_composition = None;
+        self.reset_compositions();
+        Some(self.begin_compositions_load(&next_project))
     }
 
     pub fn sync_connection_generation(&mut self, generation: u64) -> bool {
@@ -453,6 +470,11 @@ impl DelegateAfState {
             composition: self.chosen_composition.clone(),
             bot_id: Some(bot_id),
         })
+    }
+
+    pub fn format_compositions_error(&self, english: bool) -> Option<String> {
+        let err = self.compositions_error.as_deref()?;
+        Some(localize_delegate_error(err, english).1)
     }
 
     pub fn format_status(&self, english: bool) -> Option<(DelegateAfTone, String)> {
@@ -792,7 +814,7 @@ mod tests {
     #[test]
     fn default_project_prefers_bot_binding_and_resets_across_target_switches() {
         let mut state = DelegateAfState::default();
-        state.sync_projects(sample_projects());
+        state.sync_projects(sample_projects(), None, false);
         let first_load = state
             .toggle_open(
                 DelegateAfTargetKey::Bot("bot-a".to_string()),
@@ -868,7 +890,7 @@ mod tests {
     #[test]
     fn unavailable_loader_never_strands_compositions_loading() {
         let mut state = DelegateAfState::default();
-        state.sync_projects(sample_projects());
+        state.sync_projects(sample_projects(), None, false);
         let load = state.toggle_open(
             DelegateAfTargetKey::Bot("bot-1".to_string()),
             Some("proj-a"),
@@ -883,7 +905,7 @@ mod tests {
     #[test]
     fn fences_late_submit_responses_across_target_and_connection_changes() {
         let mut state = DelegateAfState::default();
-        state.sync_projects(sample_projects());
+        state.sync_projects(sample_projects(), None, false);
         let bot_a = DelegateAfTargetKey::Bot("bot-a".to_string());
         let bot_b = DelegateAfTargetKey::Bot("bot-b".to_string());
         state.toggle_open(bot_a.clone(), None, true);
@@ -971,7 +993,7 @@ mod tests {
         );
 
         let mut state = DelegateAfState::default();
-        state.sync_projects(sample_projects());
+        state.sync_projects(sample_projects(), None, false);
         state.task_input.replace_text_in_range(None, "Ship fix");
         let eligible = vec!["bot-l3".to_string()];
         assert!(state.build_room_request(&eligible).is_none());
@@ -1016,5 +1038,42 @@ mod tests {
         let (_, proj_msg) =
             localize_delegate_error("Unexpected composition list project: p-other", false);
         assert!(proj_msg.contains("p-other"));
+    }
+
+    #[test]
+    fn clear_focus_unmarks_active_ime_and_sync_projects_reloads_fallback() {
+        let mut state = DelegateAfState::default();
+        state.sync_projects(sample_projects(), None, false);
+        state.toggle_open(
+            DelegateAfTargetKey::Bot("bot-1".to_string()),
+            Some("proj-b"),
+            true,
+        );
+        state.task_focused = true;
+        state
+            .task_input
+            .replace_and_mark_text_in_range(None, "한", None);
+        assert!(state.task_input.is_composing());
+        state.clear_focus();
+        assert!(!state.task_focused);
+        assert!(!state.task_input.is_composing());
+
+        let reload = state
+            .sync_projects(
+                vec![DelegateAfProjectOption {
+                    id: "proj-c".to_string(),
+                    name: "Gamma".to_string(),
+                }],
+                None,
+                true,
+            )
+            .expect("open panel reloads fallback project after previous project disappears");
+        assert_eq!(reload.0, "proj-c");
+        assert_eq!(state.chosen_project_id.as_deref(), Some("proj-c"));
+        state.compositions_error = Some("Unexpected composition list project: proj-x".to_string());
+        let localized = state
+            .format_compositions_error(false)
+            .expect("localized compositions error");
+        assert!(localized.contains("다른 프로젝트"));
     }
 }

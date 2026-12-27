@@ -1776,6 +1776,14 @@ fn parse_delegate_af_error_body(status: u16, bytes: &[u8]) -> (Option<String>, S
     (code, message)
 }
 
+fn map_delegate_transport_err(err: reqwest::Error) -> DeskError {
+    if err.is_timeout() {
+        DeskError::Transport(format!("request timed out: {err}"))
+    } else {
+        DeskError::Transport(err.to_string())
+    }
+}
+
 fn decode_delegate_af_response(status: u16, bytes: &[u8]) -> Result<DelegateAfOutcome, DeskError> {
     if (200..300).contains(&status) {
         let done: DelegateAfResponse = serde_json::from_slice(bytes)?;
@@ -2235,20 +2243,27 @@ impl DeskClient {
         bot_id: &str,
         req: &BotDelegateAfRequest,
     ) -> Result<DelegateAfOutcome, DeskError> {
+        self.delegate_bot_af_with_timeout(bot_id, req, crate::af_ops::AF_START_RUN_TIMEOUT)
+            .await
+    }
+
+    pub async fn delegate_bot_af_with_timeout(
+        &self,
+        bot_id: &str,
+        req: &BotDelegateAfRequest,
+        timeout: std::time::Duration,
+    ) -> Result<DelegateAfOutcome, DeskError> {
         let normalized = req.normalized()?;
         let url = self.bot_scoped_url(bot_id, Some("delegate-af"))?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .timeout(crate::af_ops::AF_START_RUN_TIMEOUT)
+            .timeout(timeout)
             .json(&normalized)
             .send()
             .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+            .map_err(map_delegate_transport_err)?;
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let bytes = response.bytes().await.map_err(map_delegate_transport_err)?;
         decode_delegate_af_response(status, &bytes)
     }
 
@@ -2257,20 +2272,27 @@ impl DeskClient {
         room_id: &str,
         req: &RoomDelegateAfRequest,
     ) -> Result<DelegateAfOutcome, DeskError> {
+        self.delegate_room_af_with_timeout(room_id, req, crate::af_ops::AF_START_RUN_TIMEOUT)
+            .await
+    }
+
+    pub async fn delegate_room_af_with_timeout(
+        &self,
+        room_id: &str,
+        req: &RoomDelegateAfRequest,
+        timeout: std::time::Duration,
+    ) -> Result<DelegateAfOutcome, DeskError> {
         let normalized = req.normalized()?;
         let url = self.build_room_url("api/rooms", Some(room_id), &["delegate-af"])?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .timeout(crate::af_ops::AF_START_RUN_TIMEOUT)
+            .timeout(timeout)
             .json(&normalized)
             .send()
             .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+            .map_err(map_delegate_transport_err)?;
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let bytes = response.bytes().await.map_err(map_delegate_transport_err)?;
         decode_delegate_af_response(status, &bytes)
     }
 

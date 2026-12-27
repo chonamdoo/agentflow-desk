@@ -5034,7 +5034,13 @@ impl BotsPane {
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
-        } else if let Some(crate::bot_delegate_af::DelegateAfTargetKey::Room(rid)) =
+        } else if editor_targets_removed_room(
+            self.room_members_editor_room_id.as_deref(),
+            &self.rooms,
+        ) {
+            self.close_room_members_editor();
+        }
+        if let Some(crate::bot_delegate_af::DelegateAfTargetKey::Room(rid)) =
             self.delegate_af.target_key.clone()
         {
             if let Some(room) = self.rooms.iter().find(|r| r.room_id == rid) {
@@ -5044,11 +5050,6 @@ impl BotsPane {
                 let next_target = self.current_delegate_target_key();
                 self.delegate_af.on_target_switched(next_target);
             }
-        } else if editor_targets_removed_room(
-            self.room_members_editor_room_id.as_deref(),
-            &self.rooms,
-        ) {
-            self.close_room_members_editor();
         }
         cx.notify();
     }
@@ -6892,7 +6893,22 @@ impl BotsPane {
         projects: Vec<crate::bot_delegate_af::DelegateAfProjectOption>,
         cx: &mut Context<Self>,
     ) {
-        self.delegate_af.sync_projects(projects);
+        let bot_project_id = match self.delegate_af.target_key.as_ref() {
+            Some(crate::bot_delegate_af::DelegateAfTargetKey::Bot(bid)) => self
+                .bots
+                .iter()
+                .find(|b| b.bot_id == *bid)
+                .and_then(|b| b.project_id.as_deref()),
+            _ => None,
+        };
+        let can_load = self.on_load_delegate_compositions.is_some();
+        if let Some((pid, req_gen)) =
+            self.delegate_af
+                .sync_projects(projects, bot_project_id, can_load)
+            && let Some(on_load) = self.on_load_delegate_compositions.clone()
+        {
+            on_load(self.delegate_af.connection_gen, req_gen, pid);
+        }
         cx.notify();
     }
 
@@ -11012,7 +11028,11 @@ impl gpui::Element for BotsDelegateTaskInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(space::S9U).into();
+        let line_count = self.text.split('\n').count().clamp(3, 6) as f32;
+        let line_height = type_scale::LH_XS2 + space::S0_5U;
+        let max_height = space::S9U + space::S7U + space::S6U;
+        let desired_height = (line_count * line_height + space::S2U).clamp(space::S9U, max_height);
+        style.size.height = px(desired_height).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -12469,16 +12489,12 @@ impl BotsPane {
                     comp_row
                 }),
         );
-        if let Some(err) = self.delegate_af.compositions_error.as_deref() {
+        if let Some(err) = self.delegate_af.format_compositions_error(english) {
             panel = panel.child(
                 div()
                     .text_size(px(type_scale::XS3))
                     .text_color(danger_fg)
-                    .child(if english {
-                        format!("Failed to load compositions: {err}")
-                    } else {
-                        format!("작업 구성을 불러오지 못했어요: {err}")
-                    }),
+                    .child(err),
             );
         }
 
@@ -31214,10 +31230,14 @@ mod bot_tone_picker_tests {
         chat_composer.replace_text_in_range(None, "main chat draft");
 
         let mut delegate = DelegateAfState::default();
-        delegate.sync_projects(vec![DelegateAfProjectOption {
-            id: "proj-1".to_string(),
-            name: "Project One".to_string(),
-        }]);
+        delegate.sync_projects(
+            vec![DelegateAfProjectOption {
+                id: "proj-1".to_string(),
+                name: "Project One".to_string(),
+            }],
+            None,
+            false,
+        );
         delegate.toggle_open(DelegateAfTargetKey::Bot("bot-1".to_string()), None, true);
         delegate.task_focused = true;
         delegate

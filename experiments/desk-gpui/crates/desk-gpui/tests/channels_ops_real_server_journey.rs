@@ -390,9 +390,8 @@ async fn check_delegate_af_real_server(client: &DeskClient, repo_dir: &Path) {
         matches!(
             l3_outcome,
             desk_protocol::DelegateAfOutcome::Delegated { .. }
-                | desk_protocol::DelegateAfOutcome::NotDelegated { .. }
         ),
-        "expected delegated or not-delegated outcome for L3 bot, got {l3_outcome:?}"
+        "expected Delegated outcome for L3 bot, got {l3_outcome:?}"
     );
 
     let room = client
@@ -424,9 +423,8 @@ async fn check_delegate_af_real_server(client: &DeskClient, repo_dir: &Path) {
         matches!(
             room_outcome,
             desk_protocol::DelegateAfOutcome::Delegated { .. }
-                | desk_protocol::DelegateAfOutcome::NotDelegated { .. }
         ),
-        "expected delegated or not-delegated outcome for active room, got {room_outcome:?}"
+        "expected Delegated outcome for active room, got {room_outcome:?}"
     );
 
     client
