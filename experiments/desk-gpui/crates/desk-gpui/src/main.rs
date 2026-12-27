@@ -5,6 +5,7 @@ pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
 pub mod app_updates;
+pub(crate) mod automation_files;
 pub(crate) mod automations_pane;
 mod backend;
 pub(crate) mod banners;
@@ -9319,8 +9320,10 @@ impl DeskApp {
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
             *self.pack_caps_slot.lock().expect("pack caps") = None;
-            self.automations_pane
-                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.automations_pane.update(cx, |pane, cx| {
+                pane.set_capabilities(None, cx);
+                pane.set_context(None, None, None, cx);
+            });
             self.factory_incidents_pane
                 .update(cx, |pane, cx| pane.reset_for_connection_change(cx));
             self.settings_pane
@@ -9561,6 +9564,11 @@ impl DeskApp {
                     self.backend.load_session_work_items(active_sid);
                 }
                 let ready_client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                self.automations_pane.update(cx, |pane, cx| {
+                    pane.set_context(ready_client.clone(), pid, pname, cx);
+                });
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client.clone(), cx);
                 });
@@ -9689,6 +9697,8 @@ impl DeskApp {
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                self.automations_pane
+                    .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                 let (dest, port) = match &self.connection_mode {
                     ConnectionMode::Remote {
                         destination,
@@ -9741,7 +9751,8 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HeartbeatAck => {
-                if !self.surface_state.connection.connected {
+                let was_disconnected = !self.surface_state.connection.connected;
+                if was_disconnected {
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
@@ -9755,6 +9766,13 @@ impl DeskApp {
                     cx.notify();
                 });
                 let ready_client = self.backend.current_desk_client();
+                if was_disconnected {
+                    let pid = self.active_project_id.clone();
+                    let pname = self.active_project().map(|p| p.name.clone());
+                    self.automations_pane.update(cx, |pane, cx| {
+                        pane.set_context(ready_client.clone(), pid, pname, cx);
+                    });
+                }
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client, cx);
                 });
@@ -9774,6 +9792,8 @@ impl DeskApp {
                         pane.on_work_items_connection_reset();
                         cx.notify();
                     });
+                    self.automations_pane
+                        .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                 }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
@@ -9804,6 +9824,12 @@ impl DeskApp {
                             self.backend.refresh_bot_scope(bot_id);
                         }
                         if was_disconnected {
+                            let ready_client = self.backend.current_desk_client();
+                            let pid = self.active_project_id.clone();
+                            let pname = self.active_project().map(|p| p.name.clone());
+                            self.automations_pane.update(cx, |pane, cx| {
+                                pane.set_context(ready_client, pid, pname, cx);
+                            });
                             self.settings_pane
                                 .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                             self.backend.refresh_snapshot();
@@ -9845,6 +9871,8 @@ impl DeskApp {
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.settings_pane
                             .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                        self.automations_pane
+                            .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                         self.bots_pane
                             .update(cx, |pane, _| pane.reset_chat_streams());
                         self.thread_pane.update(cx, |pane, cx| {
