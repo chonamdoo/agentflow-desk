@@ -6340,7 +6340,7 @@ impl DeskDb {
                 return Ok(None);
             };
             let mut visited = std::collections::HashSet::new();
-            for _ in 0..=16 {
+            for step in 0..=16 {
                 if !visited.insert(turn_id.clone()) {
                     return Err(DbError::Conflict {
                         code: "recovery_chain_cycle",
@@ -6349,6 +6349,13 @@ impl DeskDb {
                 }
                 if kind != "resume_recovery" {
                     return Ok(Some(turn_id));
+                }
+                if step == 16 {
+                    return Err(DbError::Conflict {
+                        code: "recovery_chain_too_deep",
+                        message: "Side chat resume recovery chain exceeded maximum depth"
+                            .to_string(),
+                    });
                 }
                 if let Some(src) =
                     crate::material_refs::load_recovery_source(conn, session_id, &turn_id)?
@@ -9913,6 +9920,36 @@ mod tests {
             .expect_err("recovery chain exceeding 16 steps must fail closed");
         assert!(matches!(
             deep_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            conn.execute("DELETE FROM desk_flags WHERE key LIKE ?1", [format!("recovery_source_turn:{}:%", sess.id)])?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                 VALUES (?1, 'orig-fb', ?2, 'completed', '2026-12-27T00:00:00Z', 'messages')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, 'item-fb', ?2, 'orig-fb', 1, 'user_message', 'completed', '{\"input\":{\"text\":\"hi\"}}', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed fallback orig turn");
+        seed_recovery_turn("deep-fb-1", "completed", None);
+        for idx in 2..=17 {
+            let prev = format!("deep-fb-{}", idx - 1);
+            let status = if idx == 17 { "running" } else { "completed" };
+            seed_recovery_turn(&format!("deep-fb-{idx}"), status, Some(&prev));
+        }
+        let deep_fb_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("17th recovery turn with fallback only must fail closed");
+        assert!(matches!(
+            deep_fb_err,
             DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
         ));
     }
