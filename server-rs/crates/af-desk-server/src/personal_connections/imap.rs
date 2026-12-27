@@ -962,7 +962,7 @@ impl ImapSession {
                 sender: parsed.sender,
             });
         }
-        out.sort_unstable_by(|a, b| b.uid.cmp(&a.uid));
+        out.sort_unstable_by_key(|a| std::cmp::Reverse(a.uid));
         Ok(out)
     }
 

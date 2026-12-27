@@ -151,12 +151,20 @@ pub struct ProjectAutomationSettings {
     pub enabled: bool,
 }
 
-/// Export bundle returned by `GET /api/automations/export`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AutomationExportBundle {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub automations: Vec<AutomationRecord>,
+pub struct AutomationExportFile {
+    pub file_name: String,
+    pub count: usize,
+    pub zip_base64: String,
+    #[serde(default)]
+    pub skipped: Vec<SkippedAutomation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedAutomation {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Deserialize)]
@@ -648,6 +656,8 @@ pub struct IncidentsStoreResponse {
     pub incidents: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_incident_drafts")]
     pub drafts: BTreeMap<String, IncidentRecordEntry>,
+    #[serde(default)]
+    pub publish_supported: bool,
 }
 
 impl IncidentsStoreResponse {
@@ -1330,7 +1340,7 @@ impl DeskClient {
     }
 
     /// Exports all automations via `GET /api/automations/export`.
-    pub async fn export_automations(&self) -> Result<AutomationExportBundle, DeskError> {
+    pub async fn export_automations(&self) -> Result<AutomationExportFile, DeskError> {
         let url = self.config().http_url("api/automations/export")?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
@@ -2080,10 +2090,12 @@ mod tests {
             Some("Array wire payload")
         );
         assert_eq!(array_store.merged_records().len(), 1);
+        assert!(array_store.publish_supported);
 
         let null_store: IncidentsStoreResponse =
             serde_json::from_value(json!({ "incidents": [], "drafts": null })).unwrap();
         assert!(null_store.drafts.is_empty());
+        assert!(!null_store.publish_supported);
 
         assert!(
             serde_json::from_value::<IncidentsStoreResponse>(
@@ -2510,6 +2522,7 @@ mod tests {
                     data: json!({ "target": "org/repo#12" }),
                 },
             )]),
+            publish_supported: false,
         };
 
         let merged = store.merged_records();

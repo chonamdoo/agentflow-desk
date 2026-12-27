@@ -564,7 +564,7 @@ async fn handle_agent_config(
             .filter(|s| !s.is_empty());
         let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
             Ok(p) => p,
-            Err(resp) => return Some(resp),
+            Err(resp) => return Some(*resp),
         };
         let (pid_opt, proj_dir_opt) = match resolved_proj {
             Some((pid, dir)) => (Some(pid), Some(dir)),
@@ -623,7 +623,7 @@ async fn handle_agent_config(
                 .await
                 {
                     Ok(t) => t,
-                    Err(resp) => return Some(resp),
+                    Err(resp) => return Some(*resp),
                 };
                 match read_agent_config_baseline(&resolved) {
                     Ok(baseline) => Some(json_response_opts(
@@ -731,7 +731,7 @@ async fn handle_agent_config(
                 .await
                 {
                     Ok(t) => t,
-                    Err(resp) => return Some(resp),
+                    Err(resp) => return Some(*resp),
                 };
 
                 if root_name == "project" {
@@ -874,7 +874,7 @@ async fn handle_agent_config(
                 .await
                 {
                     Ok(t) => t,
-                    Err(resp) => return Some(resp),
+                    Err(resp) => return Some(*resp),
                 };
                 let mut deleted = false;
                 let mut backup_path: Option<String> = None;
@@ -1107,7 +1107,7 @@ async fn handle_agent_config(
             .await
             {
                 Ok(t) => t,
-                Err(resp) => return Some(resp),
+                Err(resp) => return Some(*resp),
             };
             let baseline = match read_agent_config_baseline(&resolved) {
                 Ok(b) => b,
@@ -1423,7 +1423,7 @@ async fn handle_agent_config(
             .filter(|s| !s.is_empty());
         let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
             Ok(p) => p,
-            Err(resp) => return Some(resp),
+            Err(resp) => return Some(*resp),
         };
         let (pid_opt, proj_dir) = match resolved_proj {
             Some((pid, dir)) => (Some(pid), Some(dir)),
@@ -1451,7 +1451,7 @@ async fn handle_agent_config(
             .filter(|s| !s.is_empty());
         let resolved_proj = match resolve_optional_project_dir(query_pid, ctx).await {
             Ok(p) => p,
-            Err(resp) => return Some(resp),
+            Err(resp) => return Some(*resp),
         };
         let (pid_opt, proj_dir) = match resolved_proj {
             Some((pid, dir)) => (Some(pid), Some(dir)),
@@ -1493,7 +1493,7 @@ async fn handle_agent_config(
 async fn resolve_optional_project_dir(
     project_id: Option<&str>,
     ctx: &Batch2Context<'_>,
-) -> Result<Option<(String, PathBuf)>, Response<Full<Bytes>>> {
+) -> Result<Option<(String, PathBuf)>, Box<Response<Full<Bytes>>>> {
     let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -1501,7 +1501,7 @@ async fn resolve_optional_project_dir(
     let pid_owned = pid.to_string();
     match run_db(ctx.db, move |db| db.get_project(&pid_owned)).await {
         Ok(proj) => Ok(Some((proj.id, PathBuf::from(proj.path)))),
-        Err(err) => Err(db_error_response(err, &b1)),
+        Err(err) => Err(Box::new(db_error_response(err, &b1))),
     }
 }
 
@@ -1525,36 +1525,36 @@ async fn resolve_agentflow_config_target(
     ctx: &Batch2Context<'_>,
     forbidden_msg: &str,
     is_write: bool,
-) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
+) -> Result<ResolvedAgentConfigTarget, Box<Response<Full<Bytes>>>> {
     if normalized_rel != AGENTFLOW_INSTRUCTIONS_FILENAME {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "Only INSTRUCTIONS.md is accessible under agentflow root",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
     let is_project_folder = resolved_proj.is_some();
     let (base_dir, target) = if let Some((_, proj_dir)) = resolved_proj {
         if usual_path_spelling(&proj_dir).is_none() {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "forbidden_file",
                 forbidden_config_message(&proj_dir, true, forbidden_msg),
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
         if is_symlink_path_flag(&proj_dir) {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
                 "Project directory cannot be a symlink",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
         let af_dir = proj_dir.join(".agent-flow");
         if let Ok(meta) = fs::symlink_metadata(&af_dir) {
@@ -1575,70 +1575,70 @@ async fn resolve_agentflow_config_target(
                     })
                 };
                 if is_forbidden {
-                    return Err(json_error_opts(
+                    return Err(Box::new(json_error_opts(
                         StatusCode::FORBIDDEN,
                         "forbidden_file",
                         forbidden_msg,
                         ctx.csp_host,
                         ctx.skip_csp,
-                    ));
+                    )));
                 }
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
                     "Symlinked .agent-flow directory is not allowed",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             }
             if !meta.is_dir() {
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
                     ".agent-flow path is not a directory",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             }
             let Some(canon_proj) = resolve_path_for_guard(&proj_dir) else {
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
                     "Path escapes project directory",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             };
             let Some(canon_af) = resolve_path_for_guard(&af_dir) else {
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
                     "Path escapes project directory",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             };
             if !canon_af.starts_with(&canon_proj) {
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_path",
                     "Path escapes project directory",
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             }
         }
         let target = project_instructions_path(&proj_dir);
         (proj_dir, target)
     } else {
         if is_symlink_path_flag(ctx.data_dir) {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
                 "Data directory cannot be a symlink",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
         (
             ctx.data_dir.to_path_buf(),
@@ -1663,30 +1663,30 @@ async fn resolve_agentflow_config_target(
                 })
             };
             if is_forbidden {
-                return Err(json_error_opts(
+                return Err(Box::new(json_error_opts(
                     StatusCode::FORBIDDEN,
                     "forbidden_file",
                     forbidden_msg,
                     ctx.csp_host,
                     ctx.skip_csp,
-                ));
+                )));
             }
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
                 "Symlinked instructions file is not allowed",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
         if meta.is_dir() {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
                 "Target instructions path is a directory",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
     }
     if is_write
@@ -1699,41 +1699,41 @@ async fn resolve_agentflow_config_target(
             Some(home),
         )
     {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
             forbidden_config_message(&base_dir, is_project_folder, forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     let parent_dir = target.parent().unwrap_or(ctx.data_dir);
     let Some(canon_parent) = resolve_path_for_guard(parent_dir) else {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "Path escapes instructions directory",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     };
     let Some(resolved_target) = resolve_path_for_guard(&target) else {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "Path escapes instructions directory",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     };
     if resolved_target != canon_parent.join(AGENTFLOW_INSTRUCTIONS_FILENAME) {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "Path escapes instructions directory",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     if !is_write
         && resolved_target.components().any(|comp| {
@@ -1747,13 +1747,13 @@ async fn resolve_agentflow_config_target(
             )
         })
     {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
             forbidden_msg,
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
 
     Ok(ResolvedAgentConfigTarget {
@@ -1773,25 +1773,25 @@ async fn resolve_agent_config_file_target(
     ctx: &Batch2Context<'_>,
     forbidden_msg: &str,
     is_write: bool,
-) -> Result<ResolvedAgentConfigTarget, Response<Full<Bytes>>> {
+) -> Result<ResolvedAgentConfigTarget, Box<Response<Full<Bytes>>>> {
     let normalized_rel = rel.trim_start_matches(['/', '\\']).replace('\\', "/");
     if normalized_rel.is_empty() || normalized_rel == "." || normalized_rel.contains('\0') {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "Invalid path",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     if is_forbidden_config_relative_path(Path::new(&normalized_rel)) {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
             forbidden_msg,
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     if root_name == "agentflow" {
         return resolve_agentflow_config_target(
@@ -1808,59 +1808,59 @@ async fn resolve_agent_config_file_target(
 
     let (base, config_root): (PathBuf, ConfigWriteRoot) = if root_name == "project" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "Invalid root",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         };
         (proj_dir, ConfigWriteRoot::Project)
     } else if root_name == "home" {
         if !is_allowed_home_config_relative_path(&normalized_rel) {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_path",
                 "Home agent-config paths must stay under a provider directory",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         }
         (PathBuf::from(home), ConfigWriteRoot::Home)
     } else if root_name == "auto_memory" {
         let Some((_, proj_dir)) = resolve_optional_project_dir(project_id, ctx).await? else {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "Project id required for auto_memory root",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         };
         let home_path = PathBuf::from(home);
         let cfg_snapshot =
             discover_agent_config_files(ctx.data_dir, &home_path, Some(&proj_dir), project_id);
         let Some(mem_dir) = cfg_snapshot.get("autoMemoryDir").and_then(Value::as_str) else {
-            return Err(json_error_opts(
+            return Err(Box::new(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "folder_not_found",
                 "Auto memory directory not configured",
                 ctx.csp_host,
                 ctx.skip_csp,
-            ));
+            )));
         };
         (PathBuf::from(mem_dir), ConfigWriteRoot::AutoMemory)
     } else if let Some((_, cr)) = SupportedProvider::by_config_root(root_name) {
         (PathBuf::from(home).join(cr.dir), cr.write_root)
     } else {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Invalid root",
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     };
 
     let is_forbidden = if is_write {
@@ -1876,18 +1876,24 @@ async fn resolve_agent_config_file_target(
         is_forbidden_read_config_target(&base, &normalized_rel, ctx.data_dir, home)
     };
     if is_forbidden {
-        return Err(json_error_opts(
+        return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "forbidden_file",
             forbidden_config_message(&base, root_name == "project", forbidden_msg),
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
 
     let target_path = finalize_contained_agent_config_target(&base, root_name, &normalized_rel)
         .map_err(|(status, code, msg)| {
-            json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+            Box::new(json_error_opts(
+                status,
+                code,
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
         })?;
 
     Ok(ResolvedAgentConfigTarget {

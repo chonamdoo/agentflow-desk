@@ -962,7 +962,7 @@ async fn handle_channels(
                 return Some(ctx.err(st, code, &msg));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let mut body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
@@ -982,7 +982,7 @@ async fn handle_channels(
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             if let Some(prov) = channel_provider {
                 let vault = resolve_vault(ctx);
@@ -1003,7 +1003,7 @@ async fn handle_channels(
                     Some(lock) => {
                         let guard = lock.lock().await;
                         if let Err(resp) = require_connector_gate_open(ctx).await {
-                            return Some(resp);
+                            return Some(*resp);
                         }
                         let list2 = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
                             Ok(list) => list,
@@ -1049,7 +1049,7 @@ async fn handle_channels(
                 ));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let is_messenger = MESSENGER_PROVIDERS.contains(&provider.as_str());
             let requested_id = if is_messenger {
@@ -1063,7 +1063,7 @@ async fn handle_channels(
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &provider);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let vault = resolve_vault(ctx);
             if is_messenger {
@@ -1097,7 +1097,7 @@ async fn handle_channels(
                     Some(lock) => {
                         let guard = lock.lock().await;
                         if let Err(resp) = require_connector_gate_open(ctx).await {
-                            return Some(resp);
+                            return Some(*resp);
                         }
                         let list2 = match run_db(ctx.db, |db| db.list_connectors_rich()).await {
                             Ok(list) => list,
@@ -1378,7 +1378,7 @@ async fn handle_connectors(
             let vault = resolve_vault(ctx);
             let gate = match build_connector_gate_state(ctx).await {
                 Ok(g) => g,
-                Err(resp) => return Some(resp),
+                Err(resp) => return Some(*resp),
             };
             let receiving = telegram_receive::is_on(ctx.state);
             let scope = crate::routes_batch3::request_read_scope(ctx);
@@ -1412,7 +1412,7 @@ async fn handle_connectors(
         }
         if *method == Method::POST {
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -1429,7 +1429,7 @@ async fn handle_connectors(
                 Some(lock) => {
                     let guard = lock.lock().await;
                     if let Err(resp) = require_connector_gate_open(ctx).await {
-                        return Some(resp);
+                        return Some(*resp);
                     }
                     Some(guard)
                 }
@@ -1457,7 +1457,7 @@ async fn handle_connectors(
         }
         if segs.len() == 3 && segs[1] == "bindings" && *method == Method::PUT {
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
@@ -1507,7 +1507,7 @@ async fn handle_connectors(
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let res = run_db(ctx.db, move |db| {
                 db.upsert_bot_channel_binding_atomic(&bid, &cid, &mode, owner_only, &allowlist)
@@ -1529,14 +1529,14 @@ async fn handle_connectors(
         }
         if segs.len() == 3 && segs[1] == "bindings" && *method == Method::DELETE {
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let bid = segs[0].to_string();
             let cid = segs[2].to_string();
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let res = run_db(ctx.db, move |db| {
                 db.delete_bot_channel_binding_atomic(&bid, &cid)
@@ -1585,12 +1585,12 @@ async fn handle_connectors(
                 ));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let conn_lock = ctx.state.card_commit_lock("connector_lifecycle", &cid);
             let _conn_guard = conn_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let vault = resolve_vault(ctx);
             let cid_del = cid.clone();
@@ -1657,7 +1657,7 @@ async fn handle_connectors(
                         return Some(resp);
                     }
                     if let Err(resp) = require_connector_gate_open(ctx).await {
-                        return Some(resp);
+                        return Some(*resp);
                     }
                     let cid_personal = cid.clone();
                     match run_db(ctx.db, move |db| db.is_personal_connector(&cid_personal)).await {

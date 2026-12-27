@@ -8358,7 +8358,7 @@ mod tests {
                     if let AuthAction::Update { table_name, .. } = ctx.action
                         && table_name == "automation_runs"
                         && denies_flag
-                            .fetch_update(
+                            .try_update(
                                 std::sync::atomic::Ordering::SeqCst,
                                 std::sync::atomic::Ordering::SeqCst,
                                 |n| n.checked_sub(1),

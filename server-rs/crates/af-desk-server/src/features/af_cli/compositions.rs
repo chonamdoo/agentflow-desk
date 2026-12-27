@@ -602,19 +602,24 @@ fn comp_error(
 pub(super) async fn resolve_project_root(
     raw_project_id: &str,
     ctx: &AfHttpContext<'_>,
-) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
+) -> Result<(String, PathBuf), Box<Response<Full<Bytes>>>> {
     let project_id = raw_project_id.trim();
     if !is_valid_project_id(project_id) {
-        return Err(comp_error(
+        return Err(Box::new(comp_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Valid project ID is required",
             ctx,
-        ));
+        )));
     }
     find_project(ctx.db, ctx.data_dir, project_id)
         .await
-        .map_err(|err| crate::batch1_context::db_error_response(err, &ctx.as_batch1()))
+        .map_err(|err| {
+            Box::new(crate::batch1_context::db_error_response(
+                err,
+                &ctx.as_batch1(),
+            ))
+        })
 }
 
 pub(crate) async fn find_project(
@@ -1466,7 +1471,7 @@ pub(crate) async fn find_item(
 async fn handle_list(project_id: &str, ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
@@ -1501,7 +1506,7 @@ async fn handle_get(project_id: &str, id: &str, ctx: &AfHttpContext<'_>) -> Resp
     }
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (kit, active_run_count) = read_kit_and_active_runs(ctx.data_dir, &pid, &real_root);
     let has_live_runs = active_run_count > 0;
@@ -1644,7 +1649,7 @@ async fn handle_check(body: &Value, ctx: &AfHttpContext<'_>) -> Response<Full<By
     }
     let (_, real_root) = match resolve_project_root(project_raw, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match check_yaml_via_temp_file(ctx.data_dir, &real_root, yaml).await {
         Ok(res) => json_response_opts(StatusCode::OK, &res, ctx.csp_host, ctx.skip_csp),
@@ -1903,7 +1908,7 @@ async fn handle_put(id: &str, body: &Value, ctx: &AfHttpContext<'_>) -> Response
 
     let (pid, real_root) = match resolve_project_root(project_raw, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let (_, _, initial_sha256) = match read_target_sha256(&real_root, id, ctx) {
@@ -2082,7 +2087,7 @@ async fn handle_delete(
     };
     let (pid, real_root) = match resolve_project_root(project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let comp_lock = ctx.composition_lock(&composition_lock_key(&real_root, id));

@@ -1081,10 +1081,9 @@ impl WebCtx<'_> {
     fn eval_bool_eq(&self, lhs: &[WebTok], rhs: &[WebTok], eq: bool) -> Option<CapVal> {
         let (e, b) = if let Some(b) = bool_lit(lhs) {
             (rhs, b)
-        } else if let Some(b) = bool_lit(rhs) {
-            (lhs, b)
         } else {
-            return None;
+            let b = bool_lit(rhs)?;
+            (lhs, b)
         };
         let v = self.eval_cap(e)?;
         if matches!(v, CapVal::State(_)) {

@@ -264,7 +264,7 @@ fn boot_id(ctx: &Batch3Context<'_>) -> Result<String, Box<Response<Full<Bytes>>>
 
 pub(crate) async fn handle_action_permission(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return with_no_store(resp);
+        return with_no_store(*resp);
     }
     if !matches!(ctx.ingress_mode, IngressMode::Local)
         || !crate::personal_access::is_install_owner(&ctx.as_batch2())
@@ -501,7 +501,7 @@ async fn handle_propose(
     actor: PersonalActionActor,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     if !matches!(
         actor.kind,
@@ -600,7 +600,7 @@ async fn handle_edit(
     action_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     if !matches!(
         actor.kind,
@@ -686,7 +686,7 @@ async fn handle_request_approval(
     action_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     if !matches!(
         actor.kind,
@@ -727,7 +727,7 @@ async fn handle_approve(
     action_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let Ok(body) = serde_json::from_slice::<BoundDecisionBody>(ctx.body) else {
         return ctx.err(
@@ -1402,7 +1402,7 @@ async fn handle_execute(
     action_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let Ok(body) = serde_json::from_slice::<BoundDecisionBody>(ctx.body) else {
         return ctx.err(
@@ -1609,7 +1609,7 @@ async fn handle_execute(
                 })
             })
             .await;
-            return resp;
+            return *resp;
         }
         Ok(_) => {}
     }
@@ -1798,7 +1798,7 @@ async fn handle_reconcile(
     action_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let body = if ctx.body.is_empty() {
         ReconcileBody {

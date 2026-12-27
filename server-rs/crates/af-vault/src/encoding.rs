@@ -16,7 +16,7 @@ pub(crate) fn decode_hex(input: &str) -> Result<Zeroizing<Vec<u8>>, &'static str
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or("invalid hex character")?;
         let lo = hex_nibble(pair[1]).ok_or("invalid hex character")?;
         out.push((hi << 4) | lo);
@@ -87,8 +87,8 @@ pub(crate) fn decode_base64_strict(input: &str) -> Result<Zeroizing<Vec<u8>>, &'
     }
 
     let mut out = Vec::with_capacity((body.len() / 4) * 3 + 2);
-    let mut chunks = body.chunks_exact(4);
-    for c in chunks.by_ref() {
+    let (chunks, tail) = body.as_chunks::<4>();
+    for c in chunks {
         let v0 = b64_val(c[0])?;
         let v1 = b64_val(c[1])?;
         let v2 = b64_val(c[2])?;
@@ -97,7 +97,6 @@ pub(crate) fn decode_base64_strict(input: &str) -> Result<Zeroizing<Vec<u8>>, &'
         out.push((v1 << 4) | (v2 >> 2));
         out.push((v2 << 6) | v3);
     }
-    let tail = chunks.remainder();
     match tail.len() {
         0 => {}
         2 => {

@@ -605,7 +605,7 @@ pub async fn handle_genui_approval_outcome(
     decision: &str,
     result_payload: &mut Value,
     ctx: &Batch3Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     let b1 = ctx.as_batch1();
     let bid = bot_id.to_string();
     let aid = approval_id.to_string();
@@ -614,7 +614,7 @@ pub async fn handle_genui_approval_outcome(
             db.mark_genui_submission_cancelled_for_approval(&bid, &aid)
         })
         .await
-        .map_err(|err| db_error_response(err, &b1))?;
+        .map_err(|err| Box::new(db_error_response(err, &b1)))?;
         return Ok(());
     }
     if decision != "approve" {
@@ -624,7 +624,7 @@ pub async fn handle_genui_approval_outcome(
         db.consume_genui_submission_for_approval(&bid, &aid)
     })
     .await
-    .map_err(|err| db_error_response(err, &b1))?
+    .map_err(|err| Box::new(db_error_response(err, &b1)))?
     else {
         return Ok(());
     };
@@ -658,7 +658,7 @@ pub async fn handle_genui_approval_outcome(
         Ok((p, t))
     })
     .await
-    .map_err(|err| db_error_response(err, &b1))?;
+    .map_err(|err| Box::new(db_error_response(err, &b1)))?;
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     if let Some(turn) = maybe_turn {
         spawn_bot_chat_turn(

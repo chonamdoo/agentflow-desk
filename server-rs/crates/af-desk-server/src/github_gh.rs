@@ -1151,10 +1151,7 @@ fn is_active_inline_review_comment(comment: &Value) -> bool {
         .get("subject_type")
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("file"));
-    if !is_file_comment && comment.get("position").is_some_and(Value::is_null) {
-        return false;
-    }
-    true
+    !(!is_file_comment && comment.get("position").is_some_and(Value::is_null))
 }
 
 fn inline_comment_sort_key(idx: usize, comment: &Value) -> (Option<i64>, Option<i64>, usize) {

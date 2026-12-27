@@ -237,15 +237,10 @@ pub fn is_forbidden_secret_filename(name: &str) -> bool {
         }
     }
 
-    if lower.ends_with(".json")
+    lower.ends_with(".json")
         && (lower.starts_with("client_secret_")
             || lower.contains("auth")
             || lower.contains("credentials"))
-    {
-        return true;
-    }
-
-    false
 }
 
 fn check_legacy_ts_freeze(
@@ -642,11 +637,7 @@ fn has_ts_skip_pattern(code: &str, in_test_file: bool) -> bool {
     let is_test_call_line = TS_TEST_RUNNERS
         .iter()
         .any(|runner| contains_unqualified_word_call(code, runner));
-    if is_test_call_line && has_ts_option_skip_or_todo(code) {
-        return true;
-    }
-
-    false
+    is_test_call_line && has_ts_option_skip_or_todo(code)
 }
 
 fn has_multiline_ts_test_option_skip(lexed: &LexedFile, line_no: usize, code: &str) -> bool {
@@ -1278,14 +1269,10 @@ fn is_external_ref_self_or_exempt_path(path: &str) -> bool {
 }
 
 fn is_allowed_external_ref_for_path(path: &str, brand: &str) -> bool {
-    if brand == "Hermes"
+    brand == "Hermes"
         && (path == "app/packages/contracts/src/p45-templates.ts"
             || path.starts_with("app/apps/server/src/bots/import/")
             || path == "server-rs/crates/af-skill-bundle/src/auto_resolve.rs")
-    {
-        return true;
-    }
-    false
 }
 
 fn strip_legacy_ident_tokens(code: &str) -> String {
@@ -1514,10 +1501,7 @@ fn has_hardcoded_color(code_only: &str, code_no_strings: &str, is_gpui: bool) ->
             return true;
         }
     }
-    if is_gpui && contains_word_brace(code_no_strings, "Rgba") {
-        return true;
-    }
-    false
+    is_gpui && contains_word_brace(code_no_strings, "Rgba")
 }
 
 fn contains_hardcoded_color_fn(haystack: &str, fn_name: &str, is_gpui: bool) -> bool {
@@ -2008,10 +1992,9 @@ fn extract_rust_binding_name(line_code: &str) -> Option<&str> {
         (false, r)
     } else if let Some(r) = strip_keyword(rest, "static") {
         (false, strip_keyword(r, "mut").unwrap_or(r))
-    } else if let Some(r) = strip_keyword(rest, "let") {
-        (true, strip_keyword(r, "mut").unwrap_or(r))
     } else {
-        return None;
+        let r = strip_keyword(rest, "let")?;
+        (true, strip_keyword(r, "mut").unwrap_or(r))
     };
 
     let bytes = after_kw.as_bytes();

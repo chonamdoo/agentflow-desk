@@ -982,9 +982,8 @@ async fn probe_stdio_mcp(
         let mut tools: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut more_pages = false;
-        let mut next_id = 2u64;
 
-        for page in 0..MCP_MAX_TOOL_PAGES {
+        for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
@@ -1001,7 +1000,6 @@ async fn probe_stdio_mcp(
             let list_reply = read_jsonrpc_reply(&mut reader, next_id)
                 .await
                 .map_err(|e| ("tools_list", e))?;
-            next_id += 1;
             let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
             if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
                 let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());

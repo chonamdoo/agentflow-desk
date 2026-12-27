@@ -9,13 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{ConfirmChannelPairingBody, DeskClient, DeskConfig, RequestChannelPairingBody};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
-    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
-    canvas, div, point, px, size,
+    AnyWindowHandle, App, AppContext, Application, AsyncApp, AvailableSpace, Bounds, Context,
+    Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, size,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
+use crate::composer::decode_base64;
 use crate::theme::{ThemeMode, ThemePalette, space};
 
 struct TempDirGuard(PathBuf);
@@ -386,6 +388,223 @@ impl Render for JourneyRoot {
     }
 }
 
+async fn check_automation_export(
+    cx: &mut AsyncApp,
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: DeskClient,
+    export_root: &Path,
+) {
+    let names = ["아침 요약", "주간 정리"];
+    let too_big = "너무 큰 자동화";
+    for (name, provider, prompt) in [
+        (names[0], "provider-alpha", "아침 요약을 써 줘".to_string()),
+        (names[1], "a-new-provider", "주간 정리를 써 줘".to_string()),
+        (too_big, "provider-alpha", "가".repeat(50_000)),
+    ] {
+        let request = serde_json::from_value(json!({
+            "name": name, "enabled": true, "trigger": {"type": "manual"},
+            "action": {"type": "session", "provider": provider, "prompt": prompt},
+            "target": {"type": "all_projects"}, "guards": {}
+        }))
+        .expect("automation request");
+        runtime
+            .block_on(client.create_automation(&request))
+            .expect("create an automation on the real server");
+    }
+    let pane = cx
+        .new(|cx| {
+            let callbacks = AutomationsPaneCallbacks {
+                on_open_schedule: Arc::new(|| {}),
+                on_open_session: Arc::new(|_| {}),
+            };
+            let mut pane = AutomationsPane::new(cx, Arc::clone(&runtime), callbacks);
+            pane.set_context(Some(client.clone()), None, None, cx);
+            pane
+        })
+        .expect("automations pane");
+    let folder = export_root.join("automation-export");
+    let _folder_guard = TempDirGuard(folder.clone());
+    std::fs::create_dir_all(&folder).expect("export folder");
+    let target = folder.clone();
+    pane.update(cx, |pane, cx| {
+        pane.set_export_folder(target);
+        pane.save_export(cx);
+        pane.save_export(cx);
+    })
+    .expect("press export");
+    wait_for_pane(cx, &pane).await;
+    let path = pane
+        .read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.notices(),
+                (Some("자동화 2개를 저장했고 1개는 빠졌어요."), None)
+            );
+            let saved = pane.exported()?;
+            assert_eq!(
+                saved.lines().last().map(String::as_str),
+                Some("빠진 자동화: 너무 큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요")
+            );
+            saved.path.clone()
+        })
+        .expect("read the export")
+        .expect("a saved file");
+    assert_eq!(
+        std::fs::read_dir(&folder)
+            .expect("read export folder")
+            .count(),
+        1,
+        "double-triggering save_export must only save one file"
+    );
+    let sent = runtime
+        .block_on(client.export_automations())
+        .expect("export again");
+    assert_eq!(
+        std::fs::read(&path).expect("saved file"),
+        decode_base64(&sent.zip_base64).expect("server file"),
+        "the saved file must be the server's file"
+    );
+
+    let saved = path.display().to_string();
+    pane.update(cx, |pane, cx| {
+        pane.set_import_text(&saved);
+        pane.execute_import_json(cx);
+    })
+    .expect("import the saved file");
+    wait_for_pane(cx, &pane).await;
+    let listed = runtime
+        .block_on(client.list_all_automations(None))
+        .expect("list automations");
+    for name in names {
+        let same: Vec<_> = listed.iter().filter(|item| item.name == name).collect();
+        assert_eq!(same.len(), 2, "{name} must come back from the file");
+        assert_eq!(same[0].trigger, same[1].trigger, "{name}");
+        for part in ["prompt", "provider"] {
+            assert_eq!(same[0].action[part], same[1].action[part], "{name} {part}");
+        }
+    }
+
+    pane.update(cx, |pane, cx| {
+        pane.set_export_folder(folder.join("missing"));
+        pane.save_export(cx);
+    })
+    .expect("export into a missing folder");
+    wait_for_pane(cx, &pane).await;
+    pane.read_with(cx, |pane, _| {
+        assert!(
+            matches!(pane.notices(), (None, Some(_))),
+            "{:?}",
+            pane.notices()
+        );
+        assert!(pane.exported().is_none());
+    })
+    .expect("read the refusal");
+
+    let done_rx = pane
+        .update(cx, |pane, cx| {
+            pane.set_export_folder(folder.clone());
+            let done_rx = pane.save_export_observed(cx);
+            pane.set_context(None, None, None, cx);
+            assert!(!pane.is_busy(), "disconnect must clear busy");
+            assert!(pane.exported().is_none(), "disconnect must clear exported");
+            assert!(
+                pane.notices().0.is_none(),
+                "disconnect must clear status_message"
+            );
+            done_rx
+        })
+        .expect("disconnect during export");
+    let _ = done_rx.recv().await;
+    pane.read_with(cx, |pane, _| {
+        assert!(
+            pane.exported().is_none(),
+            "stale export response after disconnect must be dropped"
+        );
+        assert!(!pane.is_busy(), "busy must remain cleared after disconnect");
+    })
+    .expect("verify stale export dropped");
+    assert_eq!(
+        std::fs::read_dir(&folder)
+            .expect("read export folder")
+            .count(),
+        1,
+        "stale export response after disconnect must not write a new file"
+    );
+
+    pane.update(cx, |pane, cx| {
+        pane.set_context(Some(client.clone()), None, None, cx);
+    })
+    .expect("reconnect before server switch check");
+    let switched_client = DeskClient::new(
+        DeskConfig::new(
+            client.config().base_url(),
+            "switched-export-token-0123456789abcdef".to_string(),
+        )
+        .expect("switched DeskConfig"),
+    )
+    .expect("switched DeskClient");
+    let switch_done_rx = pane
+        .update(cx, |pane, cx| {
+            let done_rx = pane.save_export_observed(cx);
+            pane.set_context(Some(switched_client), None, None, cx);
+            assert!(!pane.is_busy(), "server switch must clear busy");
+            assert!(
+                pane.exported().is_none(),
+                "server switch must clear exported"
+            );
+            done_rx
+        })
+        .expect("switch server during export");
+    let _ = switch_done_rx.recv().await;
+    pane.read_with(cx, |pane, _| {
+        assert!(
+            pane.exported().is_none(),
+            "stale export response after server switch must be dropped"
+        );
+        assert!(
+            !pane.is_busy(),
+            "busy must remain cleared after server switch"
+        );
+    })
+    .expect("verify stale export after server switch dropped");
+    assert_eq!(
+        std::fs::read_dir(&folder)
+            .expect("read export folder")
+            .count(),
+        1,
+        "stale export response after server switch must not write a new file"
+    );
+
+    pane.update(cx, |pane, cx| {
+        pane.set_context(None, None, None, cx);
+        pane.save_export(cx);
+    })
+    .expect("export while disconnected");
+    pane.read_with(cx, |pane, _| {
+        assert_eq!(
+            pane.notices(),
+            (None, Some("Nara 서버에 연결되지 않았습니다."))
+        );
+        assert!(!pane.is_busy());
+    })
+    .expect("verify disconnected notice");
+
+    drop(_folder_guard);
+    println!("channels_ops_real_server_journey: automation export PASSED");
+}
+
+async fn wait_for_pane(cx: &mut AsyncApp, pane: &Entity<AutomationsPane>) {
+    let started = Instant::now();
+    while pane
+        .read_with(cx, |pane, _| pane.is_busy())
+        .expect("read the automations pane")
+    {
+        assert!(started.elapsed() < Duration::from_secs(10), "never settled");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
 pub fn run() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -422,9 +641,11 @@ pub fn run() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let seeded = seed_real_pairings_and_verify_501(&runtime, &base_url, token);
     let client_for_revoke = seeded.client.clone();
+    let client_for_export = seeded.client.clone();
     let client_for_perf = seeded.client.clone();
     let client_slot = Arc::new(Mutex::new(Some(seeded.client)));
     let slot_for_switch = Arc::clone(&client_slot);
+    let export_root = root.clone();
     let base_url_for_switch = base_url.clone();
     let confirmed_id = seeded.confirmed_id;
     let pending_id = seeded.pending_id;
@@ -571,6 +792,14 @@ pub fn run() {
                     assert_eq!(view.pairings().len(), 1);
                 })
                 .expect("assert reload_if_stale skips fresh cache");
+
+            check_automation_export(
+                cx,
+                Arc::clone(&runtime_revoke),
+                client_for_export,
+                &export_root,
+            )
+            .await;
 
             runtime_revoke.block_on(async {
                 let doc = client_for_perf

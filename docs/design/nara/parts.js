@@ -1,5 +1,6 @@
-const S={tab:'job',at:'chat',hs:[],halt:0,job:'J05',mo:0,cd:'',sc:'',sn:0,dev:'Mac',light:0,pan:'',sheet:'',ov:1,mark:'',st:{},dm:{},pg:{},sf:{},said:{},no:{},open:{},toast:'',q:'',px:0,pm:0,hk:'',sv:'',an:{},sd:{},ls:0,flt:'',wq:{},rd:{},lv:'and',mdv:null,mir:0,mm:'',mt:0,mc:'',mp:''}
+const S={tab:'job',at:'chat',hs:[],halt:0,job:'J05',mo:0,cd:'',sc:'',sn:0,dev:'Mac',light:0,pan:'',sheet:'',ov:1,mark:'',st:{},dm:{},pg:{},sf:{},said:{},no:{},open:{},toast:'',q:'',px:0,pm:0,hk:'',sv:'',an:{},sd:{},ls:0,flt:'',wq:{},rd:{},lv:'and',mdv:null,mir:0,mm:'',mt:0,mc:'',mp:'',hx:null,hq:null}
 const PHD=['iPhone','Android','모바일 웹'],phd=d=>PHD.includes(d)||d=='웹'&&(innerWidth<=700||innerHeight<480),ph=()=>phd(S.dev),mw=()=>ph()&&S.dev!='iPhone'&&S.dev!='Android'
+const dis=()=>S.cd=='off'||S.cd=='lost'
 const BOT={cold:['냉장고 봇','circle','a1'],pay:['입금 봇','cloud','a5'],hear:['받아적기 봇','drop','a3'],cut:['편집 봇','tri','a4'],law:['동의 확인 봇','circle','a5']}
 const face=(id,s=22,e='idle')=>{const b=BOT[id];return`<svg class="face ${b[2]}" width="${s}" height="${s}" viewBox="0 0 100 100" aria-hidden="true"><path d="${SHP[b[1]]}"/>${EYE[e].map(([x,y,w,h,r])=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}"/>`).join('')}</svg>`}
 const wn=w=>BOT[w]?BOT[w][0]:M[w]?.[0]||w,wi=(w,s,e)=>BOT[w]?face(w,s,e):logo(w)
@@ -24,7 +25,7 @@ flow:(L,cur,bad)=>pt('flow',L.map((x,n)=>`<li class="${n<cur?'ok':n==cur?(bad?'b
 out:L=>pt('out',L.map(o=>`<button class="tl0" data-a="pan:${o[3]}"><span class="th0 ${o[0]}">${o[4]||i({img:'img',vid:'fwd',tab:'list',doc:'card',diff:'diff',web:'globe',snd:'mic'}[o[0]],20)}</span><b>${o[1]}</b><small>${o[2]}</small></button>`).join(''),'outs0'),
 note:(t,why,b,a,k='')=>pt('note',`${ld(k=='bad'||k=='urg'?'bad':'',i({urg:'bell',ok:'ok',off:'cloud',bad:'warn'}[k]||'info',20))}<div><b>${t}</b><p>${why}</p></div>${b?act(a,b):''}`,'note0 '+k,'div','role="status"'),
 row:(ic,t,sub,v,a,k='')=>pt('row',`${ic?`<i class="ld">${ic}</i>`:''}<span class="tx"><b>${t}</b>${sub?`<small>${sub}</small>`:''}</span>${v===''||v==null?'':`<em class="num ${k}">${v}</em>`}`,'rw','button',`data-a="${a||'toast:'+esc(t)}"`),
-num:(L)=>pt('num',L.map(x=>`<div><small>${x[0]}</small><b class="num">${x[1]}</b>${x[2]?`<small>${x[2]}</small>`:''}${x[3]!=null?`<div class="br"><i style="width:${x[3]}%"></i></div>`:''}</div>`).join(''),'nums'),
+num:(L)=>pt('num',L.map(x=>`<div><small>${x[0]}</small><b class="num ${x[4]||''}">${x[1]}</b>${x[2]?`<small>${x[2]}</small>`:''}${x[3]!=null?`<div class="br ${x[4]?'out':''}"><i style="width:${x[3]}%"></i></div>`:''}</div>`).join(''),'nums'),
 sent:L=>pt('sent',L.map(x=>li0(ld(x[4]?'bad':'ok',x[4]?i('warn',16):undefined),x[0],x[2],x[1],x[3]?lk(x[3][1]||'toast:'+x[3][0],x[3][0]):'',x[4])).join(''),'rws'),
 hist:L=>pt('hist',L.map(x=>li0('',x[1],x[0]+' · '+x[2],'',x[3]===0?'':lk('toast:'+(x[3]||'되돌리기 전에 바뀔 것을 보여 줘요'),'되돌리기'))).join(''),'rws'),
 cal:(d0,today,marks,L)=>pt('cal',`<div class="cg">${['월','화','수','목','금','토','일'].map(x=>`<span>${x}</span>`).join('')}${Array.from({length:14},(_,n)=>{const d=d0+n,x=d>31?d-31:d,m=marks[x];return`<i class="${x==today?'td':''} ${m||''}">${x}</i>`}).join('')}</div><div class="rws">${L.map(x=>li0('',x[1],[x[0],x[2]].filter(Boolean).join(' · '),'',x[3]?lk(x[4]||'toast:'+x[3]+'했어요',x[3]):'')).join('')}</div>`,'cal0'),

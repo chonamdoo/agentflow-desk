@@ -2755,10 +2755,9 @@ fn verify_mime_and_magic(
 fn decode_utf16_bom_to_utf8(bytes: &[u8]) -> Option<Result<Vec<u8>, AttachmentError>> {
     let (little_endian, payload) = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         (true, rest)
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (false, rest)
     } else {
-        return None;
+        let rest = bytes.strip_prefix(&[0xFE, 0xFF])?;
+        (false, rest)
     };
     if !payload.len().is_multiple_of(2) {
         return Some(Err(AttachmentError::new(
@@ -2767,7 +2766,7 @@ fn decode_utf16_bom_to_utf8(bytes: &[u8]) -> Option<Result<Vec<u8>, AttachmentEr
             "UTF-16 text attachment has odd byte length",
         )));
     }
-    let units = payload.chunks_exact(2).map(|pair| {
+    let units = payload.as_chunks::<2>().0.iter().map(|pair| {
         if little_endian {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {
@@ -2942,7 +2941,7 @@ pub fn decode_base64_relaxed(encoded: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut decoded = Vec::with_capacity(compact.len() / 4 * 3);
-    for (idx, group) in compact.chunks_exact(4).enumerate() {
+    for (idx, group) in compact.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == compact.len();
         let first = base64_digit(group[0])?;
         let second = base64_digit(group[1])?;

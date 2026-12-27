@@ -1408,7 +1408,7 @@ pub async fn run_journey_t0_classified(
                         let sess_st = snap["session"]["status"].as_str().unwrap_or("");
                         let want = api.expect_terminal_status.as_deref();
                         check_terminal_status(&step.id, "session turn", turn_st, want, "completed")
-                            .map_err(&step_assert)?;
+                            .map_err(step_assert)?;
                         if want.unwrap_or("completed") == "completed"
                             && matches!(sess_st, "failed" | "error")
                         {
@@ -1449,7 +1449,7 @@ pub async fn run_journey_t0_classified(
                             api.expect_terminal_status.as_deref(),
                             "done",
                         )
-                        .map_err(&step_assert)?;
+                        .map_err(step_assert)?;
                     }
                     Some("roomReplies") => {
                         let rid = resp["roomId"]
@@ -1486,7 +1486,7 @@ pub async fn run_journey_t0_classified(
                             api.expect_terminal_status.as_deref(),
                             "COMPLETED",
                         )
-                        .map_err(&step_assert)?;
+                        .map_err(step_assert)?;
                     }
                     Some("factory") => {
                         let pid = resp["projectId"]
@@ -1529,7 +1529,7 @@ pub async fn run_journey_t0_classified(
                             api.expect_terminal_status.as_deref(),
                             "DONE",
                         )
-                        .map_err(&step_assert)?;
+                        .map_err(step_assert)?;
                     }
                     _ => {}
                 }
@@ -1590,7 +1590,7 @@ pub async fn run_journey_t0_classified(
                     let recs = sb
                         .read_invocations_strict()
                         .map_err(JourneyError::Harness)?;
-                    check_no_invocations(&step.id, &recs, no_inv).map_err(&step_assert)?;
+                    check_no_invocations(&step.id, &recs, no_inv).map_err(step_assert)?;
                 }
                 if let Some(af_rec) = &fa.af_recording {
                     let recs = sb.read_af_invocations().map_err(JourneyError::Harness)?;
@@ -1622,7 +1622,7 @@ pub async fn run_journey_t0_classified(
                     .map_err(|e| map_check(&step.id, is_last_step, e))?;
             }
             if let Some(sa) = &step.site_assert {
-                check_site(&step.id, &sites, sa).map_err(&step_assert)?;
+                check_site(&step.id, &sites, sa).map_err(step_assert)?;
             }
             for fa in &step.file_assert {
                 check_file_assert(&step.id, &sb, fa, &vars)

@@ -621,6 +621,19 @@ fn account_expired_of(
     .map_err(|e| format!("read DeskApp: {e}"))
 }
 
+fn describe_login_card(app: &Entity<DeskApp>, cx: &mut AsyncApp) -> String {
+    app.read_with(cx, |a, cx| {
+        let pane = a.thread_pane.read(cx);
+        format!(
+            "center_mode={:?} draft={:?} card={:?}",
+            a.center_mode,
+            pane.composer.text(),
+            pane.current_login_again()
+        )
+    })
+    .unwrap_or_else(|e| format!("read_err={e}"))
+}
+
 fn describe_accounts_and_setup(
     app: &Entity<DeskApp>,
     cx: &mut AsyncApp,
@@ -721,6 +734,7 @@ fn describe_session_meta(
 }
 
 struct JourneyEnv {
+    data_dir: PathBuf,
     window: gpui::AnyWindowHandle,
     backend_ctrl: Arc<BackendController>,
     ui_tx: async_channel::Sender<BackendMsg>,
@@ -738,6 +752,7 @@ async fn run_connected_journey(
     env: JourneyEnv,
 ) -> Result<(), String> {
     let JourneyEnv {
+        data_dir,
         window,
         backend_ctrl,
         ui_tx,
@@ -1830,6 +1845,205 @@ async fn run_connected_journey(
         return Err(
             "codex pending resolution after setup recovery must not mark claude".to_string(),
         );
+    }
+
+    stages.mark("login_again_card");
+    let (login_provider_id, login_provider_label) = app
+        .read_with(cx, |a, _| {
+            let kind = a
+                .provider_accounts_state
+                .accounts
+                .iter()
+                .find(|entry| entry.account.id == claude_a_id)
+                .map(|entry| entry.account.provider_kind.clone())
+                .ok_or_else(|| format!("missing seeded account {claude_a_id}"))?;
+            let label = a.provider_registry.display_name(&kind);
+            Ok::<_, String>((kind, label))
+        })
+        .map_err(|e| format!("read provider metadata: {e}"))??;
+    let expected_login_title = format!("{login_provider_label} 로그인이 만료됐어요");
+    fs::write(&claude_turn_mode, "expired\n").map_err(|e| format!("write expired mode: {e}"))?;
+    let again_sid = rt.block_on(create_idle_session(
+        &client,
+        &project_id,
+        &login_provider_id,
+        &claude_a_id,
+        "login again card",
+    ))?;
+    wait_for(
+        cx,
+        "the new conversation is listed before it is opened",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                a.sessions_meta.contains_key(&again_sid)
+                    && a.task_pane
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == again_sid)
+            })
+            .unwrap_or(false)
+        },
+        |_| format!("session={again_sid}"),
+    )
+    .await?;
+    let _ = ui_tx.try_send(BackendMsg::SelectSession(again_sid.clone()));
+    rt.block_on(async {
+        client
+            .send_session_message(&again_sid, "finish the report", WhenBusy::Queue)
+            .await
+            .map_err(|e| format!("send message before expiry: {e}"))?;
+        wait_for_turn_failed_notice(&mut notices, &again_sid, "auth_required")
+            .await
+            .map(|_| ())
+    })?;
+    wait_for(
+        cx,
+        "the expired login card is offered in the conversation",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                pane.session_id.as_deref() == Some(again_sid.as_str())
+                    && pane.current_login_again().is_some_and(|view| {
+                        !view.signed_in
+                            && !view.busy
+                            && view.blocked.is_none()
+                            && view.title == expected_login_title
+                            && view.action == "다시 로그인"
+                            && view.detail.starts_with("auth_required · ")
+                    })
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_login_card(&app, cx),
+    )
+    .await?;
+    let login_requests_before = backend_ctrl.login_command_request_count();
+    let busy_after_press = app
+        .update(cx, |a, cx| {
+            a.thread_pane.update(cx, |pane, cx| {
+                pane.set_composer_prefill("half written reply", cx);
+                let view = pane.current_login_again().expect("expired login card");
+                pane.press_login_again(&view, cx);
+                let busy = pane.current_login_again().is_some_and(|v| v.busy);
+                pane.press_login_again(&view, cx);
+                busy
+            })
+        })
+        .map_err(|e| format!("press the login button: {e}"))?;
+    if !busy_after_press {
+        return Err("the login button must lock busy immediately on press".to_string());
+    }
+    wait_for(
+        cx,
+        "the button opens the model settings with the login command",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                a.center_mode == crate::CenterMode::Settings
+                    && a.settings_page
+                        == crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)
+                    && a.provider_accounts_state.login_command.is_some()
+                    && a.thread_pane
+                        .read(cx)
+                        .current_login_again()
+                        .is_some_and(|v| !v.busy)
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_login_card(&app, cx),
+    )
+    .await?;
+    let login_requests_sent = backend_ctrl.login_command_request_count() - login_requests_before;
+    if login_requests_sent != 1 {
+        return Err(format!(
+            "double-clicking login again must issue exactly 1 login_command request, got {login_requests_sent}"
+        ));
+    }
+    let claude_a_login = data_dir
+        .join("profiles")
+        .join(&claude_a_id)
+        .join("authenticated");
+    fs::remove_file(&claude_a_login).map_err(|e| format!("sign claude A out: {e}"))?;
+    let probed_before = hit_count(&claude_profile_hits);
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err("probe_provider_account while still signed out returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "a check that still finds no login keeps the card expired",
+        Duration::from_secs(12),
+        |cx| {
+            hit_count(&claude_profile_hits) > probed_before
+                && app
+                    .read_with(cx, |a, cx| {
+                        a.provider_accounts_state.probing_account_id.is_none()
+                            && a.pending_account_reauth_recheck.is_none()
+                            && a.provider_accounts_state.accounts.iter().any(|entry| {
+                                entry.account.id == claude_a_id
+                                    && entry.status.auth_state != AccountAuthState::Ready
+                            })
+                            && a.thread_pane
+                                .read(cx)
+                                .current_login_again()
+                                .is_some_and(|view| !view.signed_in)
+                    })
+                    .unwrap_or(false)
+        },
+        |cx| describe_login_card(&app, cx),
+    )
+    .await?;
+    fs::write(&claude_a_login, "claude-a@example.com\n")
+        .map_err(|e| format!("sign claude A in: {e}"))?;
+    if !backend_ctrl.probe_provider_account(gen_id, claude_a_id.clone()) {
+        return Err("probe_provider_account after signing in again returned false".to_string());
+    }
+    wait_for(
+        cx,
+        "after the login the card offers to send this request again",
+        Duration::from_secs(10),
+        |cx| {
+            app.read_with(cx, |a, cx| {
+                let pane = a.thread_pane.read(cx);
+                pane.composer.text() == "half written reply"
+                    && pane.current_login_again().is_some_and(|view| {
+                        view.signed_in
+                            && view.title == "다시 로그인했어요"
+                            && view.action == "이 요청만 다시 시도"
+                    })
+            })
+            .unwrap_or(false)
+        },
+        |cx| describe_login_card(&app, cx),
+    )
+    .await?;
+    let asked = rt
+        .block_on(client.get_session_snapshot(&again_sid, None))
+        .map_err(|e| format!("read the conversation after login: {e}"))?;
+    let asked = backend::build_thread_items(&asked)
+        .iter()
+        .filter(|item| item.role_kind == thread_pane::ThreadRoleKind::User)
+        .count();
+    if asked != 1 {
+        return Err(format!("nothing may be sent without a press, sent {asked}"));
+    }
+
+    stages.mark("login_again_addon_off");
+    let shown_when_switched_off = app
+        .update(cx, |a, cx| {
+            let prev = a.provider_accounts_state.is_b_off;
+            a.provider_accounts_state.is_b_off = true;
+            a.sync_session_login(cx);
+            let shown = a.thread_pane.read(cx).current_login_again().is_some();
+            a.provider_accounts_state.is_b_off = prev;
+            a.sync_session_login(cx);
+            shown
+        })
+        .map_err(|e| format!("switch the login card off: {e}"))?;
+    if shown_when_switched_off {
+        return Err("the login card must be gone while the add-on is switched off".to_string());
     }
 
     let patched_default_auto = rt
@@ -2975,6 +3189,7 @@ pub fn run() {
             let rt_flow = Arc::clone(&rt);
             let client_flow = client.clone();
             let stages_flow = stages_app.clone();
+            let data_dir_flow = data_dir.clone();
 
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let _drop_guard = JourneyDropGuard {
@@ -2986,6 +3201,7 @@ pub fn run() {
                     cx,
                     app_entity,
                     JourneyEnv {
+                        data_dir: data_dir_flow,
                         window: window_handle.into(),
                         backend_ctrl: backend_flow,
                         ui_tx,

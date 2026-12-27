@@ -1291,7 +1291,7 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     let bytes = hex.as_bytes();
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[idx] = u8::from_str_radix(s, 16).ok()?;
     }

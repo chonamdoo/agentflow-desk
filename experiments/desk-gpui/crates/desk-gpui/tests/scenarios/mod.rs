@@ -48,6 +48,9 @@ pub mod genui_thread_g57_real_server;
 #[path = "../global_search_real_server_journey.rs"]
 pub mod global_search_real_server_journey;
 #[cfg(unix)]
+#[path = "../incident_publish_capability_real_server_journey.rs"]
+pub mod incident_publish_capability_real_server_journey;
+#[cfg(unix)]
 #[path = "../inline_report_real_server_journey.rs"]
 pub mod inline_report_real_server_journey;
 #[cfg(unix)]
@@ -118,6 +121,9 @@ pub mod state_journey_real_server;
 pub mod ui_layout_audit;
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
+#[cfg(all(unix, feature = "gallery-observe"))]
+#[path = "../work_items_real_server_journey.rs"]
+pub mod work_items_real_server_journey;
 #[cfg(unix)]
 pub use crate::diff_pane::code_analysis::journey as lsp_real_server_journey;
 #[path = "../support/mac_settings_profiles.rs"]

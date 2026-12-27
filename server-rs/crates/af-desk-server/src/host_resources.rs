@@ -867,7 +867,7 @@ fn probe_local_servers(
     let cwds = probe_pid_cwds(&pids)?;
     let comms = probe_pid_commands(&pids)?;
     let mut sorted_projects = projects.to_vec();
-    sorted_projects.sort_by(|a, b| b.2.len().cmp(&a.2.len()));
+    sorted_projects.sort_by_key(|a| std::cmp::Reverse(a.2.len()));
 
     let mut out = Vec::with_capacity(deduped.len());
     for (pid, port) in deduped {

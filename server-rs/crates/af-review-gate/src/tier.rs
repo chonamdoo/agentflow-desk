@@ -458,16 +458,11 @@ fn is_excluded_from_docs(norm_path: &str) -> bool {
         return true;
     };
 
-    if is_agent_instruction_filename(file_name)
+    is_agent_instruction_filename(file_name)
         || file_name == "skill.md"
         || is_build_txt_filename(&segments, file_name)
         || is_test_filename(file_name)
         || is_license_or_notice_filename(file_name)
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_agent_instruction_filename(file_name_lower: &str) -> bool {

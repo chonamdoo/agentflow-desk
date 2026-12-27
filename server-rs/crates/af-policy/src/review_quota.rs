@@ -707,10 +707,8 @@ fn find_candidate_probe<'a>(
                     alias_match = Some(probe);
                 }
             }
-            (_, None) => {
-                if account_fallback.is_none() {
-                    account_fallback = Some(probe);
-                }
+            (_, None) if account_fallback.is_none() => {
+                account_fallback = Some(probe);
             }
             _ => {}
         }

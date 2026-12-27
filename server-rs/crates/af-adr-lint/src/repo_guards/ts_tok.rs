@@ -476,15 +476,18 @@ pub fn find_expr_end(toks: &[JsTok], start: usize) -> usize {
             TokKind::Punct(b')' | b'}' | b']') if d == 0 => return i,
             TokKind::Punct(b')' | b'}' | b']') => d -= 1,
             TokKind::Punct(b';' | b',') if d == 0 => return i,
-            TokKind::Ident(s) if d == 0 && i > start && kw.split('|').any(|k| k == s) => {
-                if !matches!(
-                    toks[i - 1].kind,
-                    TokKind::Punct(b'=' | b'+' | b',' | b'(' | b'[' | b':' | b'?' | b'.')
-                        | TokKind::OptChain
-                        | TokKind::Arrow
-                ) {
-                    return i;
-                }
+            TokKind::Ident(s)
+                if d == 0
+                    && i > start
+                    && kw.split('|').any(|k| k == s)
+                    && !matches!(
+                        toks[i - 1].kind,
+                        TokKind::Punct(b'=' | b'+' | b',' | b'(' | b'[' | b':' | b'?' | b'.')
+                            | TokKind::OptChain
+                            | TokKind::Arrow
+                    ) =>
+            {
+                return i;
             }
             _ => {}
         }

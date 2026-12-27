@@ -21,7 +21,9 @@ struct DomNode {
 impl DomNode {
     fn attr(&self, name: &str) -> Option<&str> {
         self.attributes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|pair| pair[0].eq_ignore_ascii_case(name))
             .map(|pair| pair[1].as_str())
     }

@@ -49,7 +49,7 @@ scope: agentflow-desk (server-rs, crates, experiments/desk-gpui, app/apps/web, m
 
 - `tools/check-adr-ci.sh` Stage 10은 목록에 없는 추적 `.py`가 있거나 목록의 파일이 추적되지 않거나 없으면 즉시 실패(종료 코드 `1`)하고, 이어서 `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools`를 실행한다.
 - `experiments/desk-gpui/scripts/check-mac-signature.sh`는 만든 앱 묶음 안에 `.py`나 `.pyc`(대소문자 무관)가 있으면 실패한다.
-- `.github/workflows/feature-map-selectors-ci.yml`은 Python 대신 Rust 툴체인(`1.94.1`)으로 `af-feature-map-check`를 빌드해 기본 Feature Map, `control-desk@1.0.3` 번들 복사본, `--self-test` 3단계를 실행한다.
+- `.github/workflows/feature-map-selectors-ci.yml`은 Python 대신 Rust 툴체인(`1.101.0`)으로 `af-feature-map-check`를 빌드해 기본 Feature Map, `control-desk@1.0.3` 번들 복사본, `--self-test` 3단계를 실행한다.
 - `docs/qa/desk-feature-map.md`, `docs/adr/0017`, `skills/desk/control-desk/1.0.1/SKILL.md`(불변 `1.0.0` 보존, `skills/skills.lock.json` 등록. 현행은 `eb81f774e`(#227)가 게시한 `1.0.3`이고 같은 안내를 담는다. `1.0.2`는 `2ba801388`이 게시했다), `tools/skill-eval-loop/fixtures/control-desk.benchmark.json`의 검증 명령 안내를 모두 `af-feature-map-check`로 동기화했다.
 - `server-rs/crates/af-desk-tools`는 네트워크 모듈(`std::net`, `TcpStream`, `UdpSocket`, `tokio::net`, `reqwest`)을 의존성이나 소스에 포함하지 않으며, 오프라인 결정론 실행과 `paidLlmCalls == 0` 제약을 단위 시험으로 검증한다.
 
