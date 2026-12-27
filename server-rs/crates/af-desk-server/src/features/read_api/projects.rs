@@ -130,12 +130,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(50);
             let cursor = q.get("cursor").cloned();
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let registry = Registry::aliases(db)?;
                 let mut id = id;
                 registry.storage_id(&mut id);
                 db.get_project(&id)?;
                 let mut page = db.archived_sessions_page(&id, limit, cursor.as_deref())?;
+                crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut page.sessions,
+                );
                 for session in &mut page.sessions {
                     registry.session(session);
                 }

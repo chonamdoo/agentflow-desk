@@ -194,6 +194,7 @@ fn make_session_record(
         model: None,
         effort: None,
         autonomy: autonomy.to_string(),
+        effective_autonomy: None,
         plan_mode,
         checks: None,
         status: "idle".to_string(),

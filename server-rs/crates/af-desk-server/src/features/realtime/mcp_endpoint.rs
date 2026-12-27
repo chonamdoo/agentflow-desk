@@ -1565,11 +1565,33 @@ async fn handle_tool_call(
         })
         .await
         .map(McpToolOutput::structured),
-        "desk.sessions.list" => run_db(ctx.db, |db| {
-            Ok(json!({ "sessions": db.list_visible_sessions(None, None, None, false)? }))
-        })
-        .await
-        .map(McpToolOutput::structured),
+        "desk.sessions.list" => {
+            let data_dir = ctx.batch3.sandbox_host().data_dir;
+            run_db(ctx.db, move |db| {
+                let mut sessions = db.list_visible_sessions(None, None, None, false)?;
+                match data_dir.as_deref() {
+                    Some(dir) => {
+                        crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                            db,
+                            dir,
+                            &mut sessions,
+                        );
+                    }
+                    None => {
+                        for session in &mut sessions {
+                            session.effective_autonomy = Some(
+                                af_protocol::policy::AutonomyLevel::ReadOnly
+                                    .as_str()
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                Ok(json!({ "sessions": sessions }))
+            })
+            .await
+            .map(McpToolOutput::structured)
+        }
         "desk.bots.list" => {
             let direct_api = Arc::clone(&ctx.batch3.bot.direct_api);
             run_db(ctx.db, move |db| {

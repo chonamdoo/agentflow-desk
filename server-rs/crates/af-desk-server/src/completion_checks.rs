@@ -543,7 +543,8 @@ pub fn show_approved_commands_on_triage_start(
     else {
         return;
     };
-    let shown = show_approved_commands_on_db(db, feature_enabled, data_dir, session);
+    let mut shown = show_approved_commands_on_db(db, feature_enabled, data_dir, session);
+    crate::policy_shadow::populate_session_effective_autonomy_on_db(db, data_dir, &mut shown);
     let Ok(shown) = serialize_session_record_value(&shown) else {
         return;
     };

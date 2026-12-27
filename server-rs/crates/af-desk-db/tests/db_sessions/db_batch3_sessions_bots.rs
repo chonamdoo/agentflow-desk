@@ -2277,3 +2277,157 @@ fn queued_artifact_retry_and_atomic_update_and_id_parsing() {
         .expect("count flags");
     assert_eq!(remaining_flags, 0);
 }
+
+#[test]
+fn start_queued_session_turn_with_provenance_rolls_back_atomically_on_flag_write_failure() {
+    use af_desk_db::write_sessions::QueuedTurnProvenanceMove;
+
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (session, _) = db
+        .create_session(
+            &json!({ "role": "worker", "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let sid = session.id.clone();
+    let tid = session.root_thread_id.clone().expect("root thread id");
+    let trid = "turn-queued-prov-rollback";
+    let queued_key = format!("queued_turn_prov:{sid}:{trid}");
+    let last_key = format!("last_turn_prov:{sid}");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind)
+             VALUES (?1, ?2, ?3, 'queued', '2026-12-01T00:00:00Z', 'messages')",
+            af_desk_db::rusqlite::params![sid, trid, tid],
+        )?;
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_last_prov_insert
+             BEFORE INSERT ON desk_flags
+             WHEN NEW.key = '{last_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated provenance insert failure');
+             END;
+             CREATE TRIGGER fail_last_prov_update
+             BEFORE UPDATE ON desk_flags
+             WHEN NEW.key = '{last_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated provenance update failure');
+             END;"
+        ))?;
+        Ok(())
+    })
+    .expect("seed queued turn and triggers");
+    db.set_policy_flag(&queued_key, "mobile_standard:1")
+        .expect("seed queued provenance");
+
+    let resolve_last = |raw: Option<&str>| format!("resolved:{}", raw.unwrap_or("none"));
+    let prov_move = QueuedTurnProvenanceMove {
+        queued_key: &queued_key,
+        last_key: &last_key,
+        resolve_last: &resolve_last,
+    };
+
+    let err = db
+        .start_queued_session_turn_with_provenance(&sid, &tid, trid, &prov_move)
+        .expect_err("provenance insert failure must abort transaction");
+    assert!(
+        err.to_string()
+            .contains("simulated provenance insert failure"),
+        "{err}"
+    );
+
+    let (turn_status, session_status, started_events): (String, String, i64) = db
+        .with_conn(|conn| {
+            let turn_status = conn.query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sid, trid],
+                |r| r.get(0),
+            )?;
+            let session_status =
+                conn.query_row("SELECT status FROM sessions WHERE id = ?1", [&sid], |r| {
+                    r.get(0)
+                })?;
+            let started_events = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'agent.turn.started'",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            Ok((turn_status, session_status, started_events))
+        })
+        .expect("inspect state after failed insert");
+    assert_eq!(turn_status, "queued");
+    assert_eq!(session_status, "idle");
+    assert_eq!(started_events, 0);
+    assert_eq!(
+        db.get_policy_flag(&queued_key)
+            .expect("read queued flag")
+            .as_deref(),
+        Some("mobile_standard:1")
+    );
+    assert_eq!(db.get_policy_flag(&last_key).expect("read last flag"), None);
+
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_last_prov_insert;")?;
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, 'owner:1', 1)",
+            [&last_key],
+        )?;
+        Ok(())
+    })
+    .expect("seed existing last_turn_prov");
+
+    let err_update = db
+        .start_queued_session_turn_with_provenance(&sid, &tid, trid, &prov_move)
+        .expect_err("provenance update failure must abort transaction");
+    assert!(
+        err_update
+            .to_string()
+            .contains("simulated provenance update failure"),
+        "{err_update}"
+    );
+    assert_eq!(
+        db.get_policy_flag(&last_key)
+            .expect("read last flag after update failure")
+            .as_deref(),
+        Some("owner:1")
+    );
+    assert_eq!(
+        db.get_policy_flag(&queued_key)
+            .expect("read queued flag after update failure")
+            .as_deref(),
+        Some("mobile_standard:1")
+    );
+    let turn_status_after_update_fail: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sid, trid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read turn status");
+    assert_eq!(turn_status_after_update_fail, "queued");
+
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_last_prov_update;")?;
+        Ok(())
+    })
+    .expect("drop update trigger");
+    let started = db
+        .start_queued_session_turn_with_provenance(&sid, &tid, trid, &prov_move)
+        .expect("start succeeds once flag writes are allowed");
+    assert!(started);
+    assert_eq!(
+        db.get_policy_flag(&queued_key)
+            .expect("read queued flag after success"),
+        None
+    );
+    assert_eq!(
+        db.get_policy_flag(&last_key)
+            .expect("read last flag after success")
+            .as_deref(),
+        Some("resolved:mobile_standard:1")
+    );
+}

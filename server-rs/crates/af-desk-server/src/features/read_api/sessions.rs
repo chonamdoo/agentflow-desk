@@ -93,6 +93,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let ids = q.get("ids").cloned();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let ids = ids.as_deref().map(lookup_ids).transpose()?;
             let registry = Registry::aliases(db)?;
@@ -127,6 +128,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     )
                 });
             }
+            crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                db,
+                &data_dir,
+                &mut sessions,
+            );
             for session in &mut sessions {
                 registry.session(session);
             }
@@ -206,6 +212,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         ctrl,
                     )
                 });
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut detail.session,
+                );
                 aliases.session(&mut detail.session);
                 let session = with_limit_resume(db, &data_dir, &detail.session)?;
                 let mut detail = serde_json::to_value(&detail)?;
@@ -332,6 +343,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         attached_control = true;
                     }
                 }
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut snapshot.session,
+                );
                 aliases.session(&mut snapshot.session);
                 let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
                 let mut detail = serde_json::to_value(&snapshot)?;
@@ -369,8 +385,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("export") => {
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut detail.session,
+                );
                 Registry::aliases(db)?.session(&mut detail.session);
                 for rec in &mut detail.items {
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(

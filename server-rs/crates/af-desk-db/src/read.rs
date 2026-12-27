@@ -445,6 +445,239 @@ impl DeskDb {
         self.with_conn(|conn| get_session_for_permission_cap_on_conn(conn, id))
     }
 
+    pub fn list_sessions_for_permission_cap(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let any_session = SESSION_SELECT.replacen(" WHERE deleted_at IS NULL", "", 1);
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("{any_session} WHERE id IN ({placeholders})");
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_raw_forked_from(&self, ids: &[String]) -> Result<Vec<(String, String)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql =
+                    format!("SELECT id, forked_from FROM sessions WHERE id IN ({placeholders})");
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, raw) = row?;
+                    if let Some(trimmed) =
+                        raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    {
+                        out.push((id, trimmed));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_automation_ids_for_sessions(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT session_id, automation_id FROM automation_runs \
+                     WHERE session_id IN ({placeholders}) ORDER BY started_at DESC"
+                );
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (sid, auto_id) = row?;
+                    if seen.insert(sid.clone()) {
+                        out.push((sid, auto_id));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_policy_flags_by_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            for chunk in keys.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql =
+                    format!("SELECT key, value FROM desk_flags WHERE key IN ({placeholders})");
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_automation_created_at(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql =
+                    format!("SELECT id, created_at FROM automations WHERE id IN ({placeholders})");
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_running_auto_turn_origins(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            if !crate::completion_checks::table_ready(conn)? {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for chunk in ids.chunks(500) {
+                let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
+                args.push(SqlValue::Text(
+                    crate::completion_checks::COMPLETION_CHECK_TURN_KIND.to_string(),
+                ));
+                let placeholders = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for id in chunk {
+                    args.push(SqlValue::Text(id.clone()));
+                }
+                let sql = format!(
+                    "SELECT c.session_id, c.origin_autonomy FROM completion_check_chains c \
+                     JOIN turns t ON t.session_id = c.session_id \
+                     WHERE c.state = 'retry_running' AND t.status = 'running' AND t.kind = ?1 \
+                       AND c.session_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (sid, origin) = row?;
+                    if seen.insert(sid.clone()) {
+                        out.push((sid, origin));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_running_turn_ids_for_sessions(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT session_id, id FROM turns \
+                     WHERE status = 'running' AND session_id IN ({placeholders}) \
+                     ORDER BY started_at DESC, rowid DESC"
+                );
+                let args: Vec<SqlValue> = chunk.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (sid, turn_id) = row?;
+                    if seen.insert(sid.clone()) {
+                        out.push((sid, turn_id));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn snapshot_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
         self.snapshot_sessions_in_projects(None)
     }
