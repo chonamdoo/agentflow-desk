@@ -25,7 +25,10 @@ const PLAIN_HEADERS: [&str; 4] = [
 const AUTH_SCHEMES: [&str; 3] = ["Bearer ", "Basic ", "Token "];
 
 #[derive(Default)]
-pub(super) struct KnownSecrets(Vec<Zeroizing<String>>);
+pub(super) struct KnownSecrets {
+    static_values: Vec<Zeroizing<String>>,
+    live_values: Option<Arc<std::sync::Mutex<Vec<Zeroizing<String>>>>>,
+}
 
 impl KnownSecrets {
     #[cfg(test)]
@@ -42,7 +45,10 @@ impl KnownSecrets {
         data_dir: &Path,
         transport: &TurnTransport,
     ) -> Self {
-        let mut known = Self::default();
+        let mut known = Self {
+            static_values: Vec::new(),
+            live_values: Some(state.env.runtime_secrets_handle()),
+        };
         let (TurnTransport::OneShotCli { spawn, .. } | TurnTransport::AcpSession { spawn, .. }) =
             transport;
         for (name, value) in &spawn.env {
@@ -78,10 +84,27 @@ impl KnownSecrets {
         known
     }
 
+    fn all_values(&self) -> Vec<Zeroizing<String>> {
+        let mut out = self.static_values.clone();
+        if let Some(ref live) = self.live_values
+            && let Ok(guard) = live.lock()
+        {
+            for value in guard.iter() {
+                if !out
+                    .iter()
+                    .any(|existing| existing.as_str() == value.as_str())
+                {
+                    out.push(value.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn without_started_value<'a>(&self, text: &'a str) -> &'a str {
         let (joined, breaks) = without_line_breaks(text);
-        let held = self
-            .0
+        let values = self.all_values();
+        let held = values
             .iter()
             .filter_map(|secret| {
                 secret
@@ -102,8 +125,8 @@ impl KnownSecrets {
 
     pub(super) fn hide<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let (joined, breaks) = without_line_breaks(text);
-        let hidden: Vec<(usize, usize)> = self
-            .0
+        let values = self.all_values();
+        let hidden: Vec<(usize, usize)> = values
             .iter()
             .flat_map(|secret| {
                 joined
@@ -193,8 +216,12 @@ impl KnownSecrets {
         let quoted = Zeroizing::new(plain.replace('\\', "\\\\").replace('"', "\\\""));
         let slashed = Zeroizing::new(quoted.replace('/', "\\/"));
         for form in [plain, quoted, slashed] {
-            if !self.0.iter().any(|known| known.as_str() == form.as_str()) {
-                self.0.push(form);
+            if !self
+                .static_values
+                .iter()
+                .any(|known| known.as_str() == form.as_str())
+            {
+                self.static_values.push(form);
             }
         }
     }

@@ -4480,6 +4480,23 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            let vault_for_sr = ctx.state.vault();
+            if let Some(resp) = crate::secret_requests::handle_session_secret_requests_route(
+                method,
+                sid.clone(),
+                action,
+                &ctx.route_request(),
+                crate::secret_requests::SecretRequestsRouteDeps {
+                    broker: &ctx.state.session.secret_requests,
+                    vault: vault_for_sr.as_ref(),
+                    env: &ctx.state.env,
+                    recall_scope: crate::mobile_project_guard::read_scope(&b1.recall_scope),
+                },
+            )
+            .await
+            {
+                return Some(resp);
+            }
             if action == "switch-account" && *method == Method::POST {
                 return Some(handle_session_switch_account(ctx, sid, None).await);
             }
@@ -5423,6 +5440,15 @@ pub async fn handle(
                 if archive {
                     cancel_active_turn(&ctx.state.session, &sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
+                    let db_sr = Arc::clone(ctx.db);
+                    let sid_sr = sid.clone();
+                    let _ = run_db(&db_sr, move |db| {
+                        let _ = crate::secret_requests::cleanup_session_secret_request_files(
+                            db, &sid_sr,
+                        );
+                        Ok(())
+                    })
+                    .await;
                     super::live_surface::cleanup_session_detached(
                         ctx.state,
                         &sid,

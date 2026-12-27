@@ -5209,6 +5209,7 @@ fn is_reserved_internal_mcp_server_name(name: &str) -> bool {
             | crate::mcp_contract::SESSION_WORK_ITEMS_MCP_SERVER_NAME
             | crate::mcp_contract::INLINE_REPORT_MCP_SERVER_NAME
             | crate::mcp_contract::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+            | crate::mcp_contract::SECRET_REQUEST_MCP_SERVER_NAME
             | crate::lsp_manager::bridge::LSP_BRIDGE_SERVER_NAME
             | crate::skill_mcp::SKILL_MCP_SERVER_NAME
             | crate::qa_mcp::NAME

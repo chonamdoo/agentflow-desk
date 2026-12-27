@@ -12,6 +12,7 @@ mod encoding;
 pub mod keychain_file;
 pub mod keystore;
 pub mod os_keystore;
+pub mod secret_requests;
 mod storage;
 pub mod vault;
 

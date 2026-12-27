@@ -570,6 +570,8 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
                 tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
             } else if scope == crate::work_items::SessionMcpScope::SideChatDeliver {
                 tools.extend(side_chat_deliver_tool_descriptors());
+            } else if scope == crate::work_items::SessionMcpScope::SecretRequest {
+                tools.push(crate::secret_requests::request_secret_tool_descriptor());
             }
             tools.retain(|entry| {
                 entry["name"]
@@ -1738,7 +1740,55 @@ async fn handle_tool_call(
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
-            if tool == crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT {
+            if tool == crate::mcp_contract::MCP_TOOL_REQUEST_SECRET {
+                let Some((role, session_id)) = (match caller {
+                    McpCaller::ScopedToken { role, session_id } => Some((role, session_id)),
+                    McpCaller::HostInstallToken => None,
+                }) else {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SECRET_REQUEST_SCHEMA_ID,
+                            "forbidden",
+                            "Only a session-scoped secret request MCP token can call request_secret",
+                        ),
+                        ctx,
+                    );
+                };
+                if crate::work_items::SessionMcpScope::from_role(role)
+                    != Some(crate::work_items::SessionMcpScope::SecretRequest)
+                {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SECRET_REQUEST_SCHEMA_ID,
+                            "forbidden",
+                            "Only a session-scoped secret request MCP token can call request_secret",
+                        ),
+                        ctx,
+                    );
+                }
+                let turn_id = ctx
+                    .batch3
+                    .session
+                    .active_turns
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(session_id).map(|h| h.turn_id.clone()))
+                    .unwrap_or_else(|| format!("mcp-turn-{}", uuid::Uuid::new_v4().simple()));
+                let tool_result = crate::secret_requests::execute_request_secret_mcp_tool(
+                    crate::secret_requests::CreateAndWaitSecretRequestParams {
+                        db: ctx.db,
+                        realtime: ctx.realtime,
+                        broker: &ctx.batch3.session.secret_requests,
+                        session_id,
+                        turn_id: &turn_id,
+                        args: &args,
+                    },
+                )
+                .await;
+                return jsonrpc_ok(id, tool_result, ctx);
+            } else if tool == crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT {
                 let Some((role, session_id)) = (match caller {
                     McpCaller::ScopedToken { role, session_id } => Some((role, session_id)),
                     McpCaller::HostInstallToken => None,

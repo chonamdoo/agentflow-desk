@@ -44,8 +44,10 @@ pub const AUTO_COMPACT_MIN_PREV_TOKENS: i64 = 10_000;
 pub const AUTO_COMPACT_DROP_PERCENT_CEILING: i64 = 65;
 
 pub use crate::mcp_contract::{
-    MCP_TOOL_DELIVER_TO_PARENT, MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION,
-    MCP_TOOL_WORK_ITEMS_UPSERT, SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
+    MCP_TOOL_DELIVER_TO_PARENT, MCP_TOOL_REQUEST_SECRET, MCP_TOOL_WORK_ITEMS_LIST,
+    MCP_TOOL_WORK_ITEMS_TRANSITION, MCP_TOOL_WORK_ITEMS_UPSERT, SECRET_REQUEST_MCP_FILE_PREFIX,
+    SECRET_REQUEST_MCP_SERVER_NAME, SECRET_REQUEST_MCP_TOOLS, SECRET_REQUEST_SCHEMA_ID,
+    SECRET_REQUEST_TOKEN_ENV_VAR, SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
     SESSION_WORK_ITEMS_TOKEN_ENV_VAR, SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
     SIDE_CHAT_DELIVER_MCP_SERVER_NAME, SIDE_CHAT_DELIVER_MCP_TOOLS, SIDE_CHAT_DELIVER_SCHEMA_ID,
     SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
@@ -111,6 +113,10 @@ pub fn cleanup_stale_side_chat_deliver_mcp_files(data_dir: &Path) -> usize {
     cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SIDE_CHAT_DELIVER_MCP_FILE_PREFIX)
 }
 
+pub fn cleanup_stale_secret_request_mcp_files(data_dir: &Path) -> usize {
+    cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SECRET_REQUEST_MCP_FILE_PREFIX)
+}
+
 fn random_session_mcp_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
@@ -128,6 +134,7 @@ pub enum SessionMcpScope {
     WorkItemsAndReport,
     WorkTask,
     SideChatDeliver,
+    SecretRequest,
 }
 
 impl SessionMcpScope {
@@ -167,6 +174,7 @@ impl SessionMcpScope {
             Self::WorkItemsAndReport,
             Self::WorkTask,
             Self::SideChatDeliver,
+            Self::SecretRequest,
         ]
         .into_iter()
         .find(|scope| role.eq_ignore_ascii_case(scope.role()))
@@ -179,6 +187,7 @@ impl SessionMcpScope {
             Self::WorkItemsAndReport => "session_work_items_and_report",
             Self::WorkTask => "session_work_task",
             Self::SideChatDeliver => "session_side_chat_deliver",
+            Self::SecretRequest => "session_secret_request",
         }
     }
 
@@ -188,9 +197,11 @@ impl SessionMcpScope {
             Self::WorkTask => crate::mcp_contract::SESSION_WORK_TASK_MCP_TOOLS.to_vec(),
             Self::WorkItems | Self::WorkItemsAndReport => SESSION_WORK_ITEMS_MCP_TOOLS.to_vec(),
             Self::SideChatDeliver => SIDE_CHAT_DELIVER_MCP_TOOLS.to_vec(),
+            Self::SecretRequest => SECRET_REQUEST_MCP_TOOLS.to_vec(),
         };
         if self != Self::WorkItems
             && self != Self::SideChatDeliver
+            && self != Self::SecretRequest
             && !crate::mcp_schema_compat::is_class_b_off()
         {
             names.push(crate::harness_issue_tool::REPORT_HARNESS_ISSUE);
@@ -254,6 +265,19 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
                 SIDE_CHAT_DELIVER_MCP_SERVER_NAME,
                 SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
                 SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
+                Some(server),
+            )
+        }
+        SessionMcpScope::SecretRequest => {
+            let host = Arc::clone(state.report_mcp_host.as_ref()?);
+            let (url, server) = host
+                .start_report_server(Arc::clone(db), token.clone())
+                .await?;
+            (
+                url,
+                SECRET_REQUEST_MCP_SERVER_NAME,
+                SECRET_REQUEST_TOKEN_ENV_VAR,
+                SECRET_REQUEST_MCP_FILE_PREFIX,
                 Some(server),
             )
         }

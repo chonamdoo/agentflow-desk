@@ -5,6 +5,10 @@ pub use af_vault::keystore::{
     EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError,
     KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
+pub use af_vault::secret_requests::{
+    SECRET_REQUEST_TTL_MS, SECRET_REQUESTS_AAD_PREFIX, SECRET_REQUESTS_VAULT_FILE_NAME,
+    SecretRequestSecret, is_valid_secret_request_vault_key,
+};
 pub use af_vault::vault::{
     CompareReplaceOutcome, ForgottenSecret, PersistenceMode, SecretStorageState, SecretUndo,
     SecretVault, SecretWriteOutcome, VaultEntryMeta, VaultLoadReport, VaultWarning,
@@ -152,12 +156,56 @@ impl ServerVault {
         self.inner.list_entries()
     }
 
+    pub fn secret_requests_vault_path(&self) -> Option<&Path> {
+        self.inner.secret_requests_vault_path()
+    }
+
+    pub fn load_secret_requests(&self, now_ms: u64) -> Result<usize, VaultError> {
+        self.inner.load_secret_requests(now_ms)
+    }
+
+    pub fn put_secret_request(
+        &self,
+        key: &str,
+        entry: SecretRequestSecret,
+        mode: PersistenceMode,
+        now_ms: u64,
+    ) -> Result<SecretWriteOutcome, VaultError> {
+        self.inner.put_secret_request(key, entry, mode, now_ms)
+    }
+
+    pub fn consume_secret_request(
+        &self,
+        key: &str,
+        session_id: &str,
+        project_id: Option<&str>,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<Zeroizing<String>>, VaultError> {
+        self.inner
+            .consume_secret_request(key, session_id, project_id, request_id, now_ms)
+    }
+
+    pub fn delete_secret_request(&self, key: &str, now_ms: u64) -> Result<bool, VaultError> {
+        self.inner.delete_secret_request(key, now_ms)
+    }
+
+    pub fn sweep_expired_secret_requests(&self, now_ms: u64) -> Result<usize, VaultError> {
+        self.inner.sweep_expired_secret_requests(now_ms)
+    }
+
     pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
         self.inner.probe_os_keystore()
     }
 }
 
 /// Strips `AFDESK_VAULT_KEY` from a `tokio::process::Command` child environment.
+pub fn secret_request_vault_key(session_id: &str, request_id: &str, field_name: &str) -> String {
+    let raw = format!("{session_id}:{request_id}:{field_name}");
+    let digest = af_redact::sha256_hex(raw.as_bytes());
+    format!("sr.{}", &digest[..24])
+}
+
 pub fn scrub_child_command_env(cmd: &mut tokio::process::Command) {
     cmd.env_remove(AFDESK_VAULT_KEY_ENV);
 }

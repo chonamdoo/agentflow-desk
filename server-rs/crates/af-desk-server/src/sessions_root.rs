@@ -113,6 +113,7 @@ pub mod runtime_state {
 }
 pub use af_desk_providers::self_improvement_learnings;
 pub use af_desk_providers::server_deployment;
+pub mod secret_requests;
 pub mod session_cli_process;
 pub mod session_extensions;
 pub use af_desk_providers::session_genui;

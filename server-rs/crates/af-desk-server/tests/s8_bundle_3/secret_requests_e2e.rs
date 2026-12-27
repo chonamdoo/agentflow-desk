@@ -1,0 +1,715 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use af_desk_db::DeskDb;
+use af_desk_db::secret_requests::{
+    CreateSecretRequestInput, SECRET_REQUEST_EVENT_UPDATED, SECRET_REQUEST_STATUS_CANCELLED,
+    SECRET_REQUEST_STATUS_DECLINED, SECRET_REQUEST_STATUS_SAVED, SecretRequestFieldSpec,
+};
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::secret_requests::{
+    AF_SECRET_REQUEST_TEMPLATE_ID, CreateAndWaitSecretRequestParams,
+    cleanup_session_secret_request_files, compile_secret_request_card,
+    execute_request_secret_mcp_tool, resolve_secret_ref, sweep_expired_secret_requests,
+    validate_secret_request_url,
+};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::vault::{
+    InMemoryKeyStore, MapEnvLookup, SECRET_REQUESTS_VAULT_FILE_NAME, ServerVault,
+};
+use af_protocol::a2ui_express::{A2UiCompileOptions, A2UiRejectionCode, compile_a2ui_express};
+use bytes::Bytes;
+use chrono::Utc;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+const OWNER_TOKEN: &str = "secret-req-e2e-owner-token-0123456789abcdef";
+const REQ_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn send_http(
+    port: u16,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| serde_json::to_vec(&v).expect("serialize body"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Full::new(Bytes::from(payload))).expect("req");
+    let resp = tokio::time::timeout(REQ_TIMEOUT, sender.send_request(req))
+        .await
+        .expect("timeout")
+        .expect("send");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+async fn spawn_test_server(data_dir: &Path) -> RunningServer {
+    let lock = data_dir.join("lock");
+    let home = data_dir.join("home");
+    let bin = data_dir.join("bin");
+    fs::create_dir_all(&lock).expect("lock dir");
+    fs::create_dir_all(&home).expect("home dir");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".into(),
+        token: OWNER_TOKEN.into(),
+        allowed_origins: vec![],
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock,
+        data_dir: Some(data_dir.to_path_buf()),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "secret-req-e2e-test".into(),
+        instance_id: format!("inst-secret-req-{}", Uuid::new_v4()),
+        attach_port: Some(0),
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, home, bin, true)
+        .await
+        .expect("spawn server");
+    let vault = Arc::new(ServerVault::with_backends(
+        Some(data_dir.to_path_buf()),
+        Arc::new(InMemoryKeyStore::new()),
+        Arc::new(MapEnvLookup::empty()),
+    ));
+    srv.replace_test_vault(vault);
+    srv
+}
+
+async fn pair_mobile_token(port: u16, scope: &str, project_ids: &[&str]) -> String {
+    let owner_auth = format!("Bearer {OWNER_TOKEN}");
+    let (st_code, code_body) = send_http(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        &[("authorization", &owner_auth)],
+        Some(json!({
+            "scope": scope,
+            "allowLoopback": true,
+            "projectIds": project_ids,
+        })),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::OK, "issue body={code_body}");
+    let code = code_body["code"].as_str().expect("pairing code");
+    let (st_ex, ex_body) = send_http(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        &[],
+        Some(json!({
+            "code": code,
+            "deviceName": "test-phone",
+            "host": format!("127.0.0.1:{port}"),
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "exchange body={ex_body}");
+    ex_body["sessionToken"]
+        .as_str()
+        .expect("mobile token")
+        .to_string()
+}
+
+fn create_project_and_session(db: &DeskDb, project_id: &str, session_id: &str, root_dir: &Path) {
+    let proj_dir = root_dir.join(project_id);
+    fs::create_dir_all(&proj_dir).expect("create proj dir");
+    let proj_str = proj_dir.to_string_lossy().to_string();
+    let now_rfc = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO projects (id, name, path, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            af_desk_db::rusqlite::params![project_id, project_id, proj_str, now_rfc],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, title, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'agent', '{\"kind\":\"human\"}', 'secret-req-test', 'wk', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'running', ?4, ?5, ?5)",
+            af_desk_db::rusqlite::params![session_id, project_id, session_id, proj_str, now_rfc],
+        )?;
+        Ok(())
+    })
+    .expect("seed project and session");
+}
+
+fn seed_secret_request(
+    db: &DeskDb,
+    request_id: &str,
+    session_id: &str,
+    project_id: &str,
+    turn_id: &str,
+    delivery: &str,
+    fields: Vec<SecretRequestFieldSpec>,
+    expires_at_ms: i64,
+) {
+    let (surface_id, card_json) = compile_secret_request_card(
+        request_id,
+        "API Key",
+        "Needed to call staging API",
+        Some("https://example.com/tokens"),
+        &fields,
+    )
+    .expect("compile host card");
+    db.create_secret_request(&CreateSecretRequestInput {
+        request_id: request_id.to_string(),
+        session_id: session_id.to_string(),
+        project_id: Some(project_id.to_string()),
+        turn_id: turn_id.to_string(),
+        client_request_id: None,
+        label: "API Key".to_string(),
+        reason: "Needed to call staging API".to_string(),
+        url: Some("https://example.com/tokens".to_string()),
+        placeholder: Some("sk-...".to_string()),
+        delivery: delivery.to_string(),
+        fields,
+        card_json,
+        surface_id,
+        template_id: AF_SECRET_REQUEST_TEMPLATE_ID.to_string(),
+        expires_at_ms,
+        now_rfc3339: Utc::now().to_rfc3339(),
+    })
+    .expect("create secret request");
+}
+
+#[tokio::test]
+async fn secret_request_end_to_end_encryption_cas_permissions_file_and_single_use() {
+    let dir = TempDirGuard::new("af-secret-req-e2e");
+    let srv = spawn_test_server(dir.path()).await;
+    let port = srv.port();
+    let (db_opt, realtime, vault_opt) = srv.test_secret_request_deps();
+    let db = db_opt.expect("db");
+    let vault = vault_opt.expect("vault");
+    let owner_auth = format!("Bearer {OWNER_TOKEN}");
+
+    create_project_and_session(&db, "proj-a", "sess-a", dir.path());
+    create_project_and_session(&db, "proj-b", "sess-b", dir.path());
+
+    let now_ms = Utc::now().timestamp_millis();
+    let future_ms = now_ms + 300_000;
+    let secret_plaintext = "super-secret-value-never-leak-9f8e7d6c";
+    let multi_a = "multi-secret-client-id-112233";
+    let multi_b = "multi-secret-client-secret-445566";
+
+    seed_secret_request(
+        &db,
+        "sr_single",
+        "sess-a",
+        "proj-a",
+        "turn-1",
+        "secretRef",
+        vec![SecretRequestFieldSpec {
+            name: "secret".to_string(),
+            label: "API Token".to_string(),
+            placeholder: None,
+            secret: true,
+            optional: false,
+        }],
+        future_ms,
+    );
+    seed_secret_request(
+        &db,
+        "sr_multi",
+        "sess-a",
+        "proj-a",
+        "turn-1",
+        "secretRef",
+        vec![
+            SecretRequestFieldSpec {
+                name: "clientId".to_string(),
+                label: "Client ID".to_string(),
+                placeholder: None,
+                secret: false,
+                optional: false,
+            },
+            SecretRequestFieldSpec {
+                name: "clientSecret".to_string(),
+                label: "Client Secret".to_string(),
+                placeholder: None,
+                secret: true,
+                optional: false,
+            },
+        ],
+        future_ms,
+    );
+    seed_secret_request(
+        &db,
+        "sr_decline",
+        "sess-a",
+        "proj-a",
+        "turn-1",
+        "secretRef",
+        vec![SecretRequestFieldSpec {
+            name: "secret".to_string(),
+            label: "Decline Me".to_string(),
+            placeholder: None,
+            secret: true,
+            optional: false,
+        }],
+        future_ms,
+    );
+    seed_secret_request(
+        &db,
+        "sr_stopped",
+        "sess-a",
+        "proj-a",
+        "turn-1",
+        "secretRef",
+        vec![SecretRequestFieldSpec {
+            name: "secret".to_string(),
+            label: "Stopped Turn".to_string(),
+            placeholder: None,
+            secret: true,
+            optional: false,
+        }],
+        future_ms,
+    );
+    seed_secret_request(
+        &db,
+        "sr_expired",
+        "sess-a",
+        "proj-a",
+        "turn-exp",
+        "secretRef",
+        vec![SecretRequestFieldSpec {
+            name: "secret".to_string(),
+            label: "Expired".to_string(),
+            placeholder: None,
+            secret: true,
+            optional: false,
+        }],
+        now_ms - 1_000,
+    );
+    seed_secret_request(
+        &db,
+        "sr_proj_b",
+        "sess-b",
+        "proj-b",
+        "turn-b",
+        "secretRef",
+        vec![SecretRequestFieldSpec {
+            name: "secret".to_string(),
+            label: "Project B".to_string(),
+            placeholder: None,
+            secret: true,
+            optional: false,
+        }],
+        future_ms,
+    );
+
+    let (st_bad_multi, bad_multi_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_multi/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": "wrong" } })),
+    )
+    .await;
+    assert_eq!(st_bad_multi, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_multi_body["error"]["code"], "fields_mismatch");
+
+    let (st_empty, empty_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_single/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": "   " } })),
+    )
+    .await;
+    assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_body["error"]["code"], "invalid_value");
+
+    let (st_save, save_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_single/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": secret_plaintext } })),
+    )
+    .await;
+    assert_eq!(st_save, StatusCode::OK, "save={save_body}");
+    assert_eq!(save_body["status"], SECRET_REQUEST_STATUS_SAVED);
+    assert!(save_body["answeredAt"].as_str().is_some());
+
+    let (st_dup, dup_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_single/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": "second-attempt" } })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+    assert_eq!(dup_body["error"]["code"], "already_answered");
+
+    let (st_multi, multi_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_multi/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({
+            "answer": {
+                "type": "save",
+                "values": {
+                    "clientId": multi_a,
+                    "clientSecret": multi_b
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_multi, StatusCode::OK, "multi={multi_body}");
+    assert_eq!(multi_body["status"], SECRET_REQUEST_STATUS_SAVED);
+
+    let (st_dec, dec_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_decline/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "decline" } })),
+    )
+    .await;
+    assert_eq!(st_dec, StatusCode::OK);
+    assert_eq!(dec_body["status"], SECRET_REQUEST_STATUS_DECLINED);
+
+    db.cancel_pending_secret_requests_for_turn(
+        "sess-a",
+        "turn-1",
+        "agent_stopped",
+        &Utc::now().to_rfc3339(),
+    )
+    .expect("cancel");
+    let (st_stopped, stopped_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_stopped/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": "too-late" } })),
+    )
+    .await;
+    assert_eq!(st_stopped, StatusCode::CONFLICT);
+    assert_eq!(stopped_body["error"]["code"], "agent_stopped");
+
+    let (st_exp, exp_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_expired/answer",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": "too-late" } })),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::CONFLICT);
+    assert_eq!(exp_body["error"]["code"], "expired");
+
+    let enc_path = dir.path().join(SECRET_REQUESTS_VAULT_FILE_NAME);
+    let enc_raw = fs::read_to_string(&enc_path).expect("encrypted vault file exists");
+    for needle in [secret_plaintext, multi_a, multi_b] {
+        assert!(
+            !enc_raw.contains(needle),
+            "plaintext leaked into vault file"
+        );
+    }
+
+    let (st_list, list_body) = send_http(
+        port,
+        Method::GET,
+        "/api/sessions/sess-a/secret-requests",
+        &[("authorization", &owner_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK, "list={list_body}");
+    let list_raw = list_body.to_string();
+    for needle in [secret_plaintext, multi_a, multi_b] {
+        assert!(!list_raw.contains(needle), "plaintext leaked into GET list");
+    }
+
+    let events = db
+        .list_events_in_range(0, db.head_seq().expect("head"), 500)
+        .expect("events");
+    let sr_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == SECRET_REQUEST_EVENT_UPDATED)
+        .collect();
+    assert!(!sr_events.is_empty());
+    for ev in sr_events {
+        let raw = ev.payload.to_string();
+        for needle in [secret_plaintext, multi_a, multi_b] {
+            assert!(!raw.contains(needle), "plaintext leaked into WS event");
+        }
+    }
+
+    let mobile_ro = pair_mobile_token(port, "mobile:readonly", &[]).await;
+    let mobile_ro_auth = format!("Bearer {mobile_ro}");
+    let (st_ro_get, _) = send_http(
+        port,
+        Method::GET,
+        "/api/sessions/sess-a/secret-requests",
+        &[("authorization", &mobile_ro_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_get, StatusCode::FORBIDDEN);
+    let (st_ro_post, _) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-a/secret-requests/sr_proj_b/answer",
+        &[("authorization", &mobile_ro_auth)],
+        Some(json!({ "answer": { "type": "decline" } })),
+    )
+    .await;
+    assert_eq!(st_ro_post, StatusCode::FORBIDDEN);
+
+    let mobile_std = pair_mobile_token(port, "mobile:standard", &["proj-a"]).await;
+    let mobile_std_auth = format!("Bearer {mobile_std}");
+    let (st_def, def_body) = send_http(
+        port,
+        Method::GET,
+        "/api/sessions/sess-a/secret-requests",
+        &[("authorization", &mobile_std_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_def, StatusCode::FORBIDDEN, "default={def_body}");
+    assert_eq!(def_body["error"]["code"], "owner_required");
+
+    let (st_patch, patch_body) = send_http(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &[("authorization", &owner_auth)],
+        Some(json!({ "mobile": { "allowSecretRequests": true } })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "patch={patch_body}");
+
+    let (st_std_a, _) = send_http(
+        port,
+        Method::GET,
+        "/api/sessions/sess-a/secret-requests",
+        &[("authorization", &mobile_std_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_std_a, StatusCode::OK);
+
+    let (st_std_b, std_b_body) = send_http(
+        port,
+        Method::GET,
+        "/api/sessions/sess-b/secret-requests",
+        &[("authorization", &mobile_std_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_std_b, StatusCode::FORBIDDEN);
+    assert_eq!(std_b_body["error"]["code"], "forbidden");
+
+    let (st_std_b_post, std_b_post_body) = send_http(
+        port,
+        Method::POST,
+        "/api/sessions/sess-b/secret-requests/sr_proj_b/answer",
+        &[("authorization", &mobile_std_auth)],
+        Some(json!({ "answer": { "type": "decline" } })),
+    )
+    .await;
+    assert_eq!(st_std_b_post, StatusCode::FORBIDDEN);
+    assert_eq!(std_b_post_body["error"]["code"], "forbidden");
+
+    let (st_api_secrets, _) = send_http(
+        port,
+        Method::GET,
+        "/api/secrets",
+        &[("authorization", &mobile_std_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_api_secrets, StatusCode::FORBIDDEN);
+
+    let handle: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT handle FROM session_secret_refs WHERE request_id = 'sr_single' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("single ref handle");
+    assert!(handle.starts_with("secret-ref:"));
+    assert_eq!(handle.len(), "secret-ref:".len() + 32);
+
+    let now_u64 = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+    let wrong_session = resolve_secret_ref(&db, &vault, &handle, "sess-b", Some("proj-b"), now_u64)
+        .expect("wrong session call");
+    assert!(wrong_session.is_none());
+
+    let consumed = resolve_secret_ref(&db, &vault, &handle, "sess-a", Some("proj-a"), now_u64)
+        .expect("consume ok")
+        .expect("value present");
+    assert_eq!(consumed.as_str(), secret_plaintext);
+
+    let replayed = resolve_secret_ref(&db, &vault, &handle, "sess-a", Some("proj-a"), now_u64)
+        .expect("replay call");
+    assert!(replayed.is_none());
+
+    let mcp_args = json!({
+        "label": "Deploy Secret",
+        "reason": "Write temporary credential file",
+        "delivery": "file",
+        "url": "https://example.com/deploy",
+        "timeoutMs": 5000
+    });
+    let db_wait = Arc::clone(&db);
+    let rt_wait = Arc::clone(&realtime);
+    let broker_wait = Arc::clone(&srv.batch3_state().session.secret_requests);
+    let waiter = tokio::spawn(async move {
+        execute_request_secret_mcp_tool(CreateAndWaitSecretRequestParams {
+            db: &db_wait,
+            realtime: &rt_wait,
+            broker: &broker_wait,
+            session_id: "sess-a",
+            turn_id: "turn-file",
+            args: &mcp_args,
+        })
+        .await
+    });
+
+    let mut file_req_id = None;
+    for _ in 0..50 {
+        let items = db.list_secret_requests("sess-a").expect("list");
+        if let Some(found) = items.iter().find(|r| r.turn_id == "turn-file") {
+            file_req_id = Some(found.request_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let file_req_id = file_req_id.expect("file request created");
+    let file_secret = "file-delivery-secret-value-778899";
+    let (st_file_ans, file_ans_body) = send_http(
+        port,
+        Method::POST,
+        &format!("/api/sessions/sess-a/secret-requests/{file_req_id}/answer"),
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": file_secret } })),
+    )
+    .await;
+    assert_eq!(st_file_ans, StatusCode::OK, "file ans={file_ans_body}");
+
+    let mcp_result = waiter.await.expect("waiter finished");
+    assert_eq!(mcp_result["structuredContent"]["ok"], true);
+    assert_eq!(mcp_result["structuredContent"]["data"]["delivery"], "file");
+    let file_path = mcp_result["structuredContent"]["data"]["refs"][0]["filePath"]
+        .as_str()
+        .expect("file path");
+    let content = fs::read_to_string(file_path).expect("read secret file");
+    assert_eq!(content, file_secret);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(file_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let parent_mode = fs::metadata(Path::new(file_path).parent().expect("parent"))
+            .expect("parent meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700);
+    }
+
+    let cleaned = cleanup_session_secret_request_files(&db, "sess-a");
+    assert_eq!(cleaned, 1);
+    assert!(!Path::new(file_path).exists());
+
+    let _ = sweep_expired_secret_requests(&db, &vault, now_u64 + 90_000_000);
+    let stopped_row = db
+        .get_secret_request("sess-a", "sr_stopped")
+        .expect("get")
+        .expect("row");
+    assert_eq!(stopped_row.status, SECRET_REQUEST_STATUS_CANCELLED);
+
+    assert!(validate_secret_request_url("https://example.com/key").is_ok());
+    for bad in [
+        "http://example.com/key",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://127.0.0.1/key",
+        "https://localhost/key",
+    ] {
+        assert!(validate_secret_request_url(bad).is_err(), "url={bad}");
+    }
+
+    let model_secret_src = r#"
+<a2ui>
+  root = Card(Column([
+    TextField("API Key", "sk-...", "password")
+  ]))
+</a2ui>
+"#;
+    let err = compile_a2ui_express(
+        model_secret_src,
+        &A2UiCompileOptions::for_untrusted_model("untrusted-secret-card"),
+    )
+    .expect_err("model A2UI secret field must remain forbidden");
+    assert_eq!(err.code, A2UiRejectionCode::SecretFieldForbidden);
+
+    srv.shutdown().await;
+}

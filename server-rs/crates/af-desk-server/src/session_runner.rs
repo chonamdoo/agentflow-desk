@@ -11467,14 +11467,18 @@ pub fn spawn_session_turn_with_provenance(
         let scope = match side_chat_scope {
             Some(s) => Some(s),
             None => {
-                crate::work_items::SessionMcpScope::for_session(
+                let resolved = crate::work_items::SessionMcpScope::for_session(
                     &db,
                     &data_dir,
                     &session.id,
                     should_attach_session_work_items_mcp(&session, permission),
                     !session_autonomy_input.attended,
                 )
-                .await
+                .await;
+                resolved.or_else(|| {
+                    (permission.allows_session_work_items_mcp() && session_autonomy_input.attended)
+                        .then_some(crate::work_items::SessionMcpScope::SecretRequest)
+                })
             }
         };
         let session_work_items_mcp = if let Some(scope) = scope {
@@ -13456,6 +13460,10 @@ pub fn spawn_session_turn_with_provenance(
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
+        let _ = state
+            .secret_requests
+            .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+            .await;
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
         let files =

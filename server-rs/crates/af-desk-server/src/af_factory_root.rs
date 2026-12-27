@@ -108,6 +108,7 @@ pub use af_desk_sessions::role_turn_types;
 pub use af_desk_sessions::root_instruction_fallback;
 pub use af_desk_sessions::routes_wave0;
 pub use af_desk_sessions::runtime_state;
+pub use af_desk_sessions::secret_requests;
 pub use af_desk_sessions::self_improvement_learnings;
 pub use af_desk_sessions::server_deployment;
 pub use af_desk_sessions::session_cli_process;

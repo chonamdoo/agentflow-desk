@@ -573,6 +573,10 @@ impl ServerState {
                     )?;
                     let _ = opened
                         .expire_orphaned_live_session_questions_on_boot("server_restarted")?;
+                    let _ = opened.cancel_all_pending_secret_requests_on_boot(
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
@@ -580,6 +584,8 @@ impl ServerState {
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
+                    crate::work_items::cleanup_stale_secret_request_mcp_files(dir);
+                    crate::secret_requests::cleanup_stale_secret_request_files_on_boot(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
@@ -1214,6 +1220,15 @@ impl ServerState {
         let _ = trust_anchors;
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
+        let boot_now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let _ = vault.load_secret_requests(boot_now_ms);
+        if let Some(ref opened_db) = db {
+            let _ = crate::secret_requests::sweep_expired_secret_requests(
+                opened_db,
+                &vault,
+                boot_now_ms,
+            );
+        }
         batch3_state.set_vault(Some(Arc::clone(&vault)));
         if config.legacy_upstream.is_none() {
             let startup_boundaries = crate::personal_host::inspect_host_boundaries(
@@ -1668,6 +1683,21 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn batch3_state(&self) -> &Arc<crate::routes_batch3::Batch3State> {
         &self.state.batch3_state
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_secret_request_deps(
+        &self,
+    ) -> (
+        Option<Arc<DeskDb>>,
+        Arc<Batch4State>,
+        Option<Arc<crate::vault::ServerVault>>,
+    ) {
+        (
+            self.state.db.clone(),
+            Arc::clone(&self.state.batch4_state),
+            self.state.batch3_state.vault(),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
