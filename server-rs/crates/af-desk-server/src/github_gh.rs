@@ -115,13 +115,19 @@ fn normalize_issue_json(item: &Value) -> Option<Value> {
         .and_then(|c| c.as_i64().or_else(|| c.as_array().map(|a| a.len() as i64)))
         .unwrap_or(0)
         .max(0);
-    Some(serde_json::json!({
+    let mut out = serde_json::json!({
         "number": number, "title": title, "state": state, "url": url, "labels": labels,
         "author": author_login(item), "body": item["body"].as_str(), "comments": comments,
         "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
         "closedAt": item["closedAt"].as_str(),
         "stateReason": normalize_github_issue_state_reason(item["stateReason"].as_str()),
-    }))
+    });
+    if let Some(assoc) = normalize_author_association(item)
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("authorAssociation".into(), Value::String(assoc));
+    }
+    Some(out)
 }
 
 pub fn normalize_author_association(raw: &Value) -> Option<String> {
@@ -260,6 +266,31 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
         && let Some(obj) = pr.as_object_mut()
     {
         obj.insert("authorAssociation".into(), Value::String(assoc));
+    }
+    if let Some(req_arr) = item
+        .get("reviewRequests")
+        .or_else(|| item.get("requestedReviewers"))
+        .and_then(Value::as_array)
+        && let Some(obj) = pr.as_object_mut()
+    {
+        let mut reviewers = Vec::new();
+        for req in req_arr {
+            let name = req
+                .as_str()
+                .or_else(|| req.get("login").and_then(Value::as_str))
+                .or_else(|| req.get("slug").and_then(Value::as_str))
+                .or_else(|| req.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = name
+                && !reviewers
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(n))
+            {
+                reviewers.push(n.to_string());
+            }
+        }
+        obj.insert("requestedReviewers".into(), serde_json::json!(reviewers));
     }
     Some(pr)
 }
@@ -560,7 +591,7 @@ impl GhCli {
 
     pub async fn sync_project_issues(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
-        let f = "number,title,state,url,labels,author,body,comments,createdAt,updatedAt,closedAt,stateReason";
+        let f = "number,title,state,url,labels,author,authorAssociation,body,comments,createdAt,updatedAt,closedAt,stateReason";
         self.run_gh_list(
             &[
                 "issue", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
@@ -593,7 +624,7 @@ impl GhCli {
 
     pub async fn sync_project_prs(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
-        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
+        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,author,authorAssociation,reviewRequests,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
         self.run_gh_list(
             &[
                 "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,

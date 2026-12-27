@@ -7209,19 +7209,37 @@ impl BotsDb<'_> {
             .filter(|s| !s.is_empty())
             .unwrap_or("default")
             .to_string();
+        let mut watermark = body
+            .get("watermark")
+            .cloned()
+            .unwrap_or_else(|| spec.clone());
+        let incoming_target = watermark
+            .get("watchTarget")
+            .or_else(|| spec.get("watchTarget"))
+            .or_else(|| body.get("watchTarget"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(target) = incoming_target {
+            let normalized_target = validate_watch_target(&target)?;
+            let Some(wm_obj) = watermark.as_object_mut() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_watch_watermark",
+                    message: "watermark must be a JSON object when watchTarget is present"
+                        .to_string(),
+                });
+            };
+            wm_obj.insert("watchTarget".to_string(), normalized_target);
+        }
+        let has_watch_target = watermark.get("watchTarget").is_some_and(|v| !v.is_null());
         let baseline_recorded = body
             .get("baselineRecorded")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(!has_watch_target);
         let change_seq = body.get("changeSeq").and_then(Value::as_i64).unwrap_or(0);
         let last_digest = body
             .get("lastDigestSha256")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let mut watermark = body
-            .get("watermark")
-            .cloned()
-            .unwrap_or_else(|| spec.clone());
         let next_precheck = watermark
             .get("routineMeta")
             .and_then(Value::as_object)
@@ -7382,6 +7400,121 @@ impl BotsDb<'_> {
             .find(|w| w.get("watchId").and_then(Value::as_str) == Some(&watch_id))
             .unwrap_or(Value::Null);
         Ok(json!({ "watchId": watch_id, "cursor": cursor }))
+    }
+
+    pub fn record_bot_watch_poll_success(
+        &self,
+        watch_id: &str,
+        expected_prev_digest: Option<&str>,
+        new_digest: &str,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        let wid = watch_id.trim().to_string();
+        let digest = new_digest.trim().to_string();
+        let expected_prev = expected_prev_digest.map(ToString::to_string);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                ensure_not_estopped_on_conn(tx)?;
+                struct WatchPollRow {
+                    bot_id: String,
+                    routine_id: String,
+                    baseline: i64,
+                    change_seq: i64,
+                    prev_digest: Option<String>,
+                    disabled: i64,
+                    errs: i64,
+                }
+                let row: Option<WatchPollRow> = tx
+                    .query_row(
+                        "SELECT bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, watch_disabled, consecutive_errors \
+                         FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                        [&wid],
+                        |r| {
+                            Ok(WatchPollRow {
+                                bot_id: r.get(0)?,
+                                routine_id: r.get(1)?,
+                                baseline: r.get(2)?,
+                                change_seq: r.get(3)?,
+                                prev_digest: r.get(4)?,
+                                disabled: r.get(5)?,
+                                errs: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(WatchPollRow {
+                    bot_id: bid,
+                    routine_id,
+                    baseline,
+                    change_seq,
+                    prev_digest,
+                    disabled,
+                    errs,
+                }) = row
+                else {
+                    return Ok(false);
+                };
+                if disabled != 0 || prev_digest != expected_prev {
+                    return Ok(false);
+                }
+                if baseline == 0 {
+                    tx.execute(
+                        "UPDATE bot_watch_cursors \
+                         SET baseline_recorded = 1, last_digest_sha256 = ?2, consecutive_errors = 0, updated_at = ?3 \
+                         WHERE watch_id = ?1 AND watch_disabled = 0",
+                        params![wid, digest, now_ms],
+                    )?;
+                    return Ok(false);
+                }
+                if prev_digest.as_deref() == Some(digest.as_str()) {
+                    if errs > 0 {
+                        tx.execute(
+                            "UPDATE bot_watch_cursors SET consecutive_errors = 0 WHERE watch_id = ?1",
+                            [&wid],
+                        )?;
+                    }
+                    return Ok(false);
+                }
+                let next_seq = change_seq.saturating_add(1);
+                let changed = tx.execute(
+                    "UPDATE bot_watch_cursors \
+                     SET change_seq = ?2, last_digest_sha256 = ?3, consecutive_errors = 0, updated_at = ?4 \
+                     WHERE watch_id = ?1 AND watch_disabled = 0 AND change_seq = ?5",
+                    params![wid, next_seq, digest, now_ms, change_seq],
+                )?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.watch.upserted",
+                    &json!({
+                        "watchId": wid,
+                        "botId": bid,
+                        "routineId": routine_id,
+                        "changeSeq": next_seq,
+                        "lastDigestSha256": digest,
+                    }),
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn record_bot_watch_poll_error(&self, watch_id: &str, now_ms: i64) -> Result<(), DbError> {
+        let wid = watch_id.trim().to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE bot_watch_cursors \
+                     SET consecutive_errors = consecutive_errors + 1, updated_at = ?2 \
+                     WHERE watch_id = ?1 AND watch_disabled = 0",
+                    params![wid, now_ms],
+                )?;
+                Ok(())
+            })
+        })
     }
 
     pub fn delete_bot_channel_binding(
@@ -11200,6 +11333,133 @@ fn precheck_specs_eq(a: Option<&RoutinePrecheckConfig>, b: Option<&RoutinePreche
 pub fn routine_body_has_precheck_keys(body: &Value) -> bool {
     body.as_object()
         .is_some_and(|obj| obj.keys().any(|k| k.starts_with("precheck")))
+}
+
+pub fn is_sensitive_watch_path(rel_path: &str) -> bool {
+    for raw_seg in rel_path.split('/') {
+        let seg = raw_seg.trim().to_ascii_lowercase();
+        if seg.is_empty() {
+            continue;
+        }
+        if matches!(
+            seg.as_str(),
+            ".git"
+                | ".env"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | "credentials.json"
+                | "secrets.json"
+                | "token.json"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+        ) || seg.starts_with(".env.")
+            || seg.starts_with("id_rsa.")
+            || seg.starts_with("id_ed25519.")
+            || seg.starts_with("id_ecdsa.")
+            || seg.ends_with(".pem")
+            || seg.ends_with(".key")
+            || seg.ends_with(".p12")
+            || seg.ends_with(".pfx")
+            || seg.ends_with(".keystore")
+            || seg.ends_with(".jks")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn validate_watch_rel_path(raw: &str) -> Result<String, DbError> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let has_drive =
+        bytes.get(1) == Some(&b':') && bytes.first().is_some_and(u8::is_ascii_alphabetic);
+    let has_dotdot = trimmed.split('/').any(|p| p == "..");
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('/')
+        || trimmed.contains(['\\', '\0'])
+        || has_drive
+        || has_dotdot
+        || is_sensitive_watch_path(trimmed)
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_watch_target",
+            message: "Watch path must be a safe relative path inside the project".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_watch_target(raw: &Value) -> Result<Value, DbError> {
+    let obj = raw.as_object().ok_or_else(|| DbError::InvalidInput {
+        code: "invalid_watch_target",
+        message: "watchTarget must be a JSON object".to_string(),
+    })?;
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("repo");
+    let project_id = obj
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .ok_or_else(|| DbError::InvalidInput {
+            code: "invalid_watch_target",
+            message: "watchTarget.projectId is required".to_string(),
+        })?;
+    match kind {
+        "file" => {
+            let path =
+                obj.get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_watch_target",
+                        message: "watchTarget.path is required for file watches".to_string(),
+                    })?;
+            let safe_path = validate_watch_rel_path(path)?;
+            Ok(json!({
+                "kind": "file",
+                "projectId": project_id,
+                "path": safe_path,
+            }))
+        }
+        "repo" => {
+            let mut safe_paths = Vec::new();
+            if let Some(arr) = obj.get("paths").and_then(Value::as_array) {
+                if arr.len() > 32 {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_watch_target",
+                        message: "watchTarget.paths cannot exceed 32 entries".to_string(),
+                    });
+                }
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| DbError::InvalidInput {
+                        code: "invalid_watch_target",
+                        message: "watchTarget.paths entries must be strings".to_string(),
+                    })?;
+                    safe_paths.push(validate_watch_rel_path(s)?);
+                }
+            }
+            let mut out = json!({
+                "kind": "repo",
+                "projectId": project_id,
+            });
+            if !safe_paths.is_empty() {
+                out["paths"] = json!(safe_paths);
+            }
+            Ok(out)
+        }
+        _ => Err(DbError::InvalidInput {
+            code: "invalid_watch_target",
+            message: "watchTarget.kind must be 'repo' or 'file'".to_string(),
+        }),
+    }
 }
 
 pub fn watch_body_has_precheck_keys(body: &Value) -> bool {

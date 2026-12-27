@@ -3408,6 +3408,244 @@ fn find_github_pr_scoped_on_conn(
     Ok(matches.remove(0))
 }
 
+struct GithubDiffSnapshot<'a> {
+    prev_issues: &'a HashMap<i64, Value>,
+    saved_issues: &'a [Value],
+    incoming_issues: &'a HashMap<i64, &'a Value>,
+    prev_prs: &'a HashMap<i64, Value>,
+    saved_prs: &'a [Value],
+    incoming_prs: &'a HashMap<i64, &'a Value>,
+}
+
+fn is_trusted_github_author_assoc(assoc: Option<&str>) -> bool {
+    matches!(
+        assoc.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("owner" | "member" | "collaborator")
+    )
+}
+
+fn normalized_incoming_assoc(val: &Value) -> Option<String> {
+    str_f(val, "authorAssociation")
+        .or_else(|| str_f(val, "author_association"))
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "owner"
+                    | "member"
+                    | "collaborator"
+                    | "contributor"
+                    | "first_time_contributor"
+                    | "first_timer"
+                    | "mannequin"
+                    | "none"
+            )
+        })
+}
+
+fn string_set_lower(values: &[String]) -> std::collections::HashSet<String> {
+    values.iter().map(|s| s.to_ascii_lowercase()).collect()
+}
+
+fn pr_checks_are_failing(checks: &Value) -> bool {
+    checks.get("state").and_then(Value::as_str) == Some("failure")
+        || checks.get("failed").and_then(Value::as_i64).unwrap_or(0) > 0
+}
+
+fn normalize_reviewers_vec(raw: Option<&Value>) -> Option<Vec<String>> {
+    let arr = raw?.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let name = item
+            .as_str()
+            .or_else(|| str_f(item, "login"))
+            .or_else(|| str_f(item, "slug"))
+            .or_else(|| str_f(item, "name"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(n) = name
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(n))
+        {
+            out.push(n.to_string());
+        }
+    }
+    Some(out)
+}
+
+fn emit_github_diff_events_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    snap: &GithubDiffSnapshot<'_>,
+) -> Result<(), DbError> {
+    for issue in snap.saved_issues {
+        let Some(num) = issue["number"].as_i64() else {
+            continue;
+        };
+        let Some(raw_issue) = snap.incoming_issues.get(&num).copied() else {
+            continue;
+        };
+        let assoc = normalized_incoming_assoc(raw_issue);
+        let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let new_labels: Vec<String> = issue
+            .get("labels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+        let new_comments = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+        let attach_meta = |mut payload: Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("projectId".into(), json!(project_id));
+                obj.insert("issue".into(), issue.clone());
+                obj.insert("untrustedExternal".into(), json!(untrusted));
+                if let Some(ref a) = assoc {
+                    obj.insert("authorAssociation".into(), json!(a));
+                }
+            }
+            payload
+        };
+        match snap.prev_issues.get(&num) {
+            None => {
+                let payload = attach_meta(json!({
+                    "dedupKey": format!("issue.opened:{project_id}:{num}"),
+                }));
+                append_event_on_conn(tx, None, "issue.opened", &payload)?;
+            }
+            Some(prev) => {
+                let prev_labels: Vec<String> = prev
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect();
+                let prev_label_set = string_set_lower(&prev_labels);
+                let mut added: Vec<String> = new_labels
+                    .iter()
+                    .filter(|lbl| !prev_label_set.contains(&lbl.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+                if !added.is_empty() {
+                    added.sort();
+                    let payload = attach_meta(json!({
+                        "added": added,
+                        "dedupKey": format!("issue.labeled:{project_id}:{num}:{}", added.join(",")),
+                    }));
+                    append_event_on_conn(tx, None, "issue.labeled", &payload)?;
+                }
+                let prev_comments = prev.get("comments").and_then(Value::as_i64).unwrap_or(0);
+                if new_comments > prev_comments {
+                    let raw_new_comments = raw_issue.get("newComments").and_then(Value::as_array);
+                    let all_from_self = raw_new_comments.is_some_and(|arr| {
+                        !arr.is_empty()
+                            && arr.iter().all(|c| {
+                                c.get("fromCodeden").and_then(Value::as_bool) == Some(true)
+                            })
+                    });
+                    if !all_from_self {
+                        let comments_payload = raw_new_comments
+                            .map(|arr| {
+                                Value::Array(
+                                    arr.iter()
+                                        .filter(|c| {
+                                            c.get("fromCodeden").and_then(Value::as_bool)
+                                                != Some(true)
+                                        })
+                                        .cloned()
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_else(|| json!([]));
+                        let payload = attach_meta(json!({
+                            "comments": comments_payload,
+                            "dedupKey": format!("issue.commented:{project_id}:{num}:{new_comments}"),
+                        }));
+                        append_event_on_conn(tx, None, "issue.commented", &payload)?;
+                    }
+                }
+            }
+        }
+    }
+    for pr in snap.saved_prs {
+        let Some(num) = pr["number"].as_i64() else {
+            continue;
+        };
+        let Some(raw_pr) = snap.incoming_prs.get(&num).copied() else {
+            continue;
+        };
+        let assoc = normalized_incoming_assoc(raw_pr);
+        let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let new_state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
+        let new_head = pr
+            .get("headSha")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let new_failing = pr.get("checks").is_some_and(pr_checks_are_failing);
+        let attach_meta = |mut payload: Value| {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("projectId".into(), json!(project_id));
+                obj.insert("pr".into(), pr.clone());
+                obj.insert("untrustedExternal".into(), json!(untrusted));
+                if let Some(ref a) = assoc {
+                    obj.insert("authorAssociation".into(), json!(a));
+                }
+            }
+            payload
+        };
+        let prev = snap.prev_prs.get(&num);
+        if prev.is_none() && new_state != "merged" {
+            let payload = attach_meta(json!({
+                "dedupKey": format!("pr.opened:{project_id}:{num}"),
+            }));
+            append_event_on_conn(tx, None, "pr.opened", &payload)?;
+        }
+        let prev_state = prev.and_then(|p| p.get("state").and_then(Value::as_str));
+        if new_state == "merged" && prev_state != Some("merged") {
+            let payload = attach_meta(json!({
+                "dedupKey": format!("pr.merged:{project_id}:{num}"),
+            }));
+            append_event_on_conn(tx, None, "pr.merged", &payload)?;
+        }
+        let prev_failing = prev
+            .and_then(|p| p.get("checks"))
+            .is_some_and(pr_checks_are_failing);
+        let prev_head = prev
+            .and_then(|p| p.get("headSha").and_then(Value::as_str))
+            .unwrap_or("");
+        if new_failing && (!prev_failing || (!new_head.is_empty() && new_head != prev_head)) {
+            let payload = attach_meta(json!({
+                "dedupKey": format!("pr.checks_failed:{project_id}:{num}:{new_head}"),
+            }));
+            append_event_on_conn(tx, None, "pr.checks_failed", &payload)?;
+        }
+        if let Some(new_reviewers) = normalize_reviewers_vec(raw_pr.get("requestedReviewers")) {
+            let prev_reviewers = prev
+                .and_then(|p| normalize_reviewers_vec(p.get("requestedReviewers")))
+                .unwrap_or_default();
+            let prev_set = string_set_lower(&prev_reviewers);
+            let mut added: Vec<String> = new_reviewers
+                .into_iter()
+                .filter(|r| !prev_set.contains(&r.to_ascii_lowercase()))
+                .collect();
+            if !added.is_empty() {
+                added.sort();
+                let payload = attach_meta(json!({
+                    "reviewers": added,
+                    "dedupKey": format!("pr.review_requested:{project_id}:{num}:{}", added.join(",")),
+                }));
+                append_event_on_conn(tx, None, "pr.review_requested", &payload)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DeskDb {
     pub fn list_github_issues(&self, project_id: &str) -> Result<Vec<Value>, DbError> {
         self.with_conn(|conn| list_github_issues_on_conn(conn, project_id))
@@ -3552,6 +3790,32 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let baseline_at: Option<String> = tx
+                    .query_row(
+                        "SELECT baseline_at FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
+                        [project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let has_baseline = baseline_at
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let (prev_issues, prev_prs) = if has_baseline {
+                    let iss_map: HashMap<i64, Value> = list_github_issues_on_conn(tx, project_id)?
+                        .into_iter()
+                        .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                        .collect();
+                    let pr_map: HashMap<i64, Value> = list_github_prs_on_conn(tx, project_id)?
+                        .into_iter()
+                        .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                        .collect();
+                    (iss_map, pr_map)
+                } else {
+                    (HashMap::new(), HashMap::new())
+                };
+                let mut incoming_issues: HashMap<i64, &Value> = HashMap::new();
                 for issue in issues {
                     let (Some(n), Some(t), Some(u)) = (
                         issue["number"].as_i64().filter(|&n| n > 0),
@@ -3561,15 +3825,36 @@ impl DeskDb {
                         continue;
                     };
                     upsert_github_issue_tx(tx, project_id, n, t, u, issue, &now)?;
+                    incoming_issues.insert(n, issue);
                 }
+                let mut incoming_prs: HashMap<i64, &Value> = HashMap::new();
                 for pr in prs {
+                    if let Some(n) = pr["number"].as_i64().filter(|&n| n > 0) {
+                        incoming_prs.insert(n, pr);
+                    }
                     upsert_github_pr_tx(tx, project_id, pr, &now)?;
                 }
                 tx.execute(
-                    "INSERT INTO github_sync_state (project_id, last_sync_at, last_error, updated_at) VALUES (?1,?2,NULL,?2)
-                     ON CONFLICT(project_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
+                    "INSERT INTO github_sync_state (project_id, baseline_at, last_sync_at, last_error, updated_at) VALUES (?1,?2,?2,NULL,?2)
+                     ON CONFLICT(project_id) DO UPDATE SET baseline_at=COALESCE(github_sync_state.baseline_at, excluded.baseline_at), last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
                     params![project_id, now],
                 )?;
+                let saved_issues = list_github_issues_on_conn(tx, project_id)?;
+                let saved_prs = list_github_prs_on_conn(tx, project_id)?;
+                if has_baseline {
+                    emit_github_diff_events_on_tx(
+                        tx,
+                        project_id,
+                        &GithubDiffSnapshot {
+                            prev_issues: &prev_issues,
+                            saved_issues: &saved_issues,
+                            incoming_issues: &incoming_issues,
+                            prev_prs: &prev_prs,
+                            saved_prs: &saved_prs,
+                            incoming_prs: &incoming_prs,
+                        },
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -3580,10 +3865,7 @@ impl DeskDb {
                         "number": Value::Null,
                     }),
                 )?;
-                Ok((
-                    list_github_issues_on_conn(tx, project_id)?,
-                    list_github_prs_on_conn(tx, project_id)?,
-                ))
+                Ok((saved_issues, saved_prs))
             })
         })
     }

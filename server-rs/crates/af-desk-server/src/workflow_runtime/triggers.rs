@@ -484,6 +484,8 @@ pub async fn evaluate_workflow_triggers_tick(
 ) -> Result<Vec<String>, DbError> {
     let mut started = Vec::new();
     started.extend(evaluate_workflow_schedule_triggers(db, realtime, cursors, now_ms).await?);
+    let _ =
+        crate::workflow_runtime::watch_poller::poll_bot_watch_targets(db, realtime, now_ms).await;
     started.extend(dispatch_workflow_watch_triggers(db, realtime, now_ms).await?);
     started.extend(replay_workflow_events_from_cursor(db, realtime, cursors, now_ms).await?);
     Ok(started)

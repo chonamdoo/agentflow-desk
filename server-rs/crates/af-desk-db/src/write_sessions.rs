@@ -5638,6 +5638,24 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.finished",
+                    &json!({
+                        "sessionId": sid,
+                        "projectId": updated.project_id,
+                        "turnId": trid,
+                        "dedupKey": format!("session.finished:{sid}:{trid}"),
+                        "session": {
+                            "id": sid,
+                            "purpose": updated.purpose,
+                            "workKey": updated.work_key,
+                            "summary": Value::Null,
+                            "outcome": "completed"
+                        }
+                    }),
+                )?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
@@ -5869,6 +5887,24 @@ impl DeskDb {
                         "threadId": tid,
                         "turnId": trid,
                         "error": error_val
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.failed",
+                    &json!({
+                        "sessionId": sid,
+                        "projectId": updated.project_id,
+                        "turnId": trid,
+                        "dedupKey": format!("session.failed:{sid}:{trid}"),
+                        "error": error_val,
+                        "session": {
+                            "id": sid,
+                            "purpose": updated.purpose,
+                            "workKey": updated.work_key,
+                            "outcome": "failed"
+                        }
                     }),
                 )?;
                 let updated_val = serialize_session_record_value(&updated)?;

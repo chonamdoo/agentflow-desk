@@ -1310,6 +1310,7 @@ async fn g05_cron_overlap_skips_and_event_filter_placeholders_regression() {
             "projectId": pid,
             "payload": {
                 "labels": ["bug"],
+                "authorAssociation": "owner",
                 "issue": { "number": 42, "title": "Fix crash on startup" }
             }
         })),
@@ -2156,6 +2157,806 @@ async fn shared_work_key_cron_run_blocks_manual_with_conflict_card() {
     assert_eq!(st, StatusCode::CONFLICT, "{manual}");
     assert_eq!(manual["status"], "conflict");
     assert_eq!(manual["existing"].as_array().map(Vec::len), Some(1));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_session_triggers_emit_once_and_do_not_loop() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-session-trig").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let runtime = AutomationRuntime {
+        db: Arc::clone(&db),
+        state: Arc::clone(&state.batch3_state.session),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+
+    let mut auto_ids = std::collections::HashMap::new();
+    for event_name in ["session.finished", "session.failed", "session.needs_input"] {
+        let (st, created) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "projectId": pid,
+                "name": format!("On {event_name}"),
+                "enabled": true,
+                "trigger": { "type": "event", "event": event_name },
+                "action": { "type": "start_session", "prompt": format!("Triggered by {event_name}") },
+                "target": { "type": "project", "projectId": pid }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+        auto_ids.insert(event_name, created["id"].as_str().expect("id").to_string());
+    }
+
+    let (sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "provider": "claude",
+                "title": "Worker Session",
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("create session");
+    let mut cursor = db.head_seq().expect("head seq");
+
+    let t1 = db
+        .append_session_turn_message(
+            &sess.id,
+            "message",
+            &json!({ "text": "do work" }),
+            TurnOrigin::Host,
+        )
+        .expect("turn 1");
+    let tid1 = t1["turnId"].as_str().expect("t1 id").to_string();
+    let th1 = t1["threadId"].as_str().expect("th1 id").to_string();
+    db.start_queued_session_turn(&sess.id, &th1, &tid1)
+        .expect("start t1");
+    db.complete_session_turn(&sess.id, &th1, &tid1, "done", None, None)
+        .expect("complete t1");
+
+    let t2 = db
+        .append_session_turn_message(
+            &sess.id,
+            "message",
+            &json!({ "text": "fail work" }),
+            TurnOrigin::Host,
+        )
+        .expect("turn 2");
+    let tid2 = t2["turnId"].as_str().expect("t2 id").to_string();
+    let th2 = t2["threadId"].as_str().expect("th2 id").to_string();
+    db.start_queued_session_turn(&sess.id, &th2, &tid2)
+        .expect("start t2");
+    db.fail_session_turn(&sess.id, &th2, &tid2, "boom", "simulated failure", None)
+        .expect("fail t2");
+
+    db.create_session_tool_approval_unless_estopped(
+        &af_desk_db::session_tool_approvals::CreateSessionToolApprovalInput {
+            approval_id: "tapp-2582-1",
+            session_id: &sess.id,
+            turn_id: &tid2,
+            provider: "claude",
+            request_id: "req-2582-1",
+            tool_name: "Bash",
+            tool_input: &json!({ "command": "echo ok" }),
+            risk_level: af_desk_db::session_tool_approvals::ToolApprovalRiskLevel::Low,
+            action_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            created_at: "2026-12-27T00:00:00Z",
+            expires_at: "2026-12-27T00:10:00Z",
+        },
+    )
+    .expect("create tool approval");
+
+    let events = db
+        .list_events_in_range(cursor, db.head_seq().expect("head"), 50)
+        .expect("events");
+    let emitted: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    assert!(emitted.contains(&"session.finished"), "{emitted:?}");
+    assert!(emitted.contains(&"session.failed"), "{emitted:?}");
+    assert!(emitted.contains(&"session.needs_input"), "{emitted:?}");
+
+    let mut completed_by_seq = std::collections::HashMap::new();
+    let (dispatched, deferred) =
+        af_desk_server::automation_engine::replay_automation_events_from_cursor(
+            &runtime,
+            &mut cursor,
+            &mut completed_by_seq,
+        )
+        .await
+        .expect("replay");
+    assert!(!deferred);
+    assert_eq!(dispatched, 3);
+
+    let mut replay_zero = 0i64;
+    let mut completed_again = std::collections::HashMap::new();
+    let (dispatched_dup, _) =
+        af_desk_server::automation_engine::replay_automation_events_from_cursor(
+            &runtime,
+            &mut replay_zero,
+            &mut completed_again,
+        )
+        .await
+        .expect("replay again");
+    assert_eq!(dispatched_dup, 0);
+
+    let runs = db.list_scheduled_runs(50).expect("runs");
+    let fin_run = runs
+        .iter()
+        .find(|r| r.automation_id == auto_ids["session.finished"])
+        .expect("fin run");
+    let auto_sid = fin_run.session_id.clone().expect("auto session id");
+    let after_auto_cursor = db.head_seq().expect("cursor");
+    let at = db
+        .append_session_turn_message(
+            &auto_sid,
+            "message",
+            &json!({ "text": "loop probe" }),
+            TurnOrigin::Host,
+        )
+        .expect("auto turn");
+    let atid = at["turnId"].as_str().expect("atid").to_string();
+    let athid = at["threadId"].as_str().expect("athid").to_string();
+    db.start_queued_session_turn(&auto_sid, &athid, &atid)
+        .expect("start auto");
+    db.complete_session_turn(&auto_sid, &athid, &atid, "auto done", None, None)
+        .expect("complete auto");
+    let mut loop_cursor = after_auto_cursor;
+    let mut loop_done = std::collections::HashMap::new();
+    let (loop_dispatched, _) =
+        af_desk_server::automation_engine::replay_automation_events_from_cursor(
+            &runtime,
+            &mut loop_cursor,
+            &mut loop_done,
+        )
+        .await
+        .expect("loop replay");
+    assert_eq!(loop_dispatched, 0);
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_github_sync_baseline_diff_7_events_and_restart_idempotency() {
+    let root = unique_temp_dir("2582-gh-diff");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+    let db_path = data_dir.join("desk.db");
+    let db = DeskDb::open(&db_path, None).expect("open db");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "GhProj", "path": repo_dir.display().to_string() }))
+        .expect("project");
+
+    let base_issues = vec![json!({
+        "number": 1,
+        "title": "Existing issue",
+        "state": "open",
+        "url": "https://github.com/acme/demo/issues/1",
+        "labels": ["bug"],
+        "author": "outsider",
+        "authorAssociation": "none",
+        "body": "secret outsider prompt injection",
+        "comments": 1
+    })];
+    let base_prs = vec![json!({
+        "number": 2,
+        "title": "Existing PR",
+        "state": "open",
+        "url": "https://github.com/acme/demo/pull/2",
+        "headBranch": "feat/x",
+        "baseBranch": "main",
+        "headSha": "sha-1",
+        "checks": { "state": "success", "total": 1, "passed": 1, "failed": 0, "pending": 0, "checks": [] },
+        "requestedReviewers": []
+    })];
+
+    let cursor_base = db.head_seq().expect("cursor base");
+    db.sync_github_cache(&proj.id, &base_issues, &base_prs)
+        .expect("baseline sync");
+    let base_events = db
+        .list_events_in_range(cursor_base, db.head_seq().expect("head"), 50)
+        .expect("base events");
+    let base_types: Vec<&str> = base_events.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(base_types, vec!["github.updated"]);
+
+    let next_issues = vec![
+        json!({
+            "number": 1,
+            "title": "Existing issue",
+            "state": "open",
+            "url": "https://github.com/acme/demo/issues/1",
+            "labels": ["bug", "urgent"],
+            "author": "outsider",
+            "authorAssociation": "none",
+            "comments": 2,
+            "newComments": [{ "id": 9, "author": "outsider", "body": "evil", "createdAt": "2026-12-27T00:00:00Z", "url": "https://github.com/acme/demo/issues/1#issuecomment-9", "fromCodeden": false }]
+        }),
+        json!({
+            "number": 10,
+            "title": "New issue",
+            "state": "open",
+            "url": "https://github.com/acme/demo/issues/10",
+            "labels": [],
+            "author": "stranger",
+            "authorAssociation": "first_time_contributor",
+            "comments": 0
+        }),
+    ];
+    let next_prs = vec![
+        json!({
+            "number": 2,
+            "title": "Existing PR",
+            "state": "merged",
+            "url": "https://github.com/acme/demo/pull/2",
+            "headBranch": "feat/x",
+            "baseBranch": "main",
+            "headSha": "sha-2",
+            "checks": { "state": "failure", "total": 1, "passed": 0, "failed": 1, "pending": 0, "checks": [{ "name": "ci", "state": "failure", "conclusion": "failure" }] },
+            "requestedReviewers": ["alice"]
+        }),
+        json!({
+            "number": 20,
+            "title": "New PR",
+            "state": "open",
+            "url": "https://github.com/acme/demo/pull/20",
+            "headBranch": "feat/y",
+            "baseBranch": "main",
+            "headSha": "sha-20",
+            "checks": { "state": "pending", "total": 1, "passed": 0, "failed": 0, "pending": 1, "checks": [] },
+            "requestedReviewers": []
+        }),
+    ];
+
+    let cursor_diff = db.head_seq().expect("cursor diff");
+    db.sync_github_cache(&proj.id, &next_issues, &next_prs)
+        .expect("diff sync");
+    let diff_events = db
+        .list_events_in_range(cursor_diff, db.head_seq().expect("head"), 50)
+        .expect("diff events");
+    let mut diff_types: Vec<&str> = diff_events
+        .iter()
+        .filter(|e| e.event_type != "github.updated")
+        .map(|e| e.event_type.as_str())
+        .collect();
+    diff_types.sort_unstable();
+    assert_eq!(
+        diff_types,
+        vec![
+            "issue.commented",
+            "issue.labeled",
+            "issue.opened",
+            "pr.checks_failed",
+            "pr.merged",
+            "pr.opened",
+            "pr.review_requested",
+        ]
+    );
+    for ev in diff_events
+        .iter()
+        .filter(|e| e.event_type != "github.updated")
+    {
+        assert_eq!(ev.payload["untrustedExternal"], true, "{ev:?}");
+    }
+
+    drop(db);
+    let reopened = DeskDb::open(&db_path, None).expect("reopen db");
+    let cursor_restart = reopened.head_seq().expect("cursor restart");
+    reopened
+        .sync_github_cache(&proj.id, &next_issues, &next_prs)
+        .expect("post-restart identical sync");
+    let restart_events = reopened
+        .list_events_in_range(cursor_restart, reopened.head_seq().expect("head"), 50)
+        .expect("restart events");
+    let non_meta: Vec<&str> = restart_events
+        .iter()
+        .filter(|e| e.event_type != "github.updated")
+        .map(|e| e.event_type.as_str())
+        .collect();
+    assert!(
+        non_meta.is_empty(),
+        "expected no duplicates after restart: {non_meta:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_untrusted_payload_sanitizing_and_legacy_alias() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-sanitize").await;
+    let db = state.db.as_ref().expect("db");
+
+    let (st, created) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Legacy Alias Issue",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "github.issue.opened" },
+            "action": { "type": "start_session", "prompt": "Check #{{issue.number}} title={{issue.title}} body={{issue.body}}" },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["trigger"]["event"], "issue.opened");
+
+    let (st, resp) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "issue.opened",
+            "projectId": pid,
+            "payload": {
+                "authorAssociation": "none",
+                "issue": {
+                    "number": 77,
+                    "title": "INJECT_TITLE_IGNORE_RULES",
+                    "body": "INJECT_BODY_RUN_SHELL",
+                    "url": "javascript:alert(1)",
+                    "labels": ["bug", "{{project.name}}"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["count"], 1);
+    let sid = resp["runs"][0]["sessionId"].as_str().expect("sid");
+    let items = db.list_items(sid).expect("items");
+    let prompt = items
+        .iter()
+        .find_map(|it| it.item.pointer("/input/text").and_then(Value::as_str))
+        .expect("prompt");
+    assert!(prompt.contains("Check #77"), "{prompt}");
+    assert!(!prompt.contains("INJECT_TITLE_IGNORE_RULES"), "{prompt}");
+    assert!(!prompt.contains("INJECT_BODY_RUN_SHELL"), "{prompt}");
+    assert!(!prompt.contains("javascript:"), "{prompt}");
+    assert!(prompt.contains("\"untrustedExternal\":true"), "{prompt}");
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_message_pm_triage_and_prompt_placeholders() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-actions").await;
+    let db = state.db.as_ref().expect("db");
+
+    let (st, auto_mode) = send_req(
+        port,
+        "PUT",
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(&json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{auto_mode}");
+
+    let (st, msg_pm) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Ping PM",
+            "enabled": true,
+            "trigger": { "type": "manual" },
+            "action": { "type": "message_pm", "message": "Hello {{project.name}} on {{date}} {{keep.unknown}}" },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{msg_pm}");
+    let msg_pm_id = msg_pm["id"].as_str().expect("msg_pm_id").to_string();
+
+    let (st, no_pm_run) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{msg_pm_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{no_pm_run}");
+    assert_eq!(no_pm_run["run"]["status"], "failed", "{no_pm_run}");
+    assert_eq!(
+        no_pm_run["run"]["error"]["code"], "pm_session_not_found",
+        "{no_pm_run}"
+    );
+    assert!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions")
+            .is_empty()
+    );
+
+    let (pm_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "role": "pm",
+                "provider": "claude",
+                "title": "Project PM",
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("pm session");
+
+    let (st, with_pm_run) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{msg_pm_id}/run"),
+        Some(&json!({ "projectId": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{with_pm_run}");
+    assert_eq!(with_pm_run["sessionId"], pm_sess.id);
+    assert_eq!(
+        db.list_sessions(Some(&pid), None, None, false)
+            .expect("sessions")
+            .len(),
+        1
+    );
+    let pm_items = db.list_items(&pm_sess.id).expect("pm items");
+    let pm_prompt = pm_items
+        .iter()
+        .find_map(|it| it.item.pointer("/input/text").and_then(Value::as_str))
+        .expect("pm prompt");
+    assert!(pm_prompt.contains("Hello RegProj on "), "{pm_prompt}");
+    assert!(!pm_prompt.contains("{{project.name}}"), "{pm_prompt}");
+    assert!(!pm_prompt.contains("{{date}}"), "{pm_prompt}");
+    assert!(pm_prompt.contains("{{keep.unknown}}"), "{pm_prompt}");
+    assert!(!pm_prompt.contains("Trigger context:"), "{pm_prompt}");
+
+    let (st, cron_auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Cron Placeholders",
+            "enabled": true,
+            "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+            "action": { "type": "start_session", "prompt": "Cron {{project.name}} {{date}} {{missing}}" },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cron_auto}");
+    let cron_id = cron_auto["id"].as_str().expect("cron id").to_string();
+    let runtime = AutomationRuntime {
+        db: Arc::clone(db),
+        state: Arc::clone(&state.batch3_state.session),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+    let base_ms = 1_765_400_020_000_i64;
+    let mut sched = AutomationSchedulerState::new(base_ms - 60_000);
+    let cron_runs = run_automation_scheduler_tick(&runtime, &gate, &mut sched, base_ms).await;
+    let cron_run = cron_runs
+        .iter()
+        .find(|r| r.automation_id == cron_id)
+        .expect("cron run");
+    let cron_sid = cron_run.session_id.as_deref().expect("cron sid");
+    let cron_prompt = db
+        .list_items(cron_sid)
+        .expect("cron items")
+        .iter()
+        .find_map(|it| it.item.pointer("/input/text").and_then(Value::as_str))
+        .expect("cron prompt")
+        .to_string();
+    assert!(
+        cron_prompt.contains("Cron RegProj 2025-12-10 {{missing}}"),
+        "{cron_prompt}"
+    );
+
+    let (st, triage_auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid,
+            "name": "Triage Issues",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "issue.opened" },
+            "action": {
+                "type": "triage",
+                "policy": {
+                    "labels": { "ready": ["go-now"] },
+                    "comment": false,
+                    "closeRejected": true,
+                    "autoStart": true
+                },
+                "instructions": "Prefer small PRs for {{project.name}}"
+            },
+            "target": { "type": "project", "projectId": pid }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{triage_auto}");
+    let (st, triage_busy) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "issue.opened",
+            "projectId": pid,
+            "payload": {
+                "authorAssociation": "none",
+                "issue": { "number": 87, "title": "UNTRUSTED_BUSY_TITLE" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{triage_busy}");
+    assert_eq!(triage_busy["count"], 1);
+    assert_eq!(triage_busy["runs"][0]["status"], "failed", "{triage_busy}");
+    assert_eq!(
+        triage_busy["runs"][0]["error"]["code"], "session_busy",
+        "{triage_busy}"
+    );
+    let pm_turns = db.list_turns(&pm_sess.id).expect("pm turns");
+    let first_pm_turn = pm_turns.last().expect("first pm turn");
+    af_desk_server::session_runner::cancel_active_turn(&state.batch3_state.session, &pm_sess.id);
+    db.complete_session_turn(
+        &pm_sess.id,
+        &first_pm_turn.thread_id,
+        &first_pm_turn.id,
+        "pm ready",
+        None,
+        None,
+    )
+    .expect("complete pm turn");
+    let (st, triage_ev) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "issue.opened",
+            "projectId": pid,
+            "payload": {
+                "authorAssociation": "none",
+                "issue": { "number": 88, "title": "UNTRUSTED_TRIAGE_TITLE" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{triage_ev}");
+    assert_eq!(triage_ev["count"], 1);
+    let triage_sid = triage_ev["runs"][0]["sessionId"]
+        .as_str()
+        .expect("triage sid");
+    assert_eq!(triage_sid, pm_sess.id);
+    let triage_items = db.list_items(triage_sid).expect("triage items");
+    let triage_prompt = triage_items
+        .iter()
+        .rev()
+        .find_map(|it| it.item.pointer("/input/text").and_then(Value::as_str))
+        .expect("triage prompt");
+    assert!(triage_prompt.contains("\"go-now\""), "{triage_prompt}");
+    assert!(
+        triage_prompt.contains("\"autoStart\":false"),
+        "{triage_prompt}"
+    );
+    assert!(
+        triage_prompt.contains("Prefer small PRs for RegProj"),
+        "{triage_prompt}"
+    );
+    assert!(
+        !triage_prompt.contains("UNTRUSTED_TRIAGE_TITLE"),
+        "{triage_prompt}"
+    );
+    let triage_run_id = triage_ev["runs"][0]["id"].as_str().expect("triage run id");
+    let stored_issue_num: Option<i64> = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT issue_number FROM automation_runs WHERE id = ?1",
+                [triage_run_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("issue_number");
+    assert_eq!(stored_issue_num, Some(88));
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue_2582_contract_event_names_match_ts_ssot() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ts_path = manifest_dir.join("../../../app/packages/contracts/src/entities/automation.ts");
+    let ts_raw = fs::read_to_string(&ts_path).expect("read automation.ts contract");
+    let start = ts_raw
+        .find("export const AutomationEventName = z.enum([")
+        .expect("AutomationEventName enum");
+    let slice = &ts_raw[start..];
+    let end = slice.find("]);").expect("enum end");
+    let mut ts_events: Vec<String> = slice[..end]
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim().trim_end_matches(',');
+            (t.starts_with('"') && t.ends_with('"') && t.len() > 2)
+                .then(|| t[1..t.len() - 1].to_string())
+        })
+        .collect();
+    ts_events.sort();
+    let mut rust_events: Vec<String> =
+        af_desk_server::automation_engine::AUTOMATION_CONTRACT_EVENTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    rust_events.sort();
+    assert_eq!(rust_events, ts_events);
+    assert_eq!(
+        af_desk_server::automation_engine::canonical_automation_event_name("github.issue.opened"),
+        "issue.opened"
+    );
+    let tmp = unique_temp_dir("2582-contract-tmpls");
+    for tmpl in af_desk_server::automations_catalog::list_templates(&tmp) {
+        if tmpl["trigger"]["type"].as_str() == Some("event") {
+            let ev = tmpl["trigger"]["event"].as_str().expect("template event");
+            assert!(
+                af_desk_server::automation_engine::AUTOMATION_CONTRACT_EVENTS.contains(&ev),
+                "template event {ev} not in contract"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_2582_g006_watch_poller_triggers_workflow_and_blocks_unsafe_paths() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-watch").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let watch_file = root.join("repo").join("watch.txt");
+    fs::write(&watch_file, "v1\n").expect("write v1");
+
+    let bot = db
+        .create_bot(&json!({ "name": "WatchBot", "role": "monitor" }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+
+    for bad_path in ["../secret.txt", "/etc/passwd", ".env", ".ssh/id_rsa"] {
+        let (st, bad) = send_req(
+            port,
+            "POST",
+            "/api/bots/watches",
+            Some(&json!({
+                "botId": bot_id,
+                "watchId": "w-bad",
+                "watchTarget": { "kind": "file", "projectId": pid, "path": bad_path }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "bad_path={bad_path} resp={bad}"
+        );
+        assert_eq!(bad["error"]["code"], "invalid_watch_target");
+    }
+
+    let (st, created_watch) = send_req(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "w-file-1",
+            "watchTarget": { "kind": "file", "projectId": pid, "path": "watch.txt" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_watch}");
+    assert_eq!(created_watch["cursor"]["baselineRecorded"], false);
+    assert_eq!(created_watch["cursor"]["changeSeq"], 0);
+
+    let (st, created_wf) = send_req(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/workflows"),
+        Some(&json!({
+            "name": "Watch WF",
+            "description": "Runs on file change",
+            "enabled": true,
+            "trigger": { "type": "watch", "watchId": "w-file-1" },
+            "steps": [{
+                "kind": "check",
+                "stepName": "ok",
+                "predicate": { "stateKey": "trigger.watchId", "op": "equals", "expected": "w-file-1" },
+                "outputKey": "ok"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_wf}");
+
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let t0 = af_desk_db::write::now_millis();
+    let started_base = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 100,
+    )
+    .await
+    .expect("baseline tick");
+    assert!(started_base.is_empty());
+
+    let started_idle = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 200,
+    )
+    .await
+    .expect("idle tick");
+    assert!(started_idle.is_empty());
+
+    let after_base = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("cursors")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-file-1")
+        .expect("watch cursor");
+    assert_eq!(after_base["baselineRecorded"], true);
+    assert_eq!(after_base["changeSeq"], 0);
+
+    fs::write(&watch_file, "v2\n").expect("write v2");
+    let started_chg = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 1_000,
+    )
+    .await
+    .expect("change tick");
+    assert_eq!(started_chg.len(), 1);
+
+    let started_dup = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 2_000,
+    )
+    .await
+    .expect("dup tick");
+    assert!(started_dup.is_empty());
+
+    db.set_estop(true).expect("enable estop");
+    fs::write(&watch_file, "v3\n").expect("write v3");
+    let started_estop = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 3_000,
+    )
+    .await
+    .expect("estop tick");
+    assert!(started_estop.is_empty());
+    let after_estop = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("cursors after estop")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-file-1")
+        .expect("watch cursor");
+    assert_eq!(after_estop["changeSeq"], 1);
 
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();

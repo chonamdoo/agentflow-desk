@@ -1240,6 +1240,15 @@ fn automation_response(
         Ok(item)
     } else {
         map_target(&mut auto.target, |id| aliases.public_id(id));
+        if let Some(ev) = auto.trigger.get("event").and_then(Value::as_str) {
+            let canonical =
+                crate::automation_engine::canonical_automation_event_name(ev).to_string();
+            if canonical != ev
+                && let Some(obj) = auto.trigger.as_object_mut()
+            {
+                obj.insert("event".to_string(), json!(canonical));
+            }
+        }
         Ok(serde_json::to_value(auto)?)
     }
 }
