@@ -60,6 +60,7 @@ function makeCodingCoordinatorPack(): ScenarioPackV1 {
 
 afterEach(() => {
   cleanup();
+  globalThis.sessionStorage?.clear();
   vi.restoreAllMocks();
 });
 
@@ -289,5 +290,170 @@ describe("BotsPage workspace visibility & launch UX", () => {
     expect(within(threadView).queryByTestId("bot-run-project-select")).toBeNull();
     expect(screen.queryByTestId("bot-start-coding-panel")).toBeNull();
     expect(screen.queryByRole("button", { name: "af 코딩 세션 시작" })).toBeNull();
+  });
+
+  it("shows one-stop onboarding steps in gallery, create modal, and new L1 bot with zero auto-submit on start chat", async () => {
+    let botsList: Array<Record<string, unknown>> = [];
+    let sendCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({ bots: botsList });
+      }
+      if (method === "GET" && path === "/api/bots/packs") {
+        return jsonResponse({ packs: [makeCodingCoordinatorPack()] });
+      }
+      if (method === "GET" && path === "/api/af/state") {
+        return jsonResponse({ projects: [] });
+      }
+      if (method === "GET" && path === "/api/connectors") {
+        return jsonResponse({ connectors: [] });
+      }
+      if (method === "POST" && path === "/api/bots") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          displayName: string;
+          slug: string;
+          role: string;
+          autonomyLevel?: number;
+        };
+        const created = {
+          botId: "bot-onboard-l1",
+          slug: body.slug,
+          displayName: body.displayName,
+          kind: "specialist",
+          role: body.role,
+          soulSha256: HEX_B,
+          autonomyLevel: body.autonomyLevel ?? 1,
+          execTier: 1,
+          policyEpoch: 1,
+          state: "active",
+        };
+        botsList = [created];
+        return jsonResponse({ bot: created, warnings: [] }, 201);
+      }
+      if (method === "GET" && path === "/api/bots/bot-onboard-l1") {
+        return jsonResponse({
+          bot: botsList[0],
+          routines: [],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      if (method === "POST" && (path.endsWith("/messages") || path.endsWith("/runs"))) {
+        sendCalls += 1;
+        return jsonResponse({});
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage />);
+
+    expect(await screen.findByTestId("bot-pack-onboarding-steps")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("open-create-bot-btn"));
+    const dialog = screen.getByTestId("bot-create-modal");
+    expect(within(dialog).getByTestId("bot-create-next-steps-hint").textContent).toContain(
+      "Telegram · Slack · Gmail · 캘린더",
+    );
+
+    fireEvent.change(within(dialog).getByLabelText("Bot display name"), {
+      target: { value: "Personal Assistant" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Bot role"), {
+      target: { value: "Morning briefing assistant" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create Bot" }));
+
+    const guidance = await screen.findByTestId("bot-setup-guidance");
+    expect(guidance.textContent).toContain("다음 단계로 비서 설정을 마치세요");
+    expect(within(guidance).getByTestId("bot-onboarding-connect-btn")).toBeTruthy();
+    expect(within(guidance).getByTestId("bot-guidance-routines-btn")).toBeTruthy();
+    expect(within(guidance).getByTestId("bot-onboarding-start-chat-btn")).toBeTruthy();
+
+    fireEvent.click(within(guidance).getByTestId("bot-guidance-routines-btn"));
+    expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
+
+    fireEvent.click(within(guidance).getByTestId("bot-onboarding-connect-btn"));
+    expect(screen.getByTestId("bot-connector-bindings")).toBeTruthy();
+
+    fireEvent.click(within(guidance).getByTestId("bot-onboarding-start-chat-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bot-setup-guidance")).toBeNull();
+    });
+    expect(sendCalls).toBe(0);
+    expect(globalThis.sessionStorage.getItem("afdesk.bot-onboarding-dismissed")).toContain(
+      "bot-onboard-l1",
+    );
+  });
+
+  it("dismisses onboarding checklist card via close button and keeps it hidden on remount", async () => {
+    const bot = {
+      botId: "bot-dismiss-1",
+      slug: "dismiss-bot",
+      displayName: "Dismiss Helper",
+      kind: "specialist",
+      role: "Assistant",
+      soulSha256: HEX_C,
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({ bots: [bot] });
+      }
+      if (path === "/api/bots/bot-dismiss-1") {
+        return jsonResponse({
+          bot,
+          routines: [],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const first = renderWithClient(<BotsPage routeBotId="bot-dismiss-1" />);
+    const guidance = await screen.findByTestId("bot-setup-guidance");
+    fireEvent.click(within(guidance).getByTestId("bot-onboarding-dismiss-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bot-setup-guidance")).toBeNull();
+    });
+    first.unmount();
+
+    renderWithClient(<BotsPage routeBotId="bot-dismiss-1" />);
+    await screen.findByTestId("bot-thread-view");
+    expect(screen.queryByTestId("bot-setup-guidance")).toBeNull();
   });
 });
