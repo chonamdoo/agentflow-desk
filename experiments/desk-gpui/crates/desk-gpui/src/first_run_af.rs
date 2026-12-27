@@ -328,12 +328,17 @@ pub(crate) fn save_prefs_atomic(path: &Path, prefs: &FirstRunAfPrefs) -> Result<
     let parent = path
         .parent()
         .context("first-run-af-prefs.json must have a parent directory")?;
-    let created_parent = !parent.exists();
-    fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    if created_parent {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)?;
     }
     let payload = serde_json::to_vec_pretty(prefs)?;
     let seq = PREFS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);

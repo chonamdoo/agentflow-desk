@@ -104,19 +104,21 @@ fn run_command_output_with_timeout(
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut out) = stdout_pipe {
             let _ = out.read_to_end(&mut buf);
         }
-        buf
+        let _ = stdout_tx.send(buf);
     });
-    let stderr_thread = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut err) = stderr_pipe {
             let _ = err.read_to_end(&mut buf);
         }
-        buf
+        let _ = stderr_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -124,10 +126,6 @@ fn run_command_output_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                #[cfg(unix)]
-                send_signal_to_child(pid, "-KILL", true);
-                let _ = child.kill();
-                let _ = wait_for_exit(&mut child, SIGKILL_REAP_TIMEOUT);
                 return Err(err).with_context(|| format!("failed while waiting for {label}"));
             }
         }
@@ -141,8 +139,26 @@ fn run_command_output_with_timeout(
         }
         thread::sleep(AF_PROBE_WAIT_POLL.min(deadline.saturating_duration_since(now)));
     };
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!(
+                "{label} stdout read timed out after {}ms",
+                timeout.as_millis()
+            );
+        }
+    };
+    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!(
+                "{label} stderr read timed out after {}ms",
+                timeout.as_millis()
+            );
+        }
+    };
     Ok(std::process::Output {
         status,
         stdout,
@@ -776,9 +792,9 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     if !opts.autostart {
-        let discovered = discover_local_desk(opts.home.as_deref()).await?;
+        let discovered = discover_local_desk(opts.home.as_deref()).await;
         record_report().await;
-        return Ok((discovered, None));
+        return Ok((discovered?, None));
     }
 
     let home_dir =
@@ -4166,10 +4182,41 @@ exit 1
     }
 
     #[cfg(unix)]
+    #[test]
+    fn run_command_output_times_out_when_descendant_keeps_stdout_open() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 2 & exit 0"]);
+
+        let started = Instant::now();
+        let err =
+            run_command_output_with_timeout(&mut cmd, Duration::from_millis(150), "pipe-hold")
+                .unwrap_err();
+        assert!(err.to_string().contains("stdout read timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn ensure_local_desk_running_no_autostart_records_bundled_af_report() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FakeServerGuard {
+            child: Option<Child>,
+            server_task: tokio::task::JoinHandle<()>,
+            root: PathBuf,
+        }
+
+        impl Drop for FakeServerGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.server_task.abort();
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
 
         let root = temp_dir("no-autostart-report");
         let home = root.join("home");
@@ -4194,19 +4241,20 @@ exit 1
                         body
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
                 });
             }
         });
 
         let fake_server = root.join("af-desk-server");
         let script = format!(
-            "#!/bin/sh\ncat > \"{home}/server.json\" <<EOF\n{{\"pid\":$$,\"port\":{port},\"version\":\"0.7.10\",\"startedAt\":\"{started_at}\"}}\nEOF\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+            "#!/bin/sh\ncat > \"{home}/server.json.tmp\" <<EOF\n{{\"pid\":$$,\"port\":{port},\"version\":\"0.7.10\",\"startedAt\":\"{started_at}\"}}\nEOF\nmv \"{home}/server.json.tmp\" \"{home}/server.json\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
             home = home.display(),
             port = port,
             started_at = current_utc_iso8601(),
         );
         write_executable(&fake_server, &script);
-        let mut child = Command::new(&fake_server)
+        let child = Command::new(&fake_server)
             .args(["--home"])
             .arg(&home)
             .args(["--port", &port.to_string()])
@@ -4215,6 +4263,11 @@ exit 1
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let _guard = FakeServerGuard {
+            child: Some(child),
+            server_task,
+            root: root.clone(),
+        };
         let deadline = Instant::now() + Duration::from_secs(3);
         while !home.join("server.json").is_file() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4240,10 +4293,35 @@ exit 1
         .expect("no-autostart discovery should succeed");
         assert!(managed.is_none());
         assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+    }
 
-        let _ = child.kill();
-        let _ = child.wait();
-        server_task.abort();
+    #[tokio::test]
+    async fn ensure_local_desk_running_no_autostart_failure_records_bundled_af_report() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = temp_dir("no-autostart-fail-report");
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_ref = hook_calls.clone();
+        let opts = ServerLaunchOptions {
+            home: Some(root.clone()),
+            port: None,
+            server_entry: None,
+            node_bin: None,
+            autostart: false,
+        };
+        let err = ensure_local_desk_running_with_report_hook(&opts, || {
+            let hook_calls_ref = hook_calls_ref.clone();
+            async move {
+                hook_calls_ref.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .await
+        .expect_err("missing server.json must fail");
+        assert!(
+            err.to_string().contains("no running Nara server"),
+            "{err:#}"
+        );
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
