@@ -116,6 +116,8 @@ pub struct BotSummary {
     pub origin_template_id: Option<String>,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub avatar_seed: Option<String>,
     #[serde(default)]
@@ -1633,6 +1635,172 @@ pub struct BotApprovalExecuteRequest {
     pub expected_policy_epoch: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDelegateAfRequest {
+    pub task: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
+
+impl BotDelegateAfRequest {
+    pub fn normalized(&self) -> Result<Self, DeskError> {
+        let task = self.task.trim();
+        if task.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "task must not be empty".to_string(),
+            ));
+        }
+        let project_id = self.project_id.trim();
+        if project_id.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        Ok(Self {
+            task: task.to_string(),
+            project_id: project_id.to_string(),
+            composition: self
+                .composition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            conversation_id: self
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomDelegateAfRequest {
+    pub task: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+impl RoomDelegateAfRequest {
+    pub fn normalized(&self) -> Result<Self, DeskError> {
+        let task = self.task.trim();
+        if task.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "task must not be empty".to_string(),
+            ));
+        }
+        let project_id = self.project_id.trim();
+        if project_id.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        Ok(Self {
+            task: task.to_string(),
+            project_id: project_id.to_string(),
+            composition: self
+                .composition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            bot_id: self
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegateAfResponse {
+    pub delegated: bool,
+    #[serde(default)]
+    pub af_run_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegateAfOutcome {
+    Delegated {
+        af_run_id: Option<String>,
+        branch: String,
+    },
+    NotDelegated {
+        reason: String,
+    },
+    Refused {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+}
+
+fn parse_delegate_af_error_body(status: u16, bytes: &[u8]) -> (Option<String>, String) {
+    let parsed = serde_json::from_slice::<Value>(bytes).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/code").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let raw = String::from_utf8_lossy(bytes).trim().to_string();
+            if raw.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                raw
+            }
+        });
+    (code, message)
+}
+
+fn decode_delegate_af_response(status: u16, bytes: &[u8]) -> Result<DelegateAfOutcome, DeskError> {
+    if (200..300).contains(&status) {
+        let done: DelegateAfResponse = serde_json::from_slice(bytes)?;
+        return Ok(if done.delegated {
+            DelegateAfOutcome::Delegated {
+                af_run_id: done
+                    .af_run_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                branch: done.branch.unwrap_or_default(),
+            }
+        } else {
+            DelegateAfOutcome::NotDelegated {
+                reason: done.reason.unwrap_or_default(),
+            }
+        });
+    }
+    let (code, message) = parse_delegate_af_error_body(status, bytes);
+    Ok(DelegateAfOutcome::Refused {
+        status,
+        code,
+        message,
+    })
+}
+
 /// Request payload for `POST /api/bots/:id/runs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2060,6 +2228,48 @@ impl DeskClient {
         let url = self.bot_scoped_url(bot_id, Some("tone"))?;
         self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
             .await
+    }
+
+    pub async fn delegate_bot_af(
+        &self,
+        bot_id: &str,
+        req: &BotDelegateAfRequest,
+    ) -> Result<DelegateAfOutcome, DeskError> {
+        let normalized = req.normalized()?;
+        let url = self.bot_scoped_url(bot_id, Some("delegate-af"))?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&normalized)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_delegate_af_response(status, &bytes)
+    }
+
+    pub async fn delegate_room_af(
+        &self,
+        room_id: &str,
+        req: &RoomDelegateAfRequest,
+    ) -> Result<DelegateAfOutcome, DeskError> {
+        let normalized = req.normalized()?;
+        let url = self.build_room_url("api/rooms", Some(room_id), &["delegate-af"])?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&normalized)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_delegate_af_response(status, &bytes)
     }
 
     pub async fn list_bot_routines(

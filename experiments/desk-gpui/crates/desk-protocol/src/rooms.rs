@@ -1570,7 +1570,7 @@ impl RoomExecutionStatus {
 }
 
 impl DeskClient {
-    fn build_room_url(
+    pub(crate) fn build_room_url(
         &self,
         prefix: &str,
         room_id: Option<&str>,

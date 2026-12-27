@@ -215,6 +215,139 @@ async fn check_wizard_signing_secret(client: &DeskClient, base_url: &str, token:
         .expect("remove the wizard connection");
 }
 
+async fn check_delegate_af_real_server(client: &DeskClient, root: &Path) {
+    let repo_dir = root.join("delegate-af-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create delegate repo dir");
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git init");
+    assert!(git_init.success(), "git init failed");
+
+    let bot = client
+        .create_bot(&desk_protocol::CreateBotRequest {
+            slug: "delegate-af-e2e-bot".to_string(),
+            display_name: "Delegate AF E2E Bot".to_string(),
+            kind: "worker".to_string(),
+            role: "coding delegation check".to_string(),
+            autonomy_level: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("create bot for delegate-af check");
+
+    let room = client
+        .create_room(&desk_protocol::CreateRoomRequest {
+            room_id: None,
+            name: "Delegate AF Room".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: Some(bot.bot_id.clone()),
+            member_bot_ids: vec![bot.bot_id.clone()],
+            max_hops: Some(2),
+            starter_prompt: None,
+        })
+        .await
+        .expect("create room for delegate-af check");
+
+    let added_project_id = client
+        .add_project_by_path(repo_dir.to_str().expect("repo_dir utf8"))
+        .await
+        .ok()
+        .flatten();
+    let project_id = added_project_id.unwrap_or_else(|| "nonexistent-delegate-proj".to_string());
+
+    let comps_res = client.list_af_compositions(&project_id).await;
+    match comps_res {
+        Ok(list) => assert_eq!(list.project, project_id),
+        Err(desk_protocol::DeskError::HttpStatus { status, .. }) => {
+            assert!(
+                matches!(status, 400 | 404 | 409 | 501 | 503),
+                "unexpected list_af_compositions status {status}"
+            );
+        }
+        Err(other) => panic!("unexpected list_af_compositions error: {other:?}"),
+    }
+
+    let bot_outcome = client
+        .delegate_bot_af(
+            &bot.bot_id,
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Add delegate-af unit check".to_string(),
+                project_id: project_id.clone(),
+                composition: None,
+                conversation_id: bot.conversation_id.clone(),
+            },
+        )
+        .await
+        .expect("delegate_bot_af should decode cleanly");
+    match bot_outcome {
+        desk_protocol::DelegateAfOutcome::Delegated { .. }
+        | desk_protocol::DelegateAfOutcome::NotDelegated { .. } => {}
+        desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
+            assert!(
+                status != 500
+                    && (status != 404
+                        || matches!(code.as_deref(), Some("not_found" | "project_not_found"))),
+                "unexpected delegate_bot_af refusal: status={status} code={code:?}"
+            );
+        }
+    }
+
+    let room_outcome = client
+        .delegate_room_af(
+            &room.room_id,
+            &desk_protocol::RoomDelegateAfRequest {
+                task: "Add room delegate-af check".to_string(),
+                project_id: project_id.clone(),
+                composition: None,
+                bot_id: Some(bot.bot_id.clone()),
+            },
+        )
+        .await
+        .expect("delegate_room_af should decode cleanly");
+    match room_outcome {
+        desk_protocol::DelegateAfOutcome::Delegated { .. }
+        | desk_protocol::DelegateAfOutcome::NotDelegated { .. } => {}
+        desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
+            assert!(
+                status != 500
+                    && (status != 404
+                        || matches!(code.as_deref(), Some("not_found" | "project_not_found"))),
+                "unexpected delegate_room_af refusal: status={status} code={code:?}"
+            );
+        }
+    }
+
+    client
+        .archive_room(&room.room_id)
+        .await
+        .expect("archive delegate-af room");
+    let archived_outcome = client
+        .delegate_room_af(
+            &room.room_id,
+            &desk_protocol::RoomDelegateAfRequest {
+                task: "Should fail when archived".to_string(),
+                project_id,
+                composition: None,
+                bot_id: Some(bot.bot_id.clone()),
+            },
+        )
+        .await
+        .expect("archived room delegate_room_af should decode cleanly");
+    assert!(
+        matches!(
+            archived_outcome,
+            desk_protocol::DelegateAfOutcome::Refused {
+                status: 409,
+                code: Some(ref c),
+                ..
+            } if c == "room_archived"
+        ),
+        "expected room_archived refusal, got {archived_outcome:?}"
+    );
+}
+
 struct SeededServerState {
     client: DeskClient,
     capabilities: Option<Capabilities>,
@@ -1059,6 +1192,7 @@ pub fn run() {
                     network_res.is_ok(),
                     "network status must succeed independently of tailscale/probe: {network_res:?}"
                 );
+                check_delegate_af_real_server(&client_for_perf, &export_root).await;
             });
 
             let replacement_client = DeskClient::new(

@@ -1301,6 +1301,7 @@ pub struct BotListItemView {
     pub role: String,
     pub origin_template_id: Option<String>,
     pub conversation_id: Option<String>,
+    pub project_id: Option<String>,
     pub avatar_seed: Option<String>,
     pub exec_host_id: Option<String>,
     pub state: String,
@@ -1333,6 +1334,7 @@ impl BotListItemView {
             role: bot.role,
             origin_template_id: bot.origin_template_id,
             conversation_id: bot.conversation_id,
+            project_id: bot.project_id,
             avatar_seed: bot.avatar_seed,
             exec_host_id: bot.exec_host_id,
             state: bot.state,
@@ -3222,6 +3224,10 @@ pub struct BotsPane {
     pub on_install_bot_skill_release:
         Option<Arc<dyn Fn(String, desk_protocol::InstallBotSkillReleaseRequest) + Send + Sync>>,
     skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState,
+    pub on_load_delegate_compositions: Option<LoadDelegateCompositionsHandler>,
+    pub on_delegate_bot_af: Option<DelegateBotAfHandler>,
+    pub on_delegate_room_af: Option<DelegateRoomAfHandler>,
+    pub(crate) delegate_af: crate::bot_delegate_af::DelegateAfState,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
     pub on_remove_bot_tone: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_open_room_workspace: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -3229,6 +3235,21 @@ pub struct BotsPane {
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
     pub genui_layout_probe: Option<GenUiLayoutProbe>,
+}
+
+pub type LoadDelegateCompositionsHandler = Arc<dyn Fn(u64, u64, String) + Send + Sync>;
+pub type DelegateBotAfHandler =
+    Arc<dyn Fn(u64, u64, String, desk_protocol::BotDelegateAfRequest) + Send + Sync>;
+pub type DelegateRoomAfHandler =
+    Arc<dyn Fn(u64, u64, String, desk_protocol::RoomDelegateAfRequest) + Send + Sync>;
+type DelegateAfSubmitFn = Arc<dyn Fn(&mut BotsPane, &mut Context<BotsPane>) + Send + Sync>;
+
+struct DelegateAfPanelArgs {
+    panel_id: &'static str,
+    disabled_reason: Option<&'static str>,
+    eff_project: Option<String>,
+    room_members: Option<Vec<String>>,
+    on_submit: DelegateAfSubmitFn,
 }
 
 pub type LayoutProbe = std::sync::Arc<
@@ -3469,6 +3490,10 @@ impl BotsPane {
             on_unpin_bot_skill: None,
             on_install_bot_skill_release: None,
             skill_release_form: crate::bot_skill_release::BotSkillReleaseFormState::default(),
+            on_load_delegate_compositions: None,
+            on_delegate_bot_af: None,
+            on_delegate_room_af: None,
+            delegate_af: crate::bot_delegate_af::DelegateAfState::default(),
             on_upload_bot_tone: None,
             on_remove_bot_tone: None,
             on_open_room_workspace: None,
@@ -4856,6 +4881,9 @@ impl BotsPane {
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
         self.close_composer_tools();
         self.skill_release_form.clear_focus();
+        self.delegate_af.on_target_switched(Some(
+            crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot_id.clone()),
+        ));
         let prev_selected = self.selection.selected_bot_id_owned();
         let changed = self.selection.active_room_id().is_some()
             || self.selection.selected_bot_id() != Some(bot_id.as_str());
@@ -5636,6 +5664,15 @@ impl BotsPane {
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
         self.close_composer_tools();
         self.skill_release_form.clear_focus();
+        let next_delegate_target = room_id
+            .as_ref()
+            .map(|rid| crate::bot_delegate_af::DelegateAfTargetKey::Room(rid.clone()))
+            .or_else(|| {
+                self.selection
+                    .selected_bot_id_owned()
+                    .map(crate::bot_delegate_af::DelegateAfTargetKey::Bot)
+            });
+        self.delegate_af.on_target_switched(next_delegate_target);
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.close_room_members_editor();
@@ -6813,6 +6850,185 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn sync_delegate_af_projects(
+        &mut self,
+        projects: Vec<crate::bot_delegate_af::DelegateAfProjectOption>,
+        cx: &mut Context<Self>,
+    ) {
+        self.delegate_af.sync_projects(projects);
+        cx.notify();
+    }
+
+    pub fn sync_delegate_af_connection(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.delegate_af.sync_connection_generation(generation) {
+            cx.notify();
+        }
+    }
+
+    pub fn apply_delegate_af_compositions(
+        &mut self,
+        connection: u64,
+        request: u64,
+        project_id: &str,
+        result: Result<desk_protocol::AfCompositionListResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .delegate_af
+            .apply_compositions_result(connection, request, project_id, result)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn apply_delegate_af_result(
+        &mut self,
+        connection: u64,
+        request: u64,
+        target_is_room: bool,
+        target_id: &str,
+        result: Result<desk_protocol::DelegateAfOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_key = if target_is_room {
+            crate::bot_delegate_af::DelegateAfTargetKey::Room(target_id.to_string())
+        } else {
+            crate::bot_delegate_af::DelegateAfTargetKey::Bot(target_id.to_string())
+        };
+        if self
+            .delegate_af
+            .apply_submit_result(connection, request, &target_key, result)
+        {
+            cx.notify();
+        }
+    }
+
+    fn toggle_delegate_af_for_bot(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
+        self.skill_release_form.clear_focus();
+        self.search_focused = false;
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot.bot_id.clone());
+        let load = self
+            .delegate_af
+            .toggle_open(target, bot.project_id.as_deref());
+        if let Some((project_id, req_gen)) = load
+            && let Some(on_load) = self.on_load_delegate_compositions.clone()
+        {
+            on_load(self.delegate_af.connection_gen, req_gen, project_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_delegate_af_for_room(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        self.skill_release_form.clear_focus();
+        self.search_focused = false;
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Room(room_id.to_string());
+        let load = self.delegate_af.toggle_open(target, None);
+        if let Some((project_id, req_gen)) = load
+            && let Some(on_load) = self.on_load_delegate_compositions.clone()
+        {
+            on_load(self.delegate_af.connection_gen, req_gen, project_id);
+        }
+        cx.notify();
+    }
+
+    fn select_delegate_af_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if let Some((pid, req_gen)) = self.delegate_af.select_project(project_id)
+            && let Some(on_load) = self.on_load_delegate_compositions.clone()
+        {
+            on_load(self.delegate_af.connection_gen, req_gen, pid);
+        }
+        cx.notify();
+    }
+
+    fn delegate_af_gate(&self) -> crate::bot_delegate_af::DelegateAfGate {
+        crate::bot_delegate_af::DelegateAfGate {
+            connected: self.connected,
+            read_only: self.read_only_send,
+            scope_unverified: self.scope_is_unverified(),
+            host_mode: self.host_mode,
+            estop_active: self.estop_active,
+            has_projects: !self.delegate_af.projects.is_empty(),
+            english: self.english,
+        }
+    }
+
+    fn submit_delegate_af_for_bot(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
+        let disabled =
+            crate::bot_delegate_af::disabled_reason_for_bot(&self.delegate_af_gate(), &bot.state)
+                .is_some();
+        let eff_project = self
+            .delegate_af
+            .effective_project_id(bot.project_id.as_deref());
+        if !self
+            .delegate_af
+            .can_submit(disabled, eff_project.as_deref())
+        {
+            return;
+        }
+        let conv_id = self
+            .active_conversation_id(&bot.bot_id)
+            .map(str::to_string)
+            .or_else(|| bot.conversation_id.clone());
+        let Some(req) = self
+            .delegate_af
+            .build_bot_request(bot.project_id.as_deref(), conv_id.as_deref())
+        else {
+            return;
+        };
+        let Some(on_submit) = self.on_delegate_bot_af.clone() else {
+            self.delegate_af.error_target_key = Some(
+                crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot.bot_id.clone()),
+            );
+            self.delegate_af.error_message = Some(if self.english {
+                "Delegate action is not connected.".to_string()
+            } else {
+                "코딩 맡기기 기능이 연결되지 않았어요.".to_string()
+            });
+            cx.notify();
+            return;
+        };
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot.bot_id.clone());
+        let (conn_gen, submit_gen) = self.delegate_af.begin_submit(target);
+        on_submit(conn_gen, submit_gen, bot.bot_id.clone(), req);
+        cx.notify();
+    }
+
+    fn submit_delegate_af_for_room(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
+        let members = room.member_bot_ids();
+        let disabled = crate::bot_delegate_af::disabled_reason_for_room(
+            &self.delegate_af_gate(),
+            &room.state,
+            !members.is_empty(),
+        )
+        .is_some();
+        let eff_project = self.delegate_af.effective_project_id(None);
+        if !self
+            .delegate_af
+            .can_submit(disabled, eff_project.as_deref())
+        {
+            return;
+        }
+        let Some(req) = self.delegate_af.build_room_request(&members) else {
+            return;
+        };
+        let Some(on_submit) = self.on_delegate_room_af.clone() else {
+            self.delegate_af.error_target_key = Some(
+                crate::bot_delegate_af::DelegateAfTargetKey::Room(room.room_id.clone()),
+            );
+            self.delegate_af.error_message = Some(if self.english {
+                "Delegate action is not connected.".to_string()
+            } else {
+                "코딩 맡기기 기능이 연결되지 않았어요.".to_string()
+            });
+            cx.notify();
+            return;
+        };
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Room(room.room_id.clone());
+        let (conn_gen, submit_gen) = self.delegate_af.begin_submit(target);
+        on_submit(conn_gen, submit_gen, room.room_id.clone(), req);
+        cx.notify();
+    }
+
     fn submit_bot_skill_release(&mut self, bot_id: String, cx: &mut Context<Self>) {
         if self.skill_release_form.busy {
             return;
@@ -7312,6 +7528,9 @@ impl BotsPane {
         self.read_only_send = false;
         self.pending_card_submit = None;
         self.busy = false;
+        self.delegate_af.clear_focus();
+        self.delegate_af.submitting = false;
+        self.delegate_af.compositions_loading = false;
         self.upgrading_template_bot_ids.clear();
         self.updating_execution_modes.clear();
         self.room_members_saving_requests.clear();
@@ -8504,6 +8723,7 @@ impl BotsPane {
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_release_form.clear_focus();
+        self.delegate_af.clear_focus();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -8513,6 +8733,13 @@ impl BotsPane {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if let Some(buf) = self.delegate_af.active_buffer_mut() {
+            if let Some(text) = item.text() {
+                buf.replace_text_in_range(None, &text);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(buf) = self.skill_release_form.active_buffer_mut() {
             if let Some(text) = item.text() {
                 buf.replace_text_in_range(None, &text.replace('\n', " "));
@@ -8554,7 +8781,9 @@ impl BotsPane {
     }
 
     fn active_composer(&self) -> &ComposerBuffer {
-        if let Some(buf) = self.skill_release_form.active_buffer() {
+        if let Some(buf) = self.delegate_af.active_buffer() {
+            buf
+        } else if let Some(buf) = self.skill_release_form.active_buffer() {
             buf
         } else if self.search_open && self.search_focused {
             &self.search_composer
@@ -8564,7 +8793,9 @@ impl BotsPane {
     }
 
     fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
-        if let Some(buf) = self.skill_release_form.active_buffer_mut() {
+        if let Some(buf) = self.delegate_af.active_buffer_mut() {
+            buf
+        } else if let Some(buf) = self.skill_release_form.active_buffer_mut() {
             buf
         } else if self.search_open && self.search_focused {
             &mut self.search_composer
@@ -8640,6 +8871,7 @@ impl BotsPane {
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.skill_release_form.clear_focus();
+        self.delegate_af.clear_focus();
         self.search_open = true;
         self.search_focused = true;
         CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
@@ -8662,6 +8894,7 @@ impl BotsPane {
         }
         self.context_menu = None;
         self.search_focused = false;
+        self.delegate_af.clear_focus();
         let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(None, &excerpt);
@@ -8682,6 +8915,11 @@ impl BotsPane {
             || self.selection.selected_bot_id() != Some(target_bot_id.as_str());
         self.context_menu = None;
         self.search_focused = false;
+        self.delegate_af.clear_focus();
+        let next_delegate_target = Some(crate::bot_delegate_af::DelegateAfTargetKey::Bot(
+            target_bot_id.clone(),
+        ));
+        self.delegate_af.on_target_switched(next_delegate_target);
         self.update_selection(false, |sel, _| {
             sel.set_active_room_id(None);
             sel.set_selected_bot_id(Some(target_bot_id.clone()));
@@ -8721,6 +8959,16 @@ impl BotsPane {
     }
 
     fn handle_copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.delegate_af.task_focused {
+            if let Some(selected) = self
+                .delegate_af
+                .active_buffer()
+                .and_then(ComposerBuffer::selected_text)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
+            return;
+        }
         if let Some(selected) = self.text_selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             return;
@@ -8731,6 +8979,17 @@ impl BotsPane {
     }
 
     fn handle_cut_selection(&mut self, cx: &mut Context<Self>) {
+        if self.delegate_af.task_focused {
+            if let Some(cut) = self
+                .delegate_af
+                .active_buffer_mut()
+                .and_then(ComposerBuffer::cut_selected)
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                cx.notify();
+            }
+            return;
+        }
         if self.text_selection.borrow().has_selection() {
             return;
         }
@@ -9482,6 +9741,117 @@ impl BotsPane {
             return;
         }
         let ks = &event.keystroke;
+        if self.delegate_af.task_focused {
+            if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+                match ks.key.as_str() {
+                    "a" => {
+                        self.delegate_af.task_input.select_all();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "c" => {
+                        self.handle_copy_selection(cx);
+                        cx.stop_propagation();
+                    }
+                    "x" => {
+                        self.handle_cut_selection(cx);
+                        cx.stop_propagation();
+                    }
+                    "v" => {
+                        self.handle_paste(cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        if !self.delegate_af.task_input.is_composing() {
+                            if let Some(room) = self
+                                .selection
+                                .active_room_id()
+                                .and_then(|rid| self.rooms.iter().find(|r| r.room_id == rid))
+                                .cloned()
+                            {
+                                self.submit_delegate_af_for_room(&room, cx);
+                            } else if let Some(bot) = self.active_bot().cloned() {
+                                self.submit_delegate_af_for_bot(&bot, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            let composing = self.delegate_af.task_input.is_composing();
+            match ks.key.as_str() {
+                "escape" => {
+                    if !composing {
+                        self.delegate_af.clear_focus();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    if !composing {
+                        self.delegate_af
+                            .task_input
+                            .replace_text_in_range(None, "\n");
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "backspace" => {
+                    if !composing {
+                        self.delegate_af.task_input.backspace();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "delete" => {
+                    if !composing {
+                        self.delegate_af.task_input.delete();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "left" => {
+                    if !composing {
+                        self.delegate_af
+                            .task_input
+                            .move_left_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    if !composing {
+                        self.delegate_af
+                            .task_input
+                            .move_right_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    if !composing {
+                        self.delegate_af
+                            .task_input
+                            .move_home_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    if !composing {
+                        self.delegate_af
+                            .task_input
+                            .move_end_with_select(ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(focused_field) = self.skill_release_form.focused {
             if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
                 match ks.key.as_str() {
@@ -9533,62 +9903,48 @@ impl BotsPane {
                     cx.stop_propagation();
                 }
                 "enter" => {
-                    if !composing
-                        && let Some(bot_id) = self.selection.selected_bot_id_owned()
-                    {
+                    if !composing && let Some(bot_id) = self.selection.selected_bot_id_owned() {
                         self.submit_bot_skill_release(bot_id, cx);
                     }
                     cx.stop_propagation();
                 }
                 "backspace" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.backspace();
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "delete" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.delete();
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "left" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.move_left_with_select(ks.modifiers.shift);
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "right" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.move_right_with_select(ks.modifiers.shift);
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "home" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.move_home_with_select(ks.modifiers.shift);
                         cx.notify();
                     }
                     cx.stop_propagation();
                 }
                 "end" => {
-                    if !composing
-                        && let Some(buf) = self.skill_release_form.active_buffer_mut()
-                    {
+                    if !composing && let Some(buf) = self.skill_release_form.active_buffer_mut() {
                         buf.move_end_with_select(ks.modifiers.shift);
                         cx.notify();
                     }
@@ -9966,6 +10322,7 @@ impl BotsPane {
         self.context_menu = None;
         self.search_focused = false;
         self.skill_release_form.clear_focus();
+        self.delegate_af.clear_focus();
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -10025,6 +10382,11 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buf) = self.delegate_af.active_buffer_mut() {
+            buf.replace_text_in_range(range_utf16, text);
+            cx.notify();
+            return;
+        }
         if let Some(buf) = self.skill_release_form.active_buffer_mut() {
             buf.replace_text_in_range(range_utf16, &text.replace('\n', " "));
             cx.notify();
@@ -10057,6 +10419,11 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(buf) = self.delegate_af.active_buffer_mut() {
+            buf.replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
+            cx.notify();
+            return;
+        }
         if let Some(buf) = self.skill_release_form.active_buffer_mut() {
             buf.replace_and_mark_text_in_range(
                 range_utf16,
@@ -10096,6 +10463,14 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.delegate_af.task_focused {
+            let base = self.delegate_af.task_bounds.unwrap_or(element_bounds);
+            let x = self.delegate_af.task_caret_x.unwrap_or_else(|| base.left());
+            return Some(Bounds::new(
+                gpui::point(x, base.top()),
+                size(px(space::S3U), px(space::legacy::PX18)),
+            ));
+        }
         if self.search_open && self.search_focused {
             let base = self.search_bounds.unwrap_or(element_bounds);
             let x = self.search_caret_x.unwrap_or_else(|| base.left());
@@ -10123,7 +10498,7 @@ impl EntityInputHandler for BotsPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if self.search_open && self.search_focused {
+        if (self.search_open && self.search_focused) || self.delegate_af.task_focused {
             return None;
         }
         let utf8 = self.composer_hit_test_utf8(point);
@@ -10334,7 +10709,11 @@ impl gpui::Element for BotsComposerInputHook {
         cx: &mut App,
     ) {
         let skill_form_focused = self.pane.read(cx).skill_release_form.focused.is_some();
-        if (!self.disabled || skill_form_focused) && !self.pane.read(cx).search_focused {
+        let delegate_focused = self.pane.read(cx).delegate_af.task_focused;
+        if (!self.disabled || skill_form_focused)
+            && !self.pane.read(cx).search_focused
+            && !delegate_focused
+        {
             let focus_handle = self.pane.read(cx).focus_handle.clone();
             window.handle_input(
                 &focus_handle,
@@ -10362,6 +10741,7 @@ impl gpui::Element for BotsComposerInputHook {
                 pane.room_reply_picker_open = false;
                 pane.search_focused = false;
                 pane.skill_release_form.clear_focus();
+                pane.delegate_af.clear_focus();
                 pane.text_selection.borrow_mut().clear();
                 if !disabled_down {
                     let offset = pane.composer_hit_test_utf8(event.position);
@@ -10477,6 +10857,162 @@ impl gpui::Element for BotsComposerInputHook {
                 }
             },
         );
+    }
+}
+
+struct BotsDelegateTaskInputHook {
+    pane: Entity<BotsPane>,
+    palette: &'static ThemePalette,
+    text: String,
+    placeholder: SharedString,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    focused: bool,
+    caret_visible: bool,
+}
+
+impl IntoElement for BotsDelegateTaskInputHook {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for BotsDelegateTaskInputHook {
+    type RequestLayoutState = ();
+    type PrepaintState = (Rc<Vec<WrappedLine>>, Pixels, Point<Pixels>);
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(space::S9U).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
+            self.placeholder.clone()
+        } else {
+            self.text.clone().into()
+        };
+        let runs = build_composer_text_runs(
+            display.len(),
+            is_placeholder,
+            self.marked.as_ref(),
+            self.palette,
+            false,
+        );
+        let wrap_width = (bounds.size.width - px(space::S2U)).max(px(space::S8U));
+        let shaped = window
+            .text_system()
+            .shape_text(display, px(type_scale::XS2), &runs, Some(wrap_width), None)
+            .unwrap_or_default();
+        let lines = Rc::new(shaped.into_iter().collect::<Vec<_>>());
+        let line_height = px(type_scale::LH_XS2 + space::S0_5U);
+        let cursor_utf8 = if is_placeholder {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_pos = compute_wrapped_caret(
+            &self.text,
+            cursor_utf8,
+            lines.as_slice(),
+            gpui::point(
+                bounds.left() + px(space::S1U),
+                bounds.top() + px(space::S1U),
+            ),
+            line_height,
+        );
+        self.pane.update(cx, |pane, _| {
+            pane.delegate_af.task_bounds = Some(bounds);
+            pane.delegate_af.task_caret_x = Some(caret_pos.x);
+        });
+        (lines, line_height, caret_pos)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.focused {
+            let focus_handle = self.pane.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.pane.clone()),
+                cx,
+            );
+        }
+        let (lines, line_height, caret_pos) = prepaint;
+        let origin = gpui::point(
+            bounds.left() + px(space::S1U),
+            bounds.top() + px(space::S1U),
+        );
+        let wrap_width = (bounds.size.width - px(space::S2U)).max(px(space::S8U));
+        if !self.text.is_empty() && !self.selected.is_empty() {
+            paint_wrapped_selection(
+                &self.text,
+                &self.selected,
+                lines.as_slice(),
+                origin.x,
+                origin.y,
+                wrap_width,
+                *line_height,
+                selection_highlight_color(self.palette.mode),
+                window,
+            );
+        }
+        let mut y = origin.y;
+        for line in lines.iter() {
+            let _ = line.paint(
+                gpui::point(origin.x, y),
+                *line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            y += *line_height;
+        }
+        if self.caret_visible {
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    *caret_pos,
+                    size(px(space::legacy::PX1_5), px(type_scale::LH_XS2)),
+                ),
+                rgb(self.palette.term_cursor),
+            ));
+        }
     }
 }
 
@@ -11402,6 +11938,10 @@ impl BotsPane {
             .overflow_hidden()
             .child(self.render_bot_hero_header(bot, runs, liveness, palette, cx));
 
+        if let Some(panel) = self.render_delegate_af_panel_for_bot(bot, palette, cx) {
+            col = col.child(panel);
+        }
+
         if let Some(session) = self.active_computer_session(&bot.bot_id).cloned()
             && let Some(model) = build_computer_control_banner(&session)
         {
@@ -11435,6 +11975,561 @@ impl BotsPane {
             palette,
             cx,
         ))
+    }
+
+    fn render_delegate_af_panel_for_bot(
+        &self,
+        bot: &BotListItemView,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot.bot_id.clone());
+        if !self.delegate_af.open || self.delegate_af.target_key.as_ref() != Some(&target) {
+            return None;
+        }
+        let disabled_reason =
+            crate::bot_delegate_af::disabled_reason_for_bot(&self.delegate_af_gate(), &bot.state);
+        let eff_project = self
+            .delegate_af
+            .effective_project_id(bot.project_id.as_deref());
+        let bot_submit = bot.clone();
+        Some(self.render_delegate_af_panel_body(
+            DelegateAfPanelArgs {
+                panel_id: "bot-delegate-af-panel",
+                disabled_reason,
+                eff_project,
+                room_members: None,
+                on_submit: Arc::new(move |this, cx| {
+                    this.submit_delegate_af_for_bot(&bot_submit, cx);
+                }),
+            },
+            palette,
+            cx,
+        ))
+    }
+
+    fn render_delegate_af_panel_for_room(
+        &self,
+        room: &RoomSummary,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let target = crate::bot_delegate_af::DelegateAfTargetKey::Room(room.room_id.clone());
+        if !self.delegate_af.open || self.delegate_af.target_key.as_ref() != Some(&target) {
+            return None;
+        }
+        let member_ids = room.member_bot_ids();
+        let disabled_reason = crate::bot_delegate_af::disabled_reason_for_room(
+            &self.delegate_af_gate(),
+            &room.state,
+            !member_ids.is_empty(),
+        );
+        let eff_project = self.delegate_af.effective_project_id(None);
+        let room_submit = room.clone();
+        Some(self.render_delegate_af_panel_body(
+            DelegateAfPanelArgs {
+                panel_id: "room-delegate-af-panel",
+                disabled_reason,
+                eff_project,
+                room_members: Some(member_ids),
+                on_submit: Arc::new(move |this, cx| {
+                    this.submit_delegate_af_for_room(&room_submit, cx);
+                }),
+            },
+            palette,
+            cx,
+        ))
+    }
+
+    fn render_delegate_af_panel_body(
+        &self,
+        args: DelegateAfPanelArgs,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let DelegateAfPanelArgs {
+            panel_id,
+            disabled_reason,
+            eff_project,
+            room_members,
+            on_submit,
+        } = args;
+        let english = self.english;
+        let is_disabled = disabled_reason.is_some();
+        let can_submit = self
+            .delegate_af
+            .can_submit(is_disabled, eff_project.as_deref());
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let title = if english {
+            "Delegate coding run"
+        } else {
+            "코딩 작업 맡기기"
+        };
+        let task_placeholder: SharedString = if english {
+            "Describe the coding task (Cmd+Enter to submit)".into()
+        } else {
+            "맡길 코딩 작업을 적어 주세요 (Cmd+Enter 제출)".into()
+        };
+        let task_focused = self.delegate_af.task_focused;
+        let pane_entity = cx.entity().clone();
+
+        let mut panel = div()
+            .id(panel_id)
+            .w_full()
+            .px(px(space::S5U))
+            .py(px(space::S3U))
+            .bg(rgb(palette.s1))
+            .border_b_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("delegate-af-close-btn")
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.delegate_af.close();
+                                cx.notify();
+                            }))
+                            .child(if english { "Close" } else { "닫기" }),
+                    ),
+            );
+
+        if let Some(reason) = disabled_reason {
+            panel = panel.child(
+                div()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(danger_fg)
+                    .child(reason),
+            );
+        }
+
+        panel = panel.child(
+            div()
+                .id("delegate-af-task-input")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(if task_focused {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.search_focused = false;
+                        this.skill_release_form.clear_focus();
+                        this.delegate_af.task_focused = true;
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }),
+                )
+                .child(BotsDelegateTaskInputHook {
+                    pane: pane_entity,
+                    palette,
+                    text: self.delegate_af.task_input.text().to_string(),
+                    placeholder: task_placeholder,
+                    selected: self.delegate_af.task_input.selected_range(),
+                    marked: self.delegate_af.task_input.marked_range(),
+                    focused: task_focused,
+                    caret_visible: task_focused,
+                }),
+        );
+
+        let mut project_row = render_wrap_row_tight();
+        for (ix, project) in self.delegate_af.projects.iter().enumerate() {
+            let pid = project.id.clone();
+            let active = eff_project.as_deref() == Some(pid.as_str());
+            project_row = project_row.child(
+                div()
+                    .id(("delegate-af-project", ix))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS3))
+                    .text_color(if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .when(!self.delegate_af.submitting, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_delegate_af_project(pid.clone(), cx);
+                            }))
+                    })
+                    .child(project.name.clone()),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(if english { "Project" } else { "프로젝트" }),
+                )
+                .child(if self.delegate_af.projects.is_empty() {
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg4))
+                        .child(if english {
+                            "No projects available."
+                        } else {
+                            "선택할 프로젝트가 없어요."
+                        })
+                } else {
+                    project_row
+                }),
+        );
+
+        let mut comp_row = render_wrap_row_tight();
+        let default_active = self.delegate_af.chosen_composition.is_none();
+        comp_row = comp_row.child(
+            div()
+                .id("delegate-af-composition-default")
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .bg(if default_active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if default_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(type_scale::XS3))
+                .text_color(if default_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .when(!self.delegate_af.submitting, |d| {
+                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                        this.delegate_af.select_composition(None);
+                        cx.notify();
+                    }))
+                })
+                .child(if english {
+                    "Default (server)"
+                } else {
+                    "기본 (서버 설정)"
+                }),
+        );
+        for (ix, item) in self.delegate_af.compositions.iter().enumerate() {
+            let selector = item.selector.clone();
+            let selectable = item.is_selectable();
+            let active = self.delegate_af.chosen_composition.as_deref() == Some(selector.as_str());
+            comp_row = comp_row.child(
+                div()
+                    .id(("delegate-af-composition", ix))
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS3))
+                    .text_color(if !selectable {
+                        rgb(palette.fg4)
+                    } else if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .when(selectable && !self.delegate_af.submitting, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delegate_af.select_composition(Some(selector.clone()));
+                                cx.notify();
+                            }))
+                    })
+                    .child(item.label.clone()),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(if english {
+                            "Composition"
+                        } else {
+                            "작업 구성"
+                        }),
+                )
+                .child(if self.delegate_af.compositions_loading {
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg4))
+                        .child(if english {
+                            "Loading compositions..."
+                        } else {
+                            "작업 구성 불러오는 중…"
+                        })
+                } else {
+                    comp_row
+                }),
+        );
+        if let Some(err) = self.delegate_af.compositions_error.as_deref() {
+            panel = panel.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(danger_fg)
+                    .child(if english {
+                        format!("Failed to load compositions: {err}")
+                    } else {
+                        format!("작업 구성을 불러오지 못했어요: {err}")
+                    }),
+            );
+        }
+
+        if let Some(members) = room_members {
+            let mut member_row = render_wrap_row_tight();
+            let auto_active = self.delegate_af.effective_room_bot_id(&members).is_none();
+            member_row = member_row.child(
+                div()
+                    .id("delegate-af-room-bot-auto")
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if auto_active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if auto_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS3))
+                    .text_color(if auto_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.delegate_af.select_room_bot(None, &[]);
+                        cx.notify();
+                    }))
+                    .child(if english {
+                        "Auto (first member)"
+                    } else {
+                        "자동 (첫 멤버)"
+                    }),
+            );
+            for (ix, mid) in members.iter().enumerate() {
+                let members_copy = members.clone();
+                let bot_id = mid.clone();
+                let active = self.delegate_af.effective_room_bot_id(&members).as_deref()
+                    == Some(bot_id.as_str());
+                let label = self
+                    .bots
+                    .iter()
+                    .find(|b| b.bot_id == bot_id)
+                    .map(|b| display_bot_title(b).to_string())
+                    .unwrap_or_else(|| bot_id.clone());
+                member_row = member_row.child(
+                    div()
+                        .id(("delegate-af-room-bot", ix))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if active {
+                            rgb(palette.s3)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .text_color(if active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delegate_af
+                                .select_room_bot(Some(bot_id.clone()), &members_copy);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .child(if english { "Member bot" } else { "담당 봇" }),
+                    )
+                    .child(member_row),
+            );
+        }
+
+        if let Some((tone, msg)) = self.delegate_af.format_status(english) {
+            let (fg, bg, bdr) = match tone {
+                crate::bot_delegate_af::DelegateAfTone::Success => (
+                    rgb(palette.done),
+                    palette.tint_bg(palette.done),
+                    rgba(palette.line2),
+                ),
+                crate::bot_delegate_af::DelegateAfTone::Warning => (
+                    rgb(palette.needs),
+                    palette.tint_bg(palette.needs),
+                    rgba(palette.line2),
+                ),
+                crate::bot_delegate_af::DelegateAfTone::Error => {
+                    (danger_fg, danger_bg, danger_border)
+                }
+            };
+            panel = panel.child(
+                div()
+                    .id("delegate-af-status")
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(bdr)
+                    .text_size(px(type_scale::XS3))
+                    .text_color(fg)
+                    .child(msg),
+            );
+        }
+
+        let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
+        panel = panel.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .id("delegate-af-cancel-btn")
+                        .px(px(space::S3U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.delegate_af.close();
+                            cx.notify();
+                        }))
+                        .child(if english { "Cancel" } else { "취소" }),
+                )
+                .child(
+                    div()
+                        .id("delegate-af-submit-btn")
+                        .px(px(space::S3U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(submit_bg)
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(submit_fg)
+                        .when(can_submit, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    on_submit(this, cx);
+                                }))
+                        })
+                        .child(if self.delegate_af.submitting {
+                            if english {
+                                "Submitting..."
+                            } else {
+                                "맡기는 중…"
+                            }
+                        } else if english {
+                            "Delegate"
+                        } else {
+                            "맡기기"
+                        }),
+                ),
+        );
+        panel
     }
 
     fn render_bot_hero_header(
@@ -11593,6 +12688,25 @@ impl BotsPane {
         let outdated_template_count = outdated_template_bots(&self.bots).len();
         let upgrading_templates = !self.upgrading_template_bot_ids.is_empty();
 
+        let bot_for_delegate = bot.clone();
+        let delegate_target_key =
+            crate::bot_delegate_af::DelegateAfTargetKey::Bot(bot.bot_id.clone());
+        let delegate_open = self.delegate_af.open
+            && self.delegate_af.target_key.as_ref() == Some(&delegate_target_key);
+        let delegate_disabled_reason =
+            crate::bot_delegate_af::disabled_reason_for_bot(&self.delegate_af_gate(), &bot.state);
+        let delegate_label = if self.english {
+            if delegate_open {
+                "Close delegation"
+            } else {
+                "Delegate coding"
+            }
+        } else if delegate_open {
+            "코딩 맡기기 닫기"
+        } else {
+            "코딩 맡기기"
+        };
+
         let actions_bar = div()
             .flex()
             .items_center()
@@ -11601,6 +12715,43 @@ impl BotsPane {
             .max_w_full()
             .gap(px(space::S2U))
             .flex_shrink_0()
+            .child(
+                div()
+                    .id("bot-delegate-af-open")
+                    .tab_index(0)
+                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(if delegate_open {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border(px(crate::theme::border::FOCUS))
+                    .border_color(if delegate_open {
+                        palette.active_border()
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+                    .flex()
+                    .items_center()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if delegate_disabled_reason.is_some() {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_delegate_af_for_bot(&bot_for_delegate, cx);
+                    }))
+                    .child(delegate_label),
+            )
             .when(
                 self.on_pages.is_some() && self.connected && !self.scope_is_unverified(),
                 |bar| {
@@ -12280,6 +13431,7 @@ impl BotsPane {
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.skill_release_form.clear_focus();
+                                    this.delegate_af.clear_focus();
                                     this.search_focused = true;
                                     CursorBlink::touch(this, |v| &mut v.search_cursor_blink, cx);
                                     this.focus_handle.focus(window);
@@ -14888,6 +16040,65 @@ impl BotsPane {
                     .child(format!("멤버 ({})", member_ids.len())),
             );
         }
+        let room_delegate_target_key =
+            crate::bot_delegate_af::DelegateAfTargetKey::Room(room.room_id.clone());
+        let room_delegate_open = self.delegate_af.open
+            && self.delegate_af.target_key.as_ref() == Some(&room_delegate_target_key);
+        let room_delegate_disabled_reason = crate::bot_delegate_af::disabled_reason_for_room(
+            &self.delegate_af_gate(),
+            &room.state,
+            !member_ids.is_empty(),
+        );
+        let room_delegate_id = room.room_id.clone();
+        let room_delegate_label = if self.english {
+            if room_delegate_open {
+                "Close delegation"
+            } else {
+                "Delegate coding"
+            }
+        } else if room_delegate_open {
+            "코딩 맡기기 닫기"
+        } else {
+            "코딩 맡기기"
+        };
+        controls = controls.child(
+            div()
+                .id("room-delegate-af-open")
+                .tab_index(0)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .bg(if room_delegate_open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border(px(crate::theme::border::FOCUS))
+                .border_color(if room_delegate_open {
+                    palette.active_border()
+                } else {
+                    crate::theme::transparent()
+                })
+                .focus(|s| s.border_color(rgb(palette.ring)))
+                .flex()
+                .items_center()
+                .text_color(if room_delegate_disabled_reason.is_some() {
+                    rgb(palette.fg4)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_delegate_af_for_room(&room_delegate_id, cx);
+                }))
+                .child(room_delegate_label),
+        );
         let on_archive = self.callbacks.on_archive_room.clone();
         let archive_room_id = room.room_id.clone();
         let can_archive = self.connected;
@@ -15056,6 +16267,10 @@ impl BotsPane {
                     .child(controls),
             )
             .child(member_pills);
+
+        if let Some(panel) = self.render_delegate_af_panel_for_room(room, palette, cx) {
+            header = header.child(panel);
+        }
 
         if editor_open {
             let is_saving_members =
@@ -17271,6 +18486,7 @@ impl BotsPane {
                     if !this.skill_release_form.open {
                         this.skill_release_form.clear_focus();
                     }
+                    this.delegate_af.clear_focus();
                     cx.notify();
                 }))
                 .child(if release_open {
@@ -17320,6 +18536,7 @@ impl BotsPane {
                         .cursor_text()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search_focused = false;
+                            this.delegate_af.clear_focus();
                             this.skill_release_form.focused =
                                 Some(crate::bot_skill_release::BotSkillReleaseField::Id);
                             this.focus_handle.focus(window);
@@ -17351,6 +18568,7 @@ impl BotsPane {
                         .cursor_text()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search_focused = false;
+                            this.delegate_af.clear_focus();
                             this.skill_release_form.focused =
                                 Some(crate::bot_skill_release::BotSkillReleaseField::Version);
                             this.focus_handle.focus(window);
@@ -17382,6 +18600,7 @@ impl BotsPane {
                         .cursor_text()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search_focused = false;
+                            this.delegate_af.clear_focus();
                             this.skill_release_form.focused =
                                 Some(crate::bot_skill_release::BotSkillReleaseField::Sha256);
                             this.focus_handle.focus(window);
@@ -17436,11 +18655,7 @@ impl BotsPane {
                             rgba(palette.line)
                         })
                         .text_size(px(type_scale::XS3))
-                        .text_color(if *is_err {
-                            danger_fg
-                        } else {
-                            rgb(palette.fg2)
-                        })
+                        .text_color(if *is_err { danger_fg } else { rgb(palette.fg2) })
                         .child(msg.clone()),
                 );
             }
@@ -24257,6 +25472,7 @@ mod tests {
             role: role.to_string(),
             origin_template_id: origin_template_id.map(str::to_string),
             conversation_id: Some(format!("conv-{bot_id}")),
+            project_id: None,
             avatar_seed: None,
             exec_host_id: None,
             state: state.to_string(),
@@ -25614,6 +26830,7 @@ mod tests {
             role: "research".to_string(),
             origin_template_id: None,
             conversation_id: Some(format!("conv-{id}")),
+            project_id: None,
             avatar_seed: None,
             exec_host_id: None,
             state: "active".to_string(),
@@ -29869,5 +31086,47 @@ mod bot_tone_picker_tests {
 
         form.clear_focus();
         assert!(form.active_buffer_mut().is_none());
+    }
+
+    #[test]
+    fn delegate_af_task_input_isolates_editing_and_ime_from_chat_composer() {
+        use crate::bot_delegate_af::{
+            DelegateAfProjectOption, DelegateAfState, DelegateAfTargetKey,
+        };
+        let mut chat_composer = ComposerBuffer::new();
+        chat_composer.replace_text_in_range(None, "main chat draft");
+
+        let mut delegate = DelegateAfState::default();
+        delegate.sync_projects(vec![DelegateAfProjectOption {
+            id: "proj-1".to_string(),
+            name: "Project One".to_string(),
+        }]);
+        delegate.toggle_open(DelegateAfTargetKey::Bot("bot-1".to_string()), None);
+        delegate.task_focused = true;
+        delegate
+            .active_buffer_mut()
+            .unwrap()
+            .replace_text_in_range(None, "Implement ");
+        delegate
+            .active_buffer_mut()
+            .unwrap()
+            .replace_and_mark_text_in_range(None, "기능", None);
+        delegate
+            .active_buffer_mut()
+            .unwrap()
+            .replace_text_in_range(None, "기능!");
+        assert!(delegate.active_buffer_mut().unwrap().backspace());
+        assert_eq!(delegate.task_input.text(), "Implement 기능");
+        assert_eq!(chat_composer.text(), "main chat draft");
+
+        delegate.task_input.select_all();
+        let cut = delegate.task_input.cut_selected();
+        assert_eq!(cut.as_deref(), Some("Implement 기능"));
+        assert_eq!(delegate.task_input.text(), "");
+        assert_eq!(chat_composer.text(), "main chat draft");
+
+        delegate.on_target_switched(Some(DelegateAfTargetKey::Room("room-1".to_string())));
+        assert!(!delegate.task_focused);
+        assert!(delegate.active_buffer_mut().is_none());
     }
 }
