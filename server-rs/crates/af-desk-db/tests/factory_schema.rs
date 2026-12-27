@@ -711,10 +711,7 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
             .start_project_drain(&pid, None, 1_764_892_900)
             .expect("re-drain omitting limit");
         assert_eq!(redrain_keep["drain"]["since"], started_at);
-        assert_eq!(
-            redrain_keep["drain"]["deadline"],
-            draining["drain"]["deadline"]
-        );
+        assert!(redrain_keep["drain"]["deadline"].is_null());
 
         let redrain_clear = db
             .start_project_drain(&pid, Some(None), 1_764_892_910)
@@ -755,6 +752,34 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
         .merge_factory_loop_state(&pid, "building", &serde_json::json!({ "lastError": null }))
         .expect("merge preserves draining");
     assert_eq!(merged["state"], "draining");
+
+    let probed = db
+        .record_factory_idle_probe(&pid, "tick")
+        .expect("idle probe preserves draining");
+    assert_eq!(probed["state"], "draining");
+
+    let paused = db
+        .merge_factory_loop_state(
+            &pid,
+            "paused",
+            &serde_json::json!({ "pausedReason": "failures" }),
+        )
+        .expect("merge preserves paused while draining");
+    assert_eq!(paused["state"], "paused");
+
+    let probed_paused = db
+        .record_factory_idle_probe(&pid, "tick")
+        .expect("idle probe preserves paused while draining");
+    assert_eq!(probed_paused["state"], "paused");
+
+    let stopped_transient = db
+        .merge_factory_loop_state(&pid, "stopped", &serde_json::json!({ "reason": "estop" }))
+        .expect("transient stop keeps drain json");
+    assert_eq!(stopped_transient["state"], "stopped");
+    let stopped_state = db.get_factory_project_state(&pid).expect("stopped state");
+    assert_eq!(stopped_state["loop"]["state"], "stopped");
+    assert!(stopped_state["drain"].is_null());
+    assert!(db.is_project_draining(&pid).expect("persisted drain kept"));
 
     let resumed = db
         .resume_project_factory(&pid)
@@ -798,6 +823,105 @@ fn factory_project_drain_persists_across_reopen_and_transitions_atomically() {
     assert!(!db.is_project_draining(&pid).expect("expired drain cleared"));
     assert!(db.get_project(&pid).expect("project").kill_switch);
     assert!(!in_flight_id.is_empty());
+
+    let (non_factory_proj, _) = db
+        .create_project(&serde_json::json!({
+            "name": "Manual Proj",
+            "path": "/tmp/manual-drain-proj"
+        }))
+        .expect("create manual project");
+    let manual_err = db
+        .start_project_drain(&non_factory_proj.id, None, 1_764_892_800)
+        .expect_err("non-factory drain rejected");
+    assert!(matches!(
+        manual_err,
+        af_desk_db::DbError::Conflict {
+            code: "drain_unavailable",
+            ..
+        }
+    ));
+
+    let unattached_non_spec = af_factory_core::ItemState {
+        id: "unattached-non-spec".to_string(),
+        issue: af_factory_core::IssueRef {
+            repo: "acme/demo".to_string(),
+            number: 2,
+            title: "Starting build".to_string(),
+            author: "maintainer".to_string(),
+            labels: Vec::new(),
+            created_at: 1_764_892_800,
+        },
+        work_type: Some(af_factory_core::WorkType::Bug),
+        trust: Some(af_factory_core::TrustKind::Trusted),
+        last_request_id: Some("req-2".to_string()),
+        protected_touched: false,
+        retry_count: 0,
+        fix_attempts: 0,
+        revise_feedback: None,
+        previous_prs: Vec::new(),
+        previous_runs: Vec::new(),
+        spec_approval: None,
+        provider: Some("codex".to_string()),
+        post_merge: None,
+        data: af_factory_core::StageData::Building {
+            request_id: "req-2".to_string(),
+            run: None,
+        },
+    };
+    let unattached_spec_pending = af_factory_core::ItemState {
+        id: "unattached-spec-pending".to_string(),
+        spec_approval: Some(af_factory_core::SpecApprovalRecord {
+            state: af_factory_core::SpecApprovalState::Pending,
+            requested_at: Some("2026-12-05T00:00:00Z".to_string()),
+            decided_at: None,
+            by: None,
+            feedback: None,
+            rounds: 0,
+            sent_at: None,
+        }),
+        ..unattached_non_spec.clone()
+    };
+    assert!(af_desk_db::factory::is_item_in_flight_for_drain(
+        &unattached_non_spec
+    ));
+    assert!(!af_desk_db::factory::is_item_in_flight_for_drain(
+        &unattached_spec_pending
+    ));
+
+    let queued_retry = af_factory_core::ItemState {
+        id: "drain-item-1".to_string(),
+        data: af_factory_core::StageData::Queued {
+            request_id: "req-1".to_string(),
+            resume_required: false,
+        },
+        ..unattached_non_spec.clone()
+    };
+    let queued_other = af_factory_core::ItemState {
+        id: "other-item".to_string(),
+        ..queued_retry.clone()
+    };
+    let drain_ids: std::collections::BTreeSet<String> =
+        ["drain-item-1".to_string()].into_iter().collect();
+    assert!(af_desk_db::factory::is_item_in_flight_for_drain_with_ids(
+        &queued_retry,
+        &drain_ids
+    ));
+    assert!(!af_desk_db::factory::is_item_in_flight_for_drain_with_ids(
+        &queued_other,
+        &drain_ids
+    ));
+
+    db.archive_project(&pid).expect("archive");
+    let archived_err = db
+        .start_project_drain(&pid, None, 1_764_892_800)
+        .expect_err("archived drain rejected");
+    assert!(matches!(
+        archived_err,
+        af_desk_db::DbError::Conflict {
+            code: "project_archived",
+            ..
+        }
+    ));
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

@@ -492,6 +492,26 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
         assert_eq!(status, StatusCode::OK);
         assert_eq!(after, before);
     }
+    let (status, manual_drain) =
+        http_req(port, Method::POST, &stop, Some(json!({"mode": "drain"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{manual_drain}");
+    assert_eq!(manual_drain["error"]["code"], "drain_unavailable");
+    let (status, after) = http_req(port, Method::GET, &factory, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after, before);
+
+    let state = server.state();
+    let db = state.db.as_ref().expect("db");
+    db.patch_settings_json(&root.join("data"), &json!({"factory": {"enabled": true}}))
+        .expect("enable factory");
+    db.set_project_factory_mode_at(
+        id,
+        "software_factory",
+        Some(&json!({ "dailyBudgetUsd": 10.0 })),
+        1_764_892_800,
+    )
+    .expect("set software_factory");
+
     let (status, drained) = http_req(
         port,
         Method::POST,
@@ -511,10 +531,6 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
     assert_eq!(after["loop"]["state"], "stopped");
     assert!(after["drain"].is_null());
 
-    let state = server.state();
-    let db = state.db.as_ref().expect("db");
-    db.patch_settings_json(&root.join("data"), &json!({"factory": {"enabled": true}}))
-        .expect("enable factory");
     let (status, resumed) = http_req(
         port,
         Method::POST,
@@ -523,6 +539,29 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
+
+    let (status, gks_on) = http_req(
+        port,
+        Method::POST,
+        "/api/factory/kill-switch",
+        Some(json!({"active": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gks_on}");
+    let gks_rev = gks_on["revision"].as_u64().expect("global ks revision");
+    let (status, gks_drain) =
+        http_req(port, Method::POST, &stop, Some(json!({"mode": "drain"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{gks_drain}");
+    assert_eq!(gks_drain["error"]["code"], "drain_unavailable");
+    let (status, gks_off) = http_req(
+        port,
+        Method::POST,
+        "/api/factory/kill-switch",
+        Some(json!({"active": false, "expectedRevision": gks_rev})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gks_off}");
+
     let item = af_factory_core::ItemState {
         id: "http-drain-1".to_string(),
         issue: af_factory_core::IssueRef {
@@ -623,6 +662,12 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after_now["loop"]["state"], "stopped");
     assert!(after_now["drain"].is_null());
+
+    db.archive_project(id).expect("archive project");
+    let (status, archived_drain) =
+        http_req(port, Method::POST, &stop, Some(json!({"mode": "drain"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{archived_drain}");
+    assert_eq!(archived_drain["error"]["code"], "project_archived");
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(root);

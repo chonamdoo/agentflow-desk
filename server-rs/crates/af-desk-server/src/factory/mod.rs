@@ -840,6 +840,17 @@ async fn handle_project_kill_switch_post(
     }
     let pid_notify = project_id.clone();
     if body["mode"] == "drain" {
+        let flags = match read_global_factory_flags(ctx.data_dir) {
+            Ok(flags) => flags,
+            Err(err) => return ctx.db_error(err),
+        };
+        if flags.kill_switch {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "drain_unavailable",
+                "Global factory kill switch is already active",
+            );
+        }
         let drain_limit_min = body.get("drainLimitMin").map(Value::as_u64);
         let now_ts = ctx
             .state

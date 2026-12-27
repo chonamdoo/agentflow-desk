@@ -7,8 +7,8 @@ pub use af_desk_db_delivery::factory::{
     FactoryPassOutcome, FactoryRevertScan, FactoryReviewGateReportInput, FactoryTuningPatch,
     MAX_FACTORY_LESSON_CHARS, MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
     factory_learn_from_reviews_enabled, is_factory_autonomy_mode, is_item_in_flight_for_drain,
-    migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
-    parse_factory_drain,
+    is_item_in_flight_for_drain_with_ids, migrate_legacy_project_autonomy_mode_on_conn,
+    normalize_factory_autonomy_mode, parse_factory_drain,
 };
 use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
 use af_factory_core::{InboxKind, ItemEvent, ItemState};
@@ -102,6 +102,14 @@ impl DeskDb {
 
     pub fn is_project_draining(&self, project_id: &str) -> Result<bool, crate::DbError> {
         DeliveryDb(&self.handle).is_project_draining(project_id)
+    }
+
+    pub fn can_start_item_during_drain(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<bool, crate::DbError> {
+        DeliveryDb(&self.handle).can_start_item_during_drain(project_id, item_id)
     }
 
     pub fn start_project_drain(

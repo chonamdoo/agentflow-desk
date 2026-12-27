@@ -861,12 +861,28 @@ pub enum DrainCompletion {
 }
 
 pub fn is_item_in_flight_for_drain(state: &ItemState) -> bool {
+    match &state.data {
+        StageData::Building { run: Some(_), .. } => true,
+        StageData::Building { run: None, .. } => !state.is_spec_blocking_build(),
+        StageData::Verifying { .. } | StageData::Watching { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn is_item_in_flight_for_drain_with_ids(
+    state: &ItemState,
+    drain_item_ids: &BTreeSet<String>,
+) -> bool {
+    if is_item_in_flight_for_drain(state) {
+        return true;
+    }
     matches!(
         state.data,
-        StageData::Building { run: Some(_), .. }
-            | StageData::Verifying { .. }
-            | StageData::Watching { .. }
-    )
+        StageData::Queued {
+            resume_required: false,
+            ..
+        }
+    ) && drain_item_ids.contains(&state.id)
 }
 
 pub fn parse_factory_drain(raw: Option<&Value>) -> Option<FactoryDrainRecord> {
@@ -910,12 +926,18 @@ fn format_drain_ts(ts: i64) -> String {
 fn list_in_flight_drain_item_ids_on_conn(
     conn: &Connection,
     project_id: &str,
+    existing_drain_ids: Option<&BTreeSet<String>>,
 ) -> Result<Vec<String>, DbError> {
-    let mut stmt = conn.prepare(
+    let sql = if existing_drain_ids.is_some_and(|ids| !ids.is_empty()) {
+        "SELECT id, item FROM factory_items \
+         WHERE project_id = ?1 AND LOWER(stage) IN ('building', 'verifying', 'watching', 'queued') \
+         ORDER BY id ASC"
+    } else {
         "SELECT id, item FROM factory_items \
          WHERE project_id = ?1 AND LOWER(stage) IN ('building', 'verifying', 'watching') \
-         ORDER BY id ASC",
-    )?;
+         ORDER BY id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt
         .query_map([project_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -923,10 +945,14 @@ fn list_in_flight_drain_item_ids_on_conn(
         .collect::<Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
     for (id, raw_item) in rows {
-        if let Ok(state) = serde_json::from_str::<ItemState>(&raw_item)
-            && is_item_in_flight_for_drain(&state)
-        {
-            out.push(id);
+        if let Ok(state) = serde_json::from_str::<ItemState>(&raw_item) {
+            let in_flight = match existing_drain_ids {
+                Some(ids) => is_item_in_flight_for_drain_with_ids(&state, ids),
+                None => is_item_in_flight_for_drain(&state),
+            };
+            if in_flight {
+                out.push(id);
+            }
         }
     }
     Ok(out)
@@ -1851,6 +1877,29 @@ impl crate::DeliveryDb<'_> {
         self.with_conn(|conn| is_project_draining_on_conn(conn, &pid))
     }
 
+    pub fn can_start_item_during_drain(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<bool, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let row: Option<String> = conn
+                .query_row(
+                    "SELECT loop FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+                    [&pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(drain) = parse_factory_drain(parse_existing_loop_object(row).get("drain"))
+            else {
+                return Ok(true);
+            };
+            Ok(drain.item_ids.iter().any(|id| id == &iid))
+        })
+    }
+
     pub fn start_project_drain(
         &self,
         project_id: &str,
@@ -1862,23 +1911,22 @@ impl crate::DeliveryDb<'_> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let project = get_project_on_conn(tx, &pid)?;
+                let project = ensure_active_project_on_conn(tx, &pid)?;
+                if !matches!(
+                    project.autonomy_mode.as_str(),
+                    "software_factory" | "dark_factory"
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "drain_unavailable",
+                        message: "Project is not in a factory mode".to_string(),
+                    });
+                }
                 if project.kill_switch {
                     return stop_project_with_kill_switch_on_conn(
                         tx,
                         &pid,
                         &now,
                         false,
-                        on_project_paused,
-                    );
-                }
-                let in_flight_ids = list_in_flight_drain_item_ids_on_conn(tx, &pid)?;
-                if in_flight_ids.is_empty() {
-                    return stop_project_with_kill_switch_on_conn(
-                        tx,
-                        &pid,
-                        &now,
-                        true,
                         on_project_paused,
                     );
                 }
@@ -1891,6 +1939,23 @@ impl crate::DeliveryDb<'_> {
                     .optional()?;
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 let existing_drain = parse_factory_drain(loop_obj.get("drain"));
+                let existing_ids: Option<BTreeSet<String>> = existing_drain
+                    .as_ref()
+                    .map(|prev| prev.item_ids.iter().cloned().collect());
+                let in_flight_ids =
+                    list_in_flight_drain_item_ids_on_conn(tx, &pid, existing_ids.as_ref())?;
+                if in_flight_ids.is_empty() {
+                    return stop_project_with_kill_switch_on_conn(
+                        tx,
+                        &pid,
+                        &now,
+                        true,
+                        on_project_paused,
+                    );
+                }
+                let deadline = drain_limit_min.flatten().map(|mins| {
+                    format_drain_ts(now_ts.saturating_add((mins as i64).saturating_mul(60)))
+                });
                 let drain = match existing_drain {
                     Some(prev) => {
                         let mut merged_ids: BTreeSet<String> =
@@ -1898,32 +1963,17 @@ impl crate::DeliveryDb<'_> {
                         for id in &in_flight_ids {
                             merged_ids.insert(id.clone());
                         }
-                        let deadline = match drain_limit_min {
-                            None => prev.deadline,
-                            Some(None) => None,
-                            Some(Some(mins)) => Some(format_drain_ts(
-                                now_ts.saturating_add((mins as i64).saturating_mul(60)),
-                            )),
-                        };
                         FactoryDrainRecord {
                             started_at: prev.started_at,
                             item_ids: merged_ids.into_iter().collect(),
                             deadline,
                         }
                     }
-                    None => {
-                        let deadline = match drain_limit_min {
-                            Some(Some(mins)) => Some(format_drain_ts(
-                                now_ts.saturating_add((mins as i64).saturating_mul(60)),
-                            )),
-                            None | Some(None) => None,
-                        };
-                        FactoryDrainRecord {
-                            started_at: format_drain_ts(now_ts),
-                            item_ids: in_flight_ids.clone(),
-                            deadline,
-                        }
-                    }
+                    None => FactoryDrainRecord {
+                        started_at: format_drain_ts(now_ts),
+                        item_ids: in_flight_ids.clone(),
+                        deadline,
+                    },
                 };
                 let in_flight = in_flight_ids.len();
                 let drain_status = drain.status_json(in_flight);
@@ -2004,7 +2054,9 @@ impl crate::DeliveryDb<'_> {
                     )?;
                     return Ok(DrainCompletion::NotDraining);
                 }
-                let in_flight = list_in_flight_drain_item_ids_on_conn(tx, &pid)?.len();
+                let drain_ids: BTreeSet<String> = drain.item_ids.iter().cloned().collect();
+                let in_flight =
+                    list_in_flight_drain_item_ids_on_conn(tx, &pid, Some(&drain_ids))?.len();
                 let expired = drain.deadline_ts().is_some_and(|dl| now_ts >= dl);
                 if in_flight == 0 || expired {
                     let value = stop_project_with_kill_switch_on_conn(
@@ -2165,16 +2217,25 @@ impl crate::DeliveryDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let project = validate_factory_control_on_conn(tx, &pid, &act)?;
-                let (_, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
                 let loop_obj = parse_existing_loop_object(existing_loop);
                 let worker = extract_worker_status(Some(&loop_obj));
+                let state = if parse_factory_drain(loop_obj.get("drain")).is_some() {
+                    if existing_state.as_deref() == Some("paused") {
+                        "paused"
+                    } else {
+                        "draining"
+                    }
+                } else {
+                    "idle"
+                };
                 write_factory_control_record_on_conn(
                     tx,
                     &project,
                     loop_obj,
                     &FactoryPassOutcome {
                         action: act,
-                        state: "idle".to_string(),
+                        state: state.to_string(),
                         executed: false,
                         executed_count: 0,
                         intaken_queued: 0,
@@ -3167,14 +3228,17 @@ impl crate::DeliveryDb<'_> {
                     "updatedAt": updated_at
                 })
             });
-            let drain_status = match loop_val
-                .as_ref()
-                .and_then(|v| parse_factory_drain(v.pointer("/loop/drain")))
-            {
-                Some(drain) => {
-                    let in_flight = list_in_flight_drain_item_ids_on_conn(conn, &pid)?.len();
-                    drain.status_json(in_flight)
-                }
+            let drain_status = match loop_val.as_ref().filter(|v| v["state"] != "stopped") {
+                Some(v) => match parse_factory_drain(v.pointer("/loop/drain")) {
+                    Some(drain) => {
+                        let drain_ids: BTreeSet<String> = drain.item_ids.iter().cloned().collect();
+                        let in_flight =
+                            list_in_flight_drain_item_ids_on_conn(conn, &pid, Some(&drain_ids))?
+                                .len();
+                        drain.status_json(in_flight)
+                    }
+                    None => Value::Null,
+                },
                 None => Value::Null,
             };
             let worker = extract_worker_status(loop_val.as_ref().and_then(|v| v.get("loop")));
@@ -3263,7 +3327,7 @@ impl crate::DeliveryDb<'_> {
                         }
                     }
                 }
-                let final_state = if chosen_state != "stopped"
+                let final_state = if !matches!(chosen_state.as_str(), "stopped" | "paused")
                     && !chosen_patch.get("drain").is_some_and(Value::is_null)
                     && parse_factory_drain(merged.get("drain")).is_some()
                 {
