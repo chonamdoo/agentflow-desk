@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact_security::{
     PinnedDir, file_dev_ino, is_eloop_error, is_forbidden_secret_filename, is_nlink_single,
-    list_dir_names_pinned, open_child_dir_nofollow, open_child_file_readonly_nofollow,
-    open_pinned_dir, stat_child_nofollow,
+    is_single_safe_component, open_child_dir_nofollow, open_child_file_readonly_nofollow,
+    open_pinned_dir, stat_child_nofollow, visit_dir_names_pinned,
 };
 use crate::git_env::git_std_command;
 use crate::policy_shadow::{
@@ -320,7 +320,7 @@ pub(crate) fn open_source_nofollow(
     if open_meta.len() > max_bytes {
         return Err(OpenSourceError::FileTooLarge);
     }
-    if root_dir.matches_live_path() && guard.is_excluded_abs_path(&root_dir.path().join(norm_name))
+    if !root_dir.matches_live_path() || guard.is_excluded_abs_path(&root_dir.path().join(norm_name))
     {
         return Err(OpenSourceError::UnsafePath);
     }
@@ -757,7 +757,12 @@ fn collect_from_git_paths(
         if st.is_symlink || !st.is_file || st.nlink > 1 {
             continue;
         }
-        if root_dir.matches_live_path() && guard.is_excluded_abs_path(&root_dir.path().join(&rel)) {
+        if !root_dir.matches_live_path() {
+            return Err(SnapshotError::InvalidWorkdir(
+                "workdir replaced during turn".to_string(),
+            ));
+        }
+        if guard.is_excluded_abs_path(&root_dir.path().join(&rel)) {
             continue;
         }
         entries.insert(
@@ -772,6 +777,19 @@ fn collect_from_git_paths(
     Ok(entries)
 }
 
+fn open_subdir_nofollow(root_dir: &PinnedDir, rel: &str) -> Result<PinnedDir, SnapshotError> {
+    let segs = split_safe_segments(rel)
+        .ok_or_else(|| SnapshotError::InvalidWorkdir("invalid subdir path".to_string()))?;
+    let mut current: Option<PinnedDir> = None;
+    for seg in segs {
+        let parent_ref = current.as_ref().unwrap_or(root_dir);
+        let next = open_child_dir_nofollow(parent_ref, seg)
+            .map_err(|err| SnapshotError::Io(err.to_string()))?;
+        current = Some(next);
+    }
+    current.ok_or_else(|| SnapshotError::InvalidWorkdir("empty subdir path".to_string()))
+}
+
 fn collect_by_walk(
     root_dir: &Arc<PinnedDir>,
     guard: &ExclusionGuard,
@@ -779,82 +797,107 @@ fn collect_by_walk(
 ) -> Result<BTreeMap<String, SnapshotEntry>, SnapshotError> {
     let mut entries = BTreeMap::new();
     let mut visited: usize = 0;
-    let mut stack: Vec<(String, Arc<PinnedDir>)> = vec![(String::new(), Arc::clone(root_dir))];
-    while let Some((parent_rel, dir_handle)) = stack.pop() {
+    let mut stack: Vec<String> = vec![String::new()];
+    while let Some(parent_rel) = stack.pop() {
         if Instant::now() >= deadline {
             return Err(SnapshotError::TimedOut);
         }
-        let names = match list_dir_names_pinned(&dir_handle) {
-            Ok(names) => names,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied
-                ) =>
-            {
-                continue;
+        if !root_dir.matches_live_path() {
+            return Err(SnapshotError::InvalidWorkdir(
+                "workdir replaced during turn".to_string(),
+            ));
+        }
+        let owned_sub = if parent_rel.is_empty() {
+            None
+        } else {
+            match open_subdir_nofollow(root_dir, &parent_rel) {
+                Ok(dir) => Some(dir),
+                Err(_) => continue,
             }
-            Err(err) => return Err(SnapshotError::Io(err.to_string())),
         };
-        for name in names {
+        let dir_handle = owned_sub.as_ref().unwrap_or(root_dir.as_ref());
+        let mut walk_err: Option<SnapshotError> = None;
+        let visit_res = visit_dir_names_pinned(dir_handle, |name| {
             if Instant::now() >= deadline {
-                return Err(SnapshotError::TimedOut);
+                walk_err = Some(SnapshotError::TimedOut);
+                return Ok(false);
             }
             visited = visited.saturating_add(1);
             if visited > MAX_WALK_ENTRIES {
-                return Err(SnapshotError::Io(
+                walk_err = Some(SnapshotError::Io(
                     "workdir entry limit exceeded".to_string(),
                 ));
+                return Ok(false);
             }
-            if ExclusionGuard::is_excluded_dir_segment(&name) {
-                continue;
+            if !is_single_safe_component(name) || ExclusionGuard::is_excluded_dir_segment(name) {
+                return Ok(true);
             }
-            let st = match stat_child_nofollow(&dir_handle, &name) {
+            let st = match stat_child_nofollow(dir_handle, name) {
                 Ok(st) => st,
                 Err(err)
                     if matches!(
                         err.kind(),
-                        ErrorKind::NotFound | ErrorKind::PermissionDenied
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::InvalidInput
                     ) || is_eloop_error(&err) =>
                 {
-                    continue;
+                    return Ok(true);
                 }
-                Err(err) => return Err(SnapshotError::Io(err.to_string())),
+                Err(err) => {
+                    walk_err = Some(SnapshotError::Io(err.to_string()));
+                    return Ok(false);
+                }
             };
             if st.is_symlink {
-                continue;
+                return Ok(true);
             }
             let rel = if parent_rel.is_empty() {
-                name.clone()
+                name.to_string()
             } else {
                 format!("{parent_rel}/{name}")
             };
             let Some(rel) = normalize_relative_name(&rel) else {
-                continue;
+                return Ok(true);
             };
             if st.is_dir {
-                let child_path = dir_handle.path().join(&name);
-                if !guard.blocks_by_name(&child_path)
-                    && let Ok(child_dir) = open_child_dir_nofollow(&dir_handle, &name)
-                {
-                    stack.push((rel, Arc::new(child_dir)));
+                let child_path = dir_handle.path().join(name);
+                if !guard.blocks_by_name(&child_path) {
+                    stack.push(rel);
                 }
             } else if st.is_file
                 && st.nlink <= 1
                 && is_target_extension(&rel)
                 && !guard.is_excluded_relative_path(Path::new(&rel))
-                && (!root_dir.matches_live_path()
-                    || !guard.is_excluded_abs_path(&root_dir.path().join(&rel)))
             {
-                entries.insert(
-                    rel,
-                    SnapshotEntry {
-                        size: st.len,
-                        mtime: st.mtime,
-                        sha256: None,
-                    },
-                );
+                if !root_dir.matches_live_path() {
+                    walk_err = Some(SnapshotError::InvalidWorkdir(
+                        "workdir replaced during turn".to_string(),
+                    ));
+                    return Ok(false);
+                }
+                if !guard.is_excluded_abs_path(&root_dir.path().join(&rel)) {
+                    entries.insert(
+                        rel,
+                        SnapshotEntry {
+                            size: st.len,
+                            mtime: st.mtime,
+                            sha256: None,
+                        },
+                    );
+                }
             }
+            Ok(true)
+        });
+        if let Some(err) = walk_err {
+            return Err(err);
+        }
+        if let Err(err) = visit_res {
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) {
+                continue;
+            }
+            return Err(SnapshotError::Io(err.to_string()));
         }
     }
     Ok(entries)
@@ -1035,6 +1078,49 @@ mod tests {
         let guard = ExclusionGuard::new(&data, None);
         let res = open_source_nofollow(&root, "leak.md", &guard, 1024);
         assert!(matches!(res, Err(OpenSourceError::UnsafePath)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_and_walk_fail_closed_when_workdir_replaced() {
+        let base = temp_dir("replaced");
+        let workdir = base.join("wt");
+        let moved = base.join("wt-moved");
+        let data = base.join("data");
+        fs::create_dir_all(&workdir).expect("mkdir wt");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(workdir.join("note.md"), b"hello").expect("write note");
+        let root = Arc::new(open_pinned_dir(&workdir).expect("pin"));
+        fs::rename(&workdir, &moved).expect("rename workdir");
+        fs::create_dir_all(&workdir).expect("recreate impostor");
+        let guard = ExclusionGuard::new(&data, None);
+        assert!(matches!(
+            open_source_nofollow(&root, "note.md", &guard, 1024),
+            Err(OpenSourceError::UnsafePath)
+        ));
+        let walk_err = collect_by_walk(&root, &guard, Instant::now() + Duration::from_secs(2))
+            .expect_err("walk must fail closed when workdir replaced");
+        assert!(matches!(walk_err, SnapshotError::InvalidWorkdir(_)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_by_walk_skips_backslash_filename_and_keeps_valid_files() {
+        let base = temp_dir("backslash");
+        let workdir = base.join("wt");
+        let data = base.join("data");
+        fs::create_dir_all(&workdir).expect("mkdir wt");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(workdir.join("good.md"), b"ok").expect("write good");
+        fs::write(workdir.join("bad\\name.md"), b"skip").expect("write bad");
+        let root = Arc::new(open_pinned_dir(&workdir).expect("pin"));
+        let guard = ExclusionGuard::new(&data, None);
+        let entries = collect_by_walk(&root, &guard, Instant::now() + Duration::from_secs(2))
+            .expect("walk should skip bad filename");
+        assert!(entries.contains_key("good.md"));
+        assert!(!entries.contains_key("bad\\name.md"));
         let _ = fs::remove_dir_all(&base);
     }
 }

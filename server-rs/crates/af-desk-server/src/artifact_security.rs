@@ -634,12 +634,18 @@ pub fn rename_child_noreplace(
             "invalid rename segment",
         ));
     }
+    let src = parent.path.join(from);
     let target = parent.path.join(to);
-    if target.exists() {
-        return Ok(RenameNoReplaceOutcome::AlreadyExists);
+    match std::fs::hard_link(&src, &target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&src);
+            Ok(RenameNoReplaceOutcome::Renamed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(RenameNoReplaceOutcome::AlreadyExists)
+        }
+        Err(e) => Err(e),
     }
-    std::fs::rename(parent.path.join(from), target)?;
-    Ok(RenameNoReplaceOutcome::Renamed)
 }
 
 #[cfg(unix)]
@@ -686,12 +692,20 @@ pub fn unlink_child_verified(
             "invalid unlink segment",
         ));
     }
+    if expected_dev == 0 && expected_ino == 0 {
+        return Ok(false);
+    }
     let st = match stat_child_nofollow(parent, name) {
         Ok(st) => st,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    if st.is_symlink || !st.is_file || st.dev != expected_dev || st.ino != expected_ino {
+    if st.is_symlink
+        || !st.is_file
+        || st.nlink != 1
+        || st.dev != expected_dev
+        || st.ino != expected_ino
+    {
         return Ok(false);
     }
     match unlinkat(&parent.fd, name, AtFlags::empty()) {
@@ -714,15 +728,15 @@ pub fn unlink_child_verified(
             "invalid unlink segment",
         ));
     }
-    match std::fs::remove_file(parent.path.join(name)) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    let _ = parent;
+    Ok(false)
 }
 
 #[cfg(unix)]
-pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
+pub fn visit_dir_names_pinned<F>(dir: &PinnedDir, mut on_entry: F) -> std::io::Result<()>
+where
+    F: FnMut(&str) -> std::io::Result<bool>,
+{
     use rustix::fs::{Dir, Mode, OFlags, openat};
     let iter_fd = openat(
         &dir.fd,
@@ -732,7 +746,6 @@ pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
     )
     .map_err(errno_to_io)?;
     let reader = Dir::read_from(iter_fd).map_err(errno_to_io)?;
-    let mut names = Vec::new();
     for entry_res in reader {
         let entry = entry_res.map_err(errno_to_io)?;
         let Ok(name) = entry.file_name().to_str() else {
@@ -741,21 +754,31 @@ pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
         if matches!(name, "." | "..") {
             continue;
         }
-        names.push(name.to_string());
+        if !on_entry(name)? {
+            break;
+        }
     }
-    Ok(names)
+    Ok(())
 }
 
 #[cfg(not(unix))]
-pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
-    let mut names = Vec::new();
+pub fn visit_dir_names_pinned<F>(dir: &PinnedDir, mut on_entry: F) -> std::io::Result<()>
+where
+    F: FnMut(&str) -> std::io::Result<bool>,
+{
     for entry in std::fs::read_dir(&dir.path)? {
         let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_string());
+        let Some(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        if !on_entry(name)? {
+            break;
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 pub fn is_eloop_error(err: &std::io::Error) -> bool {

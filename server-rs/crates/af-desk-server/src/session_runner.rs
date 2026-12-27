@@ -2176,6 +2176,14 @@ where
     Err(DbError::Poisoned)
 }
 
+fn has_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
+    state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(session_id)
+}
+
 pub async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
@@ -2183,6 +2191,9 @@ pub async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
+    if has_active_turn(state, session_id) {
+        return;
+    }
     if retry_queue_drain_db(
         session_id,
         "flush_expired_mobile_devices",
@@ -2230,6 +2241,9 @@ pub async fn drain_next_queued_turn(
             return;
         }
         Err(_) => return,
+    }
+    if has_active_turn(state, session_id) {
+        return;
     }
     let next_queued = match retry_queue_drain_db(
         session_id,
@@ -2289,6 +2303,9 @@ pub async fn drain_next_queued_turn(
     .ok()
     .flatten()
     .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+    if has_active_turn(state, session_id) {
+        return;
+    }
     spawn_session_turn_with_provenance(
         SpawnTurnParams {
             db: Arc::clone(db),
@@ -10285,8 +10302,14 @@ pub fn spawn_session_turn_with_provenance(
                     }
                 };
                 turn_results.finish().await;
+                drop(_write_lease);
                 if should_drain {
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    let session_lock = state.session_lock(&session.id);
+                    let _drain_guard = session_lock.lock().await;
+                    if !has_active_turn(&state, &session.id) {
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
                 }
                 return;
             }
@@ -10301,6 +10324,8 @@ pub fn spawn_session_turn_with_provenance(
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
             }
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         }
         let heartbeat_interval = state.progress_heartbeat_interval();
@@ -11792,7 +11817,11 @@ pub fn spawn_session_turn_with_provenance(
         drop(_session_guard);
         turn_results.finish().await;
         drop(_write_lease);
-        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        let session_lock = state.session_lock(&session.id);
+        let _drain_guard = session_lock.lock().await;
+        if !has_active_turn(&state, &session.id) {
+            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        }
     });
 }
 
@@ -23529,5 +23558,49 @@ sys.stdout.flush()
         .await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn drain_next_queued_turn_skips_when_active_turn_exists() {
+        let base = std::env::temp_dir().join(format!(
+            "af-drain-guard-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let env = std::sync::Arc::new(crate::runtime_state::ExecEnvState::default());
+        let bot = std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(env));
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(bot));
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut active = state.active_turns.lock().expect("lock active turns");
+            active.insert(
+                "s-active".to_string(),
+                crate::runtime_state::ActiveTurnHandle {
+                    turn_id: "turn-live".to_string(),
+                    cancel_tx,
+                    done_rx: None,
+                    af_bound: false,
+                },
+            );
+        }
+        super::drain_next_queued_turn(&db, &state, &realtime, &base, "s-active").await;
+        assert!(cancel_rx.try_recv().is_err());
+        let still_live = state
+            .active_turns
+            .lock()
+            .expect("lock active turns")
+            .get("s-active")
+            .map(|h| h.turn_id.clone());
+        assert_eq!(still_live.as_deref(), Some("turn-live"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

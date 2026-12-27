@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -14,8 +15,8 @@ use super::workdir_scan::{
 use crate::artifact_security::{
     PinnedDir, RenameNoReplaceOutcome, create_new_child_file_0600, ensure_child_dir_0700,
     file_dev_ino, is_eloop_error, is_nlink_single, open_child_file_readonly_nofollow,
-    open_pinned_dir, rename_child_noreplace, set_dir_mode_0700, unlink_child_temp,
-    unlink_child_verified,
+    open_pinned_dir, rename_child_noreplace, set_dir_mode_0700, stat_child_nofollow,
+    unlink_child_temp, unlink_child_verified,
 };
 use crate::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES as DISK_MIN_FREE_BYTES};
 use crate::policy_shadow::is_forbidden_config_relative_path;
@@ -114,6 +115,17 @@ pub(crate) fn cleanup_newly_created_files(results_dir: Option<&PinnedDir>, copie
     }
 }
 
+pub(crate) struct CopyRequest<'a> {
+    pub(crate) root_dir: &'a PinnedDir,
+    pub(crate) data_dir: &'a Path,
+    pub(crate) home: Option<&'a str>,
+    pub(crate) session_id: &'a str,
+    pub(crate) turn_key: &'a str,
+    pub(crate) changes: &'a [ChangedFile],
+    pub(crate) disk_guard: &'a DiskGuard,
+    pub(crate) cancelled: Option<&'a AtomicBool>,
+}
+
 pub async fn copy_changed_files_async(
     root_dir: Arc<PinnedDir>,
     data_dir: std::path::PathBuf,
@@ -121,33 +133,43 @@ pub async fn copy_changed_files_async(
     turn_key: String,
     changes: Vec<ChangedFile>,
     disk_guard: Arc<DiskGuard>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<CopyBatchResult, String> {
     tokio::task::spawn_blocking(move || {
         let home = std::env::var("HOME").ok();
-        copy_changed_files_with_root(
-            &root_dir,
-            &data_dir,
-            home.as_deref(),
-            &session_id,
-            &turn_key,
-            &changes,
-            &disk_guard,
-        )
+        let mut res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_dir,
+            data_dir: &data_dir,
+            home: home.as_deref(),
+            session_id: &session_id,
+            turn_key: &turn_key,
+            changes: &changes,
+            disk_guard: &disk_guard,
+            cancelled: Some(&cancelled),
+        });
+        if cancelled.load(Ordering::Acquire) {
+            cleanup_newly_created_files(res.results_dir.as_deref(), &res.copied);
+            res.copied.clear();
+        }
+        res
     })
     .await
     .map_err(|err| format!("copy task join failed: {err}"))
 }
 
-pub(crate) fn copy_changed_files_with_root(
-    root_dir: &PinnedDir,
-    data_dir: &Path,
-    home: Option<&str>,
-    session_id: &str,
-    turn_key: &str,
-    changes: &[ChangedFile],
-    disk_guard: &DiskGuard,
-) -> CopyBatchResult {
-    if changes.is_empty() {
+pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchResult {
+    let CopyRequest {
+        root_dir,
+        data_dir,
+        home,
+        session_id,
+        turn_key,
+        changes,
+        disk_guard,
+        cancelled,
+    } = req;
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if changes.is_empty() || is_cancelled() {
         return CopyBatchResult::default();
     }
     if !is_valid_session_segment(session_id) {
@@ -156,6 +178,7 @@ pub(crate) fn copy_changed_files_with_root(
     let guard = ExclusionGuard::new(data_dir, home);
     if !root_dir.path().is_absolute()
         || root_dir.path().parent().is_none()
+        || !root_dir.matches_live_path()
         || guard.is_excluded_abs_path(root_dir.path())
     {
         return skip_all(changes, SkipReason::UnsafePath, None);
@@ -167,6 +190,11 @@ pub(crate) fn copy_changed_files_with_root(
     let mut dir_state: Option<Result<Arc<PinnedDir>, (SkipReason, String)>> = None;
 
     for (seq, change) in changes.iter().enumerate() {
+        if is_cancelled() {
+            cleanup_newly_created_files(result.results_dir.as_deref(), &result.copied);
+            result.copied.clear();
+            return result;
+        }
         let Some(name) = normalize_relative_name(&change.name) else {
             skip(
                 &mut result,
@@ -324,6 +352,25 @@ pub(crate) fn copy_changed_files_with_root(
         match rename_child_noreplace(&results_dir, &tmp_name, &stored) {
             Ok(RenameNoReplaceOutcome::Renamed) => {
                 tmp_guard.disarm();
+                if !results_dir.matches_live_path() {
+                    let _ = unlink_child_verified(&results_dir, &stored, stored_dev, stored_ino);
+                    skip(&mut result, &name, SkipReason::UnsafePath, None);
+                    continue;
+                }
+                let verified = stat_child_nofollow(&results_dir, &stored)
+                    .ok()
+                    .is_some_and(|st| {
+                        !st.is_symlink
+                            && st.is_file
+                            && st.nlink == 1
+                            && st.dev == stored_dev
+                            && st.ino == stored_ino
+                    });
+                if !verified {
+                    let _ = unlink_child_verified(&results_dir, &stored, stored_dev, stored_ino);
+                    skip(&mut result, &name, SkipReason::UnsafePath, None);
+                    continue;
+                }
                 total_bytes = total_bytes.saturating_add(bytes);
                 if let Some(Ok(avail)) = free_state.as_mut() {
                     *avail = avail.saturating_sub(bytes);
@@ -340,11 +387,27 @@ pub(crate) fn copy_changed_files_with_root(
                     stored_dev,
                     stored_ino,
                 });
+                if is_cancelled() {
+                    cleanup_newly_created_files(result.results_dir.as_deref(), &result.copied);
+                    result.copied.clear();
+                    return result;
+                }
             }
             Ok(RenameNoReplaceOutcome::AlreadyExists) => {
                 drop(tmp_guard);
+                if !results_dir.matches_live_path() {
+                    skip(&mut result, &name, SkipReason::UnsafePath, None);
+                    continue;
+                }
                 match inspect_existing_result(&results_dir, &stored, MAX_RESULT_FILE_BYTES) {
                     Ok((existing_len, existing_sha, ex_dev, ex_ino)) => {
+                        if total_bytes.saturating_add(existing_len)
+                            > MAX_RESULT_TOTAL_BYTES_PER_TURN
+                        {
+                            skip(&mut result, &name, SkipReason::TurnTotalSizeLimit, None);
+                            continue;
+                        }
+                        total_bytes = total_bytes.saturating_add(existing_len);
                         result.copied.push(CopiedFile {
                             kind: artifact_kind_for_name(&name),
                             media_type: media_type_for_name(&name),
@@ -370,6 +433,10 @@ pub(crate) fn copy_changed_files_with_root(
                 );
             }
         }
+    }
+    if is_cancelled() {
+        cleanup_newly_created_files(result.results_dir.as_deref(), &result.copied);
+        result.copied.clear();
     }
     result
 }
@@ -631,15 +698,31 @@ mod tests {
         let low = DiskGuard::new();
         low.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES - 1));
         let home = home_dir.to_str();
-        let low_res =
-            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-low", "t1", &changes, &low);
+        let low_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home,
+            session_id: "s-low",
+            turn_key: "t1",
+            changes: &changes,
+            disk_guard: &low,
+            cancelled: None,
+        });
         assert!(low_res.copied.is_empty() && low_res.skipped.len() == changes.len());
         assert!(low_res.notice_message().expect("low").contains("2GB"));
         assert!(!data_dir.join("artifacts").exists());
         let ok = DiskGuard::new();
         ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
-        let res =
-            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-ok", "t1", &changes, &ok);
+        let res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home,
+            session_id: "s-ok",
+            turn_key: "t1",
+            changes: &changes,
+            disk_guard: &ok,
+            cancelled: None,
+        });
         assert_eq!(res.copied.len(), MAX_RESULT_FILES_PER_TURN);
         assert!(
             res.skipped
@@ -687,8 +770,16 @@ mod tests {
         ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
         let list = [added("report.md", 4)];
         let home = home_dir.to_str();
-        let res =
-            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-sym", "t1", &list, &ok);
+        let res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home,
+            session_id: "s-sym",
+            turn_key: "t1",
+            changes: &list,
+            disk_guard: &ok,
+            cancelled: None,
+        });
         assert!(res.copied.is_empty() && res.skipped.len() == 1);
         assert_eq!(res.skipped[0].reason, SkipReason::UnsafePath);
         assert!(!data_dir.join("artifacts").exists());
@@ -719,35 +810,47 @@ mod tests {
             kind: ChangeKind::Modified,
             previous_sha256: Some(first_sha.clone()),
         }];
-        let unch_res =
-            copy_changed_files_with_root(&root_pin, &data_dir, home, "s1", "t1", &unchanged, &low);
+        let unch_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home,
+            session_id: "s1",
+            turn_key: "t1",
+            changes: &unchanged,
+            disk_guard: &low,
+            cancelled: None,
+        });
         assert!(unch_res.copied.is_empty() && unch_res.skipped.is_empty());
         assert!(!data_dir.join("artifacts").exists());
 
         let ok = DiskGuard::new();
         ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
-        let first_res = copy_changed_files_with_root(
-            &root_pin,
-            &data_dir,
+        let first_changes = [added("note.md", 5)];
+        let first_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
             home,
-            "s1",
-            "t1",
-            &[added("note.md", 5)],
-            &ok,
-        );
+            session_id: "s1",
+            turn_key: "t1",
+            changes: &first_changes,
+            disk_guard: &ok,
+            cancelled: None,
+        });
         assert_eq!(first_res.copied.len(), 1);
         assert!(first_res.copied[0].newly_created);
 
         fs::write(&target, b"second-content").expect("overwrite src");
-        let second_res = copy_changed_files_with_root(
-            &root_pin,
-            &data_dir,
+        let second_changes = [added("note.md", 14)];
+        let second_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
             home,
-            "s1",
-            "t1",
-            &[added("note.md", 14)],
-            &ok,
-        );
+            session_id: "s1",
+            turn_key: "t1",
+            changes: &second_changes,
+            disk_guard: &ok,
+            cancelled: None,
+        });
         assert_eq!(second_res.copied.len(), 1);
         assert!(!second_res.copied[0].newly_created);
         assert_eq!(second_res.copied[0].sha256, first_sha);
@@ -760,6 +863,52 @@ mod tests {
         cleanup_newly_created_files(first_res.results_dir.as_deref(), &first_res.copied);
         assert!(!data_dir.join(&first_res.copied[0].rel_path).exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn already_exists_size_counts_toward_turn_total_cap() {
+        let base = temp_root("existing-cap");
+        let (workdir, data_dir, home_dir) = (base.join("w"), base.join("d"), base.join("h"));
+        for d in [&workdir, &data_dir, &home_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let results_dir = data_dir.join("artifacts/s-cap/results");
+        fs::create_dir_all(&results_dir).expect("mkdir results");
+        let mut changes = Vec::new();
+        for idx in 0..10 {
+            let md_name = format!("big-{idx:02}.md");
+            let src = File::create(workdir.join(&md_name)).expect("create src");
+            src.set_len(MAX_RESULT_FILE_BYTES).expect("len src");
+            let mut kh = Sha256::new();
+            kh.update(format!("s-cap\0t1\0{md_name}").as_bytes());
+            let stored = format!("{}.md", finish_sha256_hex(kh));
+            let ex = File::create(results_dir.join(&stored)).expect("create existing");
+            ex.set_len(MAX_RESULT_FILE_BYTES).expect("len existing");
+            changes.push(added(&md_name, MAX_RESULT_FILE_BYTES));
+        }
+        fs::write(workdir.join("overflow.md"), b"x").expect("write overflow");
+        changes.push(added("overflow.md", 1));
+        let root_pin = open_pinned_dir(&workdir).expect("pin");
+        let ok = DiskGuard::new();
+        ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 500 * 1024 * 1024));
+        let res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-cap",
+            turn_key: "t1",
+            changes: &changes,
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        assert_eq!(res.copied.len(), 10);
+        assert!(res.copied.iter().all(|c| !c.newly_created));
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.name == "overflow.md" && s.reason == SkipReason::TurnTotalSizeLimit)
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

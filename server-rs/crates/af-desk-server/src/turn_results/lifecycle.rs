@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -279,6 +279,29 @@ impl Drop for TurnResultsGuard {
     }
 }
 
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, active: true }
+    }
+
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.active {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
     if is_class_b_off() {
         return;
@@ -302,6 +325,8 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
     if is_class_b_off() || OverlapTracker::global().is_tainted(&run.key, run.token) {
         return;
     }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
     let batch = match copy_changed_files_async(
         after.root_dir,
         run.data_dir.clone(),
@@ -309,6 +334,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
         run.turn_id.clone(),
         changes,
         Arc::clone(&run.disk_guard),
+        cancel_flag,
     )
     .await
     {
@@ -325,6 +351,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
         cleanup_newly_created_files(batch.results_dir.as_deref(), &batch.copied);
         return;
     }
+    cancel_guard.disarm();
     drop(release_guard);
     persist_batch(
         &run.db,
