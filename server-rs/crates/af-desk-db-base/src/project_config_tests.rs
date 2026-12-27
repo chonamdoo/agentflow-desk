@@ -316,3 +316,56 @@ fn whitespace_only_fields_and_unsafe_dev_server_cwd_are_rejected() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn setup_files_accepts_relative_paths_and_rejects_traversal_absolute_and_excess_items() {
+    let root = temp_dir("setup-files");
+    let codeden_dir = root.join(".codeden");
+    fs::create_dir_all(&codeden_dir).expect("mkdir .codeden");
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{ "setupFiles": [".tool-versions", "config/tsconfig.local.json"] }"#,
+    )
+    .expect("write valid setupFiles");
+
+    let valid = diagnose_project_config(&root);
+    assert!(valid.valid, "{:?}", valid.errors);
+    let cfg = valid.config.expect("config");
+    assert_eq!(
+        cfg.setup_files,
+        vec![".tool-versions", "config/tsconfig.local.json"]
+    );
+
+    fs::write(
+        codeden_dir.join("project.json"),
+        r#"{ "setupFiles": ["../secret", "/etc/hosts", "a\\b", "   "] }"#,
+    )
+    .expect("write invalid setupFiles");
+    let invalid = diagnose_project_config(&root);
+    assert!(!invalid.valid);
+    assert_eq!(invalid.errors.len(), 4);
+    assert_eq!(invalid.errors[0].path, "setupFiles[0]");
+    assert_eq!(invalid.errors[1].path, "setupFiles[1]");
+    assert_eq!(invalid.errors[2].path, "setupFiles[2]");
+    assert_eq!(invalid.errors[3].path, "setupFiles[3]");
+
+    let too_many: Vec<String> = (0..=crate::project_config::MAX_PROJECT_SETUP_FILES)
+        .map(|i| format!("file-{i}.txt"))
+        .collect();
+    fs::write(
+        codeden_dir.join("project.json"),
+        serde_json::json!({ "setupFiles": too_many }).to_string(),
+    )
+    .expect("write too many setupFiles");
+    let overflow = diagnose_project_config(&root);
+    assert!(!overflow.valid);
+    assert!(
+        overflow
+            .errors
+            .iter()
+            .any(|e| e.path == "setupFiles" && e.code == "too_many_items")
+    );
+
+    assert!(project_config_schema_summary()["fields"]["setupFiles"].is_object());
+    let _ = fs::remove_dir_all(&root);
+}

@@ -146,5 +146,6 @@ pub use af_desk_factory::visual_choice;
 pub use af_desk_factory::wake_coalesce;
 pub use af_desk_factory::work_items;
 pub use af_desk_factory::workspace_isolation;
+pub use af_desk_factory::worktree_conflict;
 pub use af_desk_factory::worktree_identity;
 pub use af_desk_factory::worktree_retirement;

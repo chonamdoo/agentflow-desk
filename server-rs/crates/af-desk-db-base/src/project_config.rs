@@ -13,8 +13,15 @@ pub const CHECK_DEFAULT_TIMEOUT_SEC: u64 = 600;
 pub const CHECK_MAX_TIMEOUT_SEC: u64 = 3600;
 pub const MAX_PROJECT_CHECKS: usize = 20;
 pub const MAX_CHECK_COMMAND_LEN: usize = 2000;
+pub const MAX_PROJECT_SETUP_FILES: usize = 32;
 
-const CANONICAL_TOP_KEYS: &[&str] = &["setup", "devServer", "defaultProvider", "checks"];
+const CANONICAL_TOP_KEYS: &[&str] = &[
+    "setup",
+    "setupFiles",
+    "devServer",
+    "defaultProvider",
+    "checks",
+];
 const TOP_KEY_ALIASES: &[(&str, &str)] = &[
     ("check", "checks"),
     ("check_commands", "checks"),
@@ -31,6 +38,8 @@ const TOP_KEY_ALIASES: &[(&str, &str)] = &[
     ("dev", "devServer"),
     ("setup_commands", "setup"),
     ("setupcommands", "setup"),
+    ("setup_files", "setupFiles"),
+    ("setupfiles", "setupFiles"),
     ("init", "setup"),
     ("install", "setup"),
 ];
@@ -90,6 +99,8 @@ pub enum ProjectCheckConfig {
 pub struct ProjectConfig {
     #[serde(default)]
     pub setup: Vec<String>,
+    #[serde(default)]
+    pub setup_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_server: Option<DevServerConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +155,13 @@ pub fn project_config_schema_summary() -> Value {
                 "required": false,
                 "default": [],
                 "description": "Shell commands run in order in every new worktree after creation (each non-empty string)."
+            },
+            "setupFiles": {
+                "type": "string[]",
+                "required": false,
+                "default": [],
+                "maxItems": MAX_PROJECT_SETUP_FILES,
+                "description": "Optional non-secret relative files copied into new worktrees when Class B setup copy is enabled. Secret filenames, symlinks, '..' traversal, protected directories, and oversized files are rejected."
             },
             "devServer": {
                 "type": "string | { command: string, port?: integer (1..65535), cwd?: string }",
@@ -283,6 +301,9 @@ pub fn validate_project_config_str(raw: &str, rel_path: &str) -> ProjectConfigDi
 
     if let Some(val) = obj.get("setup") {
         config.setup = validate_setup(val, &mut errors);
+    }
+    if let Some(val) = obj.get("setupFiles") {
+        config.setup_files = validate_setup_files(val, &mut errors);
     }
     if let Some(val) = obj.get("devServer") {
         config.dev_server = validate_dev_server(val, &mut errors, &mut warnings);
@@ -473,6 +494,70 @@ fn validate_setup(val: &Value, errors: &mut Vec<ProjectConfigDiagnostic>) -> Vec
                 item,
             )),
         }
+    }
+    out
+}
+
+fn validate_setup_files(val: &Value, errors: &mut Vec<ProjectConfigDiagnostic>) -> Vec<String> {
+    let Some(items) = val.as_array() else {
+        errors.push(type_error(
+            "setupFiles",
+            "Field 'setupFiles' must be an array of non-empty relative paths",
+            "array<string>",
+            val,
+        ));
+        return Vec::new();
+    };
+    if items.len() > MAX_PROJECT_SETUP_FILES {
+        errors.push(ProjectConfigDiagnostic {
+            path: "setupFiles".to_string(),
+            code: "too_many_items".to_string(),
+            message: format!(
+                "Field 'setupFiles' has {} entries, exceeding the maximum of {MAX_PROJECT_SETUP_FILES}",
+                items.len()
+            ),
+            line: None,
+            column: None,
+            expected: Some(format!("at most {MAX_PROJECT_SETUP_FILES} setup files")),
+            suggestion: None,
+        });
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let item_path = format!("setupFiles[{idx}]");
+        let Some(raw) = item.as_str() else {
+            errors.push(type_error(
+                &item_path,
+                &format!("Field '{item_path}' must be a non-empty relative path"),
+                "relative path without '..'",
+                item,
+            ));
+            continue;
+        };
+        let invalid = raw.is_empty()
+            || raw != raw.trim()
+            || raw.starts_with('/')
+            || raw.starts_with('\\')
+            || raw.contains('\\')
+            || raw.chars().any(char::is_control)
+            || Path::new(raw).is_absolute()
+            || Path::new(raw).components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            });
+        if invalid {
+            errors.push(value_error(
+                &item_path,
+                &format!(
+                    "Field '{item_path}' must be a relative path inside the project without '..'"
+                ),
+                "relative path without '..'",
+            ));
+            continue;
+        }
+        out.push(raw.to_string());
     }
     out
 }

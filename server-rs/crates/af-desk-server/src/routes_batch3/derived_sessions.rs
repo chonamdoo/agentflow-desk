@@ -1189,6 +1189,27 @@ async fn run_handoff_or_review(
                         }
                     }
                 }
+                let setup_repo = leased_top.clone();
+                let setup_wt = wt_task.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let diag = af_desk_db::project_config::diagnose_project_config(&setup_repo);
+                    if let Some(cfg) = diag.config
+                        && !cfg.setup_files.is_empty()
+                    {
+                        let report = crate::worktree_conflict::copy_non_secret_setup_files(
+                            &setup_repo,
+                            &setup_wt,
+                            &cfg.setup_files,
+                        );
+                        if !report.rejected.is_empty() {
+                            eprintln!(
+                                "worktree setupFiles skipped {} rejected entry(ies)",
+                                report.rejected.len()
+                            );
+                        }
+                    }
+                })
+                .await;
                 Ok((
                     identity.path().to_path_buf(),
                     identity,

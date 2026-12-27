@@ -1385,6 +1385,9 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기", `conflict` 항목은 겹치는 워킹트리·슬라이스 경로 해소 및 사람 조정 안내). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
 - **작업 요청(`wreq-`, `#2631`, §54.5).** 계산 항목이 아니라 `inbox_items` 행이다. `POST /api/sessions/:id/respond`로만 닫는다. `POST /api/inbox/:id/resolve`, `retry`, `POST /api/inbox/dismiss`, `restore`는 `409 work_request_needs_answer`이고 쓰기 0이다.
 - **턴이 기다리는 질문 (`#3380`).** 턴이 도는 세션 질문은 `POST /api/sessions/:id/respond`로만 닫는다. `POST /api/inbox/dismiss`와 `POST /api/inbox/:id/resolve`는 `409 session_request_needs_response`이고 쓰기 0이다.
+- **일반 병렬 세션의 수정 파일 겹침 조기 경고와 비비밀 워크트리 설정 가드 (`D28-C5`).**
+  - **Class A (영구, `AFDESK_B_OFF=1`에서도 유지):** `GET /api/projects/:id/worktree-conflicts`는 같은 저장소(`git-common-dir` 일치)의 활성 세션(보관·삭제 제외)이 별도 워크트리나 같은 작업 디렉터리에서 함께 수정한 파일 경로(커밋되지 않은 변경 `status --porcelain=v1 -z -uall` 및 기준 커밋 `merge-base..HEAD` diff 합집합)를 읽기 전용으로 계산한다. 프로바이더 이름 분기 없이 동일하게 동작하며 `run.done`과 `af` 원장에 개입하지 않는다. 응답 경로와 제목은 `af-redact`를 지나며 프로젝트 범위가 제한된 모바일 토큰(`mobile:readonly`·`mobile:standard`)은 허용된 프로젝트에서만 조회하고(`worktreePath` 생략), 다른 프로젝트와 없는 프로젝트는 동일하게 `404 project_not_found`로 거절한다. 스캔은 세션 100개, 워크트리당 경로 2,000개, 충돌 쌍 200개, 쌍당 경로 100개, git 호출당 5초·4 MiB로 제한한다.
+  - **Class B (삭제 가능, `AFDESK_B_OFF=1`이면 비활성화):** `.codeden/project.json`(또는 `.agentflow/project.json`)의 선택 필드 `setupFiles`(최대 32개)로 새 파생 워크트리에 복사할 비비밀 상대 경로를 지정한다. `AFDESK_B_OFF=1`이면 아무 파일도 복사하지 않고 `disabled: true`를 반환한다. 활성 상태에서도 `.env`, `.env.*`(템플릿 `.example`·`.sample`·`.template`·`.dist` 제외), `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `secrets*`, `.npmrc`, `.netrc`, `key.properties`, `*.p12`, `*.pfx`, `*.jks` 등 비밀 파일 이름, 보호 디렉터리(`.git`, `.agent-flow`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `node_modules`), 절대 경로, `..` 이동, 백슬래시, 제어 문자, 심볼릭 링크(원본·대상 루트·중간 디렉터리·파일, `O_NOFOLLOW`/`openat` 고정), 하드링크(`nlink > 1`), 일반 파일이 아닌 항목, 파일당 1 MiB·전체 4 MiB 초과 항목은 fail-closed로 거절하며 기존 대상 파일은 덮어쓰지 않는다. Unship 조건은 `server-rs/crates/af-desk-server/src/worktree_conflict.rs`의 `UNSHIP_TRIGGER`에 기록한다.
 - 이 계층을 지워도, 서버 DB를 지워도, 서버를 다시 띄워도 원장과 board는 같다. 서버를 다시 띄우면 계산 항목은 없어지고 루프가 다시 센다.
 
 ## 21. 등급 C·D의 계약 (M4)
@@ -5072,6 +5075,10 @@ PM 병렬 계획의 수정·승인·거절·다시 시도를 데스크톱 소유
 ### 2026-12-23 · #2854 리뷰 대화와 옆 대화의 권한 올리기 거절과 포크 권한
 
 `§30.5`에 **리뷰 대화와 옆 대화** 항목을 더했다. 두 대화는 읽기 전용으로만 실행되는데, 권한을 올리는 요청은 받아들여 저장했다. 그래서 화면에 보이는 권한과 실제 권한이 달랐다. 이제 읽기 전용보다 높은 권한을 적은 요청을 `409 session_read_only`로 거절한다. 예전에 높은 권한으로 저장된 대화도 같다. 읽기 전용으로 바꾸는 요청, 제목 같은 다른 값만 바꾸는 요청은 전과 같다. 오류 코드는 되돌리기 거절이 이미 쓰는 것을 그대로 쓴다. 두 대화에서 권한을 적지 않고 포크하면 새 대화가 읽기 전용으로 시작한다. 권한을 직접 적은 포크와 보통 대화의 포크는 전과 같다. 권한과 자동 동작은 늘지 않는다. 소유자가 2026-12-23에 세 문장을 승인했다. 닿는 패키지: `af-desk-db`(`models.rs`, `write_sessions.rs`), `af-desk-server`(`policy_shadow.rs`, `routes_batch3/sessions_inbox_orch.rs`).
+
+### 2026-12-27 · D28-C5 일반 병렬 워크트리 수정 파일 겹침 조기 경고와 비비밀 설정 복사 가드 (`§20.3`)
+
+`§20.3`에 Class A 읽기 전용 `GET /api/projects/:id/worktree-conflicts`(일반 병렬 세션의 `git-common-dir` 기준 수정 파일 겹침 조기 경고, `mobile:readonly` 범위 제한 및 anti-oracle `404`, `worktreePath` 생략, `af` 원장·`run.done` 무간섭)와 Class B 선택형 `setupFiles` 비비밀 워크트리 설정 복사 가드(`AFDESK_B_OFF=1` 차단, 비밀 파일·심볼릭 링크·`..` 이동·하드링크·크기 초과 fail-closed 거절)를 더했다. 적용 대상은 `af-desk-db-base`, `af-desk-server`(`worktree_conflict.rs`, `features/read_api/projects.rs`, `routes_batch3/derived_sessions.rs`)다.
 
 ### 2026-12-25 · #3380 숨기기, 보관된 대화의 줄 선 말, 공장, 조합 (`§7.1`, `§7.4`, `§7.7`, `§20.3`)
 
