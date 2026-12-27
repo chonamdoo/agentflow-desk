@@ -1,8 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,150 @@ impl Drop for Server {
     }
 }
 
+struct Relay {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    pause_ws: Arc<AtomicBool>,
+    ws_connections: Arc<AtomicUsize>,
+    active_ws: Arc<AtomicUsize>,
+    ws_sockets: Arc<Mutex<Vec<(TcpStream, TcpStream)>>>,
+}
+
+impl Relay {
+    fn start(target_port: u16) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind relay");
+        let port = listener.local_addr().expect("relay addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking relay listener");
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause_ws = Arc::new(AtomicBool::new(false));
+        let ws_connections = Arc::new(AtomicUsize::new(0));
+        let active_ws = Arc::new(AtomicUsize::new(0));
+        let ws_sockets = Arc::new(Mutex::new(Vec::<(TcpStream, TcpStream)>::new()));
+        let stop_loop = Arc::clone(&stop);
+        let pause_loop = Arc::clone(&pause_ws);
+        let ws_count_loop = Arc::clone(&ws_connections);
+        let active_ws_loop = Arc::clone(&active_ws);
+        let sockets_loop = Arc::clone(&ws_sockets);
+        std::thread::spawn(move || {
+            while !stop_loop.load(Ordering::Acquire) {
+                let (mut client, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let pause_conn = Arc::clone(&pause_loop);
+                let ws_count = Arc::clone(&ws_count_loop);
+                let active = Arc::clone(&active_ws_loop);
+                let sockets = Arc::clone(&sockets_loop);
+                std::thread::spawn(move || {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut initial = [0u8; 4096];
+                    let n = match client.read(&mut initial) {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&initial[..n]);
+                    let first_line = head.lines().next().unwrap_or_default();
+                    let is_ws = first_line.starts_with("GET /ws");
+                    if is_ws && pause_conn.load(Ordering::Acquire) {
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target_port)) else {
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    };
+                    let _ = client.set_read_timeout(None);
+                    let _ = upstream.set_read_timeout(None);
+                    if upstream.write_all(&initial[..n]).is_err() {
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if is_ws {
+                        ws_count.fetch_add(1, Ordering::AcqRel);
+                        active.fetch_add(1, Ordering::AcqRel);
+                        if let (Ok(c_dup), Ok(u_dup)) = (client.try_clone(), upstream.try_clone())
+                            && let Ok(mut list) = sockets.lock()
+                        {
+                            list.push((c_dup, u_dup));
+                        }
+                    }
+                    let (Ok(mut c_read), Ok(mut u_write)) =
+                        (client.try_clone(), upstream.try_clone())
+                    else {
+                        if is_ws {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return;
+                    };
+                    let t1 = std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut c_read, &mut u_write);
+                        let _ = u_write.shutdown(Shutdown::Write);
+                    });
+                    let _ = std::io::copy(&mut upstream, &mut client);
+                    let _ = client.shutdown(Shutdown::Write);
+                    let _ = t1.join();
+                    if is_ws {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                });
+            }
+        });
+        Arc::new(Self {
+            port,
+            stop,
+            pause_ws,
+            ws_connections,
+            active_ws,
+            ws_sockets,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn pause_ws(&self, paused: bool) {
+        self.pause_ws.store(paused, Ordering::Release);
+    }
+
+    fn ws_connections(&self) -> usize {
+        self.ws_connections.load(Ordering::Acquire)
+    }
+
+    fn active_ws(&self) -> usize {
+        self.active_ws.load(Ordering::Acquire)
+    }
+
+    fn drop_ws(&self) {
+        let sockets = match self.ws_sockets.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        for (client, upstream) in sockets {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.drop_ws();
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Shown {
     Closed,
@@ -165,6 +309,7 @@ struct Screen<'a> {
     window: AnyWindowHandle,
     app: &'a Entity<DeskApp>,
     server: Arc<Server>,
+    relay: Arc<Relay>,
     client: DeskClient,
     runtime: Arc<tokio::runtime::Runtime>,
     bot: String,
@@ -322,17 +467,37 @@ async fn revoked_here(screen: &mut Screen<'_>) -> Result<(), String> {
     }
 }
 
-async fn read_again(screen: &mut Screen<'_>, ui: &BackendController) -> Result<(), String> {
+async fn read_again(screen: &mut Screen<'_>) -> Result<(), String> {
     screen.show("resynced", "still valid").await?;
     let serial = screen.pane(shown)?.0;
-    ui.ui_tx
-        .try_send(BackendMsg::RealtimeResynced)
-        .map_err(|err| err.to_string())?;
+    let before = screen.relay.ws_connections();
+    screen.relay.pause_ws(true);
+    screen.relay.drop_ws();
+    let started = Instant::now();
+    while screen.relay.active_ws() > 0 {
+        if started.elapsed() >= WAIT {
+            screen.relay.pause_ws(false);
+            return Err("timed out waiting for the active WebSocket to close".to_owned());
+        }
+        screen.pause(Duration::from_millis(20)).await;
+    }
+    screen.publish("resynced", "after resync")?;
+    screen.relay.pause_ws(false);
+    let reconnect_started = Instant::now();
+    while screen.relay.ws_connections() <= before {
+        if reconnect_started.elapsed() >= WAIT {
+            return Err("timed out waiting for the WebSocket to reconnect".to_owned());
+        }
+        screen.pause(Duration::from_millis(25)).await;
+    }
     screen
-        .wait_for("the open page to be read again", move |pane| {
-            let (now, view) = shown(pane);
-            now > serial && view == Shown::Page("still valid".to_owned())
-        })
+        .wait_for(
+            "the open page to reflect the update after a real resync",
+            move |pane| {
+                let (now, view) = shown(pane);
+                now > serial && view == Shown::Page("after resync".to_owned())
+            },
+        )
         .await
 }
 
@@ -384,7 +549,7 @@ async fn run_journey(screen: &mut Screen<'_>, backend: &BackendController) -> Re
         ),
         (
             "an open page is read again after a resync",
-            read_again(screen, backend).await,
+            read_again(screen).await,
         ),
     ];
     let mut lost = 0;
@@ -406,10 +571,13 @@ async fn run_journey(screen: &mut Screen<'_>, backend: &BackendController) -> Re
 
 pub fn run() {
     let server = Server::start();
+    let relay = Relay::start(server.port);
     let panic_server = Arc::clone(&server);
+    let panic_relay = Arc::clone(&relay);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
+        panic_relay.stop();
         panic_server.cleanup();
         std::process::exit(1);
     }));
@@ -438,8 +606,7 @@ pub fn run() {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
     backend.connect_client(
-        DeskClient::new(DeskConfig::new(server.url(), HOST_TOKEN).expect("config"))
-            .expect("client"),
+        DeskClient::new(DeskConfig::new(relay.url(), HOST_TOKEN).expect("config")).expect("client"),
     );
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
@@ -450,6 +617,7 @@ pub fn run() {
     let completed = Arc::new(AtomicBool::new(false));
     let completed_in_app = Arc::clone(&completed);
     let server_in_app = Arc::clone(&server);
+    let relay_in_app = Arc::clone(&relay);
     let backend_in_app = Arc::clone(&backend);
 
     gpui::Application::new()
@@ -497,11 +665,13 @@ pub fn run() {
                     window: handle.into(),
                     app: &app,
                     server: Arc::clone(&server_in_app),
+                    relay: Arc::clone(&relay_in_app),
                     client,
                     runtime,
                     bot,
                 };
                 let outcome = run_journey(&mut screen, &backend_in_app).await;
+                relay_in_app.stop();
                 server_in_app.cleanup();
                 if let Err(err) = outcome {
                     eprintln!("bot_page_revoke_real_server_journey failed: {err}");
@@ -515,6 +685,7 @@ pub fn run() {
         });
 
     if !completed.load(Ordering::SeqCst) {
+        relay.stop();
         server.cleanup();
         eprintln!("the app exited before the bot page journey completed");
         std::process::exit(1);
