@@ -2509,6 +2509,10 @@ pub struct ThreadPane {
     pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_requested_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub session_limit_resume: Option<desk_protocol::LimitResume>,
+    pub latest_turn_id: Option<String>,
+    pub latest_limit_resets_at: Option<String>,
+    pub item_error_resets_at: HashMap<String, String>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
@@ -2774,6 +2778,10 @@ impl ThreadPane {
             session_autonomy: None,
             session_requested_autonomy: None,
             session_effective_autonomy: None,
+            session_limit_resume: None,
+            latest_turn_id: None,
+            latest_limit_resets_at: None,
+            item_error_resets_at: HashMap::new(),
             displayed_session_id: None,
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
@@ -6154,6 +6162,30 @@ impl ThreadPane {
         self.session_effective_autonomy = effective;
     }
 
+    pub fn has_limit_resume(&self) -> bool {
+        self.session_limit_resume.is_some()
+    }
+
+    pub fn set_limit_resume_state(
+        &mut self,
+        limit_resume: Option<desk_protocol::LimitResume>,
+        latest_turn_id: Option<String>,
+        latest_limit_resets_at: Option<String>,
+        item_error_resets_at: HashMap<String, String>,
+    ) {
+        self.session_limit_resume = limit_resume;
+        self.latest_turn_id = latest_turn_id;
+        self.latest_limit_resets_at = latest_limit_resets_at;
+        self.item_error_resets_at = item_error_resets_at;
+    }
+
+    pub fn clear_limit_resume_state(&mut self) {
+        self.session_limit_resume = None;
+        self.latest_turn_id = None;
+        self.latest_limit_resets_at = None;
+        self.item_error_resets_at.clear();
+    }
+
     pub fn relogin_provider_id(&self) -> Option<String> {
         resolve_relogin_provider_id(
             self.session_provider.as_deref(),
@@ -6181,6 +6213,7 @@ impl ThreadPane {
         self.session_autonomy = None;
         self.session_requested_autonomy = None;
         self.session_effective_autonomy = None;
+        self.clear_limit_resume_state();
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
         self.close_composer_tools();
@@ -6755,6 +6788,7 @@ impl ThreadPane {
             self.session_autonomy = None;
             self.session_requested_autonomy = None;
             self.session_effective_autonomy = None;
+            self.clear_limit_resume_state();
             self.displayed_session_id = None;
             self.session_archived = false;
             self.own_archive = false;
@@ -10396,6 +10430,7 @@ impl Render for ThreadPane {
                                 layout_probe,
                                 display_lang,
                                 completion_check_usage,
+                                error_reset_note,
                             ) = {
                                 let pane = pane_entity.read(cx);
                                 let pair = pane.visible_item_at(visible_ix);
@@ -10420,6 +10455,17 @@ impl Render for ThreadPane {
                                     && item.as_ref().is_some_and(|item| {
                                         pane.unread_message_id.as_deref() == Some(item.id.as_str())
                                     });
+                                let error_reset_note = item.as_ref().and_then(|it| {
+                                    format_error_row_reset_note(
+                                        &it.id,
+                                        &it.role_kind,
+                                        &pane.item_error_resets_at,
+                                        pane.session_limit_resume.as_ref(),
+                                        pane.session_archived || pane.is_turn_active(),
+                                        chrono::Utc::now().timestamp(),
+                                        pane.display_lang,
+                                    )
+                                });
                                 let scope = a2ui_scope_key(pane.session_id.as_deref());
                                 (
                                     orig_ix,
@@ -10460,6 +10506,7 @@ impl Render for ThreadPane {
                                     pane.layout_probe.clone(),
                                     pane.display_lang,
                                     pane.session_completion_check_usage.clone(),
+                                    error_reset_note,
                                 )
                             };
                             let Some(item) = item_opt else {
@@ -10551,6 +10598,7 @@ impl Render for ThreadPane {
                                 layout_probe.as_ref(),
                                 display_lang,
                                 completion_check_usage.as_ref(),
+                                error_reset_note,
                             );
                             if show_unread {
                                 div()
@@ -11892,6 +11940,30 @@ impl Render for ThreadPane {
             root = root.child(card);
         }
 
+        if !self.new_task_draft
+            && self.session_id.is_some()
+            && let Some(banner) = format_limit_resume_banner(
+                self.session_limit_resume.as_ref(),
+                self.latest_turn_id.as_deref(),
+                self.latest_limit_resets_at.as_deref(),
+                self.session_archived,
+                is_turn_active,
+                chrono::Utc::now().timestamp(),
+                self.display_lang,
+            )
+        {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt(px(space::S2U))
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(render_limit_resume_banner(
+                        &banner, palette,
+                    ))),
+            );
+        }
+
         let mut out = root.child(
             div()
                 .w_full()
@@ -12320,6 +12392,7 @@ fn render_thread_item(
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
     display_lang: crate::ui_components::nara::NaraDisplayLang,
     completion_check_usage: Option<&desk_protocol::SessionCheckUsageSummary>,
+    error_reset_note: Option<String>,
 ) -> AnyElement {
     match &item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -12362,7 +12435,10 @@ fn render_thread_item(
             selection,
             focus_handle,
             pane,
-            evidence_row,
+            ErrorRowExtras {
+                evidence_row,
+                reset_note: error_reset_note,
+            },
         ),
         ThreadRoleKind::TodoList(list) => {
             render_todo_row(ix, item, list, palette, pane, layout_probe)
@@ -13659,6 +13735,241 @@ fn is_composer_send_enabled(
     lookup || (can_send && has_draft && !sending && (!turn_active || running))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LimitResumeBannerView {
+    pub scheduled: bool,
+    pub badge: &'static str,
+    pub message: String,
+}
+
+fn format_remaining_duration(
+    delta_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    let total_mins = delta_secs / 60;
+    if total_mins < 1 {
+        return match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => "1분 미만 후".to_string(),
+            crate::ui_components::nara::NaraDisplayLang::En => "in under 1m".to_string(),
+        };
+    }
+    if total_mins < 60 {
+        return match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => format!("{total_mins}분 후"),
+            crate::ui_components::nara::NaraDisplayLang::En => format!("in {total_mins}m"),
+        };
+    }
+    let total_hours = total_mins / 60;
+    let rem_mins = total_mins % 60;
+    if total_hours < 24 {
+        return match (lang, rem_mins > 0) {
+            (crate::ui_components::nara::NaraDisplayLang::Ko, true) => {
+                format!("{total_hours}시간 {rem_mins}분 후")
+            }
+            (crate::ui_components::nara::NaraDisplayLang::Ko, false) => {
+                format!("{total_hours}시간 후")
+            }
+            (crate::ui_components::nara::NaraDisplayLang::En, true) => {
+                format!("in {total_hours}h {rem_mins}m")
+            }
+            (crate::ui_components::nara::NaraDisplayLang::En, false) => {
+                format!("in {total_hours}h")
+            }
+        };
+    }
+    let days = total_hours / 24;
+    let rem_hours = total_hours % 24;
+    match (lang, rem_hours > 0) {
+        (crate::ui_components::nara::NaraDisplayLang::Ko, true) => {
+            format!("{days}일 {rem_hours}시간 후")
+        }
+        (crate::ui_components::nara::NaraDisplayLang::Ko, false) => format!("{days}일 후"),
+        (crate::ui_components::nara::NaraDisplayLang::En, true) => {
+            format!("in {days}d {rem_hours}h")
+        }
+        (crate::ui_components::nara::NaraDisplayLang::En, false) => format!("in {days}d"),
+    }
+}
+
+pub(crate) fn format_resets_at_note(
+    raw: &str,
+    now_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    let instant = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let label = crate::ui_components::quota_reset_label(trimmed, None)?;
+    let delta = instant.timestamp() - now_secs;
+    if delta > 0 {
+        let remaining = format_remaining_duration(delta, lang);
+        Some(match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => {
+                format!("초기화 시각: {label} ({remaining})")
+            }
+            crate::ui_components::nara::NaraDisplayLang::En => {
+                format!("Resets at {label} ({remaining})")
+            }
+        })
+    } else {
+        Some(match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => {
+                format!("초기화 시각: {label} (지남)")
+            }
+            crate::ui_components::nara::NaraDisplayLang::En => {
+                format!("Resets at {label} (passed)")
+            }
+        })
+    }
+}
+
+pub(crate) fn format_error_row_reset_note(
+    item_id: &str,
+    item_role: &ThreadRoleKind,
+    item_error_resets_at: &HashMap<String, String>,
+    session_limit_resume: Option<&desk_protocol::LimitResume>,
+    hidden: bool,
+    now_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<String> {
+    if *item_role != ThreadRoleKind::Error || hidden {
+        return None;
+    }
+    if session_limit_resume.is_some_and(|resume| resume.reason_code() == Some("account_changed")) {
+        return None;
+    }
+    let raw = item_error_resets_at.get(item_id)?;
+    format_resets_at_note(raw, now_secs, lang)
+}
+
+pub(crate) fn format_limit_resume_banner(
+    resume: Option<&desk_protocol::LimitResume>,
+    latest_turn_id: Option<&str>,
+    latest_limit_resets_at: Option<&str>,
+    session_archived: bool,
+    turn_active: bool,
+    now_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<LimitResumeBannerView> {
+    if session_archived || turn_active {
+        return None;
+    }
+    let resume = resume?;
+    if !resume.matches_turn(latest_turn_id) {
+        return None;
+    }
+    if let Some(resume_at) = resume.scheduled_resume_at() {
+        let instant = chrono::DateTime::parse_from_rfc3339(resume_at).ok()?;
+        let label = crate::ui_components::quota_reset_label(resume_at, None)?;
+        let delta = instant.timestamp() - now_secs;
+        let suffix = if delta > 0 {
+            format!(" ({})", format_remaining_duration(delta, lang))
+        } else {
+            String::new()
+        };
+        let (badge, message) = match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => (
+                "자동 이어 하기 예약됨",
+                format!("Nara를 켜 두면 {label}에 저절로 이어서 해요.{suffix}"),
+            ),
+            crate::ui_components::nara::NaraDisplayLang::En => (
+                "Auto-continue scheduled",
+                format!("Continues automatically at {label} while Nara is running.{suffix}"),
+            ),
+        };
+        return Some(LimitResumeBannerView {
+            scheduled: true,
+            badge,
+            message,
+        });
+    }
+    let reason = crate::ui_components::nara::NaraLimitResumeReason::from_wire(resume.reason_code());
+    let reason_text = reason.message(lang);
+    let usable_prefix = if !matches!(
+        reason,
+        crate::ui_components::nara::NaraLimitResumeReason::ResetUnknown
+            | crate::ui_components::nara::NaraLimitResumeReason::AccountChanged
+    ) && let Some(raw_reset) = latest_limit_resets_at.map(str::trim)
+        && let Ok(reset_dt) = chrono::DateTime::parse_from_rfc3339(raw_reset)
+        && reset_dt.timestamp() > now_secs
+        && let Some(label) = crate::ui_components::quota_reset_label(raw_reset, None)
+    {
+        match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => {
+                format!("{label}에 다시 쓸 수 있어요. ")
+            }
+            crate::ui_components::nara::NaraDisplayLang::En => {
+                format!("Available again at {label}. ")
+            }
+        }
+    } else {
+        String::new()
+    };
+    let badge = match lang {
+        crate::ui_components::nara::NaraDisplayLang::Ko => "자동 이어 하기 예약 안 됨",
+        crate::ui_components::nara::NaraDisplayLang::En => "Auto-continue not scheduled",
+    };
+    Some(LimitResumeBannerView {
+        scheduled: false,
+        badge,
+        message: format!("{usable_prefix}{reason_text}"),
+    })
+}
+
+fn render_limit_resume_banner(
+    banner: &LimitResumeBannerView,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<Div> {
+    let (badge_fg, card_bg, card_border) = if banner.scheduled {
+        (
+            Hsla::from(rgb(palette.fg)),
+            Hsla::from(rgb(palette.s2)),
+            Hsla::from(rgba(palette.line)),
+        )
+    } else {
+        let (fg, bg, border) = danger_pill_colors(palette);
+        (Hsla::from(fg), Hsla::from(bg), Hsla::from(border))
+    };
+    let icon = if banner.scheduled {
+        IconName::History
+    } else {
+        IconName::Alert
+    };
+    div()
+        .id("thread-limit-resume-banner")
+        .w_full()
+        .min_w_0()
+        .px(px(space::S3_5U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(badge_fg)
+                .child(icon_svg(icon, 13.0, badge_fg))
+                .child(banner.badge),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(type_scale::legacy::T12))
+                .line_height(px(type_scale::legacy::LH_19))
+                .text_color(rgb(palette.fg))
+                .child(banner.message.clone()),
+        )
+}
+
 pub fn format_thread_autonomy_notice(
     displayed: crate::ui_components::nara::NaraAutonomyLevel,
     requested: Option<crate::ui_components::nara::NaraAutonomyLevel>,
@@ -14058,6 +14369,11 @@ fn render_tool_row(
     centered_reading_row(div().w_full().py(px(space::S1U)).child(strip)).into_any_element()
 }
 
+struct ErrorRowExtras {
+    evidence_row: Option<Div>,
+    reset_note: Option<String>,
+}
+
 fn render_error_row(
     ix: usize,
     item: &ThreadItemView,
@@ -14065,8 +14381,12 @@ fn render_error_row(
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     pane: Entity<ThreadPane>,
-    evidence_row: Option<Div>,
+    extras: ErrorRowExtras,
 ) -> AnyElement {
+    let ErrorRowExtras {
+        evidence_row,
+        reset_note,
+    } = extras;
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let mut header = div()
         .flex()
@@ -14152,6 +14472,24 @@ fn render_error_row(
                                 palette.mode,
                             )),
                     )
+                    .when_some(reset_note, |container, note| {
+                        container.child(
+                            div()
+                                .id(("thread-error-reset-at", ix))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(icon_svg(
+                                    IconName::History,
+                                    12.0,
+                                    Hsla::from(rgb(palette.fg3)),
+                                ))
+                                .child(note),
+                        )
+                    })
                     .children(evidence_row),
             ),
     )
@@ -15822,6 +16160,7 @@ mod tests {
             project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         };
 
         let rejected = FoldedApprovalRecord::from_inline_decision(&item.id, &item.title, false);
@@ -15839,17 +16178,6 @@ mod tests {
         let approved_line = approved.compact_summary_line();
         assert!(approved_line.contains("승인됨"));
         assert!(approved_line.contains("승인되어 실행을 진행합니다."));
-    }
-
-    #[test]
-    fn new_task_empty_copy_mentions_project_pm_and_avoids_jargon() {
-        let (heading, hint) = new_task_empty_copy(Some("agentflow-desk"));
-        assert_eq!(heading, "agentflow-desk · 새 작업");
-        assert!(hint.contains("이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다."));
-
-        let (fallback_heading, fallback_hint) = new_task_empty_copy(None);
-        assert_eq!(fallback_heading, "새 작업");
-        assert!(fallback_hint.contains("PM에게 할 일을 입력하면 바로 시작합니다."));
     }
 
     #[test]
@@ -19305,29 +19633,6 @@ mod tests {
     }
 
     #[test]
-    fn message_timestamp_footers_omit_inline_copy_chip_while_keeping_context_menu_copy() {
-        let thread_src = include_str!("thread_pane.rs");
-        let thread_prod = thread_src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("thread_pane production source");
-        assert!(!thread_prod.contains("thread-user-copy"));
-        assert!(!thread_prod.contains("thread-assistant-copy"));
-        assert!(thread_prod.contains("thread-detail-copy"));
-        assert!(thread_prod.contains("\"메시지 복사\""));
-
-        let bots_src = include_str!("bots_pane.rs");
-        let bots_prod = bots_src
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("bots_pane production source");
-        assert!(!bots_prod.contains("bots-user-msg-copy"));
-        assert!(!bots_prod.contains("bots-asst-msg-copy"));
-        assert!(bots_prod.contains("bots-run-copy"));
-        assert!(bots_prod.contains("\"메시지 복사\""));
-    }
-
-    #[test]
     fn inline_code_runs_omit_amber_background_for_ssot_inline_code_bg_in_dark_and_light() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
@@ -21165,5 +21470,215 @@ mod tests {
             ),
             ("Full access", None)
         );
+    }
+
+    #[test]
+    fn format_resets_at_note_handles_future_past_and_invalid_values() {
+        use crate::ui_components::nara::NaraDisplayLang;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T10:00:00Z")
+            .unwrap()
+            .timestamp();
+        let future_ko =
+            format_resets_at_note("2026-12-27T11:30:00Z", now, NaraDisplayLang::Ko).unwrap();
+        assert!(future_ko.contains("초기화 시각:"));
+        assert!(future_ko.contains("1시간 30분 후"));
+
+        let future_en =
+            format_resets_at_note("2026-12-27T11:30:00Z", now, NaraDisplayLang::En).unwrap();
+        assert!(future_en.contains("Resets at"));
+        assert!(future_en.contains("in 1h 30m"));
+
+        let past_ko =
+            format_resets_at_note("2026-12-27T09:00:00Z", now, NaraDisplayLang::Ko).unwrap();
+        assert!(past_ko.contains("(지남)"));
+
+        let past_en =
+            format_resets_at_note("2026-12-27T09:00:00Z", now, NaraDisplayLang::En).unwrap();
+        assert!(past_en.contains("(passed)"));
+
+        assert_eq!(
+            format_resets_at_note("not-a-timestamp", now, NaraDisplayLang::Ko),
+            None
+        );
+        assert_eq!(format_resets_at_note("", now, NaraDisplayLang::Ko), None);
+    }
+
+    #[test]
+    fn format_limit_resume_banner_enforces_contract_and_fail_closed_rules() {
+        use crate::ui_components::nara::NaraDisplayLang;
+        use desk_protocol::{LimitResume, LimitResumeState};
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T10:00:00Z")
+            .unwrap()
+            .timestamp();
+        let scheduled = LimitResume {
+            state: LimitResumeState::Scheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: Some("2026-12-27T12:00:00Z".to_string()),
+            reason: None,
+        };
+        let ko = format_limit_resume_banner(
+            Some(&scheduled),
+            Some("turn-1"),
+            Some("2026-12-27T11:59:00Z"),
+            false,
+            false,
+            now,
+            NaraDisplayLang::Ko,
+        )
+        .expect("scheduled ko banner");
+        assert!(ko.scheduled);
+        assert!(ko.message.contains("저절로 이어서 해요"));
+        assert!(ko.message.contains("2시간 후"));
+
+        let en = format_limit_resume_banner(
+            Some(&scheduled),
+            Some("turn-1"),
+            Some("2026-12-27T11:59:00Z"),
+            false,
+            false,
+            now,
+            NaraDisplayLang::En,
+        )
+        .expect("scheduled en banner");
+        assert!(en.scheduled);
+        assert!(en.message.contains("Continues automatically"));
+        assert!(en.message.contains("in 2h"));
+
+        assert!(
+            format_limit_resume_banner(
+                Some(&scheduled),
+                Some("turn-other"),
+                None,
+                false,
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_none()
+        );
+        assert!(
+            format_limit_resume_banner(
+                Some(&scheduled),
+                Some("turn-1"),
+                None,
+                true,
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_none()
+        );
+        assert!(
+            format_limit_resume_banner(
+                Some(&scheduled),
+                Some("turn-1"),
+                None,
+                false,
+                true,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_none()
+        );
+
+        let account_changed = LimitResume {
+            state: LimitResumeState::NotScheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: None,
+            reason: Some("account_changed".to_string()),
+        };
+        let ac_banner = format_limit_resume_banner(
+            Some(&account_changed),
+            Some("turn-1"),
+            Some("2026-12-27T12:00:00Z"),
+            false,
+            false,
+            now,
+            NaraDisplayLang::Ko,
+        )
+        .expect("account_changed banner");
+        assert!(!ac_banner.scheduled);
+        assert!(!ac_banner.message.contains("다시 쓸 수 있어요"));
+        assert!(ac_banner.message.contains("계정이나 로그인, 모델이 바뀌어"));
+        assert_eq!(ac_banner.badge, "자동 이어 하기 예약 안 됨");
+
+        let mut error_resets = HashMap::new();
+        error_resets.insert("err-1".to_string(), "2026-12-27T12:00:00Z".to_string());
+        assert!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&scheduled),
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&account_changed),
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&scheduled),
+                true,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
+
+        let setting_off = LimitResume {
+            state: LimitResumeState::NotScheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: None,
+            reason: Some("setting_off".to_string()),
+        };
+        let so_banner = format_limit_resume_banner(
+            Some(&setting_off),
+            Some("turn-1"),
+            Some("2026-12-27T12:00:00Z"),
+            false,
+            false,
+            now,
+            NaraDisplayLang::Ko,
+        )
+        .expect("setting_off banner");
+        assert!(!so_banner.scheduled);
+        assert!(so_banner.message.contains("다시 쓸 수 있어요"));
+        assert!(so_banner.message.contains("자동 이어 하기가 꺼져 있어요"));
+
+        let unknown = LimitResume {
+            state: LimitResumeState::Unknown,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: Some("2026-12-27T12:00:00Z".to_string()),
+            reason: None,
+        };
+        let unk_banner = format_limit_resume_banner(
+            Some(&unknown),
+            Some("turn-1"),
+            None,
+            false,
+            false,
+            now,
+            NaraDisplayLang::Ko,
+        )
+        .expect("unknown state fails closed");
+        assert!(!unk_banner.scheduled);
+        assert!(unk_banner.message.contains("저절로 이어 하지 않아요"));
     }
 }

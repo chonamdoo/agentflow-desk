@@ -5,6 +5,7 @@ import {
   type LspInstallMode,
   type LspManagerStatus,
   LspManagerStatusSchema,
+  type LspPendingProposal,
   type LspReadRequest,
   LspReadRequestSchema,
   type LspReadResponse,
@@ -13,7 +14,7 @@ import {
   type LspServerDiscovery,
   type LspUnavailableCode,
 } from "@codeden/contracts";
-import type { z } from "zod";
+import { z } from "zod";
 import { serverOrigin } from "@/lib/api";
 
 export function resolveLspServerAvailability(
@@ -206,6 +207,32 @@ export function rediscoverLsp(
 ): Promise<LspResult<LspManagerStatus>> {
   const query = worktreeRoot ? `?worktreeRoot=${encodeURIComponent(worktreeRoot)}` : "";
   return call(`/api/lsp/rediscover${query}`, { method: "POST" }, LspManagerStatusSchema, signal);
+}
+
+export function decideLspInstall(
+  { proposal, proposalCard }: LspPendingProposal,
+  decision: "approve" | "cancel",
+): Promise<LspResult<unknown>> {
+  const target = { surfaceId: proposalCard.surfaceId, approvalId: proposal.approvalId };
+  return call(
+    "/api/lsp/install/action",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(
+        decision === "approve"
+          ? {
+              ...target,
+              action: "lsp.install.approve",
+              intentHash: proposal.intentHash,
+              origin: "owner",
+            }
+          : { ...target, action: "lsp.install.cancel" },
+      ),
+    },
+    z.unknown(),
+    undefined,
+  );
 }
 
 export function queryLsp(

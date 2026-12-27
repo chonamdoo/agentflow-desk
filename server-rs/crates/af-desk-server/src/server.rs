@@ -579,6 +579,7 @@ impl ServerState {
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::session_todos_fallback::cleanup_stale_fallback_todo_mcp_files(dir);
                     crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);

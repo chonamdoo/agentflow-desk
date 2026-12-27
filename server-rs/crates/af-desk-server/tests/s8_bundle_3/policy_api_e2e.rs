@@ -147,6 +147,14 @@ async fn evaluate_raw(fx: &SandboxHarness, provider: &str, surface: &str) -> (St
 #[tokio::test]
 async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disabled() {
     let fx = SandboxHarness::start("policy-direct-api").await;
+    for runtime in [
+        af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        fx.server()
+            .set_test_direct_api_runtime_enabled(runtime, false);
+    }
     for (runtime, capability) in DIRECT_API_RUNTIMES {
         for surface in ["session", "bot", "automation", "workflow", "room", "swarm"] {
             let (status, body) = evaluate_raw(&fx, runtime, surface).await;

@@ -195,6 +195,39 @@ impl DeskDb {
         )
     }
 
+    pub fn decide_factory_item_spec_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_version_ms: Option<i64>,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<Value, crate::DbError> {
+        DeliveryDb(&self.handle).decide_factory_item_spec_for_active_project(
+            project_id,
+            item_id,
+            expected_version_ms,
+            event,
+            at,
+        )
+    }
+
+    pub fn list_factory_item_spec_feedback(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<String>, crate::DbError> {
+        DeliveryDb(&self.handle).list_factory_item_spec_feedback(project_id, item_id)
+    }
+
+    pub fn get_open_factory_inbox_body(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Option<String>, crate::DbError> {
+        DeliveryDb(&self.handle).get_open_factory_inbox_body(project_id, item_id)
+    }
+
     pub fn apply_item_event(
         &self,
         project_id: &str,

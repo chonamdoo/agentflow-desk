@@ -80,8 +80,9 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: JSONEncoder().encode(payload))
         let message = try XCTUnwrap(DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s1").messages.first)
         let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-        XCTAssertEqual(blocks.map(\.block.rawKind), ["form"])
+        XCTAssertEqual(blocks.map(\.block.rawKind), [GenUiBlock.cardKind])
         XCTAssertEqual(blocks.map(\.isSelectable), [false])
+        XCTAssertEqual(blocks.map(\.canSubmitCard), [false])
         XCTAssertEqual(message.content, text)
         XCTAssertEqual(MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(blocks.map(\.fenceIndex))),
                        [.text("앞"), .fence(0), .text("뒤")])

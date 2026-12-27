@@ -227,6 +227,7 @@ pub enum RealtimeNotice {
         instance_id: Option<String>,
     },
     ProviderFailover(ProviderFailoverEvent),
+    SessionsAutoRetryChanged,
     PersonalStyleChanged,
     PersonalAccessRevoked,
     PersonalCapabilityChanged,
@@ -687,6 +688,7 @@ impl RealtimeLoop {
                 let mut changed_sessions = BTreeSet::new();
                 let mut factory_projects = BTreeSet::new();
                 let mut factory_stop_changed = false;
+                let mut auto_retry_changed = false;
                 let mut inbox_changed = false;
                 let mut open_inbox_count = 0usize;
                 let mut extra_notices: Vec<RealtimeNotice> = Vec::new();
@@ -714,6 +716,7 @@ impl RealtimeLoop {
                             if state.snapshot.is_none() || prev_stop != next_stop {
                                 factory_stop_changed = true;
                             }
+                            auto_retry_changed = true;
                         } else if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
@@ -758,6 +761,11 @@ impl RealtimeLoop {
                 }
                 if factory_stop_changed {
                     let _ = self.notice_tx.send(RealtimeNotice::FactoryStopChanged);
+                }
+                if auto_retry_changed {
+                    let _ = self
+                        .notice_tx
+                        .send(RealtimeNotice::SessionsAutoRetryChanged);
                 }
                 if inbox_changed {
                     let _ = self.notice_tx.send(RealtimeNotice::InboxUpdated {

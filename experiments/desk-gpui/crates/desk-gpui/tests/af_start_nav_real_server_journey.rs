@@ -408,6 +408,99 @@ fn seed_project_and_verify_server_refusal(
             ),
             "expected 409 KitUpgradeBlocked from real af-desk-server, got {direct:?}"
         );
+
+        let team_yaml_path = repo_dir.join(".agent-flow/team.yaml");
+        if let Some(parent) = team_yaml_path.parent() {
+            std::fs::create_dir_all(parent).expect("create .agent-flow dir");
+        }
+        std::fs::write(
+            &team_yaml_path,
+            "schema: 1\ncomposition:\n  id: bugfix\n  version: 1\n",
+        )
+        .expect("write valid team.yaml pin");
+        let pinned_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions with team pin");
+        assert!(
+            matches!(
+                pinned_list.pinned_composition,
+                Some(desk_protocol::AfTeamCompositionPin::Id {
+                    ref id,
+                    version: 1,
+                    routable: true,
+                    ..
+                }) if id == "bugfix"
+            ),
+            "expected id team pin from real server, got {:?}",
+            pinned_list.pinned_composition
+        );
+        let core_item = pinned_list
+            .builtins
+            .iter()
+            .find(|item| item.id == "core-stage1")
+            .expect("core-stage1 item");
+        assert!(core_item.is_blocked_by_team_pin());
+        assert!(!core_item.is_selectable());
+        let bugfix_item = pinned_list
+            .builtins
+            .iter()
+            .find(|item| item.id == "bugfix")
+            .expect("bugfix item");
+        assert!(bugfix_item.pinned);
+        assert!(bugfix_item.is_selectable());
+        assert!(!bugfix_item.is_blocked_by_team_pin());
+
+        std::fs::write(&team_yaml_path, "schema: 2\n").expect("write invalid team.yaml pin");
+        let invalid_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions with invalid team pin");
+        assert!(
+            matches!(
+                invalid_list.pinned_composition,
+                Some(desk_protocol::AfTeamCompositionPin::Invalid {
+                    routable: false,
+                    ..
+                })
+            ),
+            "expected invalid team pin from real server, got {:?}",
+            invalid_list.pinned_composition
+        );
+        std::fs::write(
+            &team_yaml_path,
+            "schema: 1\ncomposition:\n  id: parallel\n  version: 2\n",
+        )
+        .expect("write unavailable parallel@2 pin");
+        let unavailable_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions with unavailable version pin");
+        assert!(
+            matches!(
+                unavailable_list.pinned_composition,
+                Some(desk_protocol::AfTeamCompositionPin::Id {
+                    ref id,
+                    version: 2,
+                    selector: None,
+                    routable: false,
+                    reason: Some(_),
+                    ..
+                }) if id == "parallel"
+            ),
+            "expected unavailable id pin with selector=None from real server, got {:?}",
+            unavailable_list.pinned_composition
+        );
+        std::fs::remove_file(&team_yaml_path).expect("remove temporary team.yaml");
+        let cleared_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions after removing team.yaml");
+        assert!(
+            cleared_list.pinned_composition.is_none(),
+            "expected no team pin after cleanup, got {:?}",
+            cleared_list.pinned_composition
+        );
         client
     })
 }

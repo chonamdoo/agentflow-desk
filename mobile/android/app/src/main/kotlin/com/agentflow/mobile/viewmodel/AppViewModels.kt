@@ -1870,8 +1870,23 @@ class BotLiveViewModel @Inject constructor(
         mutableComposerState.value = mutableComposerState.value.copy(errorMessage = message)
     }
 
-    fun sendChatMessage(botId: String) {
+    private val mutableAnsweredCards = MutableStateFlow<ImmutableSet<String>>(persistentSetOf())
+    val answeredCards: StateFlow<ImmutableSet<String>> = mutableAnsweredCards.asStateFlow()
+
+    fun sendCardReply(botId: String, cardId: String, reply: String) {
+        val key = "$botId:$cardId"
         val composer = mutableComposerState.value
+        if (key in mutableAnsweredCards.value || reply.isBlank() || composer.isSending) return
+        if (mutableState.value.bot?.botId != botId) return
+        mutableAnsweredCards.value = (mutableAnsweredCards.value + key).toImmutableSet()
+        deliverChatMessage(botId, composer.copy(input = reply, attachments = persistentListOf(), deepDrill = false)) {
+            mutableAnsweredCards.value = (mutableAnsweredCards.value - key).toImmutableSet()
+        }
+    }
+
+    fun sendChatMessage(botId: String) = deliverChatMessage(botId, mutableComposerState.value) {}
+
+    private fun deliverChatMessage(botId: String, composer: BotChatComposerState, onRefused: () -> Unit) {
         val trimmed = composer.input.trim()
         if ((trimmed.isEmpty() && composer.attachments.isEmpty()) || composer.isSending) return
         if (mutableState.value.bot?.botId != botId) return
@@ -1880,7 +1895,7 @@ class BotLiveViewModel @Inject constructor(
         val conversationId = mutableState.value.conversationId
         val sentAttachmentIds = composer.attachments.mapTo(mutableSetOf()) { it.id }
         sendingBotIds += botId
-        mutableComposerState.value = BotChatComposerReducer.sending(composer)
+        mutableComposerState.value = BotChatComposerReducer.sending(mutableComposerState.value)
         viewModelScope.launch {
             botChat.sendMessage(
                 botId = botId,
@@ -1940,6 +1955,7 @@ class BotLiveViewModel @Inject constructor(
                     }
                 }
                 .onFailure { error ->
+                    onRefused()
                     if (connection != connectionGeneration) return@onFailure
                     sendingBotIds -= botId
                     if (mutableState.value.bot?.botId != botId) return@onFailure

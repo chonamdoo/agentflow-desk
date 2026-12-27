@@ -1,8 +1,11 @@
 package com.agentflow.mobile.domain.usecase
 
+import com.agentflow.mobile.core.model.A2UiComposer
+import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.A2UiIdentity
 import com.agentflow.mobile.core.model.A2UiRawJson
+import com.agentflow.mobile.core.model.A2UiReadResult
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
@@ -41,6 +44,7 @@ object GenUiActivityMapper {
     const val ACTIVITY_TYPE = "genui"
     private const val MESSAGE_ID_PREFIX = "genui:"
     private const val UNSUPPORTED_KIND = "unsupported"
+    private const val FALLBACK_KIND = "fallback"
     private val surfaceKeys = setOf("a2ui", "components", "messages")
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -327,6 +331,23 @@ object GenUiActivityMapper {
 
         val submissionId = exactSubmissionId(content, activity.messageId)
         val safeId = submissionId ?: exactMessageId(activity.messageId) ?: rejectedId(rawBlockId)
+        val header = GenUiRequest(
+            id = "$MESSAGE_ID_PREFIX$safeId",
+            botDisplayName = botDisplayName,
+            componentType = FALLBACK_KIND,
+            title = "",
+            blockId = safeId,
+            status = status,
+            conversationId = conversationId,
+            approvalId = approvalId,
+        )
+        if (rawComponentType == FALLBACK_KIND && content.text("rejectionCode") != null) {
+            val text = content.text("text").orEmpty().trim()
+            return header.copy(payload = GenUiPayload(fallbackText = text.ifEmpty { A2UiComposer.REFUSAL_MESSAGE }))
+        }
+        if (rawComponentType == null) {
+            composedRequest(header, content, submissionId, isPastSession)?.let { return it }
+        }
         val surface = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)
         if (surface != null) {
             val isFinished = GenUiStatus.rank(status) >= GenUiStatus.rank(GenUiStatus.SUBMITTED)
@@ -396,6 +417,40 @@ object GenUiActivityMapper {
             conversationId = conversationId,
             approvalId = approvalId,
         )
+    }
+
+    private fun isCatalogSurface(content: JsonObject): Boolean =
+        (content.text("catalogId") == A2UiComposer.CATALOG_ID && content["components"] is JsonArray) ||
+            (content["messages"] as? JsonArray).orEmpty().any {
+                ((it as? JsonObject)?.get("createSurface") as? JsonObject)?.text("catalogId") == A2UiComposer.CATALOG_ID
+            }
+
+    private fun composedRequest(
+        header: GenUiRequest,
+        content: JsonObject,
+        submissionId: String?,
+        isPastSession: Boolean,
+    ): GenUiRequest? {
+        if (!isCatalogSurface(content) || submissionId == null) return null
+        val refused = header.copy(payload = GenUiPayload(fallbackText = A2UiComposer.REFUSAL_MESSAGE))
+        val unlinked = A2UiSurfaceReader.unlinked(content, submissionId) ?: return null
+        if (A2UiComposer.compose(unlinked) == ComposedVerdict.Refused) return refused
+        val ready = A2UiSurfaceReader.read(content, submissionId) as? A2UiReadResult.Ready ?: return null
+        val sessionInput = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)?.result
+        if (sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput) return null
+        return when (val verdict = A2UiComposer.compose(ready.surface)) {
+            is ComposedVerdict.Rendered -> header.copy(
+                componentType = GenUiAllowedKind.COMPOSED.wireType,
+                payload = GenUiPayload(composed = verdict.card),
+                status = if (isPastSession && ready.replayed && GenUiStatus.rank(header.status) < GenUiStatus.rank(GenUiStatus.SUBMITTED)) {
+                    GenUiStatus.SUBMITTED
+                } else {
+                    header.status
+                },
+            )
+            is ComposedVerdict.TextOnly -> header.copy(payload = GenUiPayload(fallbackText = verdict.text))
+            ComposedVerdict.Refused -> refused
+        }
     }
 
     private fun JsonObject.scalar(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull

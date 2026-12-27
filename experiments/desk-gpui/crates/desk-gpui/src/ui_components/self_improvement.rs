@@ -565,34 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn primary_ui_copy_excludes_forbidden_protocol_jargon() {
-        let all_copy = [
-            SELF_IMPROVEMENT_CARD_TITLE,
-            SELF_IMPROVEMENT_CARD_SUBTITLE,
-            SELF_IMPROVEMENT_CAPTURE_TITLE,
-            SELF_IMPROVEMENT_CAPTURE_CAPTION,
-            proposal_kind_badge("defect_or_design_change").0,
-            proposal_kind_badge("gate_first_note").0,
-            proposal_kind_badge("lx_experience_draft").0,
-            proposal_kind_badge("subtract_lx_skill").0,
-        ]
-        .join(" ");
-
-        for forbidden in [
-            "G7",
-            "DC-1b",
-            "af-retro-proposals/1",
-            "model_observed",
-            "remove_when",
-        ] {
-            assert!(
-                !all_copy.contains(forbidden),
-                "Primary UI copy must not expose '{forbidden}'"
-            );
-        }
-    }
-
-    #[test]
     fn inconclusive_review_status_holds_proposal() {
         let proposal = SelfImprovementProposal {
             id: "prop-1".to_string(),

@@ -477,6 +477,46 @@ function mockMcpMarketplace(): McpMarketplaceApi {
         source: "builtin" as const,
         updatedAt: Date.now(),
       }),
+    testCustom: () =>
+      delay({
+        ok: true as const,
+        durationMs: 90,
+        server: { name: "custom", version: "1.0.0" },
+        protocolVersion: "2025-06-18",
+        toolCount: 1,
+        morePages: false,
+        tools: [{ name: "ping" }],
+      }),
+    installCustom: (req) => {
+      const created: McpMarketplaceInstallView = {
+        installId: req.installId,
+        catalogId: req.catalogId,
+        name: req.name,
+        titleKo: req.name,
+        publisher: "Mock",
+        trustTier: "community_pinned",
+        category: "dev_code",
+        transport: req.transport,
+        riskTier: "read_only",
+        pinnedVersion: req.pinnedVersion,
+        enabled: true,
+        specWithoutSecrets: req.specWithoutSecrets,
+        vaultRefs: {},
+        targetProviders: req.targetProviders,
+        targetBotIds: req.targetBotIds ?? [],
+        toolManifestSha256: null,
+        lastTestOk: null,
+        lastTestError: null,
+        lastToolCount: null,
+        discoveredTools: [],
+        installedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      installs = [created, ...installs.filter((item) => item.installId !== created.installId)];
+      return delay({ install: created });
+    },
+    saveOAuthToken: () => delay({}),
+    refreshOAuthToken: () => delay(undefined),
   };
 }
 

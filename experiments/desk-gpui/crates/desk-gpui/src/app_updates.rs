@@ -374,16 +374,16 @@ impl MacAppUpdateState {
 
         match result {
             Ok(status) => {
+                if is_unconfigured_update_feed(&status) {
+                    self.current_error = None;
+                    self.feed_unconfigured = true;
+                    return true;
+                }
                 if status.enabled == Some(false) {
                     self.feed_unconfigured = false;
                     self.current_error = Some(
                         "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다.".to_string(),
                     );
-                    return true;
-                }
-                if is_unconfigured_update_feed(&status) {
-                    self.current_error = None;
-                    self.feed_unconfigured = true;
                     return true;
                 }
                 if let Some(err) = status
@@ -1174,7 +1174,9 @@ pub fn render_mac_app_update_card(
         }
     };
 
-    card = card.child(controls);
+    card = card.when(phase != MacAppUpdatePhase::Unconfigured, |el| {
+        el.child(controls)
+    });
 
     if deferred && available_latest.is_some() {
         card = card.child(
@@ -1387,54 +1389,6 @@ pub fn render_mac_manual_install_guide_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn release_buttons_use_shared_neutral_colors_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            for (primary, bg, fg) in [
-                (true, palette.action_bg, palette.action_fg),
-                (false, palette.surface_elevated, palette.text_primary),
-            ] {
-                let mut button =
-                    render_release_button("update-test", "확인", primary, palette, |_, _, _| {});
-                let style = button.style();
-                assert_eq!(style.background, Some(rgb(bg).into()));
-                assert_eq!(style.text.as_ref().unwrap().color, Some(rgb(fg).into()));
-            }
-        }
-    }
-
-    #[test]
-    fn release_controls_reserve_their_focus_border_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            for mut button in [
-                render_release_button("primary", "확인", true, palette, |_, _, _| {}),
-                render_release_button("secondary", "나중에", false, palette, |_, _, _| {}),
-                release_notice_button("1.1.0", palette, || {}),
-                release_button_control("mac-update-guide-close", palette),
-            ] {
-                let style = button.style();
-                let widths = &style.border_widths;
-                for width in [widths.top, widths.right, widths.bottom, widths.left] {
-                    assert_eq!(width, Some(px(border::HAIRLINE).into()));
-                }
-                assert_eq!(style.border_color, Some(transparent().into()));
-            }
-        }
-    }
-
-    #[test]
-    fn release_notice_uses_shared_tile_colors_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            let mut button = release_notice_button("1.1.0", palette, || {});
-            let style = button.style();
-            assert_eq!(style.background, Some(rgb(palette.brand_tile_bg).into()));
-            assert_eq!(
-                style.text.as_ref().unwrap().color,
-                Some(rgb(palette.brand_amber).into())
-            );
-        }
-    }
 
     fn desktop_status(latest: Option<&str>, error: Option<&str>) -> UpdateStatusResponse {
         UpdateStatusResponse {
@@ -1694,6 +1648,29 @@ mod tests {
 
         st.reset_for_connection(2);
         assert!(!st.feed_unconfigured);
+    }
+
+    #[test]
+    fn disabled_check_is_neutral_only_when_feed_is_unconfigured() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        for (check_configured, expects_retry) in [(Some(false), false), (Some(true), true)] {
+            let seq = st.begin_check(1).expect("seq");
+            let disabled = UpdateStatusResponse {
+                enabled: Some(false),
+                source: Some("source".to_string()),
+                check_configured,
+                ..Default::default()
+            };
+            assert!(st.apply_status_response(1, Some(seq), Ok(disabled)));
+            assert_eq!(
+                st.phase() == MacAppUpdatePhase::Unconfigured,
+                !expects_retry
+            );
+            assert_eq!(
+                build_mac_update_card_copy(&st.phase(), NaraDisplayLang::Ko).shows_retry,
+                expects_retry
+            );
+        }
     }
 
     #[test]

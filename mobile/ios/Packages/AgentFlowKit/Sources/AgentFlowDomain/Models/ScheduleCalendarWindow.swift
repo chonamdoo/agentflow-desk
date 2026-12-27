@@ -69,6 +69,7 @@ public struct ScheduleCalendarOccurrence: Identifiable, Codable, Sendable, Equat
         case "completed": return "완료"
         case "failed": return "실패"
         case "paused": return "일시정지"
+        case "needs_you": return "확인 필요"
         default: return "예정"
         }
     }
@@ -78,7 +79,7 @@ public struct ScheduleCalendarOccurrence: Identifiable, Codable, Sendable, Equat
         case "running": return .running
         case "completed": return .done
         case "failed": return .failed
-        case "paused": return .needs
+        case "paused", "needs_you": return .needs
         default: return .idle
         }
     }

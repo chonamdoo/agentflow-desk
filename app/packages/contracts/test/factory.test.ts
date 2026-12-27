@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Project } from "../src";
+import { FactoryLimits, Project } from "../src";
 import { sampleProject } from "./fixtures";
 
 describe("autonomy modes and dark factory (§10.1)", () => {
@@ -18,5 +18,13 @@ describe("autonomy modes and dark factory (§10.1)", () => {
     expect(project.factoryLimits.allowDeploys).toBe(false);
     expect(project.factoryLimits.dailyBudget).toEqual({});
     expect(project.factoryLimits.protectedPaths).toEqual([]);
+  });
+});
+
+describe("fix attempts saved by an older server", () => {
+  it.each([3, 5, 9])("reads maxFixAttempts %i as 2 and still refuses to write it", (saved) => {
+    const project = Project.parse({ ...sampleProject, factoryLimits: { maxFixAttempts: saved } });
+    expect(project.factoryLimits.maxFixAttempts).toBe(2);
+    expect(FactoryLimits.safeParse({ maxFixAttempts: saved }).success).toBe(false);
   });
 });

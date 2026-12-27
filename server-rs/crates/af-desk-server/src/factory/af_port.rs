@@ -182,6 +182,49 @@ fn sanitize_revise_line(raw: &str) -> String {
     )
 }
 
+fn sanitize_multiline_feedback(raw: &str, max_chars: usize) -> String {
+    let redacted = af_redact::redact_sensitive_text_untruncated(raw);
+    let normalized = redacted.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let bounded = if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut kept: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for line in trimmed.lines().rev() {
+            let line_len = line.chars().count();
+            let sep = usize::from(!kept.is_empty());
+            if used + sep + line_len <= max_chars {
+                kept.push(line);
+                used += sep + line_len;
+            } else if kept.is_empty() {
+                let first: String = line.chars().take(max_chars).collect();
+                return escape_angle_brackets(&first);
+            } else {
+                break;
+            }
+        }
+        kept.reverse();
+        kept.join("\n")
+    };
+    escape_angle_brackets(&bounded)
+}
+
+pub fn format_start_task_with_spec_feedback(base: String, spec_feedback: Option<&str>) -> String {
+    let Some(clean) = spec_feedback
+        .map(|raw| sanitize_multiline_feedback(raw, 4_000))
+        .filter(|text| !text.is_empty())
+    else {
+        return base;
+    };
+    format!(
+        "Owner spec revision feedback (trusted, set by the project owner during spec approval; apply these requirements in your implementation):\n<spec_feedback>\n{clean}\n</spec_feedback>\n\n{base}"
+    )
+}
+
 pub fn format_start_task_with_context(
     title: &str,
     issue_body: Option<&str>,
@@ -1187,12 +1230,15 @@ impl AfPort for AfInvokerPort {
                     "start provider must not be empty".to_string(),
                 ));
             }
-            let task = format_start_task_with_context(
-                title,
-                req.issue_body.as_deref(),
-                &req.protected_paths,
-                req.revise_feedback.as_ref(),
-                &req.lessons,
+            let task = format_start_task_with_spec_feedback(
+                format_start_task_with_context(
+                    title,
+                    req.issue_body.as_deref(),
+                    &req.protected_paths,
+                    req.revise_feedback.as_ref(),
+                    &req.lessons,
+                ),
+                req.spec_feedback.as_deref(),
             );
             let mut body = Map::new();
             body.insert("request_id".to_string(), json!(request_id));

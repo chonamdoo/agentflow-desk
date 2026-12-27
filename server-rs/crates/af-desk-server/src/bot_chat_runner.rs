@@ -2613,6 +2613,7 @@ pub fn try_build_bot_pass_invocation(
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3472,6 +3473,7 @@ impl BotCliTurn {
                         session_work_items_mcp: None,
                         lsp_bridge_mcp: None,
                         inline_report_mcp: None,
+                        fallback_todo_mcp: None,
                         skill_mcp: skill_context.attachment(),
                         external_mcp: external_mcp_session
                             .as_ref()
@@ -4479,7 +4481,6 @@ struct FailoverOriginEndpoint {
 #[derive(Clone, Debug, Default)]
 struct SubagentPoolResolution {
     slots: Vec<ResolvedSubagentSlot>,
-    account_failover: af_desk_db::AccountFailoverSettingsData,
     class_b_disabled: bool,
     account_labels: BTreeMap<String, String>,
     host_default_account_auth_generations: BTreeMap<String, i64>,
@@ -4805,7 +4806,6 @@ fn resolve_subagent_pool_on_db(
     }
 
     let disabled = read_disabled_providers(data_dir);
-    let account_failover = af_desk_db::read_account_failover_settings_from_dir(data_dir);
     let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
     let accounts = db.list_provider_accounts().unwrap_or_default();
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
@@ -4898,7 +4898,6 @@ fn resolve_subagent_pool_on_db(
 
     Ok(SubagentPoolResolution {
         slots,
-        account_failover,
         class_b_disabled,
         account_labels,
         host_default_account_auth_generations,
@@ -5664,9 +5663,10 @@ async fn run_pass_with_failover_and_evidence(
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, Box<(CliTurnError, TurnExecutionEvidence)>> {
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
+    let mut cancel_opt = cancel;
     let first_attempt = primary_cli
         .run_pass_output_with_evidence(
-            BotPassCancel::for_turn(runtime, turn, cancel),
+            BotPassCancel::for_turn(runtime, turn, cancel_opt.as_deref_mut()),
             BotPassParams {
                 thread_id: req.thread_id,
                 turn_id: req.turn_id,
@@ -5713,7 +5713,10 @@ async fn run_pass_with_failover_and_evidence(
         Err(pair) => *pair,
     };
 
-    if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
+    if !pool.failover_on_limit
+        || crate::account_auth_runtime::is_client_access_disabled_error(&first_err.message)
+        || !is_rate_limit_turn_error(&first_err)
+    {
         return Err(Box::new((first_err, first_evidence)));
     }
 
@@ -5750,20 +5753,363 @@ async fn run_pass_with_failover_and_evidence(
             primary_cli.model.as_deref(),
         ),
     };
-    let earliest_resets_at = crate::account_failover::earliest_rfc3339(
+    let mut earliest_resets_at = crate::account_failover::earliest_rfc3339(
         req.proactive_from.and_then(|o| o.resets_at.as_deref()),
         primary_resets_at.as_deref(),
     );
+    let norm_primary_provider =
+        normalize_provider_id(&primary_cli.provider.to_ascii_lowercase()).to_string();
+    let provider_caps =
+        crate::account_failover::provider_account_capabilities_for(&norm_primary_provider);
+    let live_settings =
+        af_desk_db::settings::read_account_failover_settings_from_dir(&runtime.data_dir);
+    let live_class_b_disabled =
+        pool.class_b_disabled || crate::account_failover::is_class_b_account_failover_disabled();
+    let owner_rotation_eligible = turn.initiator_kind == UsageInitiatorKind::Owner
+        && turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
+        && !live_class_b_disabled
+        && crate::account_failover::provider_supports_owner_auto_rotation(provider_caps)
+        && live_settings.is_owner_auto_rotate_enabled(&norm_primary_provider);
+    let evidence_zero_side_effects =
+        |ev: &TurnExecutionEvidence, sink: Option<&FileEvidenceSink>| {
+            ev.is_side_effect_free()
+                && sink.is_none_or(|fs| fs.lock().ok().is_some_and(|f| f.is_empty()))
+        };
+    let mut attempted_account_ids: Vec<String> = Vec::new();
+    if let Some(ref fid) = effective_failed_account {
+        attempted_account_ids.push(fid.clone());
+    }
+    if let Some(origin) = req.proactive_from
+        && let Some(ref oid) = origin.account_id
+        && !attempted_account_ids.iter().any(|x| x == oid)
+    {
+        attempted_account_ids.push(oid.clone());
+    }
+    let mut last_err = first_err;
+    let mut last_evidence = first_evidence;
+    let mut any_backup_attempted = false;
+    if owner_rotation_eligible
+        && evidence_zero_side_effects(&last_evidence, primary_cli.file_sink.as_ref())
+    {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let data_dir_for_db = runtime.data_dir.clone();
+        let Ok((accounts, _windows)) = run_db(&runtime.db, move |db| {
+            let mut accounts = db.list_provider_accounts()?;
+            let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
+            crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
+            let windows = db.usage_limits()?.windows;
+            Ok((accounts, windows))
+        })
+        .await
+        else {
+            return Err(Box::new((last_err, last_evidence)));
+        };
+        let max_attempts = accounts.len().min(16);
+        let mut attempts_done = 0usize;
+        let mut current_cursor_account = effective_failed_account
+            .clone()
+            .or_else(|| primary_cli.account_id.clone());
+        loop {
+            if attempts_done >= max_attempts {
+                break;
+            }
+            if cancel_opt.as_ref().is_some_and(|rx| !rx.is_empty()) {
+                break;
+            }
+            let live_settings_iter =
+                af_desk_db::settings::read_account_failover_settings_from_dir(&runtime.data_dir);
+            if crate::account_failover::is_class_b_account_failover_disabled()
+                || !live_settings_iter.is_owner_auto_rotate_enabled(&norm_primary_provider)
+            {
+                break;
+            }
+            let data_dir_iter = runtime.data_dir.clone();
+            let Ok((iter_accounts, iter_windows)) = run_db(&runtime.db, move |db| {
+                let mut accounts = db.list_provider_accounts()?;
+                let probes = crate::provider_secrets_store::read_probes_map(&data_dir_iter);
+                crate::account_failover::merge_probe_snapshots_into_accounts(
+                    &mut accounts,
+                    &probes,
+                );
+                let windows = db.usage_limits()?.windows;
+                Ok((accounts, windows))
+            })
+            .await
+            else {
+                break;
+            };
+            let candidates = crate::account_failover::ordered_rotation_candidates_for_provider(
+                &iter_accounts,
+                &norm_primary_provider,
+                &live_settings_iter,
+                current_cursor_account.as_deref(),
+                &attempted_account_ids,
+            );
+            let Some(next_cand) = candidates.into_iter().next() else {
+                break;
+            };
+            let cand_id = next_cand.id;
+            let Some(acc) = iter_accounts
+                .iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(cand_id.as_str()))
+            else {
+                attempted_account_ids.push(cand_id);
+                continue;
+            };
+            let cand_profile_dir = acc
+                .get("profileDir")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let cand_prov = acc
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cand_auth_mode = acc.get("authMode").and_then(Value::as_str);
+            let cand_enabled = acc.get("enabled").and_then(Value::as_bool) == Some(true);
+            let cand_vs = acc
+                .get("verificationState")
+                .or_else(|| acc.get("verification_state"))
+                .and_then(Value::as_str);
+            let cand_iso = acc
+                .get("isolationStatus")
+                .or_else(|| acc.get("isolation_status"))
+                .and_then(Value::as_str);
+            let cand_fc = acc
+                .get("failureClass")
+                .or_else(|| acc.get("failure_class"))
+                .and_then(Value::as_str);
+            if !crate::account_failover::is_bot_failover_candidate_allowed(
+                &crate::account_failover::BotFailoverGateQuery {
+                    settings: &live_settings_iter,
+                    provider_capabilities: provider_caps,
+                    from_provider: &norm_primary_provider,
+                    from_account_id: primary_cli.account_id.as_deref(),
+                    effective_from_account_id: effective_failed_account.as_deref(),
+                    candidate_provider: cand_prov,
+                    candidate_account_id: Some(&cand_id),
+                    candidate_auth_mode: cand_auth_mode,
+                    candidate_enabled: cand_enabled,
+                    candidate_verification_state: cand_vs,
+                    candidate_isolation_status: cand_iso,
+                    candidate_failure_class: cand_fc,
+                    attempted_account_ids: &attempted_account_ids,
+                    attempted_subscription_providers: &[],
+                    class_b_disabled: live_class_b_disabled,
+                },
+            ) {
+                attempted_account_ids.push(cand_id);
+                continue;
+            }
+            if crate::account_failover::is_account_rate_limited(
+                &iter_windows,
+                &norm_primary_provider,
+                Some(&cand_id),
+                now_ms,
+            ) {
+                let r = crate::account_failover::account_rate_limit_resets_at(
+                    &iter_windows,
+                    &norm_primary_provider,
+                    Some(&cand_id),
+                    now_ms,
+                );
+                earliest_resets_at = crate::account_failover::earliest_rfc3339(
+                    earliest_resets_at.as_deref(),
+                    r.as_deref(),
+                );
+                attempted_account_ids.push(cand_id);
+                continue;
+            }
+            let cand_auth_gen = acc.get("authGeneration").and_then(Value::as_i64);
+            let Ok(resolved_runtime_env) = resolve_account_runtime_env_with_generation(
+                &runtime.db,
+                &runtime.data_dir,
+                &norm_primary_provider,
+                Some(&cand_id),
+                cand_profile_dir.as_deref(),
+                true,
+            )
+            .await
+            else {
+                attempted_account_ids.push(cand_id);
+                continue;
+            };
+            if cand_auth_gen.is_some() && cand_auth_gen != resolved_runtime_env.auth_generation {
+                attempted_account_ids.push(cand_id);
+                continue;
+            }
+            let backup_agy_env = if SupportedProvider::from_id(&norm_primary_provider)
+                .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
+            {
+                Some(
+                    resolve_agy_env_for_session(
+                        &runtime.state.env,
+                        &runtime.db,
+                        &runtime.data_dir,
+                        Some(&cand_id),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let backup_cli = BotCliTurn {
+                decision: match &primary_cli.decision {
+                    Some(visual_decision::DecisionFormat::ValidatedText) => {
+                        Some(visual_decision::DecisionFormat::ValidatedText)
+                    }
+                    Some(visual_decision::DecisionFormat::Boxing) => {
+                        Some(visual_decision::DecisionFormat::Boxing)
+                    }
+                    Some(visual_decision::DecisionFormat::File(_)) | None => None,
+                },
+                db: Arc::clone(&primary_cli.db),
+                bound_memory: primary_cli.bound_memory.clone(),
+                prior_instruction_units: primary_cli.prior_instruction_units.clone(),
+                bot_id: primary_cli.bot_id.clone(),
+                cli: primary_cli.cli.clone(),
+                provider: primary_cli.provider.clone(),
+                account_id: Some(cand_id.clone()),
+                auth_generation: resolved_runtime_env.auth_generation,
+                model: primary_cli.model.clone(),
+                effort: primary_cli.effort.clone(),
+                extra_env: resolved_runtime_env.env.env,
+                extra_env_remove: resolved_runtime_env.env.env_remove,
+                agy_env: backup_agy_env,
+                context: primary_cli.context.clone(),
+                instructions: primary_cli.instructions.clone(),
+                bot_tone_section: primary_cli.bot_tone_section.clone(),
+                shared_instructions: primary_cli.shared_instructions.clone(),
+                skill_events: primary_cli.skill_events.clone(),
+                tool_profile: primary_cli.tool_profile,
+                write_mode: primary_cli.write_mode,
+                bot_turn_context: primary_cli.bot_turn_context,
+                trace: primary_cli.trace.clone(),
+                usage_attribution: primary_cli.usage_attribution.clone(),
+                subagent_pending: primary_cli.subagent_pending.clone(),
+                pending_usage: std::sync::Mutex::new(None),
+                readonly_mcp_budget: primary_cli.readonly_mcp_budget.clone(),
+                attachments: primary_cli.attachments.clone(),
+                extra_readable_dirs: primary_cli.extra_readable_dirs.clone(),
+                cwd_kind: primary_cli.cwd_kind,
+                project_read_dir: primary_cli.project_read_dir.clone(),
+                file_sink: primary_cli.file_sink.clone(),
+                elevation_grant: primary_cli.elevation_grant,
+            };
+            attempted_account_ids.push(cand_id.clone());
+            current_cursor_account = Some(cand_id);
+            attempts_done += 1;
+            any_backup_attempted = true;
+            let backup_res = backup_cli
+                .run_pass_output_with_evidence(
+                    BotPassCancel::for_turn(runtime, turn, cancel_opt.as_deref_mut()),
+                    BotPassParams {
+                        thread_id: req.thread_id,
+                        turn_id: req.turn_id,
+                        prompt: req.prompt,
+                        resume_token: None,
+                        instructions: req.instructions,
+                        heartbeat_interval,
+                        pass_context: req.pass_context,
+                    },
+                    req.tool_profile,
+                    req.include_subagent_roster.then_some(pool.slots.as_slice()),
+                    |signal| {
+                        emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
+                    },
+                )
+                .await;
+            match backup_res {
+                Ok(output) => {
+                    set_bot_account_rate_limit(
+                        &runtime.db,
+                        &backup_cli.provider,
+                        backup_cli.account_id.as_deref(),
+                        backup_cli.auth_generation,
+                        None,
+                        false,
+                    )
+                    .await;
+                    let failover_event = build_failover_tool_event(
+                        event_from_ep.0,
+                        event_from_ep.2,
+                        event_from_ep.1,
+                        &backup_cli.provider,
+                        backup_cli.model.as_deref(),
+                        backup_cli.account_id.as_deref(),
+                        Some(pool),
+                    );
+                    emit_bot_failover_realtime_event(
+                        runtime,
+                        turn,
+                        pool,
+                        event_from_ep,
+                        Some((
+                            &backup_cli.provider,
+                            backup_cli.account_id.as_deref(),
+                            backup_cli.model.as_deref(),
+                        )),
+                        "usage_limit_reached",
+                        earliest_resets_at.as_deref(),
+                    )
+                    .await;
+                    return Ok(PassOutputWithFailover {
+                        text: output.text,
+                        resume_token: output.resume_token,
+                        cli_events: output.tool_events,
+                        routing_call: output.routing_call,
+                        used_provider: backup_cli.provider.clone(),
+                        used_model: backup_cli.model.clone(),
+                        used_account_id: backup_cli.account_id.clone(),
+                        failover_event: Some(failover_event),
+                        failover_cli: Some(backup_cli),
+                    });
+                }
+                Err(boxed) => {
+                    let (b_err, b_ev) = *boxed;
+                    if crate::account_auth_runtime::is_client_access_disabled_error(&b_err.message)
+                    {
+                        return Err(Box::new((b_err, b_ev)));
+                    }
+                    let b_reset = crate::account_failover::extract_reset_hint(
+                        b_err.resets_at.as_deref(),
+                        &b_err.message,
+                    );
+                    if is_rate_limit_turn_error(&b_err) {
+                        set_bot_account_rate_limit(
+                            &runtime.db,
+                            &backup_cli.provider,
+                            backup_cli.account_id.as_deref(),
+                            backup_cli.auth_generation,
+                            b_reset.as_deref(),
+                            true,
+                        )
+                        .await;
+                        earliest_resets_at = crate::account_failover::earliest_rfc3339(
+                            earliest_resets_at.as_deref(),
+                            b_reset.as_deref(),
+                        );
+                    }
+                    last_err = b_err;
+                    last_evidence = b_ev;
+                    if !is_rate_limit_turn_error(&last_err)
+                        || !evidence_zero_side_effects(
+                            &last_evidence,
+                            backup_cli.file_sink.as_ref(),
+                        )
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let proactive_same_provider = req.proactive_from.is_some_and(|origin| {
-        normalize_provider_id(&origin.provider.to_ascii_lowercase())
-            == normalize_provider_id(&primary_cli.provider.to_ascii_lowercase())
+        normalize_provider_id(&origin.provider.to_ascii_lowercase()) == norm_primary_provider
     });
     if proactive_same_provider
-        || (!pool.class_b_disabled
-            && pool
-                .account_failover
-                .policy_for(event_from_ep.0)
-                .is_some_and(|p| p.auto_switch_on_limit && !p.backup_account_ids.is_empty()))
+        || (owner_rotation_eligible
+            && (any_backup_attempted || attempted_account_ids.len() > 1)
+            && is_rate_limit_turn_error(&last_err))
     {
         emit_bot_failover_realtime_event(
             runtime,
@@ -5776,7 +6122,7 @@ async fn run_pass_with_failover_and_evidence(
         )
         .await;
     }
-    Err(Box::new((first_err, first_evidence)))
+    Err(Box::new((last_err, last_evidence)))
 }
 
 struct SubagentTaskOutcome {
@@ -8889,6 +9235,7 @@ mod tests {
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -10095,6 +10442,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

@@ -19,52 +19,40 @@ function save(response: Response) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("project mode acknowledgement", () => {
-  it("sends the server limits without dropping token caps or other controls", async () => {
+  it("sends only the limit and tuning keys the server accepts", async () => {
     const send = vi.fn().mockResolvedValue(Response.json(saved));
     vi.stubGlobal("fetch", send);
-    const limits = {
-      dailyBudget: { usd: 10, tokens: 125 },
-      itemBudget: { usd: 2 },
-      maxConcurrentSessions: 1,
-      pauseAfterConsecutiveFailures: 4,
-      protectedPaths: ["private/**"],
-      autoMerge: false,
-      specApproval: true,
-    };
-    await api.setMode("p1", { mode: "manual", limits });
+    await api.setMode("p1", {
+      mode: "manual",
+      limits: {
+        dailyBudget: { usd: 10, tokens: 125 },
+        itemBudget: { usd: 2 },
+        budgetScope: "project",
+        maxConcurrentSessions: 1,
+        maxMergesPerDay: 3,
+        mergePolicy: "strict",
+        allowDeploys: true,
+        autoMerge: false,
+        pauseAfterConsecutiveFailures: 4,
+        protectedPaths: ["private/**"],
+        maxFixAttempts: 1,
+        specApproval: true,
+      },
+      tuning: { learnFromReviews: false, spotCheckPercent: 5, requireCi: true, minBacklog: 0 },
+    });
     expect(JSON.parse(send.mock.calls[0]?.[1].body)).toEqual({
       mode: "manual",
       limits: {
-        ...limits,
-        dailyBudget: { tokens: 125 },
-        itemBudget: {},
         dailyBudgetUsd: 10,
         itemBudgetUsd: 2,
         maxConcurrentBuilds: 1,
         consecutiveFailureLimit: 4,
+        protectedPaths: ["private/**"],
+        maxFixAttempts: 1,
+        specApproval: true,
       },
+      tuning: { learnFromReviews: false, spotCheckPercent: 5 },
     });
-  });
-
-  it("drops stale nested usd budgets when canonical server scalars are removed", async () => {
-    const legacy = {
-      dailyBudget: { usd: 15, tokens: 50 },
-      itemBudget: { usd: 3 },
-      maxConcurrentBuilds: 1,
-      consecutiveFailureLimit: 2,
-    };
-    const send = vi.fn(async (_url: string, _init?: RequestInit) =>
-      Response.json({ ...saved, factoryLimits: legacy }),
-    );
-    vi.stubGlobal("fetch", send);
-    const read = await api.setMode("p1", { mode: "manual" });
-    expect(read.limits.dailyBudget).toEqual({ tokens: 50 });
-    expect(read.limits.itemBudget).toEqual({});
-    await api.setMode("p1", { mode: "manual", limits: read.limits });
-    const sent = JSON.parse(String(send.mock.calls[1]?.[1]?.body));
-    expect(sent.limits.dailyBudget).toEqual({ tokens: 50 });
-    expect(sent.limits.dailyBudgetUsd).toBeUndefined();
-    expect(sent.limits.itemBudgetUsd).toBeUndefined();
   });
 
   it("keeps saved budget, concurrency, approval and path limits on downgrade", async () => {

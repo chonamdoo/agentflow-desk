@@ -138,13 +138,21 @@ enum A2UiSurfaceReader {
         }
     }
 
+    static func refusedSurface(_ content: [String: JsonValue], blockId: String) -> A2UiSurface? {
+        let screened = try? readSources(content, blockId: blockId, screeningCatalog: A2UiSpec.catalogId)
+        guard case .ready(let surface, _)? = screened, A2UiCardPolicy.verdict(surface) == .refused else { return nil }
+        return surface
+    }
+
     private static func present(_ object: Object, _ key: String) -> JsonValue? {
         guard let value = object[key] else { return nil }
         if case .null = value { return nil }
         return value
     }
 
-    private static func readSources(_ content: Object, blockId: String) throws -> A2UiReadResult {
+    private static func readSources(
+        _ content: Object, blockId: String, screeningCatalog: String? = nil
+    ) throws -> A2UiReadResult {
         let rawNested = content["content"]
         let nested: Object?
         switch rawNested {
@@ -187,7 +195,11 @@ enum A2UiSurfaceReader {
             try checkWireCost([source["components"], source["dataModel"]].compactMap { $0 }, depth: 3, budget: &budget)
             state = try create(source, budget: &budget)
         }
-        try checkGraph(state)
+        if let screeningCatalog {
+            guard [content["catalogId"], state.source["catalogId"]].contains(.string(screeningCatalog)) else { return .absent }
+        } else {
+            try checkGraph(state)
+        }
         let surface = A2UiSurface(
             surfaceId: surfaceId,
             root: state.root,

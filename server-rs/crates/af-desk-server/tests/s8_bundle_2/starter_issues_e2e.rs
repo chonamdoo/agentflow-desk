@@ -666,6 +666,7 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
             by: None,
             feedback: None,
             rounds: 1,
+            sent_at: None,
         }),
         post_merge: None,
         data: StageData::Queued {

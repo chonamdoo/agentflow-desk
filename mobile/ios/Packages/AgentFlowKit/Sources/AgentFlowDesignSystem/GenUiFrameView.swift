@@ -22,6 +22,7 @@ public struct GenUiFrameView: View {
     private let submittedValues: [String: String]?
     private let onSubmitForReview: ([String: String]) -> Void
     private let onSelectChoice: ((String) -> Void)?
+    private let onCardReply: ((String) -> Void)?
     private let checklistCheckedOverrides: [String: Bool]?
     private let checklistBusy: Bool
     private let checklistSupported: Bool
@@ -48,8 +49,10 @@ public struct GenUiFrameView: View {
         onToggleChecklistItem: ((String, Bool) -> Void)? = nil,
         onSubmitForReview: @escaping ([String: String]) -> Void = { _ in },
         onSelectChoice: ((String) -> Void)? = nil,
+        onCardReply: ((String) -> Void)? = nil,
         sessionInput: Bool = false
     ) {
+        self.onCardReply = onCardReply
         self.sessionInput = sessionInput
         self.onSelectChoice = onSelectChoice
         self.checklistCheckedOverrides = checklistCheckedOverrides
@@ -85,15 +88,31 @@ public struct GenUiFrameView: View {
 
     public var body: some View {
         Group {
-            switch GenUiGateEvaluator.evaluate(block) {
-            case .fallbackToPlainText(_, let plainText):
-                BotProseCard(
-                    agentName: block.agentName,
-                    text: plainText,
-                    fallbackNotice: "허용되지 않는 구성이라 일반 텍스트로 표시합니다."
-                )
-            case .allowed(let kind):
-                allowedFrame(kind: kind)
+            if let card = block.card {
+                framed {
+                    A2UiCardView(
+                        surface: card, isSubmitted: isSubmitted, isSending: isSending || isHeld, onReply: onCardReply
+                    )
+                }
+            } else if block.rawKind == GenUiBlock.textKind {
+                Text(block.plainTextFallback)
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("a2ui-text")
+            } else {
+                switch GenUiGateEvaluator.evaluate(block) {
+                case .fallbackToPlainText(_, let plainText):
+                    BotProseCard(
+                        agentName: block.agentName,
+                        text: plainText,
+                        fallbackNotice: "허용되지 않는 구성이라 일반 텍스트로 표시합니다."
+                    )
+                case .allowed(let kind):
+                    allowedFrame(kind: kind)
+                }
             }
         }
         .onChange(of: block.fields) { old, new in
@@ -117,11 +136,10 @@ public struct GenUiFrameView: View {
         block.fields.count > Self.inlineFieldLimit
     }
 
-    @ViewBuilder
-    private func allowedFrame(kind: GenUiAllowedKind) -> some View {
+    private func framed<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let band = palette.agentColor(index: BotVisualIdentity.derived(from: block.agentName).hueIndex)
-        HStack(spacing: 0) {
+        return HStack(spacing: 0) {
             Rectangle().fill(band).frame(width: 3)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
@@ -132,15 +150,7 @@ public struct GenUiFrameView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
                 }
-
-                if sessionInput {
-                    Text(block.title).font(AgentFlowFont.ui.weight(.semibold))
-                }
-                if kind == .form && isLongForm {
-                    formDecisionBody(palette: palette, isCollapsed: true)
-                } else {
-                    content(for: kind, palette: palette)
-                }
+                content()
             }
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,6 +159,21 @@ public struct GenUiFrameView: View {
         .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous))
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+    }
+
+    @ViewBuilder
+    private func allowedFrame(kind: GenUiAllowedKind) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        framed {
+            if sessionInput {
+                Text(block.title).font(AgentFlowFont.ui.weight(.semibold))
+            }
+            if kind == .form && isLongForm {
+                formDecisionBody(palette: palette, isCollapsed: true)
+            } else {
+                content(for: kind, palette: palette)
+            }
+        }
         .sheet(isPresented: $isSheetPresented) {
             formSheet(palette: palette)
         }

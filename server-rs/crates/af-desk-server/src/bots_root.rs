@@ -123,6 +123,7 @@ pub use af_desk_factory::session_pr_feedback;
 pub use af_desk_factory::session_runner;
 pub use af_desk_factory::session_state;
 pub use af_desk_factory::session_todos;
+pub use af_desk_factory::session_todos_fallback;
 pub use af_desk_factory::setup_status;
 pub use af_desk_factory::shadow_log;
 pub use af_desk_factory::skill_mcp;

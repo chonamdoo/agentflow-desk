@@ -320,7 +320,16 @@ pub fn plan(
             request_id,
             run: None,
         } => {
-            if !item.is_spec_blocking_build()
+            if item.is_spec_changes_requested() {
+                if limits.spec_approval
+                    && obs.board_run.is_none()
+                    && loop_state.effective_pause_reason(limits).is_none()
+                {
+                    effects.push(Effect::RequestSpec {
+                        item_id: item.id.clone(),
+                    });
+                }
+            } else if !item.is_spec_blocking_build()
                 && obs.board_run.is_none()
                 && can_recover_initiated_build(item, loop_state, limits, obs.own_open_previous_pr)
             {

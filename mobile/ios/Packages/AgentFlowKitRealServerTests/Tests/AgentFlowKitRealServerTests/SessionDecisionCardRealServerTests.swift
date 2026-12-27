@@ -581,11 +581,13 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
                 XCTAssertEqual(detail.messages.filter { $0.role == .user }.count, 1)
                 let message = try XCTUnwrap(detail.messages.last { $0.role == .assistant })
                 let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
-                XCTAssertEqual(blocks.map(\.block.rawKind), ["form"])
-                XCTAssertEqual(blocks.map(\.fenceIndex), [1])
-                XCTAssertEqual(blocks.map(\.isSelectable), [false])
+                XCTAssertEqual(blocks.map(\.block.rawKind), [GenUiBlock.textKind, GenUiBlock.cardKind])
+                XCTAssertEqual(blocks.first?.block.plainTextFallback, A2UiCardPolicy.refusalText)
+                XCTAssertEqual(blocks.map(\.fenceIndex), [0, 1])
+                XCTAssertEqual(blocks.map(\.isSelectable), [false, false])
+                XCTAssertEqual(blocks.map(\.canSubmitCard), [false, false])
                 let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(blocks.map(\.fenceIndex)))
-                XCTAssertEqual(segments, [.text("앞" + rejected + "중간"), .fence(1), .text("뒤")])
+                XCTAssertEqual(segments, [.text("앞"), .fence(0), .text("중간"), .fence(1), .text("뒤")])
             }
         }
     }

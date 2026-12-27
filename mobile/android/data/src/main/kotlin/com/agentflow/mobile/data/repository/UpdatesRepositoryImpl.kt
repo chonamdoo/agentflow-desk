@@ -84,7 +84,7 @@ internal object UpdatesMapper {
         runtimeBlockedReason: UpdateRemoteBlockReason? = null,
     ): ServerDeskUpdateStatus {
         val effectiveCurrent = dto.current.trim().ifEmpty { dto.currentVersion?.trim().orEmpty() }
-        val checkError = dto.error?.trim()?.takeIf { it.isNotEmpty() }
+        val checkError = dto.error?.trim()?.takeIf { dto.checkConfigured && it.isNotEmpty() }
         val installError = dto.installError?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedBlock = UpdateAccessPolicy.resolveServerRemoteInstallBlock(
             scope = scope,
@@ -95,9 +95,13 @@ internal object UpdatesMapper {
         )
         return ServerDeskUpdateStatus(
             currentVersion = effectiveCurrent,
-            latestVersion = dto.latest?.trim()?.takeIf { it.isNotEmpty() },
-            updateAvailable = (dto.updateAvailable || dto.available) && dto.enabled && checkError == null,
+            latestVersion = dto.latest?.trim()?.takeIf { dto.checkConfigured && it.isNotEmpty() },
+            updateAvailable = (dto.updateAvailable || dto.available) &&
+                dto.enabled &&
+                dto.checkConfigured &&
+                checkError == null,
             checkEnabled = dto.enabled,
+            checkConfigured = dto.checkConfigured,
             mode = ServerUpdateMode.fromWire(dto.mode),
             source = ServerInstallSource.fromWire(dto.source),
             phase = ServerUpdatePhase.fromWire(dto.state),

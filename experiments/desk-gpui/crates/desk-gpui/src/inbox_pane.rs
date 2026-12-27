@@ -88,16 +88,19 @@ impl InboxFilter {
             Self::All => true,
             Self::Approval => matches!(kind.as_str(), "approval" | "spec_approval" | "question"),
             Self::Review => matches!(kind.as_str(), "pr_review" | "ready_to_merge"),
-            Self::Blocked => matches!(
-                kind.as_str(),
-                "error"
-                    | "incident"
-                    | "run_failed"
-                    | "conflict"
-                    | "cleanup_failed"
-                    | "attach_failed"
-                    | "attach_stalled"
-            ),
+            Self::Blocked => {
+                (kind == "message" && item.is_factory_paused)
+                    || matches!(
+                        kind.as_str(),
+                        "error"
+                            | "incident"
+                            | "run_failed"
+                            | "conflict"
+                            | "cleanup_failed"
+                            | "attach_failed"
+                            | "attach_stalled"
+                    )
+            }
         }
     }
 }
@@ -122,6 +125,7 @@ pub struct InboxItemView {
     pub project_id: Option<String>,
     pub session_id: Option<String>,
     pub request_id: Option<String>,
+    pub is_factory_paused: bool,
 }
 
 impl InboxItemView {
@@ -989,6 +993,17 @@ impl Focusable for InboxPane {
     }
 }
 
+fn inbox_kind_spec_for_item(item: &InboxItemView) -> StatusBadgeSpec {
+    if item.is_factory_paused && item.kind.trim().eq_ignore_ascii_case("message") {
+        return StatusBadgeSpec {
+            glyph: "!",
+            label: "공장 정지",
+            tone: StatusTone::Failed,
+        };
+    }
+    inbox_kind_spec(&item.kind)
+}
+
 fn inbox_kind_spec(kind: &str) -> StatusBadgeSpec {
     match kind.trim().to_ascii_lowercase().as_str() {
         "pr_review" => StatusBadgeSpec {
@@ -1667,7 +1682,7 @@ fn looks_like_diff_preview(text: &str) -> bool {
 }
 
 fn build_inbox_context_rows(item: &InboxItemView) -> Vec<(&'static str, String)> {
-    let kind_spec = inbox_kind_spec(&item.kind);
+    let kind_spec = inbox_kind_spec_for_item(item);
     let prio_spec = priority_badge_spec(&item.priority);
     let mut rows = vec![
         ("유형", kind_spec.label.to_string()),
@@ -1797,7 +1812,7 @@ fn render_inbox_detail(
     let can_decide =
         is_open && item.can_approve_deny() && !is_session_question && !is_busy && !blocked;
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !blocked;
-    let kind_spec = inbox_kind_spec(&item.kind);
+    let kind_spec = inbox_kind_spec_for_item(&item);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (retry_bg, retry_fg) = primary_action_style(palette, can_attach_retry);
@@ -2255,7 +2270,7 @@ fn render_inbox_row(
     let can_dismiss = is_open && item.can_dismiss() && !is_busy && !blocked;
     let session_id = item.session_id.clone();
 
-    let kind_spec = inbox_kind_spec(&item.kind);
+    let kind_spec = inbox_kind_spec_for_item(&item);
     let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let prio_spec = priority_badge_spec(&item.priority);
     let tone_hex = palette.tone_hex(kind_spec.tone);
@@ -3178,6 +3193,7 @@ mod tests {
             project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         }
     }
 
@@ -3259,6 +3275,7 @@ mod tests {
             project_id: Some("proj-1".to_string()),
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         };
         assert!(looks_like_diff_preview(&diff_item.body));
         assert!(!looks_like_diff_preview("단순한 안내 문구입니다."));
@@ -3349,6 +3366,26 @@ mod tests {
         assert!(!stalled.can_dismiss());
         assert!(!failed.can_approve_deny());
         assert!(!failed.can_dismiss());
+    }
+
+    #[test]
+    fn factory_paused_message_only_matches_blocked_filter() {
+        let mut paused = sample_item("factory:proj-1:item-9", "message", "open");
+        paused.is_factory_paused = true;
+        let regular_message = sample_item("inb-msg-1", "message", "open");
+        let worker_notice = sample_item("factory:proj-1:worker", "message", "open");
+        let pr_review = sample_item("factory:proj-1:item-10", "pr_review", "open");
+
+        assert!(InboxFilter::Blocked.matches(&paused));
+        assert!(!InboxFilter::Blocked.matches(&regular_message));
+        assert!(!InboxFilter::Blocked.matches(&worker_notice));
+        assert!(!InboxFilter::Blocked.matches(&pr_review));
+        assert!(InboxFilter::Review.matches(&pr_review));
+
+        let paused_spec = inbox_kind_spec_for_item(&paused);
+        assert_eq!(paused_spec.label, "공장 정지");
+        assert_eq!(paused_spec.tone, StatusTone::Failed);
+        assert_eq!(inbox_kind_spec_for_item(&regular_message).label, "안내");
     }
 
     #[test]

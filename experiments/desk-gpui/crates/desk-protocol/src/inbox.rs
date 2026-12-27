@@ -172,6 +172,18 @@ impl InboxItem {
         self.id.starts_with("af:")
     }
 
+    pub fn factory_inbox_kind(&self) -> Option<&str> {
+        self.resolution
+            .as_ref()?
+            .get("factoryInboxKind")?
+            .get("kind")?
+            .as_str()
+    }
+
+    pub fn is_factory_paused_notice(&self) -> bool {
+        self.kind == InboxItemKind::Message && self.factory_inbox_kind() == Some("loop_paused")
+    }
+
     pub fn attach_retry_target(&self) -> Option<AfAttachRetryRequest> {
         if !self.is_af_managed() {
             return None;
@@ -246,4 +258,60 @@ pub struct DismissInboxResponse {
     pub kept: u64,
     #[serde(default)]
     pub skipped_af_ids: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_inbox_item(kind: &str, resolution: Option<Value>) -> InboxItem {
+        serde_json::from_value(json!({
+            "id": "factory:p1:item-1",
+            "kind": kind,
+            "status": "open",
+            "title": "병합 뒤 CI 실패",
+            "resolution": resolution,
+        }))
+        .expect("deserialize inbox item")
+    }
+
+    #[test]
+    fn detects_only_factory_loop_paused_messages() {
+        let paused = sample_inbox_item(
+            "message",
+            Some(json!({
+                "factoryInboxKind": { "kind": "loop_paused", "reason": "regression" }
+            })),
+        );
+        assert!(paused.is_factory_paused_notice());
+
+        let worker_notice = sample_inbox_item(
+            "message",
+            Some(json!({
+                "factoryInboxKind": { "kind": "worker_notice" }
+            })),
+        );
+        assert!(!worker_notice.is_factory_paused_notice());
+
+        let plain_message = sample_inbox_item("message", None);
+        assert!(!plain_message.is_factory_paused_notice());
+
+        let padded_kind = sample_inbox_item(
+            "message",
+            Some(json!({
+                "factoryInboxKind": { "kind": " loop_paused ", "reason": "regression" }
+            })),
+        );
+        assert!(!padded_kind.is_factory_paused_notice());
+
+        let pr_review = sample_inbox_item(
+            "pr_review",
+            Some(json!({
+                "factoryInboxKind": { "kind": "loop_paused", "reason": "regression" }
+            })),
+        );
+        assert!(!pr_review.is_factory_paused_notice());
+    }
 }
