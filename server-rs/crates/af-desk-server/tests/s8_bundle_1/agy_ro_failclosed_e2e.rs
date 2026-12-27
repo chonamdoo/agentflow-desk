@@ -388,7 +388,20 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             ]}})),
         ).await;
         assert_agy_ro_refused(status, &refused, "read-only attachment");
-        assert!(!fx.root.join("data/chat-attachments/sessions").join(&legacy.id).exists());
+        let legacy_hash = af_desk_db::write::sha256_lower_hex(legacy.id.as_bytes());
+        assert!(
+            !fx.root
+                .join("data/chat-attachments/sessions-v2")
+                .join(&legacy_hash)
+                .exists()
+        );
+        assert!(
+            af_desk_server::chat_attachments::session_attachments_dir_if_exists(
+                &fx.root.join("data"),
+                &legacy.id
+            )
+            .is_none()
+        );
         assert!(db.list_items(&legacy.id).unwrap().is_empty());
         for fork_body in [json!({}), json!({ "autonomy": "not-a-level" })] {
             let (st, forked) = fx
@@ -426,11 +439,12 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         )
         .expect("seed legacy queued session");
     let (queued_msg, _) = db
-        .enqueue_session_message(
+        .enqueue_session_message_with_sender(
             &legacy_q_sess.id,
             &json!({ "text": "queued check" }),
             None,
             &[],
+            None,
             None,
         )
         .expect("enqueue message");

@@ -760,6 +760,7 @@ impl DeskDb {
         let pid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::held_queue::ensure_project_archivable_no_held_on_tx(tx, &pid)?;
                 tx.execute(
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
@@ -4293,6 +4294,7 @@ fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value
         "defaultDisplayNumber": default_display_number,
         "displayAlias": display_alias,
         "authGeneration": auth_generation,
+        "source": af_protocol::providers::AccountSource::Registered.as_str(),
     }))
 }
 

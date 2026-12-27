@@ -257,6 +257,8 @@ pub fn run() {
             text: Some("가려진 도구 출력 확인".to_string()),
             attachments: Vec::new(),
             create_worktree: None,
+            work_key: None,
+            issue: None,
         };
         let started = client.start_session(&req).await.expect("start_session");
         let sid = match started {

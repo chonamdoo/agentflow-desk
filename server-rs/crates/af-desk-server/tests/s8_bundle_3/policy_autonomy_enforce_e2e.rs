@@ -2896,3 +2896,1190 @@ async fn mobile_provider_binding_update_narrows_bound_bots_like_the_switch_route
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_effective_autonomy_exposed_across_http_without_mutating_stored_autonomy() {
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "supervised" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Effective Autonomy Parent",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    assert_eq!(created["session"]["autonomy"], "full");
+    assert_eq!(created["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, list) = fx
+        .req(
+            Method::GET,
+            &format!("/api/sessions?projectId={project_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let listed = list
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in list");
+    assert_eq!(listed["autonomy"], "full");
+    assert_eq!(listed["effectiveAutonomy"], "supervised");
+
+    let (st, detail) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["autonomy"], "full");
+    assert_eq!(detail["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, sess_snap) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sess_snap}");
+    assert_eq!(sess_snap["session"]["autonomy"], "full");
+    assert_eq!(sess_snap["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, global_snap) = fx.req(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{global_snap}");
+    let snap_sess = global_snap["sessions"]
+        .as_array()
+        .expect("snapshot sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in snapshot");
+    assert_eq!(snap_sess["autonomy"], "full");
+    assert_eq!(snap_sess["effectiveAutonomy"], "supervised");
+
+    let (st, proj_status) = fx
+        .req(
+            Method::GET,
+            &format!("/api/orchestration/projects/{project_id}/status"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_status}");
+    let status_sess = proj_status["sessions"]
+        .as_array()
+        .expect("status sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("created session in status");
+    assert_eq!(status_sess["autonomy"], "full");
+    assert_eq!(status_sess["effectiveAutonomy"], "supervised");
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "Effective Autonomy Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["autonomy"], "full");
+    assert_eq!(patched["effectiveAutonomy"], "supervised");
+
+    let (st, forked) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/fork"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{forked}");
+    assert_eq!(forked["session"]["autonomy"], "full");
+    assert_eq!(forked["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, side) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/side-chat"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{side}");
+    assert_eq!(side["session"]["effectiveAutonomy"], "read_only");
+
+    let (st, archived) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+    assert_eq!(archived["session"]["autonomy"], "full");
+    assert_eq!(archived["session"]["effectiveAutonomy"], "supervised");
+
+    let (st, archived_page) = fx
+        .req(
+            Method::GET,
+            &format!("/api/projects/{project_id}/sessions/archived"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived_page}");
+    let arch_sess = archived_page["sessions"]
+        .as_array()
+        .expect("archived sessions")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("archived session in page");
+    assert_eq!(arch_sess["autonomy"], "full");
+    assert_eq!(arch_sess["effectiveAutonomy"], "supervised");
+
+    let (st, exported) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/export"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exported}");
+    assert_eq!(
+        exported["json"]["session"]["effectiveAutonomy"],
+        "supervised"
+    );
+
+    let (st, plan_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "title": "Plan Mode History Check",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{plan_created}");
+    let plan_sid = plan_created["session"]["id"]
+        .as_str()
+        .expect("plan session id")
+        .to_string();
+    assert_eq!(plan_created["session"]["effectiveAutonomy"], "read_only");
+
+    let (st, plan_off) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "planMode": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{plan_off}");
+    assert_eq!(plan_off["effectiveAutonomy"], "supervised");
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn mobile_send_now_of_queued_owner_turn_reports_supervised_while_running() {
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "full" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Send Now Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Send Now Effective Autonomy Session",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let turn1_started = fx.root.join("r3-turn1.started");
+    let turn2_started = fx.root.join("r3-turn2.started");
+    let turn2_release = fx.root.join("r3-turn2.release");
+    let cli = fx.root.join("fake-r3-send-now.sh");
+    let script = format!(
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+USER_FRAME=
+case " $* " in
+  *'--input-format stream-json'*) IFS= read -r USER_FRAME ;;
+esac
+ARGS_FLAT=$(printf '%s %s' "$*" "$USER_FRAME" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$ARGS_FLAT" in
+  *R3_TURN_ONE_HOLD*)
+    touch '{t1}'
+    while true; do sleep 0.05; done
+    ;;
+  *R3_TURN_TWO_QUEUED*)
+    touch '{t2}'
+    while [ ! -f '{rel}' ]; do sleep 0.05; done
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-r3-sid"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"claude-r3-sid","result":"ok"}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        t1 = turn1_started.display(),
+        t2 = turn2_started.display(),
+        rel = turn2_release.display(),
+    );
+    write_executable(&cli, &script);
+    fx.srv
+        .as_ref()
+        .expect("srv")
+        .set_test_provider_bin(Some(cli));
+
+    let (st, m1) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "R3_TURN_ONE_HOLD" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while !turn1_started.exists() {
+        assert!(Instant::now() < deadline, "turn1 did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, detail_t1) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_t1}");
+    assert_eq!(detail_t1["session"]["effectiveAutonomy"], "full");
+
+    let (st, m2) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "R3_TURN_TWO_QUEUED" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m2}");
+    let (st_q, qresp) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(st_q, StatusCode::OK, "{qresp}");
+    let queued_mid = qresp["messages"][0]["id"]
+        .as_str()
+        .expect("queued message id")
+        .to_string();
+
+    let (st, send_now) = fx
+        .req_with_token(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{queued_mid}/send-now"),
+            Some(json!({})),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{send_now}");
+
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while !turn2_started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "turn2 did not start after send-now"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, detail_t2) = fx
+        .req(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_t2}");
+    assert_eq!(detail_t2["session"]["autonomy"], "full", "{detail_t2}");
+    assert_eq!(
+        detail_t2["session"]["effectiveAutonomy"], "supervised",
+        "queued owner turn started by mobile send-now must report supervised while running: {detail_t2}"
+    );
+
+    let (st, list_t2) = fx
+        .req(
+            Method::GET,
+            &format!("/api/sessions?projectId={project_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list_t2}");
+    let listed = list_t2
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid)
+        .expect("session in list");
+    assert_eq!(
+        listed["effectiveAutonomy"], "supervised",
+        "batch session list must also report supervised while send-now turn runs: {listed}"
+    );
+
+    let t2_line = fx
+        .invocation_lines()
+        .into_iter()
+        .find(|l| l.contains("R3_TURN_TWO_QUEUED"))
+        .expect("turn2 invocation line");
+    assert!(
+        !t2_line.contains("--dangerously-skip-permissions"),
+        "mobile send-now must not run turn2 with bypass permissions: {t2_line}"
+    );
+
+    fs::write(&turn2_release, "release").expect("release turn2");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_turn_activation_failure_on_last_turn_prov_does_not_leave_running() {
+    let fx = AutonomyPolicyFx::start().await;
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Queued Activation Rollback Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "supervised",
+                "title": "Queued Activation Rollback Session",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let turn1_started = fx.root.join("m1-turn1.started");
+    let turn1_release = fx.root.join("m1-turn1.release");
+    let cli = fx.root.join("fake-m1-rollback.sh");
+    let script = format!(
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+USER_FRAME=
+case " $* " in
+  *'--input-format stream-json'*) IFS= read -r USER_FRAME ;;
+esac
+ARGS_FLAT=$(printf '%s %s' "$*" "$USER_FRAME" | tr '\n' ' ')
+printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+case "$ARGS_FLAT" in
+  *M1_TURN_ONE_HOLD*)
+    touch '{t1}'
+    while [ ! -f '{rel}' ]; do sleep 0.05; done
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-m1-sid"}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"ok"}}]}}}}\n'
+printf '{{"type":"result","subtype":"success","session_id":"claude-m1-sid","result":"ok"}}\n'
+"#,
+        log = fx.invoke_log.display(),
+        t1 = turn1_started.display(),
+        rel = turn1_release.display(),
+    );
+    write_executable(&cli, &script);
+    fx.srv
+        .as_ref()
+        .expect("srv")
+        .set_test_provider_bin(Some(cli));
+
+    let (st, m1) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "M1_TURN_ONE_HOLD" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while !turn1_started.exists() {
+        assert!(Instant::now() < deadline, "turn1 did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (st, m2) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "input": { "text": "M1_TURN_TWO_FAIL_PROV" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{m2}");
+    let turn2_id = m2["turnId"].as_str().expect("turn2 id").to_string();
+    assert_eq!(
+        m2["status"], "queued",
+        "m2 should be queued while turn1 runs: {m2}"
+    );
+
+    let db_path = fx.root.join("data/agentflow.db");
+    let raw_conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open raw sqlite conn");
+    raw_conn
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    let last_key = af_desk_server::policy_shadow::last_turn_provenance_key(&sid);
+    raw_conn
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_m1_last_prov_insert
+             BEFORE INSERT ON desk_flags
+             WHEN NEW.key = '{last_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated m1 provenance insert failure');
+             END;
+             CREATE TRIGGER fail_m1_last_prov_update
+             BEFORE UPDATE ON desk_flags
+             WHEN NEW.key = '{last_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated m1 provenance update failure');
+             END;"
+        ))
+        .expect("install last_turn_prov failure triggers");
+
+    fs::write(&turn1_release, "release").expect("release turn1");
+    let turn1_id = m1["turnId"].as_str().expect("turn1 id").to_string();
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        let (t1_status, t1_stop): (String, Option<String>) = raw_conn
+            .query_row(
+                "SELECT status, stop_reason FROM turns WHERE session_id = ?1 AND id = ?2",
+                [&sid, &turn1_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query turn1 status");
+        if t1_status == "completed" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "turn1 did not complete (status={t1_status}, stop_reason={t1_stop:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let turn2_status: String = raw_conn
+        .query_row(
+            "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2",
+            [&sid, &turn2_id],
+            |r| r.get(0),
+        )
+        .expect("query turn2 status");
+    let session_status: String = raw_conn
+        .query_row("SELECT status FROM sessions WHERE id = ?1", [&sid], |r| {
+            r.get(0)
+        })
+        .expect("query session status");
+    let turn2_started_events: i64 = raw_conn
+        .query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE session_id = ?1 AND type = 'agent.turn.started'
+               AND json_extract(payload, '$.turnId') = ?2",
+            [&sid, &turn2_id],
+            |r| r.get(0),
+        )
+        .expect("count turn2 started events");
+    drop(raw_conn);
+
+    assert_eq!(
+        turn2_status, "queued",
+        "turn2 must stay queued when last_turn_prov write fails during activation"
+    );
+    assert_ne!(
+        session_status, "running",
+        "session must not remain running when turn2 activation fails"
+    );
+    assert_eq!(
+        turn2_started_events, 0,
+        "agent.turn.started must be rolled back for turn2"
+    );
+    assert!(
+        fx.invocation_lines()
+            .into_iter()
+            .all(|l| !l.contains("M1_TURN_TWO_FAIL_PROV")),
+        "provider must not be invoked when turn2 activation rolls back"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_session_events_enrich_effective_autonomy_live_and_preserve_replay() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let fx = AutonomyPolicyFx::start().await;
+    fs::write(
+        fx.root.join("data/settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "supervised" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "WS Effective Autonomy Project",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let port = fx.srv.as_ref().expect("running server").port();
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws request");
+    ws_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("ws connect");
+    let _ = ws.next().await.expect("hello").expect("ok");
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": 0 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+    ws.send(Message::Text(
+        json!({ "type": "ping", "id": "sub-ready" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("ping");
+    let ready_deadline = Instant::now() + POLL_TIMEOUT;
+    loop {
+        let remaining = ready_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("pong timeout")
+            .expect("ws open")
+            .expect("ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "pong"
+            && parsed["id"] == "sub-ready"
+        {
+            break;
+        }
+    }
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "WS Effective Autonomy",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "WS Effective Autonomy Renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, archived) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+
+    let (st, plan_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "title": "WS Plan Mode Check",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{plan_created}");
+    let plan_sid = plan_created["session"]["id"]
+        .as_str()
+        .expect("plan session id")
+        .to_string();
+
+    let (st, plan_off) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "planMode": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{plan_off}");
+
+    let mut saw_live_created = false;
+    let mut saw_live_updated = false;
+    let mut saw_live_archived = false;
+    let mut saw_live_plan_created = false;
+    let mut saw_live_plan_updated = false;
+    let live_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < live_deadline
+        && !(saw_live_created
+            && saw_live_updated
+            && saw_live_archived
+            && saw_live_plan_created
+            && saw_live_plan_updated)
+    {
+        let remaining = live_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("live ws timeout")
+            .expect("live ws open")
+            .expect("live ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                let ev_type = ev["type"].as_str().unwrap_or_default();
+                let ev_sid = ev["payload"]["session"]["id"].as_str().unwrap_or_default();
+                if ev_type == "session.created" && ev_sid == sid {
+                    assert_eq!(ev["payload"]["session"]["autonomy"], "full", "{ev}");
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == sid
+                    && ev["payload"]["session"]["title"] == "WS Effective Autonomy Renamed"
+                {
+                    assert_eq!(ev["payload"]["session"]["autonomy"], "full", "{ev}");
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_updated = true;
+                } else if ev_type == "session.archived" && ev_sid == sid {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_archived = true;
+                } else if ev_type == "session.created" && ev_sid == plan_sid {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "read_only",
+                        "{ev}"
+                    );
+                    saw_live_plan_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["planMode"] == false
+                {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "supervised",
+                        "{ev}"
+                    );
+                    saw_live_plan_updated = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_live_created
+            && saw_live_updated
+            && saw_live_archived
+            && saw_live_plan_created
+            && saw_live_plan_updated,
+        "missing live events: created={saw_live_created} updated={saw_live_updated} archived={saw_live_archived} plan_created={saw_live_plan_created} plan_updated={saw_live_plan_updated}"
+    );
+
+    fs::write(fx.root.join("data/settings.json"), "{invalid").expect("corrupt settings");
+    let (st, fail_closed_patch) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{plan_sid}"),
+            Some(json!({ "title": "WS Fail Closed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fail_closed_patch}");
+
+    let mut saw_fail_closed = false;
+    let fail_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < fail_deadline && !saw_fail_closed {
+        let remaining = fail_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("fail-closed ws timeout")
+            .expect("fail-closed ws open")
+            .expect("fail-closed ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                if ev["type"] == "session.updated"
+                    && ev["payload"]["session"]["id"] == plan_sid
+                    && ev["payload"]["session"]["title"] == "WS Fail Closed"
+                {
+                    assert_eq!(
+                        ev["payload"]["session"]["effectiveAutonomy"], "read_only",
+                        "{ev}"
+                    );
+                    saw_fail_closed = true;
+                }
+            }
+        }
+    }
+    assert!(saw_fail_closed, "missing fail-closed live session.updated");
+
+    let mut replay_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("replay ws request");
+    replay_req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("header"),
+    );
+    let (mut replay_ws, _) = tokio_tungstenite::connect_async(replay_req)
+        .await
+        .expect("replay ws connect");
+    let _ = replay_ws.next().await.expect("replay hello").expect("ok");
+    replay_ws
+        .send(Message::Text(
+            json!({ "type": "subscribe", "fromSeq": 0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("replay subscribe");
+
+    let mut saw_replay_created = false;
+    let mut saw_replay_updated = false;
+    let mut saw_replay_archived = false;
+    let mut saw_replay_plan_created = false;
+    let mut saw_replay_plan_updated = false;
+    let mut saw_replay_fail_closed = false;
+    let replay_deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < replay_deadline
+        && !(saw_replay_created
+            && saw_replay_updated
+            && saw_replay_archived
+            && saw_replay_plan_created
+            && saw_replay_plan_updated
+            && saw_replay_fail_closed)
+    {
+        let remaining = replay_deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(remaining, replay_ws.next())
+            .await
+            .expect("replay ws timeout")
+            .expect("replay ws open")
+            .expect("replay ws msg");
+        if let Message::Text(text) = frame
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && parsed["type"] == "events"
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                let ev_type = ev["type"].as_str().unwrap_or_default();
+                let ev_sid = ev["payload"]["session"]["id"].as_str().unwrap_or_default();
+                if matches!(
+                    ev_type,
+                    "session.created" | "session.updated" | "session.archived"
+                ) && (ev_sid == sid || ev_sid == plan_sid)
+                {
+                    assert!(
+                        ev["payload"]["session"].get("effectiveAutonomy").is_none(),
+                        "replay must not fabricate effectiveAutonomy from current settings/start_meta: {ev}"
+                    );
+                }
+                if ev_type == "session.created" && ev_sid == sid {
+                    saw_replay_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == sid
+                    && ev["payload"]["session"]["title"] == "WS Effective Autonomy Renamed"
+                {
+                    saw_replay_updated = true;
+                } else if ev_type == "session.archived" && ev_sid == sid {
+                    saw_replay_archived = true;
+                } else if ev_type == "session.created" && ev_sid == plan_sid {
+                    saw_replay_plan_created = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["planMode"] == false
+                    && ev["payload"]["session"]["title"] == "WS Plan Mode Check"
+                {
+                    saw_replay_plan_updated = true;
+                } else if ev_type == "session.updated"
+                    && ev_sid == plan_sid
+                    && ev["payload"]["session"]["title"] == "WS Fail Closed"
+                {
+                    saw_replay_fail_closed = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_replay_created
+            && saw_replay_updated
+            && saw_replay_archived
+            && saw_replay_plan_created
+            && saw_replay_plan_updated
+            && saw_replay_fail_closed,
+        "missing replay events: created={saw_replay_created} updated={saw_replay_updated} archived={saw_replay_archived} plan_created={saw_replay_plan_created} plan_updated={saw_replay_plan_updated} fail_closed={saw_replay_fail_closed}"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn atomic_turn_provenance_enriches_live_session_updated_without_window() {
+    use af_desk_db::write_sessions::{LastTurnProvenanceWrite, TurnEffortPatch, TurnOrigin};
+    use af_desk_server::policy_shadow::{
+        TurnProvenance, enrich_session_events_effective_autonomy, last_turn_provenance_key,
+        record_last_turn_provenance_db,
+    };
+    use af_protocol::policy::ElevationGrant;
+
+    let fx = AutonomyPolicyFx::start().await;
+    let data_dir = fx.root.join("data");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "autonomy": { "ownerCap": "full", "unattendedCap": "full" }
+        }))
+        .expect("encode settings"),
+    )
+    .expect("write settings");
+
+    let (st, proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Atomic Turn Provenance",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let mobile_token = fx.pair_mobile_standard().await;
+
+    let db = fx.db();
+    let seq_before_new = db.head_seq().expect("head seq");
+    let (st, mobile_created) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "text": "ATOMIC_NEW_SESSION_TURN",
+            })),
+            &mobile_token,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{mobile_created}");
+    let mobile_sid = mobile_created["session"]["id"]
+        .as_str()
+        .expect("mobile sid")
+        .to_string();
+    let head_after_new = db.head_seq().expect("head seq after new");
+    let mut new_events = db
+        .list_events_in_range(seq_before_new, head_after_new, 50)
+        .expect("new session events");
+    enrich_session_events_effective_autonomy(&db, &data_dir, &mut new_events, false);
+    let mobile_updated = new_events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "session.updated"
+                && ev.session_id.as_deref() == Some(&mobile_sid)
+                && ev.payload["session"]["status"] == "running"
+        })
+        .expect("mobile running session.updated");
+    assert_eq!(
+        mobile_updated.payload["session"]["effectiveAutonomy"], "supervised",
+        "{}",
+        mobile_updated.payload
+    );
+
+    let (st, owner_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Reused Automation Target",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{owner_created}");
+    let reuse_sid = owner_created["session"]["id"]
+        .as_str()
+        .expect("reuse sid")
+        .to_string();
+    record_last_turn_provenance_db(
+        &db,
+        &reuse_sid,
+        TurnProvenance {
+            grant: ElevationGrant::Owner,
+            attended: true,
+        },
+    )
+    .expect("seed stale owner provenance");
+
+    let seq_before_auto = db.head_seq().expect("head seq before auto");
+    let auto_key = last_turn_provenance_key(&reuse_sid);
+    let auto_val = TurnProvenance::unattended(ElevationGrant::MobileStandard).encode();
+    let auto_prov = LastTurnProvenanceWrite {
+        key: &auto_key,
+        value: &auto_val,
+    };
+    let turn_res = db
+        .append_session_turn_with_model_and_provenance(
+            &reuse_sid,
+            "message",
+            &json!({ "text": "ATOMIC_AUTO_REUSE" }),
+            (None, &TurnEffortPatch::default()),
+            TurnOrigin::Host,
+            &auto_prov,
+        )
+        .expect("atomic automation turn");
+    assert_eq!(turn_res["status"], "running", "{turn_res}");
+    let head_after_auto = db.head_seq().expect("head seq after auto");
+    let mut auto_events = db
+        .list_events_in_range(seq_before_auto, head_after_auto, 50)
+        .expect("auto reuse events");
+    enrich_session_events_effective_autonomy(&db, &data_dir, &mut auto_events, false);
+    let auto_updated = auto_events
+        .iter()
+        .find(|ev| {
+            ev.event_type == "session.updated"
+                && ev.session_id.as_deref() == Some(&reuse_sid)
+                && ev.payload["session"]["status"] == "running"
+        })
+        .expect("auto reuse running session.updated");
+    assert_eq!(
+        auto_updated.payload["session"]["effectiveAutonomy"], "supervised",
+        "{}",
+        auto_updated.payload
+    );
+
+    let (st, rollback_created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "title": "Atomic Rollback Target",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{rollback_created}");
+    let rb_sid = rollback_created["session"]["id"]
+        .as_str()
+        .expect("rb sid")
+        .to_string();
+    let rb_key = last_turn_provenance_key(&rb_sid);
+    db.with_conn(|conn| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_rb_prov_insert
+             BEFORE INSERT ON desk_flags
+             WHEN NEW.key = '{rb_key}'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated prov insert failure');
+             END;"
+        ))?;
+        Ok(())
+    })
+    .expect("install rollback trigger");
+    let rb_val = TurnProvenance::unattended(ElevationGrant::MobileStandard).encode();
+    let rb_prov = LastTurnProvenanceWrite {
+        key: &rb_key,
+        value: &rb_val,
+    };
+    let (turns_before_rb, events_before_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows before rb");
+    let err = db
+        .append_session_turn_message_with_provenance(
+            &rb_sid,
+            "messages",
+            &json!({ "text": "SHOULD_ROLL_BACK" }),
+            TurnOrigin::Host,
+            &rb_prov,
+        )
+        .expect_err("expected trigger failure to abort tx");
+    assert!(
+        err.to_string().contains("simulated prov insert failure"),
+        "unexpected rollback error: {err}"
+    );
+    let (turns_after_rb, events_after_rb): (i64, i64) = db
+        .with_conn(|conn| {
+            let turns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1",
+                [&rb_sid],
+                |r| r.get(0),
+            )?;
+            Ok((turns, events))
+        })
+        .expect("count rows after rb");
+    assert_eq!(turns_after_rb, turns_before_rb, "turn row must roll back");
+    assert_eq!(turns_after_rb, 0, "target session must have zero turns");
+    assert_eq!(
+        events_after_rb, events_before_rb,
+        "session events must roll back with failed provenance write"
+    );
+    assert_eq!(
+        db.get_session(&rb_sid).expect("rb session").status,
+        "idle",
+        "session status must remain idle after rollback"
+    );
+
+    fx.shutdown().await;
+}

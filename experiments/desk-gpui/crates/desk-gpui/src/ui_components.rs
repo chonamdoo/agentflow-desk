@@ -2914,6 +2914,22 @@ pub fn explain_bot_approval_reason_ko(card: &BotApprovalCard) -> String {
     "봇이 외부 영향이 있는 작업을 실행하기 전에 사람 확인이 필요합니다.".to_string()
 }
 
+pub fn stopped_run_notice(english: bool) -> &'static str {
+    if english {
+        "This run stopped during a computer move or a backup restore. To continue, ask the bot again."
+    } else {
+        "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요."
+    }
+}
+
+pub fn stopped_run_cancel_label(english: bool) -> &'static str {
+    if english {
+        "Cancel run"
+    } else {
+        "실행 취소"
+    }
+}
+
 pub fn render_approval_reason_callout(
     palette: &'static ThemePalette,
     reason: impl Into<String>,

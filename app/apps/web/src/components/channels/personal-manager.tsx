@@ -5,7 +5,12 @@ import type {
   PersonalTarget,
   Snapshot,
 } from "@codeden/contracts";
-import { hashKey, type QueryClient, QueryClientContext } from "@tanstack/react-query";
+import {
+  hashKey,
+  type QueryClient,
+  QueryClientContext,
+  replaceEqualDeep,
+} from "@tanstack/react-query";
 import { useCallback, useContext, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -99,7 +104,12 @@ export function PersonalManager({ blocked }: { blocked: boolean }) {
 }
 
 function AccountPanel() {
-  const [page, setPage] = useState<PersonalManagement>();
+  const [page, storePage] = useState<PersonalManagement>();
+  const pageRef = useRef<PersonalManagement>(undefined);
+  const setPage = useCallback((next: PersonalManagement | undefined) => {
+    pageRef.current = next;
+    storePage(next);
+  }, []);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [id, setId] = useState("");
@@ -194,38 +204,41 @@ function AccountPanel() {
     setNotice("");
     advance((v) => v + 1);
   }, []);
-  const sync = useCallback(async (action?: Action) => {
-    const mySeq = ++seq.current;
-    ticket.current?.abort();
-    const next = new AbortController();
-    ticket.current = next;
-    const { signal } = next;
-    setBusy(true);
-    setNotice("");
-    try {
-      const message = await action?.(signal, mySeq);
-      if (signal.aborted || seq.current !== mySeq) return;
-      const view = await api.loadAccounts(signal);
-      if (signal.aborted || seq.current !== mySeq) return;
-      setPage(view);
-      if (message) setNotice(message);
-    } catch (error) {
-      if (signal.aborted || seq.current !== mySeq) return;
-      const code = error instanceof api.PersonalFailure ? error.message : "";
-      setNotice(reasons[code] ?? "상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.");
-      setPage(undefined);
-      if (action) {
-        const current = await api.loadAccounts(signal).catch(() => undefined);
-        if (!signal.aborted && seq.current === mySeq) setPage(current);
+  const sync = useCallback(
+    async (action?: Action) => {
+      const mySeq = ++seq.current;
+      ticket.current?.abort();
+      const next = new AbortController();
+      ticket.current = next;
+      const { signal } = next;
+      setBusy(true);
+      setNotice("");
+      try {
+        const message = await action?.(signal, mySeq);
+        if (signal.aborted || seq.current !== mySeq) return;
+        const view = await api.loadAccounts(signal);
+        if (signal.aborted || seq.current !== mySeq) return;
+        setPage(view);
+        if (message) setNotice(message);
+      } catch (error) {
+        if (signal.aborted || seq.current !== mySeq) return;
+        const code = error instanceof api.PersonalFailure ? error.message : "";
+        setNotice(reasons[code] ?? "상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.");
+        setPage(undefined);
+        if (action) {
+          const current = await api.loadAccounts(signal).catch(() => undefined);
+          if (!signal.aborted && seq.current === mySeq) setPage(current);
+        }
+      } finally {
+        if (!signal.aborted && seq.current === mySeq) {
+          setBusy(false);
+          setUrl("");
+          ticket.current = null;
+        }
       }
-    } finally {
-      if (!signal.aborted && seq.current === mySeq) {
-        setBusy(false);
-        setUrl("");
-        ticket.current = null;
-      }
-    }
-  }, []);
+    },
+    [setPage],
+  );
   const mount = useCallback(
     (node: HTMLElement | null) => {
       if (!node) return;
@@ -283,10 +296,12 @@ function AccountPanel() {
   const selected = page?.connections.find((a) => a.connectionId === id);
   const observe = useCallback(
     (node: HTMLDivElement | null) => {
-      if (!node || !page) return;
+      if (!node) return;
       let active = true;
+      let timer: ReturnType<typeof setInterval> | undefined;
       const refresh = async () => {
-        if (ticket.current || document.hidden) return;
+        const current = pageRef.current;
+        if (!current || ticket.current || document.hidden) return;
         const mySeq = seq.current;
         const next = new AbortController();
         ticket.current = next;
@@ -296,7 +311,7 @@ function AccountPanel() {
             active &&
             !next.signal.aborted &&
             seq.current === mySeq &&
-            JSON.stringify(page) !== JSON.stringify(fresh)
+            replaceEqualDeep(current, fresh) !== current
           ) {
             seq.current += 1;
             advance((v) => v + 1);
@@ -314,15 +329,32 @@ function AccountPanel() {
           if (ticket.current === next) ticket.current = null;
         }
       };
-      const timer = setInterval(refresh, 5000);
+      const start = () => {
+        if (timer === undefined && !document.hidden) timer = setInterval(refresh, 5000);
+      };
+      const stop = () => {
+        clearInterval(timer);
+        timer = undefined;
+      };
+      const onVisibility = () => {
+        if (document.hidden) {
+          stop();
+          return;
+        }
+        start();
+        void refresh();
+      };
+      start();
       window.addEventListener("focus", refresh);
+      document.addEventListener("visibilitychange", onVisibility);
       return () => {
         active = false;
-        clearInterval(timer);
+        stop();
         window.removeEventListener("focus", refresh);
+        document.removeEventListener("visibilitychange", onVisibility);
       };
     },
-    [page, verifyReads],
+    [setPage, verifyReads],
   );
   return (
     <section ref={mount} className={card} data-testid="personal-manager" aria-label="개인 계정">

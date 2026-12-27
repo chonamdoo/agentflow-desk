@@ -18,6 +18,7 @@ pub use desk_pane_ops;
 pub use desk_ui_kit::{generated_spacing, generated_tokens};
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
+pub(crate) mod bot_subagent_save;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
@@ -102,7 +103,9 @@ pub(crate) mod task_pane;
 mod test_server_bin;
 pub mod theme;
 pub(crate) mod thread_pane;
+pub(crate) mod todo_list;
 mod ui_components;
+mod usage_settings_save;
 pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
@@ -188,13 +191,11 @@ use crate::features::workflows::af_workflow_modal::{
     AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowModalPaste,
 };
 use crate::features::workflows::review_slots_panel::ReviewPanelCallbacks;
-use crate::features::workflows::workflow_modal::{
-    WorkflowModal, WorkflowModalPaste, WorkflowSavePayload,
-};
+use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowModalPaste};
 use crate::features::workflows::workflow_progress;
 use crate::global_search_modal::{
     DirectoryEntry, GlobalSearchCallbacks, GlobalSearchModal, GlobalSearchPaste,
-    SearchProjectOption, SearchSessionMeta,
+    SearchProjectOption, SearchSessionMeta, archived_entry,
 };
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
@@ -252,6 +253,7 @@ use crate::theme::{
     badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
     space, status_badge, status_pill, target_switcher, transparent, type_scale,
 };
+use crate::thread_pane::session_tool_approvals::{ToolApprovalGate, ToolApprovalLoad};
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
     ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
@@ -355,7 +357,6 @@ enum SettingsPage {
 struct SettingsLink {
     group: &'static str,
     title: &'static str,
-    detail: &'static str,
     page: SettingsPage,
 }
 
@@ -367,11 +368,94 @@ impl SettingsLink {
             .expect("settings page")
     }
 
+    fn group_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.group {
+            "개인 설정" => UiCopyKey::SettingsGroupPersonal.text(lang),
+            "작업 공간" => UiCopyKey::SettingsGroupWorkspace.text(lang),
+            "시스템" => UiCopyKey::SettingsGroupSystem.text(lang),
+            other => other,
+        }
+    }
+
+    fn title_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => {
+                UiCopyKey::SettingsLinkGeneralTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Media) => {
+                UiCopyKey::SettingsLinkMediaTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Shortcuts) => {
+                UiCopyKey::SettingsLinkShortcutsTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Models) => {
+                UiCopyKey::SettingsLinkModelsTitle.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::CodeReview) => {
+                UiCopyKey::SettingsLinkCodeReviewTitle.text(lang)
+            }
+            SettingsPage::ReviewOutcomes => UiCopyKey::SettingsLinkReviewOutcomesTitle.text(lang),
+            SettingsPage::Native(SettingsTab::Environment) => {
+                UiCopyKey::SettingsLinkEnvironmentTitle.text(lang)
+            }
+            SettingsPage::Bots => UiCopyKey::SettingsLinkBotsTitle.text(lang),
+            SettingsPage::Flow => UiCopyKey::SettingsLinkFlowTitle.text(lang),
+            SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsTitle.text(lang),
+            SettingsPage::Usage => UiCopyKey::SettingsLinkUsageTitle.text(lang),
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
+                UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
+            }
+        }
+    }
+
+    fn detail_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
+        use ui_components::nara::UiCopyKey;
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => {
+                UiCopyKey::SettingsLinkGeneralDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Media) => {
+                UiCopyKey::SettingsLinkMediaDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Shortcuts) => {
+                UiCopyKey::SettingsLinkShortcutsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::Models) => {
+                UiCopyKey::SettingsLinkModelsDetail.text(lang)
+            }
+            SettingsPage::Native(SettingsTab::CodeReview) => {
+                UiCopyKey::SettingsLinkCodeReviewDetail.text(lang)
+            }
+            SettingsPage::ReviewOutcomes => UiCopyKey::SettingsLinkReviewOutcomesDetail.text(lang),
+            SettingsPage::Native(SettingsTab::Environment) => {
+                UiCopyKey::SettingsLinkEnvironmentDetail.text(lang)
+            }
+            SettingsPage::Bots => UiCopyKey::SettingsLinkBotsDetail.text(lang),
+            SettingsPage::Flow => UiCopyKey::SettingsLinkFlowDetail.text(lang),
+            SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsDetail.text(lang),
+            SettingsPage::Usage => UiCopyKey::SettingsLinkUsageDetail.text(lang),
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
+                UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
+            }
+        }
+    }
+
     fn heading(&self) -> String {
+        self.heading_for(ui_components::nara::NaraDisplayLang::Ko)
+    }
+
+    fn heading_for(&self, lang: ui_components::nara::NaraDisplayLang) -> String {
+        use ui_components::nara::UiCopyKey;
         if self.page == SettingsPage::Native(SettingsTab::Models) {
-            format!("설정 / {}", self.group)
+            format!(
+                "{} / {}",
+                UiCopyKey::ShellSettings.text(lang),
+                self.group_label(lang)
+            )
         } else {
-            format!("{} · {}", self.group, self.title)
+            format!("{} · {}", self.group_label(lang), self.title_label(lang))
         }
     }
 
@@ -408,73 +492,61 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     SettingsLink {
         group: "개인 설정",
         title: "일반",
-        detail: "테마와 색상, 대화 방식과 앱 정보",
         page: SettingsPage::Native(SettingsTab::General),
     },
     SettingsLink {
         group: "개인 설정",
         title: "알림과 음성",
-        detail: "알림음, 받아쓰기, 음성 읽기와 이미지 생성",
         page: SettingsPage::Native(SettingsTab::Media),
     },
     SettingsLink {
         group: "개인 설정",
         title: "단축키",
-        detail: "화면 이동, 패널과 작성기 키보드 조작",
         page: SettingsPage::Native(SettingsTab::Shortcuts),
     },
     SettingsLink {
         group: "작업 공간",
         title: "모델 · 계정",
-        detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰",
-        detail: "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드",
         page: SettingsPage::Native(SettingsTab::CodeReview),
     },
     SettingsLink {
         group: "작업 공간",
         title: "코드 리뷰 평가",
-        detail: "프로젝트별 후속 수정과 모델별 리뷰 결과",
         page: SettingsPage::ReviewOutcomes,
     },
     SettingsLink {
         group: "작업 공간",
         title: "권한과 프로젝트",
-        detail: "실행 권한, 프로젝트 환경, 시크릿과 GitHub",
         page: SettingsPage::Native(SettingsTab::Environment),
     },
     SettingsLink {
         group: "작업 공간",
         title: "봇 관리",
-        detail: "프로필, 색상과 자동화",
         page: SettingsPage::Bots,
     },
     SettingsLink {
         group: "작업 공간",
         title: "작업 흐름과 에이전트",
-        detail: "프로젝트 지침, 작업 단계, 팩토리와 예약 작업",
         page: SettingsPage::Flow,
     },
     SettingsLink {
         group: "작업 공간",
         title: "연결과 채널",
-        detail: "MCP 서버, 도구와 메시지 수신",
         page: SettingsPage::Connections,
     },
     SettingsLink {
         group: "시스템",
         title: "사용량과 예산",
-        detail: "리포트, 비용, 예산 알림과 CSV 내보내기",
         page: SettingsPage::Usage,
     },
     SettingsLink {
         group: "시스템",
         title: "기기와 업데이트",
-        detail: "네트워크, 모바일 연결과 문제 해결 정보",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
     },
 ];
@@ -536,25 +608,7 @@ async fn project_archive_entries(
         if backend.connection_generation() != generation {
             return Err("연결이 변경됐습니다. 보관함을 다시 여세요.");
         }
-        entries.extend(sessions.into_iter().map(|session| {
-            let title = session
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(session.purpose);
-            DirectoryEntry {
-                id: session.id,
-                title: if title.trim().is_empty() {
-                    "대화 세션".into()
-                } else {
-                    normalize_session_title(&title)
-                },
-                detail: format!(
-                    "{} · {}",
-                    session.provider,
-                    session.archived_at.unwrap_or_default()
-                ),
-            }
-        }));
+        entries.extend(sessions.into_iter().map(archived_entry));
         let Some(next) = next else {
             return Ok(entries);
         };
@@ -2643,6 +2697,9 @@ pub struct DeskApp {
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
+    pending_tool_approvals_seq: u64,
+    queue_load_seq: u64,
+    shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
     resumable_sessions: Vec<ResumableSessionEntry>,
     project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
     pending_bot_focus: bool,
@@ -2742,6 +2799,7 @@ pub struct DeskApp {
     thread_draft_origin: Option<thread_pane::chat_send::Origin>,
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
     _question_tab_entry_subscription: gpui::Subscription,
+    _settings_pane_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -3793,6 +3851,10 @@ impl DeskApp {
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
         let bot_dictation_owner = dictation_owner.clone();
+        let shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let thread_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
+        let inbox_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -4004,6 +4066,10 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
+            let backend_for_tool_decide = backend_for_side_chat.clone();
+            let backend_for_queue_send_now = backend_for_side_chat.clone();
+            let backend_for_queue_edit = backend_for_side_chat.clone();
+            let backend_for_queue_delete = backend_for_side_chat.clone();
             pane.set_on_side_chat(Arc::new(
                 move |sid, question, attachments, existing_child_id| {
                     backend_for_side_chat.start_side_chat(
@@ -4014,6 +4080,21 @@ impl DeskApp {
                     );
                 },
             ));
+            pane.set_shared_tool_approval_deciding(thread_in_flight_tool_approvals);
+            pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
+                backend_for_tool_decide.decide_session_tool_approval(approval, approve);
+            }));
+            pane.set_on_queue_handlers(
+                Arc::new(move |sid, mid| {
+                    backend_for_queue_send_now.send_now_session_queue_message(sid, mid);
+                }),
+                Arc::new(move |sid, mid, text| {
+                    backend_for_queue_edit.edit_session_queue_message(sid, mid, text);
+                }),
+                Arc::new(move |sid, mid| {
+                    backend_for_queue_delete.delete_session_queue_message(sid, mid);
+                }),
+            );
             let backend_for_compaction_policy = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
@@ -4294,7 +4375,20 @@ impl DeskApp {
             }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
-            }));
+            }))
+            .with_recheck_handler({
+                let inbox_recheck_tx = backend.ui_tx.clone();
+                Arc::new(move || {
+                    let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
+                })
+            })
+            .with_shared_tool_approval_in_flight(inbox_in_flight_tool_approvals)
+            .with_tool_approval_decide_handler({
+                let backend_for_inbox_tool = backend.clone();
+                Arc::new(move |approval, approve| {
+                    backend_for_inbox_tool.decide_session_tool_approval(approval, approve);
+                })
+            });
             pane.set_on_verify_sent(Some(Arc::new(move |sid| {
                 let _ = inbox_verify_tx.try_send(BackendMsg::SelectSession(sid));
             })));
@@ -4595,8 +4689,8 @@ impl DeskApp {
             pane.on_delete_room_queue_item = Some(Arc::new(move |rid, qid| {
                 backend_for_room_delete_queue.delete_room_queue_item(rid, qid);
             }));
-            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, config| {
-                backend_for_bot_subagents.patch_bot_subagent_config(bot_id, config);
+            pane.on_save_subagent_config = Some(Arc::new(move |bot_id, edit| {
+                backend_for_bot_subagents.patch_bot_settings(bot_id, edit);
             }));
             pane.on_computer_takeover = Some(Arc::new(move |bot_id, mode| {
                 backend_for_bot_computer_takeover.set_bot_computer_takeover(bot_id, mode);
@@ -5227,17 +5321,8 @@ impl DeskApp {
         let workflow_modal = cx.new(|cx| {
             WorkflowModal::new(
                 cx,
-                Arc::new(move |payload| match payload {
-                    WorkflowSavePayload::Create { bot_id, request } => {
-                        backend_for_workflow_save.create_bot_workflow(bot_id, request);
-                    }
-                    WorkflowSavePayload::Patch {
-                        bot_id,
-                        workflow_id,
-                        patch,
-                    } => {
-                        backend_for_workflow_save.patch_bot_workflow(bot_id, workflow_id, patch);
-                    }
+                Arc::new(move |payload| {
+                    backend_for_workflow_save.save_bot_workflow(payload);
                 }),
                 Arc::new(move || {
                     let _ = workflow_close_tx.try_send(BackendMsg::CloseWorkflowModal);
@@ -5658,6 +5743,9 @@ impl DeskApp {
                 }
                 this.handle_unfocused_question_tab_entry(event, window, cx);
             });
+        let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -5747,6 +5835,9 @@ impl DeskApp {
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
+            pending_tool_approvals_seq: 0,
+            queue_load_seq: 0,
+            shared_in_flight_tool_approvals,
             resumable_sessions: Vec::new(),
             project_delete_blocker: None,
             pending_bot_focus: false,
@@ -5856,6 +5947,7 @@ impl DeskApp {
             thread_draft_origin: None,
             _draft_owner_subscriptions: Vec::new(),
             _question_tab_entry_subscription: question_tab_entry_subscription,
+            _settings_pane_subscription: settings_pane_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5951,10 +6043,6 @@ impl DeskApp {
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
-        cx.observe(&app.settings_pane, |this, _, cx| {
-            this.sync_display_lang(cx);
-        })
-        .detach();
         app.sync_display_lang(cx);
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
@@ -6009,6 +6097,8 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_inbox_connection(cx);
+                    app.sync_tool_approvals(cx);
                     app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
                     app.sync_bot_computer_stream(cx);
@@ -7069,7 +7159,7 @@ impl DeskApp {
             return false;
         }
         let pane = self.thread_pane.read(cx);
-        if pane.session_archived {
+        if pane.session_archived || !self.inbox_pane.read(cx).connection.is_live() {
             return false;
         }
         let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
@@ -7141,13 +7231,18 @@ impl DeskApp {
         if active_questions.is_empty() && notice.is_none() {
             return None;
         }
+        let notice = if active_questions.is_empty() {
+            notice
+        } else {
+            self.inbox_pane.read(cx).connection.notice()
+        };
         let (expected_session_id, gate_blocked) = {
             let pane = self.thread_pane.read(cx);
             (
                 pane.session_id
                     .clone()
                     .or_else(|| self.active_session_id.clone()),
-                pane.session_archived,
+                pane.session_archived || !self.inbox_pane.read(cx).connection.is_live(),
             )
         };
         let targets = SharedQuestionRespondTargets {
@@ -7178,9 +7273,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S2U));
-        if let Some(notice) = notice
-            && active_questions.is_empty()
-        {
+        if let Some(notice) = notice {
             inner = inner.child(
                 div()
                     .id("session-question-status-thread")
@@ -7196,8 +7289,10 @@ impl DeskApp {
                     .child(notice.to_string()),
             );
         }
+        let notice_height_px = notice.map_or(0.0, |_| type_scale::legacy::LH_20 + 3.0 * space::S2U);
         let body_max_height_px =
-            thread_question_body_max_height_px(viewport_height, active_questions.len());
+            thread_question_body_max_height_px(viewport_height, active_questions.len())
+                - notice_height_px / active_questions.len().max(1) as f32;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -7266,6 +7361,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_tool_approvals(cx);
         let mut app_changed = self.set_thread_pending_questions(matching_questions);
         if self.thread_question_notice_session_id.as_deref() != self.active_session_id.as_deref() {
             self.thread_question_notice_session_id = None;
@@ -7275,6 +7371,102 @@ impl DeskApp {
         if app_changed {
             cx.notify();
         }
+    }
+
+    fn reload_pending_tool_approvals(&mut self) {
+        self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+        let req = self.pending_tool_approvals_seq;
+        self.backend.load_pending_tool_approvals(req);
+    }
+
+    fn reload_session_queue(&mut self, sid: String) {
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        let req = self.queue_load_seq;
+        self.backend.load_session_queue(sid, req);
+    }
+
+    fn sync_tool_approvals(&mut self, cx: &mut Context<Self>) {
+        let generation = self.backend.connection_generation();
+        let session_id = self.active_session_id.clone();
+        let archived = self.thread_pane.read(cx).session_archived;
+        let af_bound = session_id.as_deref().is_some_and(|sid| {
+            self.thread_pane.read(cx).af_bound_session.as_deref() == Some(sid)
+                || sid.starts_with("af:")
+        });
+        let gate = ToolApprovalGate {
+            connected: self.surface_state.connection.connected,
+            signed_out: self.backend.is_session_revoked(),
+            archived,
+            af_bound,
+            read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
+            full_stop: self.bots_estop,
+            host_hold: self.surface_state.host_mode.mode != HostMode::Normal,
+        };
+        let load = self.thread_pane.update(cx, |pane, cx| {
+            pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
+        });
+        self.load_tool_approvals(load);
+    }
+
+    fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
+        if let Some(load) = load {
+            self.backend.load_session_tool_approvals(load);
+        }
+    }
+
+    fn recheck_inbox_again(&mut self, cx: &mut Context<Self>) {
+        let round = self.inbox_pane.update(cx, |pane, cx| {
+            let round = pane.recheck_again();
+            if round.is_some() {
+                cx.notify();
+            }
+            round
+        });
+        if let Some(round) = round {
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
+        }
+    }
+
+    fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
+        let connected = self.surface_state.connection.connected;
+        let generation = self.backend.connection_generation();
+        let server = connected.then(|| self.backend.inbox_server()).flatten();
+        let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
+            let before = pane.connection.notice();
+            pane.connection.see_server(server);
+            let round = pane.sync_connection(connected, generation);
+            let notice = pane.connection.notice();
+            if before != notice {
+                cx.notify();
+            }
+            (round, notice)
+        });
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        if let Some(round) = round {
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
+        }
+    }
+
+    fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+            ids.clear();
+        }
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.clear_tool_approvals_on_disconnect();
+            cx.notify();
+        });
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.clear_tool_approvals_and_queue_on_disconnect();
+            cx.notify();
+        });
+        self.recalculate_confirm_counts(cx);
     }
 
     fn clear_active_session_surfaces(
@@ -8550,6 +8742,8 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
+        self.reload_session_queue(sid.to_string());
+        self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
             Some(sid),
             &self.sessions_meta,
@@ -8682,9 +8876,14 @@ impl DeskApp {
     }
 
     fn recalculate_confirm_counts(&mut self, cx: &mut Context<Self>) {
-        let (actionable_count, open_items) = self.inbox_pane.read_with(cx, |pane, _| {
-            (pane.actionable_count(), pane.open_items.clone())
-        });
+        let (actionable_count, open_items, tool_approvals) =
+            self.inbox_pane.read_with(cx, |pane, _| {
+                (
+                    pane.actionable_count(),
+                    pane.open_items.clone(),
+                    pane.tool_approvals.clone(),
+                )
+            });
         for project in &mut self.projects {
             let pid = project.id.as_str();
             let task_sessions: HashSet<&str> = project
@@ -8692,7 +8891,7 @@ impl DeskApp {
                 .iter()
                 .filter_map(|t| t.session_id.as_deref())
                 .collect();
-            project.pending_confirm_count = open_items
+            let inbox_count = open_items
                 .iter()
                 .filter(|item| {
                     item.is_actionable()
@@ -8703,6 +8902,14 @@ impl DeskApp {
                                 .is_some_and(|sid| task_sessions.contains(sid)))
                 })
                 .count();
+            let tool_count = tool_approvals
+                .iter()
+                .filter(|approval| {
+                    approval.project_id.as_deref() == Some(pid)
+                        || task_sessions.contains(approval.session_id.as_str())
+                })
+                .count();
+            project.pending_confirm_count = inbox_count + tool_count;
         }
         self.bench
             .lock()
@@ -8745,6 +8952,16 @@ impl DeskApp {
             self.recalculate_confirm_counts(cx);
             cx.notify();
         }
+    }
+
+    fn sync_card_language(&mut self, cx: &mut Context<Self>) {
+        let english = self.settings_pane.read(cx).settings.effective_language() == "en";
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.english = english;
+            cx.notify();
+        });
+        self.bots_pane
+            .update(cx, |pane, cx| pane.set_english(english, cx));
     }
 
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
@@ -8935,6 +9152,7 @@ impl DeskApp {
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
             desk_protocol::CapabilityId::AfParallelReview,
@@ -8946,12 +9164,12 @@ impl DeskApp {
             })
             .map(|link| DirectoryEntry {
                 id: link.title.into(),
-                title: link.title.into(),
-                detail: format!("{} · {}", link.group, link.detail),
+                title: link.title_label(lang).into(),
+                detail: format!("{} · {}", link.group_label(lang), link.detail_label(lang)),
             })
             .collect();
         self.open_directory(
-            "설정 검색",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
             entries,
             |this, id, _, cx| {
                 if let Some(link) = SETTINGS_LINKS.iter().find(|link| link.title == id) {
@@ -9028,14 +9246,16 @@ impl DeskApp {
                     on_toggle_theme: Arc::new(move || {
                         let _ = b_theme.try_send(BackendMsg::ToggleTheme);
                     }),
-                    on_patch_settings: Arc::new(move |patch| {
+                    on_patch_settings: Arc::new(|_| false),
+                    on_patch_settings_with_lang_seq: Some(Arc::new(move |patch, lang_seq| {
                         if patch_connection.load(Ordering::Acquire) == connection {
-                            b_patch.patch_settings_document(connection, patch);
+                            b_patch
+                                .patch_settings_document_with_lang_seq(connection, patch, lang_seq);
                             true
                         } else {
                             false
                         }
-                    }),
+                    })),
                     on_patch_project: Arc::new(move |pid, patch| {
                         b_proj.patch_project_settings(pid, patch);
                     }),
@@ -9262,6 +9482,9 @@ impl DeskApp {
                 pane.reset_for_connection(shared_in_flight.clone());
                 cx.notify();
             });
+            self.agent_config_pane
+                .update(cx, |pane, cx| pane.reset_connection(cx));
+            self.backend.clear_all_bot_patch_state();
             self.thread_pending_questions.clear();
             self.thread_transcript_user_questions.clear();
             self.thread_question_drafts =
@@ -9433,19 +9656,8 @@ impl DeskApp {
             self.self_improvement_settings_busy = false;
             self.self_improvement_settings_error = None;
             self.self_improvement_project_state = None;
-            let active_tab = self.settings_pane.read(cx).active_tab;
             self.sync_factory_stop(cx);
-            self.settings_pane = Self::new_settings_pane(
-                &self.backend,
-                generation,
-                &self.settings_document_connection,
-                self.factory_stop.clone(),
-                cx,
-            );
-            self.settings_pane.update(cx, |p, _| {
-                p.active_tab = active_tab;
-                p.theme_mode = self.theme_mode;
-            });
+            self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
             self.provider_registry = Default::default();
             *self
@@ -9699,6 +9911,13 @@ impl DeskApp {
                 self.refresh_health_studio_if_open(cx);
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
+                self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid);
+                }
+                self.sync_inbox_connection(cx);
+                self.sync_tool_approvals(cx);
                 if let Some((pid, project_gen, epoch)) =
                     self.swarm_batches_state.begin_refresh_active()
                 {
@@ -9719,6 +9938,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9749,6 +9969,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9793,6 +10014,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9818,6 +10040,11 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HeartbeatAck => {
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.retry_tool_approvals());
+                self.load_tool_approvals(load);
+                self.recheck_inbox_again(cx);
                 let was_disconnected = !self.surface_state.connection.connected;
                 if was_disconnected {
                     self.host_came_back();
@@ -9825,6 +10052,10 @@ impl DeskApp {
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
+                    self.reload_pending_tool_approvals();
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.reload_session_queue(sid);
+                    }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
@@ -9961,6 +10192,7 @@ impl DeskApp {
                         });
                         self.add_project_modal
                             .update(cx, |m, cx| m.invalidate_in_flight(cx));
+                        self.clear_approvals_and_queue_on_disconnect(cx);
                         self.thread_pane
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
@@ -10251,6 +10483,14 @@ impl DeskApp {
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    let load = self
+                        .thread_pane
+                        .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
+                    self.load_tool_approvals(load);
+                    self.reload_session_queue(sid);
+                }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
                 self.settings_pane
@@ -11554,6 +11794,13 @@ impl DeskApp {
                 self.sync_inbox_sent_items(cx);
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
+                self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid);
+                }
+                self.sync_inbox_connection(cx);
+                self.sync_tool_approvals(cx);
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -11682,6 +11929,156 @@ impl DeskApp {
                 });
                 self.recalculate_confirm_counts(cx);
                 cx.notify();
+            }
+            BackendMsg::RecheckInbox => {
+                if self.surface_state.connection.connected {
+                    self.recheck_inbox_again(cx);
+                } else {
+                    self.server_error = None;
+                    self.handle_backend_msg(BackendMsg::RetryRemoteAttach, session_slot, cx);
+                }
+            }
+            BackendMsg::InboxRechecked {
+                round,
+                tool_request,
+                result,
+            } => {
+                let server = self.backend.inbox_server();
+                let apply_tools = tool_request == self.pending_tool_approvals_seq;
+                let changed = self.inbox_pane.update(cx, |pane, cx| {
+                    cx.notify();
+                    pane.connection.see_server(server);
+                    pane.finish_recheck(round, result, apply_tools)
+                });
+                if changed {
+                    self.recalculate_confirm_counts(cx);
+                    cx.notify();
+                }
+            }
+            BackendMsg::ToolApprovalsLoaded { load, result } => {
+                self.thread_pane
+                    .update(cx, |pane, cx| pane.tool_approvals_loaded(&load, result, cx));
+            }
+            BackendMsg::AllToolApprovalsLoaded { request, result } => {
+                const TOOL_APPROVAL_LOAD_ERROR: &str =
+                    "승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요.";
+                if request == self.pending_tool_approvals_seq {
+                    match result {
+                        Ok(items) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
+                                pane.set_tool_approvals(items);
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
+                                cx.notify();
+                            });
+                            self.recalculate_confirm_counts(cx);
+                            cx.notify();
+                        }
+                        Err(
+                            crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unsupported,
+                        ) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
+                                pane.set_tool_approvals(Vec::new());
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
+                                cx.notify();
+                            });
+                            self.recalculate_confirm_counts(cx);
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(TOOL_APPROVAL_LOAD_ERROR.to_string());
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+            }
+            BackendMsg::ToolApprovalDecided { approval, result } => {
+                let err_notice = result.as_ref().err().map(|_| {
+                    "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.".to_string()
+                });
+                if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+                    ids.remove(&approval.approval_id);
+                }
+                let load = self.thread_pane.update(cx, |pane, cx| {
+                    pane.tool_approval_decided(&approval, result, cx)
+                });
+                let next_load = load.or_else(|| {
+                    if self.active_session_id.as_deref() == Some(approval.session_id.as_str()) {
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.reload_tool_approvals(&approval.session_id)
+                        })
+                    } else {
+                        None
+                    }
+                });
+                self.load_tool_approvals(next_load);
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_tool_approval(&approval.approval_id);
+                    if let Some(err) = err_notice {
+                        pane.error_message = Some(err);
+                    }
+                    cx.notify();
+                });
+                self.reload_pending_tool_approvals();
+            }
+            BackendMsg::SessionToolApprovalChanged { session_id } => {
+                self.reload_pending_tool_approvals();
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.reload_tool_approvals(&session_id));
+                self.load_tool_approvals(load);
+            }
+            BackendMsg::SessionQueueLoaded {
+                request,
+                session_id,
+                result,
+            } => {
+                if crate::thread_pane::should_apply_queue_load(
+                    self.queue_load_seq,
+                    request,
+                    self.active_session_id.as_deref(),
+                    &session_id,
+                ) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        match result {
+                            Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
+                            Err(err) => pane.error_message = Some(err),
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    crate::thread_pane::advance_queue_load_seq_on_action(
+                        &mut self.queue_load_seq,
+                        result.is_ok(),
+                    );
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_queue_action_result(&session_id, &message_id, result);
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::SessionQueueChanged { session_id, reason } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.reload_session_queue(session_id.clone());
+                    if reason.is_some() {
+                        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.backend.request_thread(session_id, t_gen);
+                    }
+                }
             }
             BackendMsg::OpenWebUi(path_suffix) => {
                 self.open_web_ui(path_suffix.as_deref(), cx);
@@ -11827,6 +12224,9 @@ impl DeskApp {
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
+                                pane.own_archive = payload.archived;
+                                pane.af_bound_session =
+                                    payload.af_bound.then(|| session_id.clone());
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }
@@ -12056,6 +12456,11 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
+                    self.reload_session_queue(sid.to_string());
+                    let load = self
+                        .thread_pane
+                        .update(cx, |pane, _| pane.reload_tool_approvals(sid));
+                    self.load_tool_approvals(load);
                 }
             }
             BackendMsg::OptimisticRemoveInboxItem(item_id) => {
@@ -14733,6 +15138,10 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::WorkflowClashed { latest, labels } => {
+                self.workflow_modal
+                    .update(cx, |modal, cx| modal.show_clash(&latest, &labels, cx));
+            }
             BackendMsg::WorkflowDryRunResult(res) => {
                 self.bots_pane.update(cx, |pane, cx| match res {
                     Ok(dry) => {
@@ -15011,6 +15420,12 @@ impl DeskApp {
             BackendMsg::BotBrowserWallResolved { bot_id, run_id } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_browser_wall_for_run(&bot_id, run_id.as_deref(), cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.fail_browser_wall_resolve_for_run(&bot_id, run_id.as_deref(), cx);
                 });
                 cx.notify();
             }
@@ -16238,6 +16653,9 @@ impl DeskApp {
                     }
                 }
             }
+            BackendMsg::SessionUnarchived { session_id, result } => {
+                self.finish_archive_restore(&session_id, result, cx);
+            }
             BackendMsg::RequestRemoveProject(project_id) => {
                 self.open_project_delete_confirm(&project_id, cx);
             }
@@ -16368,6 +16786,7 @@ impl DeskApp {
             BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch,
+                lang_seq,
                 factory_request,
                 self_improvement_request,
                 result,
@@ -16390,7 +16809,7 @@ impl DeskApp {
                     });
                     let policy_changed = self.settings_pane.update(cx, |p, cx| {
                         let previous = p.confirmed_compaction_threshold();
-                        p.apply_settings_document(*doc, from_patch, cx);
+                        p.apply_settings_document_for_language_seq(*doc, from_patch, lang_seq, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
@@ -16400,6 +16819,7 @@ impl DeskApp {
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    self.sync_card_language(cx);
                     let mut notified = false;
                     if factory_request > 0
                         && self
@@ -16435,7 +16855,12 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
-                        p.apply_settings_error(err.clone(), from_patch, cx);
+                        p.apply_settings_error_for_language_seq(
+                            err.clone(),
+                            from_patch,
+                            lang_seq,
+                            cx,
+                        );
                     });
                     if !from_patch {
                         let mut notified = false;
@@ -16968,6 +17393,7 @@ impl DeskApp {
             self.agent_config_pane.update(cx, |p, cx| {
                 p.set_response_style(response_style, cx);
             });
+            self.sync_card_language(cx);
             let next_settings_providers = snap
                 .settings
                 .get("providers")
@@ -17114,9 +17540,11 @@ impl DeskApp {
                         return;
                     }
                     if pane.session_archived != effective_archived
+                        || pane.own_archive != session_archived
                         || (!effective_archived && pane.is_session_archived())
                     {
                         pane.session_archived = effective_archived;
+                        pane.own_archive = session_archived;
                         if !effective_archived {
                             pane.archive_project_id = None;
                             if pane.session_status.eq_ignore_ascii_case("archived") {
@@ -17582,9 +18010,30 @@ impl DeskApp {
                         .collect()
                 })
                 .unwrap_or_default();
+            let starter_project_github_hosts: HashMap<
+                String,
+                crate::new_session_modal::ProjectGitHubHost,
+            > = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.projects
+                        .iter()
+                        .filter_map(|p| {
+                            let host = crate::new_session_modal::resolve_project_github_host(
+                                p.github.as_ref()?,
+                            )?;
+                            Some((p.id.clone(), host))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             self.new_session_modal.update(cx, |modal, cx| {
                 modal.state.set_registry(snap_registry);
                 modal.state.sync_project_meta(starter_project_meta);
+                modal
+                    .state
+                    .sync_project_github_hosts(starter_project_github_hosts);
                 modal
                     .state
                     .sync_read_only_context(global_autonomy_read_only, read_only_project_ids);
@@ -17660,6 +18109,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
+        self.recalculate_confirm_counts(cx);
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache
@@ -18979,13 +19429,59 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    pub(crate) fn replace_settings_pane_for_reconnect(
+        &mut self,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let active_tab = self.settings_pane.read(cx).active_tab;
+        let preserved_lang = self.display_lang;
+        self.settings_pane = Self::new_settings_pane(
+            &self.backend,
+            generation,
+            &self.settings_document_connection,
+            self.factory_stop.clone(),
+            cx,
+        );
+        self.settings_pane.update(cx, |p, _| {
+            p.active_tab = active_tab;
+            p.theme_mode = self.theme_mode;
+            p.preserve_display_lang(preserved_lang);
+        });
+        self.install_settings_pane_observer(cx);
+    }
+
+    fn install_settings_pane_observer(&mut self, cx: &mut Context<Self>) {
+        self._settings_pane_subscription = cx.observe(&self.settings_pane, |this, _, cx| {
+            this.sync_display_lang(cx);
+        });
+    }
+
     fn sync_display_lang(&mut self, cx: &mut Context<Self>) {
-        let resolved = ui_components::nara::NaraDisplayLang::from_code(Some(
-            self.settings_pane.read(cx).settings.effective_language(),
-        ));
+        let resolved = self.settings_pane.read(cx).display_lang;
         if self.display_lang != resolved {
             self.display_lang = resolved;
             self.task_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.factory_stop.update(cx, |ctrl, cx| {
+                ctrl.display_lang = resolved;
+                cx.notify();
+            });
+            self.diff_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.inbox_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.reports_pane.update(cx, |pane, cx| {
+                pane.display_lang = resolved;
+                cx.notify();
+            });
+            self.thread_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
             });
@@ -19074,13 +19570,15 @@ impl DeskApp {
         let project_name = active_proj.map(|p| p.name.as_str());
         let project_branch = active_proj.and_then(|p| p.branch.clone());
         let bot_title = self.bots_pane.read(cx).active_bot_title();
-        let context_label = resolve_context_label(
+        let lang = self.display_lang;
+        let context_label = resolve_context_label_for_lang(
             self.center_mode,
             project_name,
             bot_title.as_deref(),
             session_title.as_deref(),
             self.active_session_id.as_deref(),
             confirm_count,
+            lang,
         );
         let in_home = self.center_mode == CenterMode::Home;
         let in_project = self.center_mode == CenterMode::Project;
@@ -19088,7 +19586,18 @@ impl DeskApp {
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let (status_glyph, status_label, status_tone) = self.header_status(cx).spec();
+        let header_status = self.header_status(cx);
+        let (status_glyph, _, status_tone) = header_status.spec();
+        let status_label = match header_status {
+            HeaderStatus::EmergencyStop => {
+                ui_components::nara::UiCopyKey::ShellStatusAllStopped.text(lang)
+            }
+            HeaderStatus::Reconnecting => {
+                ui_components::nara::UiCopyKey::ShellStatusReconnecting.text(lang)
+            }
+            HeaderStatus::Running => ui_components::nara::UiCopyKey::ShellStatusRunning.text(lang),
+            HeaderStatus::Ready => ui_components::nara::UiCopyKey::ShellStatusReady.text(lang),
+        };
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
@@ -19124,7 +19633,7 @@ impl DeskApp {
             let close = ui_components::render_toolbar_icon_button(
                 "settings-header-close",
                 IconName::Close,
-                "설정 닫기",
+                ui_components::nara::UiCopyKey::ShellSettingsClose.text(lang),
                 palette,
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -19158,9 +19667,15 @@ impl DeskApp {
                         .overflow_hidden()
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.fg3))
-                        .child("설정")
+                        .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang))
                         .child("/")
-                        .child(div().flex_1().min_w_0().truncate().child(settings.group)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(settings.group_label(lang)),
+                        ),
                 )
                 .when(!sidebar_open, |row| {
                     row.child(self.settings_find_button(palette, cx))
@@ -19322,7 +19837,7 @@ impl DeskApp {
                     .whitespace_nowrap()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.text_disabled))
-                    .child("프로젝트 진행 상황과 최근 실행 결과 물어보기"),
+                    .child(ui_components::nara::UiCopyKey::ShellHomePromptHint.text(lang)),
             );
         } else if in_project
             && !compact
@@ -19386,7 +19901,7 @@ impl DeskApp {
                             12.0,
                             Hsla::from(rgb(palette.text_primary)),
                         ))
-                        .child("QA · 기기 닫기"),
+                        .child(ui_components::nara::UiCopyKey::ShellQaDeviceClose.text(lang)),
                 );
             } else {
                 let qa_fg = rgb(palette.text_secondary);
@@ -19417,7 +19932,7 @@ impl DeskApp {
                             cx.notify();
                         }))
                         .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(qa_fg)))
-                        .child("QA · 기기"),
+                        .child(ui_components::nara::UiCopyKey::ShellQaDevice.text(lang)),
                 );
             }
         }
@@ -21176,11 +21691,12 @@ impl DeskApp {
             self.backend.connection_generation(),
         );
         if self.open_directory(
-            "보관함 · 읽기 전용 대화",
+            "보관함",
             Vec::new(),
             move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
         ) {
+            self.allow_archive_restore(cx);
             self.global_search_modal
                 .update(cx, |modal, cx| modal.load_directory(load, cx));
         }
@@ -21225,16 +21741,16 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         use ui_components::nara::{
-            NaraDisplayLang, NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note,
-            nara_num,
+            NaraHead, NaraNote, NaraNumCard, PartState, nara_head, nara_note, nara_num,
         };
+        let lang = self.display_lang;
         let settings = self.settings_pane.read(cx);
         let source = settings.projects.iter().find(|p| p.id == project.id);
         let section_label = match detail {
-            ProjectDetail::Overview => "개요",
-            ProjectDetail::Environment => "실행 환경",
-            ProjectDetail::Connections => "연결",
-            ProjectDetail::Manager => "담당 PM",
+            ProjectDetail::Overview => lang.text("개요", "Overview"),
+            ProjectDetail::Environment => lang.text("실행 환경", "Environment"),
+            ProjectDetail::Connections => lang.text("연결", "Connections"),
+            ProjectDetail::Manager => lang.text("담당 PM", "Manager"),
         };
         let header = nara_head(
             NaraHead {
@@ -21311,10 +21827,10 @@ impl DeskApp {
                         .gap(px(space::S2U))
                         .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
                             NaraNumCard {
-                                label: "진행".to_owned(),
+                                label: lang.text("진행", "Running").to_owned(),
                                 value: Some(project.working_count.to_string()),
-                                unit: "개".to_owned(),
-                                comparison: "현재 작업".to_owned(),
+                                unit: lang.text("개", "").to_owned(),
+                                comparison: lang.text("현재 작업", "Active tasks").to_owned(),
                                 measured_at: None,
                                 state: if project.working_count > 0 {
                                     PartState::Running
@@ -21322,16 +21838,16 @@ impl DeskApp {
                                     PartState::Idle
                                 },
                                 limit_ratio: None,
-                                lang: NaraDisplayLang::Ko,
+                                lang,
                             },
                             palette,
                         )))
                         .child(div().flex_1().min_w(px(space::S9U)).child(nara_num(
                             NaraNumCard {
-                                label: "병합 준비".to_owned(),
+                                label: lang.text("병합 준비", "Ready").to_owned(),
                                 value: Some(project.merge_ready_count.to_string()),
-                                unit: "개".to_owned(),
-                                comparison: "확인 대기 PR".to_owned(),
+                                unit: lang.text("개", "").to_owned(),
+                                comparison: lang.text("확인 대기 PR", "PRs waiting").to_owned(),
                                 measured_at: None,
                                 state: if project.merge_ready_count > 0 {
                                     PartState::Waiting
@@ -21339,7 +21855,7 @@ impl DeskApp {
                                     PartState::Idle
                                 },
                                 limit_ratio: None,
-                                lang: NaraDisplayLang::Ko,
+                                lang,
                             },
                             palette,
                         ))),
@@ -21637,6 +22153,7 @@ impl DeskApp {
         let tab_bar = project_header_bar::render_project_header_tab_bar(
             project_header_bar::ProjectHeaderBarProps {
                 palette,
+                lang: self.display_lang,
                 active_tab,
                 task_count,
                 branch: project.as_ref().and_then(|p| p.branch.as_deref()),
@@ -22870,6 +23387,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let page = self.settings_page;
         let head = div()
             .w_full()
@@ -22881,7 +23399,7 @@ impl DeskApp {
             .child(
                 ui_components::render_navigation_item(
                     "settings-workspace",
-                    "작업으로 돌아가기",
+                    ui_components::nara::UiCopyKey::ShellSettingsBack.text(lang),
                     IconName::Home,
                     false,
                     palette,
@@ -22904,12 +23422,12 @@ impl DeskApp {
                     .px(px(space::S2U))
                     .text_size(px(type_scale::H2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("설정"),
+                    .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang)),
             )
             .child(
                 ui_components::render_navigation_item(
                     "settings-rail-find",
-                    "설정 검색",
+                    ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
                     IconName::Search,
                     false,
                     palette,
@@ -22952,13 +23470,13 @@ impl DeskApp {
                         .px(px(space::S2U))
                         .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.text_secondary))
-                        .child(group),
+                        .child(link.group_label(lang)),
                 );
             }
             nav = nav.child(
                 ui_components::render_navigation_item(
                     link.title,
-                    link.title,
+                    link.title_label(lang),
                     link.icon(),
                     page == link.page,
                     palette,
@@ -23022,8 +23540,12 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-find", "설정 검색", palette)
-            .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
+        ui_components::render_settings_button(
+            "settings-find",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(self.display_lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
     }
 
     fn settings_back_button(
@@ -23031,11 +23553,14 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-back", "돌아가기", palette).on_click(
-            cx.listener(|this, _, window, cx| {
-                this.back_from_settings(window, cx);
-            }),
+        ui_components::render_settings_button(
+            "settings-back",
+            self.display_lang.text("돌아가기", "Back"),
+            palette,
         )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.back_from_settings(window, cx);
+        }))
     }
 
     fn render_settings_body(
@@ -23077,7 +23602,7 @@ impl DeskApp {
                     .truncate()
                     .text_color(rgb(palette.fg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(current.heading()),
+                    .child(current.heading_for(self.display_lang)),
             )
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
                 row.child(self.settings_find_button(palette, cx))
@@ -23244,7 +23769,7 @@ impl DeskApp {
                                 type_scale::H2
                             }))
                             .font_weight(FontWeight::BOLD)
-                            .child(current.title),
+                            .child(current.title_label(self.display_lang)),
                     )
                     .child(
                         div()
@@ -23258,7 +23783,10 @@ impl DeskApp {
                             } else {
                                 space::S4U
                             }))
-                            .child("기본 모델, 프로바이더와 계정 전환"),
+                            .child(
+                                ui_components::nara::UiCopyKey::SettingsLinkModelsDetail
+                                    .text(self.display_lang),
+                            ),
                     )
                     .child(self.settings_pane.update(cx, |pane, cx| {
                         pane.render_primary_roles(palette, wide_content, cx)
@@ -23269,13 +23797,15 @@ impl DeskApp {
                             .flex_col()
                             .w_full()
                             .child(
-                                ui_components::render_settings_section("계정", palette).pt(px(
-                                    if wide_content {
-                                        theme::SHELL_METRICS.settings.section_inset()
-                                    } else {
-                                        space::S3U
-                                    },
-                                )),
+                                ui_components::render_settings_section(
+                                    self.display_lang.text("계정", "Accounts"),
+                                    palette,
+                                )
+                                .pt(px(if wide_content {
+                                    theme::SHELL_METRICS.settings.section_inset()
+                                } else {
+                                    space::S3U
+                                })),
                             )
                             .children(self.settings_subscriptions(palette, cx))
                             .child(self.render_account_controls(view_generation, palette, cx)),
@@ -24708,6 +25238,7 @@ fn is_human_readable_title(candidate: &str, active_session_id: Option<&str>) -> 
     true
 }
 
+#[cfg(test)]
 fn resolve_context_label(
     mode: CenterMode,
     project_name: Option<&str>,
@@ -24716,31 +25247,55 @@ fn resolve_context_label(
     active_session_id: Option<&str>,
     confirm_count: usize,
 ) -> String {
+    resolve_context_label_for_lang(
+        mode,
+        project_name,
+        bot_title,
+        session_title,
+        active_session_id,
+        confirm_count,
+        ui_components::nara::NaraDisplayLang::Ko,
+    )
+}
+
+fn resolve_context_label_for_lang(
+    mode: CenterMode,
+    project_name: Option<&str>,
+    bot_title: Option<&str>,
+    session_title: Option<&str>,
+    active_session_id: Option<&str>,
+    confirm_count: usize,
+    lang: ui_components::nara::NaraDisplayLang,
+) -> String {
+    use ui_components::nara::UiCopyKey;
     match mode {
-        CenterMode::Home => "홈".to_string(),
+        CenterMode::Home => UiCopyKey::ShellHome.text(lang).to_string(),
         CenterMode::WorkspaceEmpty => "Nara".to_string(),
-        CenterMode::Setup => "초기 설정".to_string(),
+        CenterMode::Setup => UiCopyKey::ShellSetup.text(lang).to_string(),
         CenterMode::Confirm => {
             if confirm_count > 0 {
-                format!("확인 · {confirm_count}건")
+                match lang {
+                    ui_components::nara::NaraDisplayLang::Ko => format!("확인 · {confirm_count}건"),
+                    ui_components::nara::NaraDisplayLang::En => format!("Review · {confirm_count}"),
+                }
             } else {
-                "확인".to_string()
+                UiCopyKey::ShellConfirm.text(lang).to_string()
             }
         }
         CenterMode::Bots => bot_title
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("대화")
+            .unwrap_or(UiCopyKey::ShellChat.text(lang))
             .to_string(),
-        CenterMode::Connections => "연결 · 채널".to_string(),
-        CenterMode::Schedule => "일정".to_string(),
-        CenterMode::HealthStudio => "운영 점검".to_string(),
-        CenterMode::Reports => "사용량 · 리포트".to_string(),
-        CenterMode::Automations => "자동화 관리".to_string(),
-        CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),
-        CenterMode::StudiosThink => "스튜디오 · 생각".to_string(),
-        CenterMode::Settings => "설정".to_string(),
-        CenterMode::AgentConfig => "에이전트 구성".to_string(),
+        CenterMode::Connections => UiCopyKey::ShellConnections.text(lang).to_string(),
+        CenterMode::Schedule => UiCopyKey::ShellSchedule.text(lang).to_string(),
+        CenterMode::HealthStudio => UiCopyKey::ShellHealthStudio.text(lang).to_string(),
+        CenterMode::Reports => UiCopyKey::ShellReports.text(lang).to_string(),
+        CenterMode::Automations => UiCopyKey::ShellAutomations.text(lang).to_string(),
+        CenterMode::FactoryIncidents => UiCopyKey::ShellFactoryIncidents.text(lang).to_string(),
+        CenterMode::StudiosThink => UiCopyKey::ShellStudiosThink.text(lang).to_string(),
+        CenterMode::Settings => UiCopyKey::ShellSettings.text(lang).to_string(),
+        CenterMode::AgentConfig => UiCopyKey::ShellAgentConfig.text(lang).to_string(),
         CenterMode::Project => {
             if let Some(name) = project_name.map(str::trim).filter(|n| !n.is_empty()) {
                 return name.to_string();
@@ -24750,7 +25305,7 @@ fn resolve_context_label(
             {
                 return title.trim().to_string();
             }
-            "프로젝트".to_string()
+            UiCopyKey::ShellProject.text(lang).to_string()
         }
     }
 }
@@ -25275,7 +25830,7 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+fn is_settled_turn_item_role(role_kind: &thread_pane::ThreadRoleKind) -> bool {
     matches!(
         role_kind,
         thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
@@ -25293,11 +25848,11 @@ fn has_new_settled_turn_item(
     }
     let previous_ids: HashSet<&str> = previous_items
         .iter()
-        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .filter(|prev| is_settled_turn_item_role(&prev.role_kind))
         .map(|prev| prev.id.as_str())
         .collect();
     next_items.iter().any(|item| {
-        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
+        is_settled_turn_item_role(&item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 
@@ -26280,6 +26835,9 @@ pub fn run() -> Result<()> {
     if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    if let Some(home) = server_host::leftover::watched_home(std::env::args_os()) {
+        return server_host::leftover::watch(&home);
+    }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
     args.validate_mode()?;
@@ -26463,12 +27021,14 @@ pub fn run() -> Result<()> {
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
                     bench_close.lock().expect("bench").flush();
-                    backend_close.shutdown_managed_server();
+                    backend_close.leave_managed_server_running();
                     backend_close.shutdown();
                     cx.quit();
                 }
             })
             .detach();
+            #[cfg(all(unix, feature = "test-support"))]
+            scenarios::keep_work_on_close_real_server_journey::follow_commands(cx);
 
             let bounds = Bounds::centered(
                 None,

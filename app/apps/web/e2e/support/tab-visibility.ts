@@ -210,3 +210,14 @@ export async function withRealVisibilityBrowser<T>(
     rmSync(userDataDir, { recursive: true, force: true });
   }
 }
+
+export async function setDocumentHidden(page: Page, hidden: boolean): Promise<void> {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (value ? "hidden" : "visible"),
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}

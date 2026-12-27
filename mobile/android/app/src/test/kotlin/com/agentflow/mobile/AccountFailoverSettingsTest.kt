@@ -114,7 +114,7 @@ class AccountFailoverSettingsTest {
 
         composeRule.onNodeWithTag("mobile-connected-accounts-panel").assertIsDisplayed()
         composeRule.onNodeWithText("계정 1").assertIsDisplayed()
-        composeRule.onNodeWithText("5시간 한도 잔여 65% · 주간 한도 잔여 88%").assertIsDisplayed()
+        composeRule.onNodeWithText("5시간 한도 65% 남음 · 주간 한도 88% 남음").assertIsDisplayed()
         composeRule.onNodeWithText("새벽").assertIsDisplayed()
         composeRule.onNodeWithText("계정 3").assertIsDisplayed()
         composeRule.onNodeWithText("API 키 과금 · 구독 한도와 별도").assertIsDisplayed()

@@ -171,6 +171,21 @@ impl DeskDb {
         self.bots().create_bot_run(bot_id, input, initiator_kind)
     }
 
+    pub fn create_bot_run_with_cursor_advance(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        initiator_kind: af_desk_db_core::UsageInitiatorKind,
+        cursor_advance: Option<af_desk_db_bots::workflow_routine_webhook::RoutineCursorAdvance>,
+    ) -> Result<Value, DbError> {
+        self.bots().create_bot_run_with_cursor_advance(
+            bot_id,
+            input,
+            initiator_kind,
+            cursor_advance,
+        )
+    }
+
     pub fn finish_bot_run(
         &self,
         run_id: &str,

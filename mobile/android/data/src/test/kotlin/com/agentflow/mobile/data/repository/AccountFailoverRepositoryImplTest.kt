@@ -129,7 +129,7 @@ class AccountFailoverRepositoryImplTest {
     }
 
     @Test
-    fun stale401FromPreviousHostDoesNotTriggerUnauthorizedOnCurrentHost() = runTest {
+    fun stale401FromPreviousHostRethrowsCancellationInsteadOfReturningFailure() = runTest {
         val hostRepo = FakeHostRepository()
         hostRepo.activeProfile.value = host("host-A", 1000L)
 
@@ -144,10 +144,9 @@ class AccountFailoverRepositoryImplTest {
         }
 
         val repo = AccountFailoverRepositoryImpl(hostRepo, api)
-        val result = repo.load()
-        assertTrue(result.isFailure)
-        assertFalse(result.exceptionOrNull() is UnauthorizedSessionException)
-        assertTrue(result.exceptionOrNull() is CancellationException)
+        val thrown = runCatching { repo.load() }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+        assertFalse(thrown is UnauthorizedSessionException)
     }
 
     @Test

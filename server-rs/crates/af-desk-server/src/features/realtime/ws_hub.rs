@@ -299,6 +299,14 @@ async fn drain_ws_events_to_head(
                 drain_subagent_control.as_deref(),
                 is_replay,
             );
+            if let Some(dir) = drain_data_dir.as_deref() {
+                crate::policy_shadow::enrich_session_events_effective_autonomy(
+                    d,
+                    dir,
+                    &mut events,
+                    is_replay,
+                );
+            }
             crate::features::read_api::registry::Registry::events(d, &mut events)?;
             Ok((events, last_raw_seq, page_len))
         })
@@ -374,7 +382,9 @@ async fn run_main_ws(
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut frame_rx = realtime.subscribe_frames();
     let mut personal_capability_rx = realtime.subscribe_personal_capability_changed();
-    let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
+    let Ok(head_seq) = run_db(&db, |d| d.head_seq()).await else {
+        return;
+    };
     let mut welcome = json!({
         "type": "hello",
         "protocolVersion": 1,
@@ -708,20 +718,20 @@ pub(super) async fn resolve_pty_ready_payload(
     };
 
     let matched_account: Option<&Value> = if use_agy {
-        if requested_account_id.as_deref().is_some_and(|aid| {
-            agy_provider
-                .descriptor()
-                .setup
-                .matches_legacy_account_alias(aid)
-        }) {
-            None
-        } else if let Some(acc) = requested_exact
+        if let Some(acc) = requested_exact
             && acc
                 .get("providerKind")
                 .and_then(Value::as_str)
                 .is_some_and(is_agy_provider_str)
         {
             Some(acc)
+        } else if requested_account_id.as_deref().is_some_and(|aid| {
+            agy_provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(aid)
+        }) {
+            None
         } else {
             active_agy
         }

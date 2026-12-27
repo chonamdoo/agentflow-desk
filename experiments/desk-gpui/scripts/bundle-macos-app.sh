@@ -11,6 +11,7 @@ SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-desk-server"
 SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/dist/desk-skills"
 SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-skills"
 SKILL_EVAL_LOOP_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-skill-eval-loop"
+TOOLS_BIN_SRC="$REPO_ROOT/server-rs/target/dist/af-desk-tools"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -32,6 +33,10 @@ fi
 
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
 python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --profile dist --manifest-path "$SERVER_MANIFEST" --offline --locked
+if [ ! -x "$TOOLS_BIN_SRC" ]; then
+  echo "Error: missing dist af-desk-tools binary at $TOOLS_BIN_SRC" >&2
+  exit 1
+fi
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$RESOURCES_DIR/bin"
@@ -212,6 +217,16 @@ HELPER_PLIST
   else
     echo "Warning: AgentFlowComputerUse binary not found after swift build" >&2
   fi
+fi
+
+WEB_APP_ROOT="$REPO_ROOT/app"
+if [ -d "$WEB_DIST_DIR" ]; then
+  WEB_APP_ROOT="${WEB_DIST_DIR%/apps/web/dist}"
+fi
+if ! sh "$SCRIPT_DIR/add-macos-notices.sh" "$APP_DIR" "$TOOLS_BIN_SRC" "$REPO_ROOT" "$WEB_APP_ROOT"; then
+  rm -rf "$APP_DIR"
+  echo "Error: license notices failed; removed $APP_DIR" >&2
+  exit 1
 fi
 
 if command -v codesign >/dev/null 2>&1; then

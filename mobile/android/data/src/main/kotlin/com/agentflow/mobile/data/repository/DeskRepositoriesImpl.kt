@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostSessionKey
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TextFidelity
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
@@ -34,6 +35,7 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.data.mapper.SideChatCapabilityMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
@@ -221,7 +223,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 }
 
             val parallelReviewAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapBody.capabilities)
-            val sideChatAvailable = snapBody.capabilities?.items?.get("sessions.side_chat")?.state == "available"
+            val sideChatAvailable = SideChatCapabilityMapper.isAvailable(snapBody.capabilities)
             Result.success(
                 DeskSnapshot(
                     serverVersion = snapBody.serverVersion,
@@ -909,7 +911,7 @@ class EstopRepositoryImpl @Inject constructor(
         apiService: AgentFlowApiService,
     ) : this(hostRepository, apiService, ActiveHostRegistry(), SessionExpiry())
 
-    override suspend fun engage(reason: String): Result<EstopState> = runCatching {
+    override suspend fun engage(reason: String): Result<EstopState> = runSuspendCatching {
         val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(EstopRequestDto(active = true, reason = reason))
         if (response.code() == 401) {
@@ -924,7 +926,7 @@ class EstopRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runCatching {
+    override suspend fun requestReleaseChallenge(): Result<BiometricChallenge> = runSuspendCatching {
         val (host, endpoint) = requireHostSession()
         val response = apiService.requestEstopReleaseChallenge()
         if (response.code() == 401) {
@@ -937,7 +939,7 @@ class EstopRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> = runCatching {
+    override suspend fun release(challengeId: String, signature: String, reason: String): Result<EstopState> = runSuspendCatching {
         val (host, endpoint) = requireHostSession()
         val response = apiService.setBotEstop(
             EstopRequestDto(

@@ -141,9 +141,17 @@ mod tests {
 
     fn start(db: &DeskDb, sid: &str, turn: &Value) {
         let field = |name: &str| turn[name].as_str().expect("queued turn");
-        assert!(
-            db.start_queued_session_turn(sid, field("threadId"), field("turnId"))
-                .expect("start")
+        assert_eq!(
+            db.start_queued_session_turn_checked(
+                (sid, field("threadId"), field("turnId")),
+                false,
+                &std::collections::HashSet::new(),
+                false,
+                None,
+            )
+            .expect("start")
+            .0,
+            af_desk_db::PreStartTurnOutcome::Ready
         );
     }
 

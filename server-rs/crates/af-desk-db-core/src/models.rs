@@ -228,6 +228,8 @@ pub struct SessionRecord {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub autonomy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_autonomy: Option<String>,
     pub plan_mode: bool,
     #[serde(serialize_with = "serialize_shown_checks")]
     pub checks: Option<Value>,
@@ -422,6 +424,12 @@ pub struct QueuedMessageRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
+    #[serde(default, skip)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,6 +882,7 @@ mod tests {
             model: None,
             effort: None,
             autonomy: "auto".to_string(),
+            effective_autonomy: None,
             plan_mode: false,
             checks: None,
             status: "idle".to_string(),

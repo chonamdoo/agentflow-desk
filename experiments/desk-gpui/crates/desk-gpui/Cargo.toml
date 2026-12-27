@@ -229,6 +229,11 @@ path = "tests/entrypoints/run_c58_context_compaction_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "keep_saved_values_real_server_journey"
+path = "tests/entrypoints/run_keep_saved_values_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "global_search_real_server_journey"
 path = "tests/entrypoints/run_global_search_real_server_journey.rs"
 harness = false
@@ -318,4 +323,14 @@ required-features = ["gallery-observe"]
 [[test]]
 name = "incident_publish_capability_real_server_journey"
 path = "tests/entrypoints/run_incident_publish_capability_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "archive_restore_real_server_journey"
+path = "tests/entrypoints/run_archive_restore_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "keep_work_on_close_real_server_journey"
+path = "tests/entrypoints/run_keep_work_on_close_real_server_journey.rs"
 harness = false

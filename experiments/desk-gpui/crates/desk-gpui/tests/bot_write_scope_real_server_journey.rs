@@ -191,7 +191,7 @@ fn draw_permissions(
     probe.lock().expect("read probe").clone()
 }
 
-fn test_callbacks() -> BotsPaneCallbacks {
+pub(crate) fn test_callbacks() -> BotsPaneCallbacks {
     BotsPaneCallbacks {
         on_run_prompt: Arc::new(|_, _| {}),
         on_toggle_state: Arc::new(|_, _| {}),

@@ -20,6 +20,7 @@ import { automationKeys, useUpcomingRuns } from "@/lib/automations";
 import { formatAt } from "@/lib/cron";
 import { ageShort, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { cn } from "@/lib/utils";
 
 const starterIcon = { user: User, orchestrator: Bot, pm: Bot, automation: Workflow };
@@ -30,6 +31,7 @@ function nowState(status: string) {
 
 function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) {
   const { lang, t } = useI18n();
+  const connectionLost = useLiveConnectionLost();
   const starter = t("now.startedBy", { who: t(`details.startedBy.${work.startedBy.kind}`) });
   const Icon = starterIcon[work.startedBy.kind];
   const waiting = work.status === "waiting";
@@ -43,7 +45,10 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
       <div className="flex items-center gap-2.5">
         <span className="badge" style={{ "--tone": tone } as CSSProperties}>
           <StateGlyph
-            className={cn("size-3 shrink-0", !waiting && !queued && "motion-safe:animate-spin")}
+            className={cn(
+              "size-3 shrink-0",
+              !waiting && !queued && !connectionLost && "motion-safe:animate-spin",
+            )}
           />
           <span>{badgeLabel}</span>
         </span>

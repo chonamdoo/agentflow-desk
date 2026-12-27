@@ -16,6 +16,10 @@ use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
+use crate::thread_pane::ThreadRoleKind;
+use crate::todo_list::{
+    STEP_CHECK_PROBE, STEP_CHECK_SIZE, STEP_MARK_PROBE, STEP_MARK_SIZE, TodoList, TodoState,
+};
 use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -68,15 +72,31 @@ case "$*" in
     ;;
   *--output-format*)
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-c22-1"}'
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-1","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"in_progress","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"pending","activeForm":"실행하는 중"}]}}]}}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-1","is_error":false,"content":"ok"}]}}'
+    case "$*" in
+      *"[C22:todo-live]"*)
+        waited=0
+        while [ ! -e "$(dirname "$0")/todo-release" ]; do
+          waited=$((waited + 1))
+          [ "$waited" -le 600 ] || exit 1
+          sleep 0.1
+        done
+        printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-2","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"completed","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"in_progress","activeForm":"실행하는 중"}]}}]}}'
+        printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-2","is_error":false,"content":"ok"}]}}'
+        while [ ! -e "$(dirname "$0")/turn-release" ]; do
+          waited=$((waited + 1))
+          [ "$waited" -le 600 ] || exit 1
+          sleep 0.1
+        done
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"검사는 다음에 이어서 합니다","session_id":"cl-c22-1"}'
+        exit 0
+        ;;
+    esac
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-child-a","name":"Agent","input":{"description":"테스트 실패 원인 조사","subagent_type":"research"}}]}}'
     printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"task-c22-a","tool_use_id":"c22-child-a","task_type":"local_agent","description":"테스트 실패 원인 조사"}'
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-child-b","name":"Agent","input":{"description":"변경 파일 검토","subagent_type":"reviewer"}}]}}'
     printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"task-c22-b","tool_use_id":"c22-child-b","task_type":"local_agent","description":"변경 파일 검토"}'
-    case "$*" in
-      *"[C22:hold]"*)
-        sleep 600
-        ;;
-    esac
     printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-c22-a","tool_use_id":"c22-child-a","status":"completed","summary":"원인 2건 확인","usage":{"total_tokens":512,"tool_uses":3,"duration_ms":900}}'
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-child-b","is_error":false,"content":"검토 완료"}]},"tool_use_result":{"agentId":"task-c22-b","status":"completed","totalTokens":770,"totalToolUseCount":4,"totalDurationMs":1150}}'
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"부모 최종 결과: 두 하위 작업 완료","session_id":"cl-c22-1"}'
@@ -378,6 +398,57 @@ fn read_pane_subagents(
         .flatten()
 }
 
+fn read_pane_todo(app_entity: &Entity<DeskApp>, cx: &mut AsyncApp) -> Option<TodoList> {
+    app_entity
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).items.iter().find_map(|item| {
+                let ThreadRoleKind::TodoList(list) = &item.role_kind else {
+                    return None;
+                };
+                assert_eq!(item.badge, list.title());
+                Some((**list).clone())
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+fn todo_states(list: &TodoList) -> Vec<TodoState> {
+    list.entries.iter().map(|entry| entry.state).collect()
+}
+
+fn assert_check_sits_inside_its_ring(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+) {
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("attach layout probe");
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .expect("draw todo card");
+    app.update(cx, |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, _| pane.layout_probe = None);
+    })
+    .expect("detach layout probe");
+    let map = probe.lock().expect("layout probe");
+    let ring = map[STEP_MARK_PROBE];
+    let check = map[STEP_CHECK_PROBE];
+    eprintln!("C22_TODO_CHECK_BOUNDS ring={ring:?} check={check:?}");
+    assert_eq!(ring.size, size(px(STEP_MARK_SIZE), px(STEP_MARK_SIZE)));
+    assert_eq!(check.size, size(px(STEP_CHECK_SIZE), px(STEP_CHECK_SIZE)));
+    assert_eq!(check.center(), ring.center());
+    assert!(check.left() > ring.left() && check.right() < ring.right());
+    assert!(check.top() > ring.top() && check.bottom() < ring.bottom());
+}
+
 pub fn run() {
     let journey = Arc::new(Journey {
         root: make_temp_dir("af-c22-gpui-journey"),
@@ -406,6 +477,8 @@ pub fn run() {
     fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
     init_git_repo(&repo_dir);
     let claude_bin = write_fake_c22_claude(&bin_dir);
+    let todo_release = bin_dir.join("todo-release");
+    let turn_release = bin_dir.join("turn-release");
     seed_settings(&data_dir, &claude_bin);
 
     let host_token = "c22-gpui-journey-token-0123456789";
@@ -576,6 +649,55 @@ pub fn run() {
                     "observation-only rows show no stop control"
                 );
                 eprintln!("C22_STEP1_PARENT_TOOLS_AND_OBSERVATION_ONLY_VERIFIED");
+
+                let ended = read_pane_todo(&app_entity, cx).expect("todo list in conversation");
+                assert_eq!(ended.title(), "할 일 2/4");
+                assert_eq!(
+                    todo_states(&ended),
+                    [
+                        TodoState::Done,
+                        TodoState::Done,
+                        TodoState::Stopped,
+                        TodoState::Pending
+                    ]
+                );
+                assert_eq!(ended.entries[2].text, "신청 마감 처리");
+                assert_check_sits_inside_its_ring(cx, window, &app_entity);
+
+                let live_sid = start_todo_live_session(&base_url, host_token, &project_id, &repo_dir);
+                wait_for(cx, "live session metadata", Duration::from_secs(15), |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.sessions_meta.contains_key(&live_sid))
+                        .unwrap_or(false)
+                })
+                .await;
+                let _ = ui_tx.try_send(BackendMsg::SelectSession(live_sid.clone()));
+                wait_for(cx, "running todo entry", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 2/4" && todo_states(&list)[2] == TodoState::Running
+                    })
+                })
+                .await;
+                fs::write(&todo_release, "").expect("release second todo update");
+                wait_for(cx, "todo update while viewing", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 3/4" && todo_states(&list)[3] == TodoState::Running
+                    })
+                })
+                .await;
+                fs::write(&turn_release, "").expect("release turn end");
+                wait_for(cx, "todo entry stops with the turn", Duration::from_secs(15), |cx| {
+                    read_pane_todo(&app_entity, cx).is_some_and(|list| {
+                        list.title() == "할 일 3/4" && todo_states(&list)[3] == TodoState::Stopped
+                    })
+                })
+                .await;
+                let _ = ui_tx.try_send(BackendMsg::SelectSession(sid.clone()));
+                wait_for(cx, "return to the first session", Duration::from_secs(15), |cx| {
+                    read_pane_subagents(&app_entity, cx).is_some_and(|v| v.children.len() == 2)
+                })
+                .await;
+                eprintln!("C22_TODO_LIST_LIVE_AND_ENDED_VERIFIED");
 
                 let (first_child, _, _, _) = first.children[0].clone();
                 app_entity
@@ -752,6 +874,46 @@ pub fn run() {
         journey_completed.load(Ordering::SeqCst),
         "GPUI Application::run exited before C22 journey completed"
     );
+}
+
+fn start_todo_live_session(
+    base_url: &str,
+    token: &str,
+    project_id: &str,
+    repo_dir: &Path,
+) -> String {
+    let (status, created) = http_json(
+        base_url,
+        "POST",
+        "/api/sessions",
+        token,
+        Some(&json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "role": "worker",
+            "title": "C22 할 일 세션",
+            "cwd": repo_dir.display().to_string(),
+        })),
+    );
+    assert!(
+        matches!(status, 200 | 201),
+        "create live session: {created}"
+    );
+    let sid = created["sessionId"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .expect("live session id")
+        .to_string();
+    let (status, sent) = http_json(
+        base_url,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        token,
+        Some(&json!({ "text": "[C22:todo-live] 할 일을 보여 주세요" })),
+    );
+    assert_eq!(status, 200, "send live message: {sent}");
+    sid
 }
 
 async fn verify_short_window(
@@ -1122,6 +1284,66 @@ fn dispatch_mouse_click(
 }
 
 #[cfg(feature = "gallery-observe")]
+fn observe_node_center(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    id: &str,
+) -> Option<Point<gpui::Pixels>> {
+    let (nodes, viewport) = window
+        .update(cx, |_, win, cx| {
+            win.observe_begin();
+            win.draw(cx).clear();
+            (win.observe_take(), win.viewport_size())
+        })
+        .expect("observe browser wall frame");
+    let node = nodes.iter().find(|n| n.id.as_deref() == Some(id))?;
+    let b = node.bounds;
+    let c = node.clip;
+    let visible = b.size.width > px(0.0)
+        && b.size.height > px(0.0)
+        && b.left() >= c.left()
+        && b.right() <= c.right()
+        && b.top() >= c.top()
+        && b.bottom() <= c.bottom()
+        && b.right() <= viewport.width
+        && b.bottom() <= viewport.height;
+    if visible {
+        return Some(b.center());
+    }
+    if b.size.height > px(0.0) && (b.bottom() > c.bottom() || b.top() < c.top()) {
+        let dy = if b.bottom() > c.bottom() {
+            gpui::Pixels::from(-160.0)
+        } else {
+            gpui::Pixels::from(160.0)
+        };
+        let wheel_pos = c.center();
+        let _ = window.update(cx, |_, win, cx| {
+            win.observe_dispatch_event(
+                gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                    position: wheel_pos,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), dy)),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                }),
+                cx,
+            );
+        });
+    }
+    None
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn observe_node_center(
+    _cx: &mut AsyncApp,
+    _window: gpui::AnyWindowHandle,
+    _id: &str,
+) -> Option<Point<gpui::Pixels>> {
+    panic!(
+        "c22 browser wall real click requires --features gallery-observe (tools/gallery/gpui-observe.patch)"
+    );
+}
+
+#[cfg(feature = "gallery-observe")]
 fn observe_has_node(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, id: &str) -> bool {
     window
         .update(cx, |_, win, cx| {
@@ -1375,10 +1597,10 @@ async fn verify_browser_wall_real_server_journey(
         "WAITING_HUMAN_WALL"
     );
 
-    let mut finish_center: Option<Point<gpui::Pixels>> = None;
+    let mut later_center: Option<Point<gpui::Pixels>> = None;
     wait_for(
         cx,
-        "real websocket bot.browser.wall renders bots-browser-wall-card and finish button",
+        "real websocket bot.browser.wall renders bots-browser-wall-card and later button",
         Duration::from_secs(10),
         |cx| {
             let wall_active = app_entity
@@ -1395,32 +1617,200 @@ async fn verify_browser_wall_real_server_journey(
                 return false;
             }
             probe.lock().unwrap().clear();
-            let viewport = window
-                .update(cx, |_, win, cx| {
-                    win.draw(cx).clear();
-                    win.viewport_size()
-                })
-                .expect("draw browser wall card");
-            let map = probe.lock().unwrap();
-            let Some(card) = map.get("bots-browser-wall-card").copied() else {
+            let _ = window.update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+            });
+            if !probe.lock().unwrap().contains_key("bots-browser-wall-card") {
                 return false;
-            };
-            let Some(finish) = map.get("bots-browser-wall-finish").copied() else {
-                return false;
-            };
-            let visible = card.size.width > px(0.0)
-                && card.size.height > px(0.0)
-                && finish.size.width > px(0.0)
-                && finish.size.height > px(0.0)
-                && finish.right() <= viewport.width
-                && finish.bottom() <= viewport.height;
-            if visible {
-                finish_center = Some(finish.center());
             }
-            visible
+            later_center = observe_node_center(cx, window, "bots-browser-wall-later");
+            later_center.is_some()
         },
     )
     .await;
+
+    let later_pos = later_center.expect("bots-browser-wall-later center");
+    window
+        .update(cx, |_, win, cx| {
+            dispatch_mouse_click(win, cx, later_pos);
+        })
+        .expect("click bots-browser-wall-later");
+
+    let mut reopen_center: Option<Point<gpui::Pixels>> = None;
+    wait_for(
+        cx,
+        "later collapses browser wall into bots-browser-wall-collapsed-card",
+        Duration::from_secs(10),
+        |cx| {
+            probe.lock().unwrap().clear();
+            let _ = window.update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+            });
+            let map = probe.lock().unwrap();
+            if !map.contains_key("bots-browser-wall-collapsed-card")
+                || map.contains_key("bots-browser-wall-card")
+            {
+                return false;
+            }
+            drop(map);
+            reopen_center = observe_node_center(cx, window, "bots-browser-wall-reopen");
+            reopen_center.is_some()
+        },
+    )
+    .await;
+    assert_eq!(
+        read_sqlite_run_state(&wall_journey.root, &run_id),
+        "WAITING_HUMAN_WALL"
+    );
+    assert_eq!(
+        server_run_state(&wall_base_url, token, &bot_id, &run_id).as_deref(),
+        Some("WAITING_HUMAN_WALL")
+    );
+
+    let reopen_pos = reopen_center.expect("bots-browser-wall-reopen center");
+    window
+        .update(cx, |_, win, cx| {
+            dispatch_mouse_click(win, cx, reopen_pos);
+        })
+        .expect("click bots-browser-wall-reopen");
+
+    let mut later_again_center: Option<Point<gpui::Pixels>> = None;
+    wait_for(
+        cx,
+        "reopen restores bots-browser-wall-card",
+        Duration::from_secs(10),
+        |cx| {
+            probe.lock().unwrap().clear();
+            let _ = window.update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+            });
+            let map = probe.lock().unwrap();
+            if !map.contains_key("bots-browser-wall-card")
+                || map.contains_key("bots-browser-wall-collapsed-card")
+            {
+                return false;
+            }
+            drop(map);
+            later_again_center = observe_node_center(cx, window, "bots-browser-wall-later");
+            later_again_center.is_some()
+        },
+    )
+    .await;
+
+    let later_again_pos = later_again_center.expect("bots-browser-wall-later center 2");
+    window
+        .update(cx, |_, win, cx| {
+            dispatch_mouse_click(win, cx, later_again_pos);
+        })
+        .expect("click bots-browser-wall-later before failure retry");
+    let mut collapsed_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        probe.lock().unwrap().clear();
+        let _ = window.update(cx, |_, win, cx| {
+            win.draw(cx).clear();
+        });
+        let map = probe.lock().unwrap();
+        let has_collapsed = map.contains_key("bots-browser-wall-collapsed-card")
+            && !map.contains_key("bots-browser-wall-card");
+        drop(map);
+        if has_collapsed && observe_node_center(cx, window, "bots-browser-wall-reopen").is_some() {
+            collapsed_ok = true;
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    if !collapsed_ok {
+        let probe_keys: Vec<_> = probe.lock().unwrap().keys().copied().collect();
+        let active_wall = app_entity
+            .read_with(cx, |app, cx| {
+                let pane = app.bots_pane.read(cx);
+                (pane.is_busy(), pane.active_browser_wall(&bot_id).cloned())
+            })
+            .ok();
+        #[cfg(feature = "gallery-observe")]
+        let observed: Vec<_> = window
+            .update(cx, |_, win, cx| {
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let vp = win.viewport_size();
+                (
+                    vp,
+                    nodes
+                        .into_iter()
+                        .filter(|n| {
+                            n.id.as_deref()
+                                .is_some_and(|id| id.contains("browser-wall"))
+                        })
+                        .map(|n| (n.id, n.bounds, n.clip))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .ok()
+            .into_iter()
+            .collect();
+        #[cfg(not(feature = "gallery-observe"))]
+        let observed: Vec<()> = Vec::new();
+        panic!(
+            "timed out waiting for collapsed before real server resolve failure: probe_keys={probe_keys:?} active_wall={active_wall:?} later_again_pos={later_again_pos:?} observed={observed:?}"
+        );
+    }
+
+    let started_fail = app_entity
+        .update(cx, |app, cx| {
+            app.bots_pane
+                .update(cx, |pane, cx| pane.begin_browser_wall_resolve(&bot_id, cx))
+        })
+        .expect("begin failing browser wall resolve");
+    assert!(started_fail, "begin_browser_wall_resolve must succeed");
+    backend.resolve_bot_browser_wall(
+        bot_id.clone(),
+        "invalid_action".to_string(),
+        Some(run_id.clone()),
+    );
+
+    let mut finish_center: Option<Point<gpui::Pixels>> = None;
+    wait_for(
+        cx,
+        "failed resolve keeps wall card expanded and unlocks retry",
+        Duration::from_secs(10),
+        |cx| {
+            let unlocked = app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    !pane.is_busy()
+                        && !pane.connection_requests_pending()
+                        && pane
+                            .active_browser_wall(&bot_id)
+                            .is_some_and(|wall| wall.run_id.as_deref() == Some(run_id.as_str()))
+                })
+                .unwrap_or(false);
+            if !unlocked {
+                return false;
+            }
+            probe.lock().unwrap().clear();
+            let _ = window.update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+            });
+            let map = probe.lock().unwrap();
+            if !map.contains_key("bots-browser-wall-card")
+                || map.contains_key("bots-browser-wall-collapsed-card")
+            {
+                return false;
+            }
+            drop(map);
+            finish_center = observe_node_center(cx, window, "bots-browser-wall-finish");
+            finish_center.is_some()
+        },
+    )
+    .await;
+    assert_eq!(
+        server_run_state(&wall_base_url, token, &bot_id, &run_id).as_deref(),
+        Some("WAITING_HUMAN_WALL")
+    );
 
     let position = finish_center.expect("bots-browser-wall-finish center");
     window
@@ -1468,6 +1858,112 @@ async fn verify_browser_wall_real_server_journey(
             read_sqlite_run_state(&wall_journey.root, &run_id) == "DONE"
                 && server_run_state(&wall_base_url, token, &bot_id, &run_id).as_deref()
                     == Some("DONE")
+        },
+    )
+    .await;
+
+    let (run2_status, run2_json) = http_json(
+        &wall_base_url,
+        "POST",
+        &format!("/api/bots/{bot_id}/runs"),
+        token,
+        Some(&json!({ "domain": "browser_ops", "prompt": "중단할 로그인 일" })),
+    );
+    assert!(
+        matches!(run2_status, 200 | 201),
+        "create second browser wall run failed: {run2_status} {run2_json}"
+    );
+    let run_id_2 = run2_json["runId"]
+        .as_str()
+        .expect("second browser wall runId")
+        .to_string();
+
+    let action_url_2 = wall_base_url.clone();
+    let action_token_2 = token.to_string();
+    let action_bot_2 = bot_id.clone();
+    let action_run_2 = run_id_2.clone();
+    let login_url_2 = format!("{fixture_origin}/login");
+    let (action_tx_2, action_rx_2) = async_channel::bounded::<(u16, Value)>(1);
+    std::thread::spawn(move || {
+        let resp = http_json_with_timeout(
+            &action_url_2,
+            "POST",
+            &format!("/api/bots/{action_bot_2}/browser/action"),
+            &action_token_2,
+            Some(&json!({
+                "tool": "browser_open",
+                "runId": action_run_2,
+                "url": login_url_2
+            })),
+            Duration::from_secs(45),
+        );
+        let _ = action_tx_2.try_send(resp);
+    });
+    let mut action_result_2: Option<(u16, Value)> = None;
+    wait_for(
+        cx,
+        "second real server browser_open detects sign_in wall",
+        Duration::from_secs(45),
+        |_| {
+            if action_result_2.is_none()
+                && let Ok(res) = action_rx_2.try_recv()
+            {
+                action_result_2 = Some(res);
+            }
+            action_result_2.is_some()
+        },
+    )
+    .await;
+    let (open2_status, open2_json) = action_result_2.expect("second browser_open response");
+    assert_eq!(open2_status, 200, "{open2_json}");
+    assert_eq!(open2_json["blockedByWall"], json!(true), "{open2_json}");
+
+    let mut abort_center: Option<Point<gpui::Pixels>> = None;
+    wait_for(
+        cx,
+        "second wall renders bots-browser-wall-abort",
+        Duration::from_secs(10),
+        |cx| {
+            let wall_active = app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    !pane.is_busy()
+                        && pane
+                            .active_browser_wall(&bot_id)
+                            .is_some_and(|wall| wall.run_id.as_deref() == Some(run_id_2.as_str()))
+                })
+                .unwrap_or(false);
+            if !wall_active {
+                return false;
+            }
+            abort_center = observe_node_center(cx, window, "bots-browser-wall-abort");
+            abort_center.is_some()
+        },
+    )
+    .await;
+
+    let abort_pos = abort_center.expect("bots-browser-wall-abort center");
+    window
+        .update(cx, |_, win, cx| {
+            dispatch_mouse_click(win, cx, abort_pos);
+        })
+        .expect("click bots-browser-wall-abort");
+
+    wait_for(
+        cx,
+        "second wall cleared and run CANCELLED after abort click",
+        Duration::from_secs(15),
+        |cx| {
+            let cleared = app_entity
+                .read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    !pane.is_busy() && pane.active_browser_wall(&bot_id).is_none()
+                })
+                .unwrap_or(false);
+            cleared
+                && read_sqlite_run_state(&wall_journey.root, &run_id_2) == "CANCELLED"
+                && server_run_state(&wall_base_url, token, &bot_id, &run_id_2).as_deref()
+                    == Some("CANCELLED")
         },
     )
     .await;

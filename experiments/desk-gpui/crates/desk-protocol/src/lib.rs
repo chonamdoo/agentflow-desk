@@ -17,8 +17,10 @@ pub mod approval_outcomes;
 pub mod auth;
 pub mod automations;
 pub mod bindings;
+pub mod bot_approval_states;
 pub mod bot_guard;
 pub mod bot_pages;
+pub mod bot_subagent_edit;
 pub mod bots;
 pub mod client;
 pub mod computer;
@@ -66,11 +68,13 @@ pub mod setup;
 pub mod starter_issues;
 pub mod state;
 pub mod subagents;
+pub mod tool_approvals;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
 pub mod types;
 pub mod usage;
+pub mod usage_edit;
 pub mod workflows;
 
 pub use a2ui::{
@@ -297,9 +301,9 @@ pub use ops_studios::{
     GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse,
     GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse,
     IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, SkippedAutomation,
-    StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord, StudioRecord,
-    UpdateAutomationRequest, UpsertGithubIssueRequest,
+    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow,
+    SkippedAutomation, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest, parse_vision_conflict,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
@@ -388,8 +392,8 @@ pub use session_question::{
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
-    SendMessageModelSelection, StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
-    WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
+    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use settings_ext::{
     ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,
@@ -430,18 +434,24 @@ pub use subagents::{
     SubagentReturnBreadcrumb, SubagentStopContext, SubagentStopDenial, SubagentStopPlan,
     clamp_child_autonomy,
 };
+pub use tool_approvals::{
+    SessionToolApprovalRecord, ToolApprovalDecisionRequest, ToolApprovalDecisionResponse,
+    ToolApprovalRiskLevel, ToolApprovalStatus, ToolApprovalsListResponse,
+};
 pub use tool_search::{
     MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    AssistantMessageFields, ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus,
-    MAX_FOLLOWUP_SUGGESTIONS, NoticeItemFields, ReasoningItemFields, SendMessageResponse,
-    SendMessageStatus, SessionFollowups, SessionSnapshot, SessionWorkItem,
-    SessionWorkItemDoneReport, SessionWorkItemHistoryEntry, SessionWorkItemHistoryResponse,
-    SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
-    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
-    UserMessageFields, UserQuestionItemFields, WhenBusy, latest_followups_from_snapshot,
+    AssistantMessageFields, DeleteQueuedMessageResponse, EditQueuedMessageResponse,
+    ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus, MAX_FOLLOWUP_SUGGESTIONS,
+    NoticeItemFields, QueuedMessageRecord, QueuedMessagesResponse, ReasoningItemFields,
+    SendMessageResponse, SendMessageStatus, SendNowQueuedMessageResponse, SessionFollowups,
+    SessionSnapshot, SessionWorkItem, SessionWorkItemDoneReport, SessionWorkItemHistoryEntry,
+    SessionWorkItemHistoryResponse, SessionWorkItemsResponse, SubagentItemFields, SubagentStats,
+    TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn,
+    TurnStatus, UserMessageFields, UserQuestionItemFields, WhenBusy,
+    latest_followups_from_snapshot,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
@@ -450,6 +460,7 @@ pub use transcript_repair::{
     merge_compact_summaries, repair_unanswered_tool_calls, unanswered_tool_calls,
     with_stored_answers, without_waiting_placeholders,
 };
+pub use types::ArchivedSession;
 pub use types::{
     AfAttachBlocked, AfAttachState, AfAttempt, AfBoardRunReview, AfBoardRunReviewSlot, AfCard,
     AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState,

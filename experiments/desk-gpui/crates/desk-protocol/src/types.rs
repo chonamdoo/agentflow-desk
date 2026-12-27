@@ -432,6 +432,12 @@ pub struct GitHubRepo {
     pub repo: String,
     pub remote_url: String,
     pub default_branch: String,
+    #[serde(default)]
+    pub host: Option<serde_json::Value>,
+    #[serde(default)]
+    pub url: Option<serde_json::Value>,
+    #[serde(default)]
+    pub html_url: Option<serde_json::Value>,
 }
 
 /// Project entry in `Snapshot.projects`.
@@ -606,6 +612,21 @@ pub struct Session {
     pub updated_at: String,
     #[serde(default)]
     pub ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSession {
+    #[serde(flatten)]
+    pub session: Session,
+    #[serde(default)]
+    worktree_removed_at: Option<String>,
+}
+
+impl ArchivedSession {
+    pub fn worktree_removed(&self) -> bool {
+        self.worktree_removed_at.is_some()
+    }
 }
 
 /// Home runner connection state as reported by the Desk server.

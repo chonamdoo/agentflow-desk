@@ -13,6 +13,8 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
+import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.HostConnectionNotice
 import java.time.Instant
 import java.time.ZoneId
 
@@ -257,6 +259,22 @@ object HomeBriefingHelpers {
 
     private val EVENT_MARKERS = listOf("행사", "일정", "초대", "모임", "낭독회")
 
+    internal fun resolveConnectionNotice(
+        hostName: String,
+        isReconnecting: Boolean,
+        lastSnapshotAt: String?,
+        nowMs: Long,
+    ): HostConnectionNotice {
+        val lastSeenMs = lastSnapshotAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+        return HostConnectionNotice(
+            label = if (isReconnecting) "에 다시 연결하는 중" else "연결이 끊겼어요",
+            lastSeen = lastSeenMs?.let { "${UiFormat.lastSeenLabel(nowMs, it)}까지 받음" },
+            canReconnect = !isReconnecting,
+            hostName = if (isReconnecting) hostName.trim().ifEmpty { "컴퓨터" } else "",
+            isReconnecting = isReconnecting,
+        )
+    }
+
     fun resolveTopStatusPill(
         contentState: HomeContentState,
         estopActive: Boolean,
@@ -299,11 +317,9 @@ object HomeBriefingHelpers {
         return when (contentState) {
             HomeContentState.Unpaired -> HomeStatusPill("기기 연결하기", StatusTone.IDLE, HomeStatusPillAction.OPEN_PAIRING)
             is HomeContentState.AuthExpired -> HomeStatusPill("기기 다시 연결", StatusTone.NEEDS, HomeStatusPillAction.OPEN_PAIRING)
-            is HomeContentState.Unreachable -> HomeStatusPill("연결 다시 시도", StatusTone.IDLE, HomeStatusPillAction.RETRY)
-            HomeContentState.Loading -> null
+            is HomeContentState.Unreachable, HomeContentState.Loading -> null
             is HomeContentState.Loaded -> when {
-                isOffline ->
-                    HomeStatusPill("연결 다시 시도", StatusTone.IDLE, HomeStatusPillAction.RETRY)
+                isOffline -> null
                 hostStatus != null && hostStatus.mode != HostMode.NORMAL ->
                     HomeStatusPill(hostStatus.mode.labelKo, hostStatus.mode.tone, HomeStatusPillAction.OPEN_HOST_DETAIL)
                 pendingConfirmCount > 0 ->

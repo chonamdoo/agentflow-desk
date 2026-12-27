@@ -67,6 +67,8 @@ data class NaraAlertSpec(
     val onDismiss: () -> Unit = {},
 )
 
+val LocalNaraMotionPaused = staticCompositionLocalOf { false }
+
 typealias NaraBackHandlerRegistration = @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit
 
 val LocalNaraBackHandler = staticCompositionLocalOf<NaraBackHandlerRegistration?> { null }

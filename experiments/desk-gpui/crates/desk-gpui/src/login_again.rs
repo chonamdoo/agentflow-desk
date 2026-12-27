@@ -22,7 +22,24 @@ const SECRET_NAMES: [&str; 8] = [
     "apikey",
 ];
 const LONG_SECRET_CHARS: usize = 24;
-const SECRET_MASK: &str = "[REDACTED]";
+pub(crate) const SECRET_MASK: &str = "[REDACTED]";
+
+pub(crate) fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SECRET_NAMES.iter().any(|name| lower.contains(*name))
+}
+
+pub(crate) fn is_secret_flag(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.chars().any(char::is_whitespace)
+        || !trimmed.starts_with('-')
+        || trimmed.contains('=')
+    {
+        return false;
+    }
+    let name = trimmed.trim_start_matches('-');
+    !name.is_empty() && is_secret_key(name)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginOpenRequest {
@@ -182,11 +199,12 @@ enum Hide {
     Line,
 }
 
-fn mask_secrets(text: &str) -> String {
+pub(crate) fn mask_secrets(text: &str) -> String {
     let in_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut named = None;
+    let mut named_by_flag = false;
     let mut hide = Hide::Nothing;
     let mut masked_quote = false;
     let mut escaped = false;
@@ -218,16 +236,20 @@ fn mask_secrets(text: &str) -> String {
                 out.push_str(part);
             }
             if !matches!(hide, Hide::Quoted(_)) {
-                named = SECRET_NAMES
-                    .iter()
-                    .find(|name| lower.contains(*name))
-                    .map(|name| {
-                        if *name == "cookie" {
-                            Hide::Line
-                        } else {
-                            Hide::Next
-                        }
-                    });
+                let flag_scope = is_secret_flag(part).then_some(Hide::Next);
+                named = flag_scope.or_else(|| {
+                    SECRET_NAMES
+                        .iter()
+                        .find(|name| lower.contains(*name))
+                        .map(|name| {
+                            if *name == "cookie" {
+                                Hide::Line
+                            } else {
+                                Hide::Next
+                            }
+                        })
+                });
+                named_by_flag = flag_scope.is_some();
             }
         } else {
             for ch in part.chars() {
@@ -255,14 +277,16 @@ fn mask_secrets(text: &str) -> String {
                 } else if matches!(ch, '\n' | '\r') {
                     hide = Hide::Nothing;
                     named = None;
+                    named_by_flag = false;
                     masked_quote = false;
                     escaped = false;
                     out.push(ch);
                 } else if let Some(scope) = named
                     && hide != Hide::Line
-                    && matches!(ch, ':' | '=')
+                    && (matches!(ch, ':' | '=') || (named_by_flag && ch.is_whitespace()))
                 {
                     named = None;
+                    named_by_flag = false;
                     hide = scope;
                     out.push(ch);
                 } else if hide == Hide::Next && matches!(ch, '"' | '\'') {
@@ -284,6 +308,7 @@ fn mask_secrets(text: &str) -> String {
                 } else {
                     if matches!(ch, ',' | ';' | '{' | '}') {
                         named = None;
+                        named_by_flag = false;
                     }
                     out.push(ch);
                 }

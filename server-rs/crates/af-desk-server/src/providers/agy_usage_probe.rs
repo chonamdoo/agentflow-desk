@@ -72,11 +72,8 @@ pub fn is_isolated_agy_account(account: Option<&Value>) -> bool {
     let Some(acc) = account else {
         return false;
     };
-    let is_legacy = acc
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(is_legacy_agy_alias);
-    !is_legacy && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
+    !af_protocol::providers::account_source_is_host(acc.get("source").and_then(Value::as_str))
+        && acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1436,5 +1433,29 @@ impl AgyProvenanceUsageCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_isolated_agy_account;
+    use serde_json::json;
+
+    #[test]
+    fn is_isolated_agy_account_uses_source_instead_of_id_string() {
+        let stored = json!({
+            "id": "default:agy",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "profileIsolation": "isolated_dir",
+        });
+        assert!(is_isolated_agy_account(Some(&stored)));
+
+        let host = json!({
+            "id": "default:agy",
+            "source": af_protocol::providers::AccountSource::HostLogin.as_str(),
+            "profileIsolation": "isolated_dir",
+        });
+        assert!(!is_isolated_agy_account(Some(&host)));
+        assert!(!is_isolated_agy_account(None));
     }
 }

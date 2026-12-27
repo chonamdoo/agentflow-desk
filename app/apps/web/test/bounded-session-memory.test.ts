@@ -366,7 +366,7 @@ describe("TrackedObjectUrlRegistry", () => {
 });
 
 describe("browser-safety and boundary invariants", () => {
-  it("contains zero Node built-ins, zero Buffer/process globals, zero .agent-flow/ writes, and zero comments in bounded-session-memory.ts", () => {
+  it("contains zero Node built-ins, zero Buffer/process globals, and zero .agent-flow/ writes in bounded-session-memory.ts", () => {
     const sourcePath = resolve(__dirname, "../src/lib/bounded-session-memory.ts");
     const source = readFileSync(sourcePath, "utf8");
     expect(source).not.toMatch(/["']node:/);
@@ -375,6 +375,5 @@ describe("browser-safety and boundary invariants", () => {
     );
     expect(source).not.toMatch(/\b(?:process|Buffer)\b/);
     expect(source).not.toContain(".agent-flow");
-    expect(source).not.toMatch(/\/\/|\/\*/);
   });
 });

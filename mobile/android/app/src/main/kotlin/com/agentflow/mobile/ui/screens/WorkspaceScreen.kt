@@ -61,6 +61,8 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.ui.components.HostConnectionLine
+import com.agentflow.mobile.ui.components.HostConnectionNotice
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -108,6 +110,8 @@ internal fun WorkspaceScreen(
     lastReadEpochMs: Long,
     authExpired: Boolean = false,
     onReconnect: (() -> Unit)? = null,
+    isReconnecting: Boolean = false,
+    onRetryConnection: () -> Unit = onRefresh,
     onFormVisibilityChange: (Boolean) -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
@@ -249,6 +253,23 @@ internal fun WorkspaceScreen(
         )
     }
     val projects = projection.filteredProjects
+    val connectionLine: @Composable () -> Unit = {
+        if (!online && !(authExpired && form != null)) {
+            val notice = remember(host.displayName, authExpired, isReconnecting, snapshot.generatedAt) {
+                if (authExpired) {
+                    HostConnectionNotice("연결이 만료됐어요", lastSeen = null, canReconnect = onReconnect != null)
+                } else {
+                    HomeBriefingHelpers.resolveConnectionNotice(
+                        hostName = host.displayName,
+                        isReconnecting = isReconnecting,
+                        lastSnapshotAt = snapshot.generatedAt,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+            HostConnectionLine(notice, onReconnect = { if (authExpired) onReconnect?.invoke() else onRetryConnection() })
+        }
+    }
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             if (splitProjects || selected == null) {
@@ -262,6 +283,7 @@ internal fun WorkspaceScreen(
                         } else {
                             BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
                         }
+                        connectionLine()
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         NaraConversationFilterCapsules(
                             selectedFilter = conversationFilter,
@@ -284,15 +306,6 @@ internal fun WorkspaceScreen(
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
                             }
-                        }
-                        if (!online) {
-                            NaraNote(
-                                title = "연결 오류",
-                                reason = "읽던 목록은 그대로 남아 있어요.",
-                                actionLabel = "다시 시도",
-                                onAction = onRefresh,
-                                isError = true,
-                            )
                         }
                     }
                     if (projection.needsYou.isNotEmpty()) {
@@ -442,6 +455,7 @@ internal fun WorkspaceScreen(
                                 onSearch = onSearch,
                                 onAllWork = onAllWork,
                             )
+                            if (!splitProjects) connectionLine()
                         }
                         val createdPath = createdProject?.takeIf { it.first == selected }?.second
                         if (createdPath != null) {
@@ -476,14 +490,7 @@ internal fun WorkspaceScreen(
                                 },
                                 Modifier.testTag("project-detail-chip-row"),
                             )
-                            if (!online) {
-                                NaraNote(
-                                    title = "연결 오류",
-                                    actionLabel = "다시 시도",
-                                    onAction = onRefresh,
-                                    isError = true,
-                                )
-                            } else if (!writable) {
+                            if (online && !writable) {
                                 Text("읽기 전용", color = tokens.fg3)
                             }
                             if (form == null) error?.let { NaraNote("요청 실패", reason = it, isError = true) }

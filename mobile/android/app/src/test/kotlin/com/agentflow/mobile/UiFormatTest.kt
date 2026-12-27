@@ -1,7 +1,7 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.ui.UiFormat
-import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -16,10 +16,20 @@ class UiFormatTest {
     }
 
     @Test
-    fun resetsLabelCountsDownWithinADayAndNamesTheWeekdayBeyond() {
+    fun resetsLabelCountsDownInMinutesHoursAndDays() {
         assertEquals("2시간 11분 뒤 초기화", UiFormat.resetsLabel(now, now + (2 * 60 + 11) * 60_000L + 1_000))
         assertEquals("초기화 시각 미확인", UiFormat.resetsLabel(now, null))
-        assertEquals("금 22:13 초기화", UiFormat.resetsLabel(now, now + 3 * 24 * 60 * 60_000L, ZoneOffset.UTC))
+        assertEquals("2일 11시간 뒤 초기화", UiFormat.resetsLabel(now, now + (2 * 24 + 11) * 60 * 60_000L + 1_000))
+        assertEquals("3일 뒤 초기화", UiFormat.resetsLabel(now, now + 3 * 24 * 60 * 60_000L))
+        assertEquals("초기화 시각 지남", UiFormat.resetsLabel(now, now - 60_000L))
+    }
+
+    @Test
+    fun elapsedTimeUsesOneFormatAndDropsSecondsPastAnHour() {
+        assertEquals("40초", WorkingElapsedFormatter.format(40_000L))
+        assertEquals("12분 40초", WorkingElapsedFormatter.format((12 * 60 + 40) * 1_000L))
+        assertEquals("5시간 47분", WorkingElapsedFormatter.format((5 * 3_600 + 47 * 60 + 59) * 1_000L))
+        assertEquals("0초", WorkingElapsedFormatter.format(-5_000L))
     }
 
     @Test

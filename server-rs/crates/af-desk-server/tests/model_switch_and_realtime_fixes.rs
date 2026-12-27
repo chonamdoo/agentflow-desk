@@ -1068,7 +1068,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"file-replay",
     assert_eq!(st, StatusCode::CREATED);
     let sid = a["sessionId"].as_str().unwrap();
     let other = b["sessionId"].as_str().unwrap();
-    let attachments = |session: &str| data.join("chat-attachments/sessions").join(session);
+    let attachments = |session: &str| {
+        data.join("chat-attachments/sessions-v2")
+            .join(af_desk_db::write::sha256_lower_hex(session.as_bytes()))
+    };
     let count = || fs::read_dir(attachments(sid)).unwrap().count();
     let endpoint = format!("/api/sessions/{sid}/messages");
     let body = |id: &str| {

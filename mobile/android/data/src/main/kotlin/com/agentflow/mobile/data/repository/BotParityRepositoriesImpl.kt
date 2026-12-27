@@ -15,6 +15,7 @@ import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.CompleteWorkflowHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
@@ -55,7 +56,7 @@ class BotBrowserRepositoryImpl @Inject constructor(
 ) : BotBrowserRepository {
 
     override suspend fun loadScreenshot(botId: String, artifactId: String): Result<ByteArray> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireConnectedHost()
             val response = api.getBotBrowserScreenshot(botId, artifactId)
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -71,7 +72,7 @@ class BotBrowserRepositoryImpl @Inject constructor(
         }
 
     override suspend fun resolveWall(botId: String, action: String, runId: String?): Result<Unit> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireMutableMobileScope()
             val response = api.resolveBotBrowserWall(
                 botId = botId,
@@ -164,7 +165,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> = runCatching {
+    override suspend fun toggleBotPaused(botId: String, paused: Boolean): Result<BotSummary> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val nextState = if (paused) "paused" else "active"
         val response = api.patchBot(botId = botId, request = PatchBotRequestDto(state = nextState))
@@ -184,7 +185,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         botId: String,
         routineId: String,
         paused: Boolean,
-    ): Result<BotRoutineSummary> = runCatching {
+    ): Result<BotRoutineSummary> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val response = api.patchBotRoutine(
             botId = botId,
@@ -215,7 +216,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         handoffId: String,
         approved: Boolean,
         reason: String?,
-    ): Result<WorkflowRunSummary> = runCatching {
+    ): Result<WorkflowRunSummary> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val payload = buildJsonObject {
             put("decision", JsonPrimitive(if (approved) "approve" else "reject"))
@@ -240,7 +241,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
     }
 
     override suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireConnectedHost()
             val response = api.getBotTemplates()
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -257,7 +258,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
             categories to templates
         }
 
-    override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> = runCatching {
+    override suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>> = runSuspendCatching {
         hostRepository.requireConnectedHost()
         val response = api.getConnectors()
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -271,11 +272,11 @@ class BotOperationsRepositoryImpl @Inject constructor(
         body.connectors.map(DeskMappers::mapConnectorHealth)
     }
 
-    override suspend fun loadBotIntegrations(botId: String): Result<List<BotIntegrationSummary>> = runCatching {
+    override suspend fun loadBotIntegrations(botId: String): Result<List<BotIntegrationSummary>> = runSuspendCatching {
         hostRepository.requireConnectedHost()
         val response = api.getBotIntegrations(botId)
         if (response.code() == 401) throw UnauthorizedSessionException()
-        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        if (response.code() == 404 || response.code() == 405) return@runSuspendCatching emptyList()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -286,7 +287,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         DeskMappers.mapBotIntegrations(body)
     }
 
-    override suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> = runCatching {
+    override suspend fun loadBotAutomations(botId: String): Result<List<BotAutomationSummary>> = runSuspendCatching {
         hostRepository.requireConnectedHost()
         val cleanBotId = botId.trim()
         val response = api.getAutomations(
@@ -294,7 +295,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
             limit = BoundedPaging.clampLimit(null),
         )
         if (response.code() == 401) throw UnauthorizedSessionException()
-        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        if (response.code() == 404 || response.code() == 405) return@runSuspendCatching emptyList()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -305,7 +306,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         DeskMappers.mapAutomationsPayload(body, filterBotId = cleanBotId)
     }
 
-    override suspend fun deleteBot(botId: String): Result<Unit> = runCatching {
+    override suspend fun deleteBot(botId: String): Result<Unit> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val cleanId = botId.trim()
         require(cleanId.isNotEmpty()) { "삭제할 봇 ID가 비어 있습니다" }
@@ -320,7 +321,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
     }
 
     override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int): Result<ScheduleCalendarSnapshot> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireConnectedHost()
             val response = api.getScheduleCalendar(tzOffsetMinutes = tzOffsetMinutes)
             if (response.code() == 401) throw UnauthorizedSessionException()
@@ -337,7 +338,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
     override suspend fun parseNaturalLanguageSchedule(
         text: String,
         tzOffsetMinutes: Int,
-    ): Result<ParsedScheduleDraft> = runCatching {
+    ): Result<ParsedScheduleDraft> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val trimmed = text.trim()
         require(trimmed.isNotEmpty()) { "스케줄 내용을 입력해 주세요" }
@@ -358,7 +359,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
     override suspend fun createRoutine(
         botId: String,
         spec: RoutineWriteSpec,
-    ): Result<BotRoutineSummary> = runCatching {
+    ): Result<BotRoutineSummary> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val response = api.createBotRoutine(
             botId = botId,
@@ -402,7 +403,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         botId: String,
         routineId: String,
         spec: RoutineWriteSpec,
-    ): Result<BotRoutineSummary> = runCatching {
+    ): Result<BotRoutineSummary> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val response = api.patchBotRoutine(
             botId = botId,
@@ -443,7 +444,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> = runCatching {
+    override suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val response = api.deleteBotRoutine(botId = botId, routineId = routineId)
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -455,7 +456,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun runRoutineNow(botId: String, routineId: String): Result<String> = runCatching {
+    override suspend fun runRoutineNow(botId: String, routineId: String): Result<String> = runSuspendCatching {
         hostRepository.requireMutableMobileScope()
         val response = api.runBotRoutine(
             botId = botId,
@@ -474,7 +475,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
     }
 
     override suspend fun setBotExecutionMode(botId: String, executionMode: String): Result<BotSummary> =
-        runCatching {
+        runSuspendCatching {
             hostRepository.requireMutableMobileScope()
             val response = api.patchBot(
                 botId = botId,

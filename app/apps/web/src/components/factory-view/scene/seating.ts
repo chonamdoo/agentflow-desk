@@ -25,8 +25,6 @@ export interface Seating {
   more: Partial<Record<StationId, number>>;
 }
 
-export const NO_SEATING: Seating = { seats: new Map(), more: {} };
-
 /** An agent and the station its step puts it at (`stationOf`). */
 export interface SeatRequest {
   key: SceneAgent["key"];
@@ -85,17 +83,4 @@ export function assignSeats(
     more[w.station] = (more[w.station] ?? 0) + 1;
   }
   return { seats, more };
-}
-
-/** Whether two seatings put everyone in the same place. */
-export function sameSeating(a: Seating, b: Seating): boolean {
-  if (a.seats.size !== b.seats.size) return false;
-  for (const [key, s] of a.seats) {
-    const t = b.seats.get(key);
-    if (!t || t.station !== s.station || t.queued !== s.queued || !sameTile(t.tile, s.tile))
-      return false;
-  }
-  const stations = new Set([...Object.keys(a.more), ...Object.keys(b.more)]) as Set<StationId>;
-  for (const s of stations) if ((a.more[s] ?? 0) !== (b.more[s] ?? 0)) return false;
-  return true;
 }

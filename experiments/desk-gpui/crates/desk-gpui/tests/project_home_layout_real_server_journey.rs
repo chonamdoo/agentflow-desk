@@ -607,6 +607,599 @@ fn click_node(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, id: &str) {
 }
 
 #[cfg(feature = "gallery-observe")]
+fn run_git_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git in journey repo");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(feature = "gallery-observe")]
+fn git_commit_count(dir: &Path) -> usize {
+    run_git_cmd(dir, &["rev-list", "--count", "HEAD"])
+        .parse::<usize>()
+        .expect("parse git commit count")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn seed_diff_turn_evidence(db_path: &Path, session_id: &str, turn_id: &str) {
+    let now = "2026-12-25T00:00:00Z";
+    let data = json!({
+        "text": "turn evidence",
+        "fileEvidence": {
+            "files": [{
+                "state": "applied",
+                "action": "add",
+                "path": "recorded.txt",
+                "patch": "diff --git a/recorded.txt b/recorded.txt\n--- /dev/null\n+++ b/recorded.txt\n@@ -0,0 +1 @@\n+recorded\n"
+            }]
+        }
+    })
+    .to_string()
+    .replace('\'', "''");
+    let sql = format!(
+        "INSERT INTO threads (session_id, id, created_at) VALUES ('{session_id}', 'thread-1', '{now}');
+         INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES ('{session_id}', '{turn_id}', 'thread-1', 'completed', '{now}', '{now}');
+         INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES ('{session_id}', 'item-1', 'thread-1', '{turn_id}', 0, 'assistant_message', 'completed', '{data}', '{now}', '{now}');"
+    );
+    let out = Command::new("sqlite3")
+        .arg(db_path)
+        .arg(&sql)
+        .output()
+        .expect("seed turn evidence in sqlite");
+    assert!(
+        out.status.success(),
+        "sqlite3 seed turn evidence failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(feature = "gallery-observe")]
+fn write_fixture_png(path: &Path, width: u32, height: u32) {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    let mut bytes = Vec::new();
+    let pixels = vec![128u8; (width * height * 4) as usize];
+    PngEncoder::new(&mut bytes)
+        .write_image(&pixels, width, height, ExtendedColorType::Rgba8)
+        .expect("encode fixture png");
+    std::fs::write(path, bytes).expect("write fixture png");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn find_task_row_node(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    title: &str,
+) -> Option<(gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>)> {
+    let nodes = observe_frame(cx, window);
+    nodes.iter().enumerate().find_map(|(ix, row)| {
+        let is_task_row = row.id.as_deref().is_some_and(|id| {
+            id.strip_prefix("task-row-")
+                .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+                || (id.starts_with("sidebar-task-") && !id.starts_with("sidebar-task-delete-"))
+        });
+        if !is_task_row {
+            return None;
+        }
+        let matches = nodes
+            .iter()
+            .skip(ix + 1)
+            .take_while(|child| child.depth > row.depth)
+            .any(|child| child.text.as_ref().is_some_and(|text| text.text == title));
+        matches.then_some((row.bounds, row.clip))
+    })
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn click_task_row_by_title(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    title: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut target = None;
+    while Instant::now() < deadline {
+        settle_and_draw(cx, window).await;
+        if let Some((bounds, clip)) = find_task_row_node(cx, window, title) {
+            let visible = bounds.size.width > px(0.)
+                && bounds.size.height > px(0.)
+                && bounds.left() >= clip.left()
+                && bounds.right() <= clip.right()
+                && bounds.top() >= clip.top()
+                && bounds.bottom() <= clip.bottom();
+            if visible {
+                target = Some(bounds.center());
+                break;
+            }
+            let dy = if bounds.bottom() > clip.bottom() {
+                gpui::Pixels::from(-120.0)
+            } else {
+                gpui::Pixels::from(120.0)
+            };
+            let wheel_pos = clip.center();
+            let _ = window.update(cx, |_, win, cx| {
+                win.observe_dispatch_event(
+                    gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                        position: wheel_pos,
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), dy)),
+                        modifiers: gpui::Modifiers::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                    }),
+                    cx,
+                );
+            });
+            settle_and_draw(cx, window).await;
+            continue;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+    let position = target.unwrap_or_else(|| {
+        let _ = app;
+        panic!("timed out waiting for visible task row '{title}'")
+    });
+    window
+        .update(cx, |_, win, cx| {
+            press_and_release(win, cx, position, position);
+        })
+        .expect("click task row");
+}
+
+#[cfg(feature = "gallery-observe")]
+fn has_observed_text_under(
+    nodes: &[gpui::observe::ObservedNode],
+    root_id: &str,
+    needle: &str,
+) -> bool {
+    let Some((ix, root)) = nodes
+        .iter()
+        .enumerate()
+        .find(|(_, node)| node.id.as_deref() == Some(root_id))
+    else {
+        return false;
+    };
+    nodes
+        .iter()
+        .skip(ix + 1)
+        .take_while(|node| node.depth > root.depth)
+        .any(|node| {
+            node.text
+                .as_ref()
+                .is_some_and(|text| text.text.contains(needle))
+        })
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn enter_commit_message(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    text: &str,
+) {
+    use gpui::EntityInputHandler;
+
+    wait_for_ui(cx, app, "wb-commit-msg selector visible", |cx| {
+        observe_frame(cx, window)
+            .iter()
+            .any(|node| node.id.as_deref() == Some("wb-commit-msg"))
+    })
+    .await;
+    click_node(cx, window, "wb-commit-msg");
+    window
+        .update(cx, |_, window, cx| {
+            let wb = app.read(cx).diff_pane.read(cx).workbench_git.clone();
+            wb.update(cx, |wb, cx| {
+                let end = wb.commit_message_text().encode_utf16().count();
+                wb.replace_text_in_range(Some(0..end), text, window, cx);
+            });
+        })
+        .expect("enter commit message text");
+    settle_and_draw(cx, window).await;
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn wait_for_hook_file(cx: &mut gpui::AsyncApp, path: &Path, label: &str) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for hook barrier file ({label}): {}",
+            path.display()
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+struct HookGuard(PathBuf);
+
+#[cfg(feature = "gallery-observe")]
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+struct I3379FlowCtx<'a> {
+    root: &'a Path,
+    ui_tx: &'a async_channel::Sender<BackendMsg>,
+    base_url: &'a str,
+    token: &'a str,
+    project_id: &'a str,
+    repo_dir: &'a Path,
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn verify_code5_scope_persists_after_commit(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    repo_dir: &Path,
+    session_a: &str,
+) {
+    use crate::diff_pane::{DiffScopeChoice, InspectorTab};
+    use desk_protocol::DiffScope;
+
+    run_git_cmd(repo_dir, &["config", "user.email", "test@agentflow.local"]);
+    run_git_cmd(repo_dir, &["config", "user.name", "AgentFlow Test"]);
+    std::fs::write(repo_dir.join("change.txt"), "uncommitted\n").expect("write change.txt");
+
+    click_task_row_by_title(cx, app, window, "Git 작업 A").await;
+    wait_for_ui(cx, app, "Git 작업 A active", |cx| {
+        app.read_with(cx, |app, _| {
+            app.active_session_id.as_deref() == Some(session_a)
+        })
+        .expect("read active session A")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+
+    click_node(cx, window, "header-toggle-diff-btn");
+    wait_for_ui(cx, app, "DiffPane open for session A", |cx| {
+        app.read_with(cx, |app, cx| {
+            let dp = app.diff_pane.read(cx);
+            dp.session_id.as_deref() == Some(session_a) && !dp.turns.is_empty()
+        })
+        .expect("read diff pane initial load")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+
+    click_node(cx, window, "inspector-tab-changes");
+    wait_for_ui(cx, app, "Changes tab active", |cx| {
+        app.read_with(cx, |app, cx| {
+            app.diff_pane.read(cx).active_tab == InspectorTab::Changes
+        })
+        .expect("read Changes tab")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+
+    click_node(cx, window, "scope-uncommitted");
+    wait_for_ui(cx, app, "Uncommitted diff loaded", |cx| {
+        app.read_with(cx, |app, cx| {
+            let dp = app.diff_pane.read(cx);
+            dp.scope == DiffScopeChoice::Uncommitted
+                && dp.last_applied_diff_scope() == Some(&DiffScope::Uncommitted)
+        })
+        .expect("read uncommitted scope")
+    })
+    .await;
+
+    let commits_before = git_commit_count(repo_dir);
+    let applies_before_uncommitted = app
+        .read_with(cx, |app, cx| app.diff_pane.read(cx).diff_apply_count())
+        .expect("read diff apply count");
+    click_node(cx, window, "inspector-tab-workbench");
+    enter_commit_message(cx, app, window, "uncommitted commit").await;
+    click_node(cx, window, "wb-git-commit-btn");
+    wait_for_ui(cx, app, "post-commit refresh in Uncommitted scope", |cx| {
+        let committed = git_commit_count(repo_dir) == commits_before + 1;
+        let refreshed = app
+            .read_with(cx, |app, cx| {
+                app.diff_pane.read(cx).diff_apply_count() > applies_before_uncommitted
+            })
+            .expect("read post-commit apply count");
+        committed && refreshed
+    })
+    .await;
+    app.read_with(cx, |app, cx| {
+        let dp = app.diff_pane.read(cx);
+        assert_eq!(dp.scope, DiffScopeChoice::Uncommitted);
+        assert_eq!(dp.last_applied_diff_scope(), Some(&DiffScope::Uncommitted));
+        assert!(dp.files.is_empty());
+    })
+    .expect("assert uncommitted scope preserved after commit");
+
+    click_node(cx, window, "inspector-tab-changes");
+    wait_for_ui(cx, app, "diff-turn-1 pill visible", |cx| {
+        observe_frame(cx, window)
+            .iter()
+            .any(|node| node.id.as_deref() == Some("diff-turn-1"))
+    })
+    .await;
+    let applies_before_turn_select = app
+        .read_with(cx, |app, cx| app.diff_pane.read(cx).diff_apply_count())
+        .expect("read diff apply count before turn");
+    click_node(cx, window, "diff-turn-1");
+    wait_for_ui(cx, app, "Turn scope diff loaded", |cx| {
+        app.read_with(cx, |app, cx| {
+            let dp = app.diff_pane.read(cx);
+            dp.diff_apply_count() > applies_before_turn_select
+                && dp.scope == DiffScopeChoice::Turn
+                && dp.selected_turn_id.as_deref() == Some("turn-1")
+                && dp.last_applied_diff_scope()
+                    == Some(&DiffScope::Turn {
+                        turn_id: "turn-1".to_string(),
+                    })
+        })
+        .expect("read turn scope")
+    })
+    .await;
+
+    std::fs::write(repo_dir.join("turn-change.txt"), "turn\n").expect("write turn-change.txt");
+    let applies_before_turn_commit = app
+        .read_with(cx, |app, cx| app.diff_pane.read(cx).diff_apply_count())
+        .expect("read diff apply count before turn commit");
+    click_node(cx, window, "inspector-tab-workbench");
+    enter_commit_message(cx, app, window, "turn commit").await;
+    click_node(cx, window, "wb-git-commit-btn");
+    wait_for_ui(cx, app, "post-commit refresh in Turn scope", |cx| {
+        let committed = git_commit_count(repo_dir) == commits_before + 2;
+        let refreshed = app
+            .read_with(cx, |app, cx| {
+                app.diff_pane.read(cx).diff_apply_count() > applies_before_turn_commit
+            })
+            .expect("read post-turn-commit apply count");
+        committed && refreshed
+    })
+    .await;
+    app.read_with(cx, |app, cx| {
+        let dp = app.diff_pane.read(cx);
+        assert_eq!(dp.scope, DiffScopeChoice::Turn);
+        assert_eq!(dp.selected_turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(
+            dp.last_applied_diff_scope(),
+            Some(&DiffScope::Turn {
+                turn_id: "turn-1".to_string(),
+            })
+        );
+    })
+    .expect("assert turn scope preserved after commit");
+    println!("CODE5_SCOPE_PERSISTED uncommitted=true turn=true");
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn verify_code14_double_commit_and_session_switch(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    root: &Path,
+    repo_dir: &Path,
+    session_b: &str,
+) {
+    let hooks_dir = repo_dir.join(".git/hooks");
+    std::fs::create_dir_all(&hooks_dir).expect("create hooks dir");
+    let hook_path = hooks_dir.join("pre-commit");
+    let entered = root.join("code14-hook-entered");
+    let attempts = root.join("code14-hook-attempts");
+    let release = root.join("code14-hook-release");
+    let _ = std::fs::remove_file(&entered);
+    let _ = std::fs::remove_file(&attempts);
+    let _ = std::fs::remove_file(&release);
+    let script = format!(
+        "#!/bin/sh\nprintf '1\\n' >> '{attempts}'\nprintf 'entered\\n' > '{entered}'\ni=0\nwhile [ ! -f '{release}' ] && [ \"$i\" -lt 2000 ]; do\n  sleep 0.01\n  i=$((i + 1))\ndone\nexit 0\n",
+        attempts = attempts.display(),
+        entered = entered.display(),
+        release = release.display(),
+    );
+    std::fs::write(&hook_path, script).expect("write pre-commit hook");
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod pre-commit hook");
+    let _hook_guard = HookGuard(hook_path);
+
+    std::fs::write(repo_dir.join("double.txt"), "double\n").expect("write double.txt");
+    let commits_before = git_commit_count(repo_dir);
+    enter_commit_message(cx, app, window, "double click commit").await;
+    click_node(cx, window, "wb-git-commit-btn");
+    wait_for_hook_file(cx, &entered, "code14 pre-commit entered").await;
+    assert!(
+        app.read_with(cx, |app, cx| {
+            app.diff_pane.read(cx).workbench_git.read(cx).is_busy()
+        })
+        .expect("read wb busy during commit")
+    );
+    click_node(cx, window, "wb-git-commit-btn");
+    settle_and_draw(cx, window).await;
+
+    click_task_row_by_title(cx, app, window, "Git 작업 B").await;
+    wait_for_ui(cx, app, "switched to Git 작업 B mid-commit", |cx| {
+        app.read_with(cx, |app, cx| {
+            app.active_session_id.as_deref() == Some(session_b)
+                && !app.diff_pane.read(cx).workbench_git.read(cx).is_busy()
+        })
+        .expect("read session B switch state")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    let diff_open = app
+        .read_with(cx, |app, _| app.right_panel.diff_open)
+        .expect("read diff_open after switching to session B");
+    if !diff_open {
+        click_node(cx, window, "header-toggle-diff-btn");
+        wait_for_ui(cx, app, "DiffPane reopened for session B", |cx| {
+            app.read_with(cx, |app, _| app.right_panel.diff_open)
+                .expect("read diff_open reopened")
+        })
+        .await;
+        settle_and_draw(cx, window).await;
+    }
+    if !observe_frame(cx, window)
+        .iter()
+        .any(|node| node.id.as_deref() == Some("wb-commit-msg"))
+    {
+        click_node(cx, window, "inspector-tab-workbench");
+        settle_and_draw(cx, window).await;
+    }
+    enter_commit_message(cx, app, window, "새 대화 커밋 초안").await;
+    std::fs::write(&release, "go\n").expect("release pre-commit hook");
+    wait_for_ui(cx, app, "single commit landed after release", |_cx| {
+        git_commit_count(repo_dir) == commits_before + 1
+    })
+    .await;
+    for _ in 0..4 {
+        settle_and_draw(cx, window).await;
+    }
+    assert_eq!(git_commit_count(repo_dir), commits_before + 1);
+    let attempt_count = std::fs::read_to_string(&attempts)
+        .expect("read code14 hook attempts")
+        .lines()
+        .count();
+    assert_eq!(
+        attempt_count, 1,
+        "double click must trigger pre-commit hook only once"
+    );
+    app.read_with(cx, |app, cx| {
+        let wb = app.diff_pane.read(cx).workbench_git.read(cx);
+        assert_eq!(wb.commit_message_text(), "새 대화 커밋 초안");
+        assert!(wb.status_message().is_none());
+    })
+    .expect("assert session B draft survived late commit reply");
+    println!("CODE14_DOUBLE_COMMIT_AND_SWITCH single_commit=true draft_preserved=true");
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn verify_code36_image_preview_reloads_on_overwrite(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    root: &Path,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+) {
+    let png_path = root.join("i3379-chart.png");
+    write_fixture_png(&png_path, 16, 12);
+    let _ = ui_tx.try_send(BackendMsg::OpenImagePreview {
+        items: vec![crate::media_preview::ChatImageRef {
+            label: "chart".to_string(),
+            raw_target: png_path.to_string_lossy().into_owned(),
+            path: png_path.clone(),
+        }],
+        active_index: 0,
+    });
+    wait_for_ui(cx, app, "image preview shows 16x12", |cx| {
+        has_observed_text_under(
+            &observe_frame(cx, window),
+            "right-image-preview-panel",
+            "16 × 12 px",
+        )
+    })
+    .await;
+
+    write_fixture_png(&png_path, 32, 24);
+    wait_for_ui(cx, app, "image preview reloads 32x24", |cx| {
+        has_observed_text_under(
+            &observe_frame(cx, window),
+            "right-image-preview-panel",
+            "32 × 24 px",
+        )
+    })
+    .await;
+    let decoded = crate::media_preview::load_cached_local_image(&png_path)
+        .expect("load overwritten local png");
+    assert_eq!((decoded.width, decoded.height), (32, 24));
+    click_node(cx, window, "image-preview-close");
+    println!("CODE36_IMAGE_PREVIEW_OVERWRITE reloaded=32x24");
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn verify_i3379_git_and_preview_flows(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    flow: &I3379FlowCtx<'_>,
+) {
+    let session_a = start_turnless_session(
+        flow.base_url,
+        flow.token,
+        flow.project_id,
+        "Git 작업 A",
+        "idle",
+    );
+    let session_b = start_turnless_session(
+        flow.base_url,
+        flow.token,
+        flow.project_id,
+        "Git 작업 B",
+        "idle",
+    );
+    seed_diff_turn_evidence(&flow.root.join("data/agentflow.db"), &session_a, "turn-1");
+    wait_for_ui(cx, app, "i3379 sessions hydrated", |cx| {
+        app.read_with(cx, |app, _| {
+            app.sessions_meta.contains_key(&session_a) && app.sessions_meta.contains_key(&session_b)
+        })
+        .expect("read i3379 sessions")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+
+    verify_code5_scope_persists_after_commit(cx, app, window, flow.repo_dir, &session_a).await;
+    verify_code14_double_commit_and_session_switch(
+        cx,
+        app,
+        window,
+        flow.root,
+        flow.repo_dir,
+        &session_b,
+    )
+    .await;
+    verify_code36_image_preview_reloads_on_overwrite(cx, app, window, flow.root, flow.ui_tx).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        settle_and_draw(cx, window).await;
+        let nodes = observe_frame(cx, window);
+        let Some(btn) = nodes
+            .iter()
+            .find(|n| n.id.as_deref() == Some("sidebar-add-project-btn"))
+        else {
+            break;
+        };
+        if btn.bounds.top() >= btn.clip.top() && btn.bounds.bottom() <= btn.clip.bottom() {
+            break;
+        }
+        let wheel_pos = btn.clip.center();
+        let _ = window.update(cx, |_, win, cx| {
+            win.observe_dispatch_event(
+                gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
+                    position: wheel_pos,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(
+                        px(0.),
+                        gpui::Pixels::from(160.0),
+                    )),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                }),
+                cx,
+            );
+        });
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
 fn trigger_sidebar_add_project(
     cx: &mut gpui::AsyncApp,
     window: AnyWindowHandle,
@@ -2740,6 +3333,21 @@ pub fn run() {
                     &both_projects,
                     "git-clone",
                 );
+                #[cfg(feature = "gallery-observe")]
+                verify_i3379_git_and_preview_flows(
+                    cx,
+                    &app_entity,
+                    any_win,
+                    &I3379FlowCtx {
+                        root: &root_flow,
+                        ui_tx: &ui_tx_flow,
+                        base_url: &base_url_flow,
+                        token: &token_flow,
+                        project_id: &cloned_id,
+                        repo_dir: Path::new(&cloned.path),
+                    },
+                )
+                .await;
 
                 let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
                 wait_for_ui(cx, &app_entity, "Home with multiple projects", |cx| {

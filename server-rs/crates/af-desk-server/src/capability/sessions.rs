@@ -1,4 +1,4 @@
-use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, route};
+use super::{Capability, ProbeCtx, Reason, Row, State, Verb, available, disabled, route};
 
 pub(crate) fn conversation_quote_enabled_for_settings(
     settings: Option<&serde_json::Value>,
@@ -71,6 +71,15 @@ pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
     }
     probe
         .completion_checks_override()
+        .unwrap_or(State::Unavailable(Reason::Disabled))
+}
+
+pub(crate) fn human_checks_state(probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        return State::Unavailable(Reason::Disabled);
+    }
+    probe
+        .human_checks_override()
         .unwrap_or(State::Unavailable(Reason::Disabled))
 }
 
@@ -211,9 +220,19 @@ pub(super) const ROWS: &[Row] = &[
         state: completion_checks_state,
     },
     Row {
+        capability: Capability::SessionsHumanChecks,
+        routes: &[route(Verb::Post, "/api/sessions/*/human-checks")],
+        state: human_checks_state,
+    },
+    Row {
         capability: Capability::SessionsInlineReports,
         routes: &[],
         state: inline_reports_state,
+    },
+    Row {
+        capability: Capability::SessionsResults,
+        routes: &[],
+        state: disabled,
     },
 ];
 

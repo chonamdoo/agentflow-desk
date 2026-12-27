@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.OneShotJsonRequestBody
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
@@ -232,7 +233,7 @@ class HostConnectionRepositoryImpl internal constructor(
         }
 
         if (!exchangeResponse.isSuccessful) {
-            val rawError = runCatching { exchangeResponse.errorBody()?.string() }.getOrNull()
+            val rawError = runSuspendCatching { exchangeResponse.errorBody()?.string() }.getOrNull()
             return Result.failure(PairingTransportFailures.fromHttpError(exchangeResponse.code(), rawError))
         }
         val body = exchangeResponse.body()
@@ -285,7 +286,7 @@ class HostConnectionRepositoryImpl internal constructor(
         vpnMonitor.refresh()
         val cleanBase = baseUrl.trimEnd('/')
         val started = System.currentTimeMillis()
-        return runCatching {
+        return runSuspendCatching {
             val response = unauthenticatedApiService.probeHealth("$cleanBase/api/health")
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             val body = response.body()
@@ -313,10 +314,10 @@ class HostConnectionRepositoryImpl internal constructor(
 
     override suspend fun previewHost(baseUrl: String): HostPreview {
         val cleanBase = baseUrl.trimEnd('/')
-        val env = runCatching {
+        val env = runSuspendCatching {
             unauthenticatedApiService.getEnvironmentInfo("$cleanBase/.well-known/afdesk/environment").body()
         }.getOrNull()
-        val health = runCatching { unauthenticatedApiService.probeHealth("$cleanBase/api/health").body() }.getOrNull()
+        val health = runSuspendCatching { unauthenticatedApiService.probeHealth("$cleanBase/api/health").body() }.getOrNull()
         return HostPreview(
             environmentId = env?.environmentId?.takeIf { it.isNotBlank() },
             serverVersion = resolvePreviewServerVersion(
@@ -348,7 +349,7 @@ class HostConnectionRepositoryImpl internal constructor(
 
     override suspend fun signOutActiveDevice(): Result<Unit> {
         val active = mutableActiveProfile.value ?: return Result.failure(IllegalStateException("연결된 Nara 호스트가 없습니다"))
-        val response = runCatching { apiService.signOut() }.getOrElse { return Result.failure(it) }
+        val response = runSuspendCatching { apiService.signOut() }.getOrElse { return Result.failure(it) }
         if (response.code() != 401 && !response.isSuccessful) {
             return Result.failure(IllegalStateException("연결 해제 요청 실패 (HTTP ${response.code()})"))
         }

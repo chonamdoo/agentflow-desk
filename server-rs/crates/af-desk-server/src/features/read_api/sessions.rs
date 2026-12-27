@@ -12,7 +12,10 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use super::projects::{list_folder_tree, read_slash_commands_for_context};
+use super::projects::{
+    CommandProviderFilter, list_folder_tree, read_slash_commands_for_context,
+    resolve_command_home_dir,
+};
 #[cfg(windows)]
 use crate::routes_batch1::resolve_contained_path;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -93,6 +96,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let ids = q.get("ids").cloned();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             let ids = ids.as_deref().map(lookup_ids).transpose()?;
             let registry = Registry::aliases(db)?;
@@ -127,6 +131,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     )
                 });
             }
+            crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+                db,
+                &data_dir,
+                &mut sessions,
+            );
             for session in &mut sessions {
                 registry.session(session);
             }
@@ -183,6 +192,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
             let session_id = id.clone();
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
                 let raw_project_id = detail.session.project_id.clone();
@@ -206,10 +216,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         ctrl,
                     )
                 });
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut detail.session,
+                );
                 aliases.session(&mut detail.session);
                 let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let queued_messages = crate::held_queue::shape_queued_messages_json(
+                    &detail.queued_messages,
+                    is_owner,
+                );
                 let mut detail = serde_json::to_value(&detail)?;
                 detail["session"] = session;
+                detail["queuedMessages"] = Value::Array(queued_messages);
                 Ok((detail, attached_control))
             })
             .await;
@@ -332,6 +352,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         attached_control = true;
                     }
                 }
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut snapshot.session,
+                );
                 aliases.session(&mut snapshot.session);
                 let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
                 let mut detail = serde_json::to_value(&snapshot)?;
@@ -353,6 +378,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("queue") => {
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 db.get_session(&id)?.validate_wire_role()?;
                 db.list_queued_messages(&id)
@@ -361,7 +387,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             Some(match res {
                 Ok(messages) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "messages": messages }),
+                    &json!({ "messages": crate::held_queue::shape_queued_messages_json(&messages, is_owner) }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
@@ -369,8 +395,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("export") => {
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut detail.session,
+                );
                 Registry::aliases(db)?.session(&mut detail.session);
                 for rec in &mut detail.items {
                     crate::utility_model::normalize_legacy_utility_followups(std::slice::from_mut(
@@ -407,10 +439,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             };
             let is_projectless_role = session.role.trim().eq_ignore_ascii_case("orchestrator")
                 || session.session_mode.is_some();
+            let provider_filter = CommandProviderFilter::from_session_provider(&session.provider);
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+            let home_dir = (!scope.is_restricted()).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
             let cmds = if is_projectless_role {
                 tokio::task::spawn_blocking(move || {
-                    read_slash_commands_for_context(None, Some(&data_dir), true)
+                    read_slash_commands_for_context(
+                        None,
+                        home_dir.as_deref(),
+                        Some(&data_dir),
+                        provider_filter,
+                        true,
+                    )
                 })
                 .await
                 .unwrap_or_default()
@@ -435,7 +476,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 };
                 let folder_path = PathBuf::from(&folder);
                 tokio::task::spawn_blocking(move || {
-                    read_slash_commands_for_context(Some(&folder_path), Some(&data_dir), false)
+                    read_slash_commands_for_context(
+                        Some(&folder_path),
+                        home_dir.as_deref(),
+                        Some(&data_dir),
+                        provider_filter,
+                        false,
+                    )
                 })
                 .await
                 .unwrap_or_default()

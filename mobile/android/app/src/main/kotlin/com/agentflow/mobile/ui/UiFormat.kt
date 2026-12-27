@@ -45,17 +45,23 @@ object UiFormat {
     fun clock(epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         DateTimeFormatter.ofPattern("HH:mm", Locale.KOREA).format(Instant.ofEpochMilli(epochMs).atZone(zone))
 
-    fun resetsLabel(nowMs: Long, resetsAtMs: Long?, zone: ZoneId = ZoneId.systemDefault()): String {
+    fun lastSeenLabel(nowMs: Long, epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+        val seen = Instant.ofEpochMilli(epochMs).atZone(zone)
+        val isToday = seen.toLocalDate() == Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        return DateTimeFormatter.ofPattern(if (isToday) "HH:mm" else "M월 d일 HH:mm", Locale.KOREA).format(seen)
+    }
+
+    fun resetsLabel(nowMs: Long, resetsAtMs: Long?): String {
         if (resetsAtMs == null) return "초기화 시각 미확인"
+        if (resetsAtMs < nowMs) return "초기화 시각 지남"
         val remainingMin = (resetsAtMs - nowMs) / 60_000L
-        return if (remainingMin in 0..(24 * 60)) {
-            val h = remainingMin / 60
-            val m = remainingMin % 60
-            if (h > 0) "${h}시간 ${m}분 뒤 초기화" else "${m}분 뒤 초기화"
-        } else {
-            val dt = Instant.ofEpochMilli(resetsAtMs).atZone(zone)
-            val day = arrayOf("월", "화", "수", "목", "금", "토", "일")[dt.dayOfWeek.value - 1]
-            "$day ${DateTimeFormatter.ofPattern("HH:mm").format(dt)} 초기화"
+        val days = remainingMin / (24 * 60)
+        val hours = remainingMin % (24 * 60) / 60
+        return when {
+            days > 0 && hours > 0 -> "${days}일 ${hours}시간 뒤 초기화"
+            days > 0 -> "${days}일 뒤 초기화"
+            hours > 0 -> "${hours}시간 ${remainingMin % 60}분 뒤 초기화"
+            else -> "${remainingMin % 60}분 뒤 초기화"
         }
     }
 

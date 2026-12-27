@@ -346,6 +346,8 @@ pub fn run() {
             text: Some("보고서 기반 세션 생성".to_string()),
             attachments: Vec::new(),
             create_worktree: None,
+            work_key: None,
+            issue: None,
         };
         let started = client.start_session(&req).await.expect("start_session");
         let sid = match started {

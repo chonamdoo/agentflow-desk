@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use desk_protocol::bot_subagent_edit::BotSubagentEdit;
 use desk_protocol::bots::{BotMessagePhase, BotSubagentConfig, BotSubagentSpec, is_final_phase};
 use desk_protocol::realtime::{BotChatPhase, BotChatProgress};
 use desk_protocol::{
@@ -122,7 +123,7 @@ use crate::ui_components::{
     render_approval_reason_callout, render_bot_call_row, render_bot_mention_popup,
     render_bot_model_badge, render_mcp_preview_tray, render_skill_script_files_panel,
     render_user_message_bubble, render_user_message_with_mentions, render_wrap_chip_row,
-    truncate_utf8_chars,
+    stopped_run_cancel_label, stopped_run_notice, truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -1364,6 +1365,8 @@ pub struct BotBrowserViewState {
     pub latest_screenshot: Option<(BotBrowserScreenshotEvent, Option<Arc<gpui::Image>>)>,
     pub active_wall: Option<BotBrowserWallEvent>,
     wall_updated_at: Option<Instant>,
+    pub wall_collapsed: bool,
+    pub wall_resolving: bool,
 }
 
 fn normalize_run_id(run_id: Option<&str>) -> Option<&str> {
@@ -1412,6 +1415,8 @@ fn apply_browser_step_state(
     {
         entry.active_wall = None;
         entry.wall_updated_at = None;
+        entry.wall_collapsed = false;
+        entry.wall_resolving = false;
     }
     entry.steps.push(event);
     if entry.steps.len() > 8 {
@@ -1437,6 +1442,8 @@ fn apply_browser_wall_state(
     }
     entry.active_wall = Some(event);
     entry.wall_updated_at = Some(updated_at);
+    entry.wall_collapsed = false;
+    entry.wall_resolving = false;
     true
 }
 
@@ -1460,11 +1467,39 @@ fn clear_browser_wall_state(
         (None, Some(_)) => false,
         (_, None) => true,
     };
-    if matches_run && entry.active_wall.take().is_some() {
-        entry.wall_updated_at = None;
-        return true;
+    if !matches_run {
+        return false;
     }
-    false
+    let changed =
+        entry.active_wall.take().is_some() || entry.wall_resolving || entry.wall_collapsed;
+    if changed {
+        entry.wall_updated_at = None;
+        entry.wall_collapsed = false;
+        entry.wall_resolving = false;
+    }
+    changed
+}
+
+fn fail_browser_wall_resolve_state(
+    browser_state_by_bot: &mut HashMap<String, BotBrowserViewState>,
+    bot_id: &str,
+    run_id: Option<&str>,
+) -> bool {
+    let bot_id = bot_id.trim();
+    let Some(entry) = browser_state_by_bot.get_mut(bot_id) else {
+        return false;
+    };
+    let matches_run = match entry.active_wall.as_ref() {
+        Some(wall) => normalize_run_id(wall.run_id.as_deref()) == normalize_run_id(run_id),
+        None => true,
+    };
+    if !matches_run {
+        return false;
+    }
+    let changed = entry.wall_resolving || entry.wall_collapsed;
+    entry.wall_resolving = false;
+    entry.wall_collapsed = false;
+    changed
 }
 
 fn reconcile_browser_wall_with_runs(
@@ -1495,6 +1530,8 @@ fn reconcile_browser_wall_with_runs(
     {
         entry.active_wall = None;
         entry.wall_updated_at = None;
+        entry.wall_collapsed = false;
+        entry.wall_resolving = false;
         return true;
     }
     false
@@ -2871,6 +2908,7 @@ pub struct BotsPane {
     pub(crate) room_retry_focus: FocusHandle,
     pub(crate) room_discard_focus: FocusHandle,
     theme_mode: ThemeMode,
+    pub(crate) english: bool,
     bots: Vec<BotListItemView>,
     selection: bot_selection::BotSelection,
     active_conversation_id_by_bot: HashMap<String, String>,
@@ -2915,6 +2953,7 @@ pub struct BotsPane {
     room_members_saving_requests: HashMap<String, u64>,
     room_members_next_save_id: u64,
     room_members_error: Option<String>,
+    room_members_conflict_room_id: Option<String>,
     room_name_edit: Option<RoomNameEdit>,
     room_send_mode_by_room: HashMap<String, RoomSendModeArm>,
     room_reply_target_by_room: HashMap<String, RoomReplyTarget>,
@@ -3023,7 +3062,7 @@ pub struct BotsPane {
     pub on_delete_room_queue_item: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
+    pub on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentEdit) + Send + Sync>>,
     pub on_computer_takeover: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
@@ -3109,6 +3148,7 @@ impl BotsPane {
             pause_focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
             room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
+            english: false,
             bots: Vec::new(),
             selection: bot_selection::BotSelection::default(),
             active_conversation_id_by_bot: HashMap::new(),
@@ -3153,6 +3193,7 @@ impl BotsPane {
             room_members_saving_requests: HashMap::new(),
             room_members_next_save_id: 0,
             room_members_error: None,
+            room_members_conflict_room_id: None,
             room_name_edit: None,
             room_send_mode_by_room: HashMap::new(),
             room_reply_target_by_room: HashMap::new(),
@@ -3402,6 +3443,11 @@ impl BotsPane {
             edit.field()
                 .update(cx, |field, cx| field.set_theme(mode, cx));
         }
+        cx.notify();
+    }
+
+    pub fn set_english(&mut self, english: bool, cx: &mut Context<Self>) {
+        self.english = english;
         cx.notify();
     }
 
@@ -5237,6 +5283,19 @@ impl BotsPane {
             .map(|p| usize::from(p.has_more || p.loading_older))
             .unwrap_or(0);
         self.room_details.insert(rid.clone(), detail);
+        if should_refresh_editor_turn_seq(RoomUpdateSource::FullDetail)
+            && self.room_members_editor_open
+            && self.room_members_editor_room_id.as_deref() == Some(rid.as_str())
+            && let Some(fresh_room) = self.room_details.get(&rid).map(|d| &d.room)
+            && let Some(edit) = self.room_name_edit.as_mut()
+        {
+            if self.room_members_conflict_room_id.as_deref() == Some(rid.as_str()) {
+                edit.sync_base_after_conflict(fresh_room);
+                self.room_members_conflict_room_id = None;
+            } else {
+                edit.refresh_turn_seq_if_members_unchanged(fresh_room);
+            }
+        }
         self.transcript_lru
             .touch(TranscriptCacheKey::Room(rid.clone()));
         self.enforce_transcript_lru_caps();
@@ -6108,6 +6167,7 @@ impl BotsPane {
         }
         if let Some(detail) = self.room_details.get_mut(&room_id) {
             patch_summary(&mut detail.room);
+            let _ = should_refresh_editor_turn_seq(RoomUpdateSource::SummaryEvent);
         }
         if state.as_deref().is_some_and(room_state_is_settled) {
             self.room_progress_by_room.remove(&room_id);
@@ -6143,6 +6203,7 @@ impl BotsPane {
         self.room_members_editor_room_id = None;
         self.room_members_draft_ids.clear();
         self.room_members_error = None;
+        self.room_members_conflict_room_id = None;
         self.room_name_edit = None;
     }
 
@@ -6191,6 +6252,9 @@ impl BotsPane {
             match refused {
                 None => self.close_room_members_editor(),
                 Some(reason) => {
+                    if reason == crate::backend::ROOM_TURN_SEQ_CONFLICT_MESSAGE {
+                        self.room_members_conflict_room_id = Some(room_id.to_string());
+                    }
                     self.room_members_error = Some(reason);
                 }
             }
@@ -6397,6 +6461,50 @@ impl BotsPane {
         }
     }
 
+    pub fn fail_browser_wall_resolve_for_run(
+        &mut self,
+        bot_id: &str,
+        run_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if fail_browser_wall_resolve_state(&mut self.browser_state_by_bot, bot_id, run_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn begin_browser_wall_resolve(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.browser_state_by_bot.get_mut(bot_id.trim()) else {
+            return false;
+        };
+        if entry.active_wall.is_none() || entry.wall_resolving || !try_begin_busy(&mut self.busy) {
+            return false;
+        }
+        entry.wall_resolving = true;
+        self.error_message = None;
+        cx.notify();
+        true
+    }
+
+    pub fn collapse_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id.trim())
+            && entry.active_wall.is_some()
+            && !entry.wall_collapsed
+        {
+            entry.wall_collapsed = true;
+            cx.notify();
+        }
+    }
+
+    pub fn expand_browser_wall(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.browser_state_by_bot.get_mut(bot_id.trim())
+            && entry.active_wall.is_some()
+            && entry.wall_collapsed
+        {
+            entry.wall_collapsed = false;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn active_browser_wall(&self, bot_id: &str) -> Option<&BotBrowserWallEvent> {
         self.browser_state_by_bot
             .get(bot_id.trim())
@@ -6533,7 +6641,7 @@ impl BotsPane {
     ) {
         if let Some(cfg) = config {
             self.raw_subagent_configs_by_bot
-                .insert(bot_id.to_string(), cfg.normalized());
+                .insert(bot_id.to_string(), cfg.clone());
             let effective = self.effective_subagent_config(&cfg);
             self.subagent_configs_by_bot
                 .insert(bot_id.to_string(), effective);
@@ -6625,7 +6733,7 @@ impl BotsPane {
             .collect()
     }
 
-    fn mutate_bot_subagent_config(
+    pub(crate) fn mutate_bot_subagent_config(
         &mut self,
         bot_id: &str,
         cx: &mut Context<Self>,
@@ -6635,17 +6743,41 @@ impl BotsPane {
             return;
         }
         let providers = self.effective_subagent_providers();
-        let entry = self
+        let shown = self
             .subagent_configs_by_bot
-            .entry(bot_id.to_string())
-            .or_default();
-        f(entry, &providers);
-        let updated = normalize_subagent_config_for_mode(&self.registry, entry);
-        *entry = updated.clone();
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut edited = shown.clone();
+        f(&mut edited, &providers);
+        clear_unsupported_effort(&self.registry, &mut edited.sub_agents);
+        let seen = self.raw_subagent_configs_by_bot.get(bot_id);
+        let edit = match BotSubagentEdit::new(seen, &shown, edited.normalized()) {
+            Ok(edit) => edit,
+            Err(unshown) => {
+                let names: Vec<&str> = unshown
+                    .iter()
+                    .map(|slot| {
+                        self.registry
+                            .resolve(&slot.harness)
+                            .map_or(slot.harness.as_str(), |known| known.display_name.as_str())
+                    })
+                    .collect();
+                self.error_message = Some(format!(
+                    "자동 모드에서 쓰지 않는 슬롯({})이 저장되어 있어 더 넣을 수 없습니다. 직접 지정에서 그 슬롯을 지운 뒤 다시 추가해 주세요.",
+                    names.join(", ")
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let updated = edit.applied_to(&edit.seen);
+        self.subagent_configs_by_bot
+            .insert(bot_id.to_string(), self.effective_subagent_config(&updated));
         self.raw_subagent_configs_by_bot
-            .insert(bot_id.to_string(), updated.clone());
+            .insert(bot_id.to_string(), updated);
         if let Some(save) = &self.on_save_subagent_config {
-            save(bot_id.to_string(), updated);
+            save(bot_id.to_string(), edit);
         }
         cx.notify();
     }
@@ -7023,6 +7155,8 @@ impl BotsPane {
         self.read_only_send = false;
         self.inline_a2ui_submissions.release();
         self.busy = false;
+        self.upgrading_template_bot_ids.clear();
+        self.updating_execution_modes.clear();
         self.room_members_saving_requests.clear();
         self.memory_panel.pending_realtime_refresh = false;
         self.browser_state_by_bot.clear();
@@ -7086,6 +7220,10 @@ impl BotsPane {
                 .values()
                 .chain(self.room_paging_by_room.values())
                 .any(|paging| paging.loading_older)
+            || self
+                .browser_state_by_bot
+                .values()
+                .any(|state| state.wall_resolving)
     }
 
     pub fn mark_room_card_commit_finished(&mut self, card_id: &str, cx: &mut Context<Self>) {
@@ -12413,6 +12551,11 @@ impl BotsPane {
                 col = col.child(render_browser_activity_card(browser_state, palette));
             }
             if let Some(wall) = &browser_state.active_wall {
+                let probe_key = if browser_state.wall_collapsed {
+                    "bots-browser-wall-collapsed-card"
+                } else {
+                    "bots-browser-wall-card"
+                };
                 col = col.child(
                     div()
                         .w_full()
@@ -12422,13 +12565,15 @@ impl BotsPane {
                                 if let Ok(mut map) = probe.lock()
                                     && let Some(bounds) = children.first().copied()
                                 {
-                                    map.insert("bots-browser-wall-card", bounds);
+                                    map.insert(probe_key, bounds);
                                 }
                             })
                         })
                         .child(self.render_browser_wall_card(
                             &bot.bot_id,
                             wall,
+                            browser_state.wall_collapsed,
+                            browser_state.wall_resolving,
                             palette,
                             pane_entity,
                         )),
@@ -12510,7 +12655,12 @@ impl BotsPane {
             let pane_defer = pane_entity.clone();
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let question = format_bot_approval_prompt(card, runs);
+            let stopped_run = card.is_stopped_run();
+            let question = if stopped_run {
+                stopped_run_notice(self.english).to_string()
+            } else {
+                format_bot_approval_prompt(card, runs)
+            };
             if card.is_skill_script() {
                 let pane_approve = pane_entity.clone();
                 let pane_deny = pane_entity.clone();
@@ -12717,10 +12867,12 @@ impl BotsPane {
                                     )),
                             ),
                     )
-                    .child(render_approval_reason_callout(
-                        palette,
-                        explain_bot_approval_reason_ko(card),
-                    ))
+                    .when(!stopped_run, |el| {
+                        el.child(render_approval_reason_callout(
+                            palette,
+                            explain_bot_approval_reason_ko(card),
+                        ))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -12729,44 +12881,46 @@ impl BotsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                    .flex_shrink_0()
-                                    .px(px(space::S3U))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .hover(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_2())
-                                        }
-                                    })
-                                    .active(|s| {
-                                        if gate_blocked {
-                                            s
-                                        } else {
-                                            s.shadow(palette.lift_1())
-                                        }
-                                    })
-                                    .shadow(palette.lift_1())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !gate_blocked {
-                                            on_decide_approve(approve_card.clone(), true);
-                                        }
-                                    })
-                                    .child("승인"),
-                            )
+                            .when(!stopped_run, |row| {
+                                row.child(
+                                    div()
+                                        .id(("bots-inline-confirm-approve", ix))
+                                        .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                        .flex_shrink_0()
+                                        .px(px(space::S3U))
+                                        .rounded(px(radius::MD))
+                                        .bg(action_bg)
+                                        .hover(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_2())
+                                            }
+                                        })
+                                        .active(|s| {
+                                            if gate_blocked {
+                                                s
+                                            } else {
+                                                s.shadow(palette.lift_1())
+                                            }
+                                        })
+                                        .shadow(palette.lift_1())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, _| {
+                                            if !gate_blocked {
+                                                on_decide_approve(approve_card.clone(), true);
+                                            }
+                                        })
+                                        .child("승인"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-deny", ix))
@@ -12798,7 +12952,11 @@ impl BotsPane {
                                             on_decide_deny(deny_card.clone(), false);
                                         }
                                     })
-                                    .child("거절"),
+                                    .child(if stopped_run {
+                                        stopped_run_cancel_label(self.english)
+                                    } else {
+                                        "거절"
+                                    }),
                             )
                             .child(
                                 div()
@@ -14640,6 +14798,22 @@ impl BotsPane {
                 && !self.room_members_draft_ids.is_empty();
             let (save_bg, save_fg) = primary_action_style(palette, can_save_members);
             let room_to_save = room.clone();
+            let coordinator_replacement = room
+                .coordinator_bot_id
+                .as_deref()
+                .filter(|cid| {
+                    !self
+                        .room_members_draft_ids
+                        .iter()
+                        .any(|id| id.as_str() == *cid)
+                })
+                .and_then(|_| {
+                    self.room_members_draft_ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .find(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
 
             let name_row = self
                 .room_name_edit
@@ -14735,6 +14909,20 @@ impl BotsPane {
                                     })
                                     .child("취소"),
                             )
+                            .when_some(coordinator_replacement, |d, rep_id| {
+                                let rep_label = self
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.bot_id == rep_id)
+                                    .map(|b| b.name.clone())
+                                    .unwrap_or(rep_id);
+                                d.child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.needs))
+                                        .child(format!("저장하면 {rep_label} 봇이 리드가 됩니다.")),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("room-member-edit-save")
@@ -14752,7 +14940,11 @@ impl BotsPane {
                                             },
                                         ))
                                     })
-                                    .child("저장"),
+                                    .child(if is_saving_members {
+                                        "저장 중…"
+                                    } else {
+                                        "저장"
+                                    }),
                             ),
                     ),
             );
@@ -16633,10 +16825,14 @@ impl BotsPane {
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let has_slots = this
+                            .raw_subagent_configs_by_bot
+                            .get(&bid)
+                            .is_some_and(|saved| !saved.sub_agents.is_empty());
                         this.mutate_bot_subagent_config(&bid, cx, |cfg, catalog| {
                             cfg.mode = wire.to_string();
                             if wire == "manual"
-                                && cfg.sub_agents.is_empty()
+                                && !has_slots
                                 && let Some(prov) = catalog.first()
                             {
                                 cfg.sub_agents.push(BotSubagentSpec {
@@ -18088,20 +18284,92 @@ impl BotsPane {
         &self,
         bot_id: &str,
         wall: &BotBrowserWallEvent,
+        collapsed: bool,
+        resolving: bool,
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let wall_kind_ko = match wall.wall_kind.as_str() {
             "captcha" => "보안 확인 (CAPTCHA)",
             "two_factor" => "2단계 인증 필요",
             "sign_in" => "로그인 확인 필요",
             _ => "사람 확인 필요",
         };
+        if collapsed {
+            let bot_expand = bot_id.to_string();
+            return amber_rimmed_card(palette)
+                .id("bots-browser-wall-collapsed-card")
+                .flex_shrink_0()
+                .w_full()
+                .px(px(space::S4U))
+                .py(px(space::S2_5U))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T13))
+                                .text_color(rgb(palette.needs))
+                                .child("◉"),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(format!("확인 필요 · {wall_kind_ko} ({})", wall.site_etld1)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("bots-browser-wall-reopen")
+                        .flex_shrink_0()
+                        .h(px(component_size::INLINE_ACTION_HEIGHT))
+                        .px(px(space::S3U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(type_scale::legacy::T12))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .on_click({
+                            let pane_expand = pane_entity;
+                            move |_, _, cx| {
+                                let bid = bot_expand.clone();
+                                pane_expand.update(cx, |this, cx| {
+                                    this.expand_browser_wall(&bid, cx);
+                                });
+                            }
+                        })
+                        .child("다시 펼치기"),
+                );
+        }
+
+        let actions_disabled = self.busy || resolving;
+        let (action_bg, action_fg) = primary_action_style(palette, !actions_disabled);
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_finish = self.callbacks.on_resolve_browser_wall.clone();
         let on_abort = self.callbacks.on_resolve_browser_wall.clone();
         let bot_finish = bot_id.to_string();
         let bot_abort = bot_id.to_string();
+        let bot_later = bot_id.to_string();
         let run_finish = wall.run_id.clone();
         let run_abort = wall.run_id.clone();
 
@@ -18153,11 +18421,12 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T12))
                     .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg2))
-                    .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 나중에 다시 시작해 주세요."),
+                    .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 그만두세요. 나중에 보려면 잠시 접어 둘 수 있어요."),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
@@ -18186,26 +18455,25 @@ impl BotsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
-                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .when(actions_disabled, |d| {
+                                d.opacity(opacity::MUTED).cursor_default()
+                            })
+                            .when(!actions_disabled, |d| d.cursor_pointer())
                             .on_click({
                                 let pane_finish = pane_entity.clone();
                                 move |_, _, cx| {
+                                    let bid = bot_finish.clone();
                                     let started = pane_finish.update(cx, |this, cx| {
-                                        if try_begin_busy(&mut this.busy) {
-                                            cx.notify();
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                        this.begin_browser_wall_resolve(&bid, cx)
                                     });
-                                    if !started {
-                                        return;
+                                    if started {
+                                        on_finish(
+                                            bot_finish.clone(),
+                                            "finish".to_string(),
+                                            run_finish.clone(),
+                                        );
                                     }
-                                    on_finish(
-                                        bot_finish.clone(),
-                                        "finish".to_string(),
-                                        run_finish.clone(),
-                                    );
                                 }
                             })
                             .child("작업 끝내기"),
@@ -18213,6 +18481,44 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-browser-wall-abort")
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
+                            .px(px(space::S3U))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(type_scale::legacy::T12))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .when(actions_disabled, |d| {
+                                d.opacity(opacity::MUTED).cursor_default()
+                            })
+                            .when(!actions_disabled, |d| d.cursor_pointer())
+                            .on_click({
+                                let pane_abort = pane_entity.clone();
+                                move |_, _, cx| {
+                                    let bid = bot_abort.clone();
+                                    let started = pane_abort.update(cx, |this, cx| {
+                                        this.begin_browser_wall_resolve(&bid, cx)
+                                    });
+                                    if started {
+                                        on_abort(
+                                            bot_abort.clone(),
+                                            "abort".to_string(),
+                                            run_abort.clone(),
+                                        );
+                                    }
+                                }
+                            })
+                            .child("그만두기"),
+                    )
+                    .child(
+                        div()
+                            .id("bots-browser-wall-later")
                             .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))
@@ -18226,26 +18532,15 @@ impl BotsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
+                            .whitespace_nowrap()
                             .cursor_pointer()
                             .on_click({
-                                let pane_abort = pane_entity;
+                                let pane_later = pane_entity;
                                 move |_, _, cx| {
-                                    let started = pane_abort.update(cx, |this, cx| {
-                                        if try_begin_busy(&mut this.busy) {
-                                            cx.notify();
-                                            true
-                                        } else {
-                                            false
-                                        }
+                                    let bid = bot_later.clone();
+                                    pane_later.update(cx, |this, cx| {
+                                        this.collapse_browser_wall(&bid, cx);
                                     });
-                                    if !started {
-                                        return;
-                                    }
-                                    on_abort(
-                                        bot_abort.clone(),
-                                        "abort".to_string(),
-                                        run_abort.clone(),
-                                    );
                                 }
                             })
                             .child("나중에"),
@@ -19808,7 +20103,12 @@ fn normalize_subagent_config_for_mode(
             .sub_agents
             .retain(|spec| is_auto_poolable_subagent_harness(registry, &spec.harness));
     }
-    for spec in &mut normalized.sub_agents {
+    clear_unsupported_effort(registry, &mut normalized.sub_agents);
+    normalized
+}
+
+fn clear_unsupported_effort(registry: &ProviderRegistry, slots: &mut [BotSubagentSpec]) {
+    for spec in slots {
         if registry
             .resolve(&spec.harness)
             .is_some_and(|desc| !desc.capabilities.reasoning_effort)
@@ -19816,7 +20116,6 @@ fn normalize_subagent_config_for_mode(
             spec.effort = None;
         }
     }
-    normalized
 }
 
 fn find_subagent_provider<'a>(
@@ -22744,6 +23043,16 @@ pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomUpdateSource {
+    FullDetail,
+    SummaryEvent,
+}
+
+fn should_refresh_editor_turn_seq(source: RoomUpdateSource) -> bool {
+    matches!(source, RoomUpdateSource::FullDetail)
+}
+
 fn is_room_members_saving(saving: &HashMap<String, u64>, room_id: &str) -> bool {
     saving.contains_key(room_id)
 }
@@ -22764,7 +23073,24 @@ fn editor_targets_removed_room(editor_room_id: Option<&str>, rooms: &[RoomSummar
     editor_room_id.is_some_and(|rid| !rooms.iter().any(|r| r.room_id == rid))
 }
 
+#[cfg(test)]
 pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
+    build_update_room_members_request_inner(member_ids, None, None)
+}
+
+pub fn build_update_room_members_request_with_context(
+    member_ids: &[String],
+    current_coordinator_id: Option<&str>,
+    turn_seq: i64,
+) -> Option<UpdateRoomRequest> {
+    build_update_room_members_request_inner(member_ids, current_coordinator_id, Some(turn_seq))
+}
+
+fn build_update_room_members_request_inner(
+    member_ids: &[String],
+    current_coordinator_id: Option<&str>,
+    turn_seq: Option<i64>,
+) -> Option<UpdateRoomRequest> {
     let cleaned: Vec<String> = member_ids
         .iter()
         .map(|s| s.trim().to_string())
@@ -22773,8 +23099,15 @@ pub fn build_update_room_members_request(member_ids: &[String]) -> Option<Update
     if cleaned.is_empty() {
         return None;
     }
+    let coordinator_bot_id = current_coordinator_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .filter(|c| !cleaned.iter().any(|id| id.as_str() == *c))
+        .map(|_| cleaned[0].clone());
     Some(UpdateRoomRequest {
         member_bot_ids: Some(cleaned),
+        coordinator_bot_id,
+        turn_seq,
         ..Default::default()
     })
 }
@@ -24898,6 +25231,16 @@ mod tests {
             Some(&["bot-a".to_string(), "bot-c".to_string()][..])
         );
         assert_eq!(build_update_room_members_request(&[]), None);
+
+        let replaced = build_update_room_members_request_with_context(&draft, Some("bot-b"), 7)
+            .expect("replacement update req");
+        assert_eq!(replaced.turn_seq, Some(7));
+        assert_eq!(replaced.coordinator_bot_id.as_deref(), Some("bot-a"));
+
+        let retained = build_update_room_members_request_with_context(&draft, Some("bot-a"), 8)
+            .expect("retained coordinator req");
+        assert_eq!(retained.turn_seq, Some(8));
+        assert_eq!(retained.coordinator_bot_id, None);
     }
 
     fn sample_bots_test_registry() -> ProviderRegistry {
@@ -28633,5 +28976,68 @@ mod bot_tone_picker_tests {
 
         assert!(finish_room_members_save_tracking(&mut saving, "room-a", 7));
         assert!(!is_room_members_saving(&saving, "room-a"));
+    }
+
+    #[test]
+    fn browser_wall_resolve_failure_and_clear_match_normalized_run_id() {
+        let mut states = HashMap::new();
+        let now = Instant::now();
+        let wall = BotBrowserWallEvent {
+            bot_id: "bot-1".to_string(),
+            run_id: Some(" run-1 ".to_string()),
+            wall_kind: "captcha".to_string(),
+            site_etld1: "example.com".to_string(),
+            signal: "challenge".to_string(),
+            ..Default::default()
+        };
+        assert!(apply_browser_wall_state(&mut states, wall, now));
+        states.get_mut("bot-1").unwrap().wall_collapsed = true;
+        states.get_mut("bot-1").unwrap().wall_resolving = true;
+
+        assert!(!fail_browser_wall_resolve_state(
+            &mut states,
+            "bot-1",
+            Some("run-stale")
+        ));
+        assert!(states["bot-1"].wall_resolving);
+        assert!(states["bot-1"].wall_collapsed);
+        assert!(states["bot-1"].active_wall.is_some());
+
+        assert!(fail_browser_wall_resolve_state(
+            &mut states,
+            "bot-1",
+            Some("run-1")
+        ));
+        assert!(!states["bot-1"].wall_resolving);
+        assert!(!states["bot-1"].wall_collapsed);
+        assert!(states["bot-1"].active_wall.is_some());
+
+        states.get_mut("bot-1").unwrap().wall_resolving = true;
+        assert!(!clear_browser_wall_state(
+            &mut states,
+            "bot-1",
+            Some("run-old")
+        ));
+        assert!(states["bot-1"].wall_resolving);
+        assert!(states["bot-1"].active_wall.is_some());
+
+        assert!(clear_browser_wall_state(
+            &mut states,
+            "bot-1",
+            Some("run-1")
+        ));
+        assert!(!states["bot-1"].wall_resolving);
+        assert!(!states["bot-1"].wall_collapsed);
+        assert!(states["bot-1"].active_wall.is_none());
+    }
+
+    #[test]
+    fn room_updated_summary_event_never_refreshes_editor_turn_seq() {
+        assert!(!super::should_refresh_editor_turn_seq(
+            super::RoomUpdateSource::SummaryEvent
+        ));
+        assert!(super::should_refresh_editor_turn_seq(
+            super::RoomUpdateSource::FullDetail
+        ));
     }
 }

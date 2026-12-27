@@ -217,16 +217,30 @@ fn force_is_bound_to_owner_project_key_and_committed_turn() {
     );
     let other = created(start(&db, &draft("beta", "issue:42", "idle")));
     assert!(
-        db.append_initial_session_turn(&other, &req, None, Some(&force), Some(OWNER))
-            .is_err()
+        db.append_initial_session_turn_publishing(
+            &other,
+            &req,
+            None,
+            Some(&force),
+            Some(OWNER),
+            None
+        )
+        .is_err()
     );
     let id = created(retry(&req, OWNER, &force).unwrap());
     assert!(
-        db.append_initial_session_turn(&id, &json!({}), None, Some(&force), Some(OWNER))
-            .is_err()
+        db.append_initial_session_turn_publishing(
+            &id,
+            &json!({}),
+            None,
+            Some(&force),
+            Some(OWNER),
+            None
+        )
+        .is_err()
     );
     assert_eq!(db.session_conflict(cid, OWNER).unwrap()["status"], "open");
-    db.append_initial_session_turn(&id, &req, None, Some(&force), Some(OWNER))
+    db.append_initial_session_turn_publishing(&id, &req, None, Some(&force), Some(OWNER), None)
         .unwrap();
     let resolved = db.session_conflict(cid, OWNER).unwrap();
     assert_eq!(resolved["resolution"]["reason"], force.reason);
@@ -262,7 +276,7 @@ fn forced_turn_cannot_be_started_again_after_reopening() {
         )
     };
     let id = created(retry(&db).unwrap());
-    db.append_initial_session_turn(&id, &req, None, Some(&force), Some(OWNER))
+    db.append_initial_session_turn_publishing(&id, &req, None, Some(&force), Some(OWNER), None)
         .unwrap();
     drop(db);
     let reopened = open();
@@ -328,15 +342,22 @@ fn replacing_a_draft_dismisses_only_its_own_open_card_after_success() {
     );
     let bad = json!({"replacesConflict":second_id});
     assert!(
-        db.append_initial_session_turn(&session_id, &bad, None, None, Some(OWNER))
+        db.append_initial_session_turn_publishing(&session_id, &bad, None, None, Some(OWNER), None)
             .is_err()
     );
     assert_eq!(
         db.session_conflict(second_id, OWNER).unwrap()["status"],
         "open"
     );
-    db.append_initial_session_turn(&session_id, &replacement, None, None, Some(OWNER))
-        .unwrap();
+    db.append_initial_session_turn_publishing(
+        &session_id,
+        &replacement,
+        None,
+        None,
+        Some(OWNER),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         db.session_conflict(second_id, OWNER).unwrap()["status"],
         "dismissed"
@@ -382,7 +403,14 @@ fn racing_initial_turns_across_independent_connections_allow_only_one() {
         let req = req.clone();
         std::thread::spawn(move || {
             gate.wait();
-            let res = db.append_initial_session_turn(&sid, &req, None, None, Some(OWNER));
+            let res = db.append_initial_session_turn_publishing(
+                &sid,
+                &req,
+                None,
+                None,
+                Some(OWNER),
+                None,
+            );
             (sid, res)
         })
     });
@@ -432,8 +460,15 @@ fn racing_initial_turns_across_independent_connections_allow_only_one() {
         )
         .unwrap(),
     );
-    live.append_initial_session_turn(&forced, &req, None, Some(&force), Some(OWNER))
-        .unwrap();
+    live.append_initial_session_turn_publishing(
+        &forced,
+        &req,
+        None,
+        Some(&force),
+        Some(OWNER),
+        None,
+    )
+    .unwrap();
     assert_eq!(live.get_session(&forced).unwrap().status, "running");
     let force_events = resolved_events(&live, &force_cid);
     assert_eq!(force_events.len(), 1);
@@ -443,7 +478,7 @@ fn racing_initial_turns_across_independent_connections_allow_only_one() {
         .unwrap();
     live.append_session_turn_message(&forced, "stop", &json!({}), TurnOrigin::Owner)
         .unwrap();
-    live.append_initial_session_turn(&loser, &req, None, None, Some(OWNER))
+    live.append_initial_session_turn_publishing(&loser, &req, None, None, Some(OWNER), None)
         .unwrap();
     assert_eq!(live.get_session(&loser).unwrap().status, "running");
     let loser_turns_live = live.list_turns(&loser).unwrap();
@@ -558,12 +593,26 @@ fn conflict_resolved_event_emits_once_atomically_and_preserves_privacy() {
     );
     assert!(resolved_events(&db, &force_cid).is_empty());
     assert!(
-        db.append_initial_session_turn(&forced_id, &json!({}), None, Some(&force), Some(OWNER))
-            .is_err()
+        db.append_initial_session_turn_publishing(
+            &forced_id,
+            &json!({}),
+            None,
+            Some(&force),
+            Some(OWNER),
+            None
+        )
+        .is_err()
     );
     assert!(
-        db.append_initial_session_turn(&forced_id, &force_req, None, Some(&force), Some(OTHER))
-            .is_err()
+        db.append_initial_session_turn_publishing(
+            &forced_id,
+            &force_req,
+            None,
+            Some(&force),
+            Some(OTHER),
+            None
+        )
+        .is_err()
     );
     assert!(resolved_events(&db, &force_cid).is_empty());
     let force_inbox_before = db.get_inbox_item(&force_cid).unwrap();
@@ -571,7 +620,14 @@ fn conflict_resolved_event_emits_once_atomically_and_preserves_privacy() {
     assert!(force_inbox_before.resolved_at.is_none());
 
     let committed = db
-        .append_initial_session_turn(&forced_id, &force_req, None, Some(&force), Some(OWNER))
+        .append_initial_session_turn_publishing(
+            &forced_id,
+            &force_req,
+            None,
+            Some(&force),
+            Some(OWNER),
+            None,
+        )
         .unwrap();
     let seq_after_force = db.head_seq().unwrap();
     assert_eq!(committed["seq"], seq_after_force);
@@ -606,18 +662,26 @@ fn conflict_resolved_event_emits_once_atomically_and_preserves_privacy() {
     set_inbox_sentinel(&db, &force_cid, sentinel);
 
     let replayed = db
-        .append_initial_session_turn(&forced_id, &force_req, None, Some(&force), Some(OWNER))
+        .append_initial_session_turn_publishing(
+            &forced_id,
+            &force_req,
+            None,
+            Some(&force),
+            Some(OWNER),
+            None,
+        )
         .unwrap();
     assert_eq!(replayed["duplicate"], true);
     assert_eq!(db.head_seq().unwrap(), seq_after_force);
     assert_eq!(resolved_events(&db, &force_cid).len(), 1);
     assert!(matches!(
-        db.append_initial_session_turn(
+        db.append_initial_session_turn_publishing(
             &forced_id,
             &draft("alpha", "issue:42", "idle"),
             None,
             Some(&force),
             Some(OWNER),
+            None,
         ),
         Err(DbError::Conflict {
             code: "conflict_already_resolved",
@@ -748,7 +812,14 @@ fn racing_forced_initial_turns_commit_and_emit_resolved_event_once() {
         let force = force.clone();
         std::thread::spawn(move || {
             gate.wait();
-            let res = db.append_initial_session_turn(&sid, &req, None, Some(&force), Some(OWNER));
+            let res = db.append_initial_session_turn_publishing(
+                &sid,
+                &req,
+                None,
+                Some(&force),
+                Some(OWNER),
+                None,
+            );
             (sid, res)
         })
     });

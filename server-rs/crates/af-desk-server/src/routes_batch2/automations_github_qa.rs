@@ -799,6 +799,57 @@ fn public_scoped_record(aliases: &Registry, value: &mut Value) {
     }
 }
 
+fn populate_triage_effective_autonomy(
+    db: &af_desk_db::DeskDb,
+    data_dir: &std::path::Path,
+    result: &mut Value,
+) {
+    let paths = ["/session", "/existing", "/start/session", "/start/existing"];
+    let mut ids: Vec<String> = Vec::new();
+    let mut targets: Vec<(&'static str, String)> = Vec::new();
+    for path in paths {
+        if let Some(obj) = result.pointer(path).and_then(Value::as_object)
+            && !obj.contains_key("effectiveAutonomy")
+            && let Some(sid) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if !ids.iter().any(|existing| existing == sid) {
+                ids.push(sid.to_string());
+            }
+            targets.push((path, sid.to_string()));
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let mut eff_by_id = std::collections::HashMap::new();
+    if let Ok(mut sessions) = db.list_sessions_for_permission_cap(&ids) {
+        crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
+            db,
+            data_dir,
+            &mut sessions,
+        );
+        for session in sessions {
+            if let Some(eff) = session.effective_autonomy {
+                eff_by_id.insert(session.id, eff);
+            }
+        }
+    }
+    for (path, sid) in targets {
+        let eff = eff_by_id.get(&sid).cloned().unwrap_or_else(|| {
+            af_protocol::policy::AutonomyLevel::ReadOnly
+                .as_str()
+                .to_string()
+        });
+        if let Some(obj) = result.pointer_mut(path).and_then(Value::as_object_mut) {
+            obj.insert("effectiveAutonomy".to_string(), Value::String(eff));
+        }
+    }
+}
+
 fn public_triage_result(aliases: &Registry, mut result: (Value, i64)) -> (Value, i64) {
     for path in [
         "/item",
@@ -927,6 +978,7 @@ async fn handle_triage_route(
                 &data_dir,
                 &mut result.0,
             );
+            populate_triage_effective_autonomy(db, &data_dir, &mut result.0);
             Ok(public_triage_result(&aliases, result))
         })
         .await;
@@ -1001,6 +1053,7 @@ async fn handle_triage_route(
                     &data_dir,
                     &mut result.0,
                 );
+                populate_triage_effective_autonomy(db, &data_dir, &mut result.0);
                 Ok(public_triage_result(&aliases, result))
             })
             .await;
@@ -3018,7 +3071,7 @@ async fn handle_github(
         if pid.contains('/') {
             return Some(gh_bad_req("Project id is invalid", ctx));
         }
-        let project_id = match decode_path_id(pid, "Project id", false, ctx) {
+        let raw_project_id = match decode_path_id(pid, "Project id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
         };
@@ -3026,8 +3079,36 @@ async fn handle_github(
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let mut project_id = project_id;
+        let mut project_id = raw_project_id.clone();
         aliases.storage_id(&mut project_id);
+        let is_github_sub = matches!(
+            (method, sub),
+            (&Method::POST, "/sync")
+                | (&Method::GET | &Method::POST, "/issues")
+                | (&Method::GET, "/prs")
+        ) || (is_get
+            && sub
+                .strip_prefix("/issues/")
+                .is_some_and(|n| !n.contains('/')));
+        if is_github_sub
+            && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+                &project_id,
+                &ctx.as_af(),
+            )
+            .await
+        {
+            if refusal.status() == StatusCode::FORBIDDEN {
+                let not_found =
+                    crate::mobile_project_guard::BoundResource::Project(raw_project_id).not_found();
+                return Some(gh_err(
+                    not_found.status,
+                    not_found.code,
+                    &not_found.message,
+                    ctx,
+                ));
+            }
+            return Some(refusal);
+        }
         if sub == "/sync" && *method == Method::POST {
             let repo = match load_project_repo(ctx, &project_id).await {
                 Ok(r) => r,

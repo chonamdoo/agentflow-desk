@@ -938,7 +938,7 @@ impl DeskClient {
     /// Calls `PUT /api/usage/settings` to persist budgets, price overrides, and rate-limit settings.
     pub async fn put_usage_settings(
         &self,
-        settings: &UsageSettings,
+        settings: &impl Serialize,
     ) -> Result<UsageSettingsResponse, DeskError> {
         let url = self.config().http_url("api/usage/settings")?;
         let response = self

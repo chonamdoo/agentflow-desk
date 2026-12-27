@@ -140,6 +140,13 @@ fn is_agy_orchestration_alias(raw: &str) -> bool {
 impl ProviderAdapter for AgyAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::AcpStdio;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Available,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::Snapshot,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: crate::agy_account::AGY_MULTI_ACCOUNT_CAPABILITIES.official_login,
@@ -267,7 +274,10 @@ impl ProviderAdapter for AgyAdapter {
         },
         skills: super::SkillSpec {
             user_dir: Some(".gemini/antigravity-cli/skills"),
+            extra_user_dirs: &[".gemini/config/skills", ".agents/skills"],
             project_dir: Some(".agents/skills"),
+            user_command_dirs: &[],
+            project_command_dirs: &[],
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,

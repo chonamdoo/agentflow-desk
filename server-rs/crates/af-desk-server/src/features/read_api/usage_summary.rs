@@ -320,7 +320,12 @@ fn response_inner(
             continue;
         }
         let label = (!account.label.is_empty()).then(|| account.label.clone());
-        let mut row = entry(provider, id, label, "account");
+        let mut row = entry(
+            provider,
+            id,
+            label,
+            af_protocol::providers::AccountSource::Registered.as_str(),
+        );
         row.auth_generation = account_generations
             .get(id)
             .filter(|(p, _)| p == &normalize_provider_key(provider))
@@ -360,7 +365,12 @@ fn response_inner(
                 || id.strip_prefix("host:") == Some(provider))
         {
             index.entry(key).or_insert_with(|| {
-                let mut row = entry(provider, id, None, "host");
+                let mut row = entry(
+                    provider,
+                    id,
+                    None,
+                    af_protocol::providers::AccountSource::HostLogin.as_str(),
+                );
                 row.auth_generation = Some(0);
                 row.manual_refresh_allowed = host_manual_refresh_allowed(
                     &probes,
@@ -395,7 +405,12 @@ fn response_inner(
         {
             continue;
         }
-        let mut row = entry(provider_id, &default_id, None, "host");
+        let mut row = entry(
+            provider_id,
+            &default_id,
+            None,
+            af_protocol::providers::AccountSource::HostLogin.as_str(),
+        );
         row.auth_generation = Some(0);
         let signed_out = host_probe_signed_out(&probes, provider, &default_id, &host_id, now);
         row.unavailable_reason = subscription_unavailable_reason(Some(provider), signed_out);

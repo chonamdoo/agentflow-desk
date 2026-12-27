@@ -31,7 +31,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
         throw UnauthorizedSessionException()
     }
 
-    override suspend fun load(): Result<AccountFailoverSnapshot> = runCatching {
+    override suspend fun load(): Result<AccountFailoverSnapshot> = runSuspendCatching {
         val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val (snapRes, settingsDto, accountsRes, limits) = coroutineScope {
             val snapDeferred = async { api.getSnapshot() }

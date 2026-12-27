@@ -118,6 +118,7 @@ fn session_row(id: &str, parent: &str, status: &str) -> String {
 }
 
 fn content_rows(id: &str) -> String {
+    let hash = af_desk_db::write::sha256_lower_hex(id.as_bytes());
     format!(
         "INSERT INTO threads (session_id, id, created_at)
              VALUES ('{id}', 'main', '2026-12-01T00:00:00Z');
@@ -140,7 +141,7 @@ fn content_rows(id: &str) -> String {
              VALUES ('mem-{id}', 'owner', '{id}', 'item-1', 1, 'sha', 'project', 'project',
                      '2026-12-01T00:00:00Z', 'active', '2026-12-01T00:00:00Z');
          INSERT INTO temp_blob (id, relpath, kind, expires_ms, created_at)
-             VALUES ('blob-{id}', 'chat-attachments/sessions/{id}/note.txt', 'chat_attachment',
+             VALUES ('blob-{id}', 'chat-attachments/sessions-v2/{hash}/note.txt', 'chat_attachment',
                      9999999999999, 1);
          INSERT INTO blob_pin (blob_id, kind, owner_id, created_at)
              VALUES ('blob-{id}', 'chat_message', '{id}', 1);"
@@ -150,8 +151,8 @@ fn content_rows(id: &str) -> String {
 fn attachment_dir(root: &Path, id: &str) -> PathBuf {
     root.join("data")
         .join("chat-attachments")
-        .join("sessions")
-        .join(id)
+        .join("sessions-v2")
+        .join(af_desk_db::write::sha256_lower_hex(id.as_bytes()))
 }
 
 fn seed_conversation(root: &Path, id: &str) {
@@ -238,6 +239,13 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     let server = start(&root).await;
     seed_conversation(&root, "s-gone");
     seed_conversation(&root, "s-kept");
+    let legacy_gone = root
+        .join("data")
+        .join("chat-attachments")
+        .join("sessions")
+        .join("s-gone");
+    fs::create_dir_all(&legacy_gone).expect("legacy gone dir");
+    fs::write(legacy_gone.join("secret.txt"), b"legacy-owner").expect("legacy secret");
 
     let (status, backup) = http(
         server.port(),
@@ -261,6 +269,10 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     assert_eq!(deleted["ok"], true);
     assert_eq!(deleted["purgeQueued"], true);
     assert!(!attachment_dir(&root, "s-gone").exists());
+    assert_eq!(
+        fs::read(legacy_gone.join("secret.txt")).expect("legacy secret intact"),
+        b"legacy-owner"
+    );
     assert!(attachment_dir(&root, "s-kept").join("note.txt").exists());
     assert_content_hidden(&root, "s-gone");
     assert_not_reachable(server.port(), "s-gone").await;

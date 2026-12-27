@@ -4,7 +4,9 @@ use gpui::{Context, Div, FontWeight, IntoElement, Render, Window, div, prelude::
 use crate::theme::{
     ThemeMode, ThemePalette, border, danger_pill_colors, radius, space, type_scale,
 };
-use crate::ui_components::nara::{NaraDisplayLang, NaraStopControl, PartState, nara_stop_inline};
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraStopControl, PartState, UiCopyKey, nara_stop_inline,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FactoryCommand {
@@ -33,13 +35,17 @@ pub(crate) enum StopState {
 
 impl StopState {
     pub(crate) fn label(self) -> &'static str {
+        self.label_for(NaraDisplayLang::Ko)
+    }
+
+    pub(crate) fn label_for(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Unknown => "자동 실행 상태 확인 필요",
-            Self::Reading => "자동 실행 상태 확인 중",
-            Self::Stopping => "전체 정지 요청 중",
-            Self::Resuming => "전체 정지 해제 요청 중",
-            Self::On(_) => "전체 정지 상태",
-            Self::Off => "자동 실행 켜짐",
+            Self::Unknown => UiCopyKey::FactoryStopUnknown.text(lang),
+            Self::Reading => UiCopyKey::FactoryStopReading.text(lang),
+            Self::Stopping => UiCopyKey::FactoryStopStopping.text(lang),
+            Self::Resuming => UiCopyKey::FactoryStopResuming.text(lang),
+            Self::On(_) => UiCopyKey::FactoryStopOn.text(lang),
+            Self::Off => UiCopyKey::FactoryStopOff.text(lang),
         }
     }
 
@@ -118,6 +124,7 @@ pub(crate) struct FactoryStopControl {
     session: StopSession,
     dispatch: Box<dyn Fn(FactoryRequest) -> bool>,
     pub(crate) theme_mode: ThemeMode,
+    pub(crate) display_lang: NaraDisplayLang,
 }
 
 impl FactoryStopControl {
@@ -126,6 +133,7 @@ impl FactoryStopControl {
             session: StopSession::default(),
             dispatch: Box::new(dispatch),
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
         }
     }
 
@@ -224,6 +232,7 @@ impl FactoryStopControl {
             StopState::On(_) => PartState::Failed,
             StopState::Off => PartState::Done,
         };
+        let lang = self.display_lang;
         let actions = div()
             .flex()
             .flex_wrap()
@@ -231,13 +240,13 @@ impl FactoryStopControl {
             .gap(px(space::S2U))
             .child(button(
                 "factory-global-stop",
-                "전체 정지",
+                UiCopyKey::FactoryActionStop.text(lang),
                 FactoryCommand::Stop,
             ))
             .when(state == StopState::Unknown, |d| {
                 d.child(button(
                     "factory-global-read",
-                    "상태 확인",
+                    UiCopyKey::FactoryActionCheck.text(lang),
                     FactoryCommand::Read,
                 ))
             })
@@ -249,7 +258,7 @@ impl FactoryStopControl {
                 |d, revision| {
                     d.child(button(
                         "factory-global-resume",
-                        "전체 정지 해제",
+                        UiCopyKey::FactoryActionResume.text(lang),
                         FactoryCommand::Resume(revision),
                     ))
                 },
@@ -257,11 +266,11 @@ impl FactoryStopControl {
             .into_any_element();
         nara_stop_inline(
             NaraStopControl {
-                scope_label: state.label().to_string(),
+                scope_label: state.label_for(lang).to_string(),
                 stop_all: matches!(state, StopState::On(_) | StopState::Stopping),
                 outcome_summary: None,
                 state: part_state,
-                lang: NaraDisplayLang::Ko,
+                lang,
                 actions_slot: Some(actions),
             },
             false,

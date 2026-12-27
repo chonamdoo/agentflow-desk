@@ -95,6 +95,7 @@ const EXPECTED_IDS: &[&str] = &[
     "projects.materials",
     "sessions.material_ref_guard",
     "sessions.completion_checks",
+    "sessions.human_checks",
     "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",
@@ -112,6 +113,7 @@ const EXPECTED_IDS: &[&str] = &[
     "skills.sync",
     "sessions.pm_work_tasks",
     "sessions.inline_reports",
+    "sessions.results",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];

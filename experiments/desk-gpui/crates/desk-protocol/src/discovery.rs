@@ -192,13 +192,17 @@ pub fn inspect_process(pid: u32) -> Result<Option<ProcessIdentity>, DeskError> {
             DeskError::Transport(format!("failed to inspect server PID {pid}: {err}"))
         })?;
     if !meta_out.status.success() {
-        return Ok(None);
+        return classify_missing_or_error(
+            pid,
+            "meta",
+            meta_out.status.code(),
+            &meta_out.stdout,
+            &meta_out.stderr,
+        );
     }
 
     let meta_raw = String::from_utf8_lossy(&meta_out.stdout);
-    let Some((uid, state, start_time)) = parse_ps_meta_line(&meta_raw) else {
-        return Ok(None);
-    };
+    let (uid, state, start_time) = parse_live_ps_meta(pid, &meta_raw)?;
     if state.starts_with('Z') {
         return Ok(None);
     }
@@ -212,12 +216,20 @@ pub fn inspect_process(pid: u32) -> Result<Option<ProcessIdentity>, DeskError> {
             DeskError::Transport(format!("failed to inspect server PID {pid}: {err}"))
         })?;
     if !args_out.status.success() {
-        return Ok(None);
+        return classify_missing_or_error(
+            pid,
+            "args",
+            args_out.status.code(),
+            &args_out.stdout,
+            &args_out.stderr,
+        );
     }
 
     let command_line = normalize_whitespace(&String::from_utf8_lossy(&args_out.stdout));
     if command_line.is_empty() {
-        return Ok(None);
+        return Err(DeskError::Transport(format!(
+            "empty command line reported for live server PID {pid}"
+        )));
     }
 
     Ok(Some(ProcessIdentity {
@@ -226,6 +238,37 @@ pub fn inspect_process(pid: u32) -> Result<Option<ProcessIdentity>, DeskError> {
         start_time,
         command_line,
     }))
+}
+
+#[cfg(unix)]
+fn parse_live_ps_meta(pid: u32, meta_raw: &str) -> Result<(u32, String, String), DeskError> {
+    if meta_raw.trim().is_empty() {
+        return Err(DeskError::Transport(format!(
+            "empty process metadata reported for server PID {pid}"
+        )));
+    }
+    parse_ps_meta_line(meta_raw).ok_or_else(|| {
+        DeskError::Transport(format!(
+            "failed to parse process metadata for server PID {pid}"
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn classify_missing_or_error(
+    pid: u32,
+    phase: &str,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Option<ProcessIdentity>, DeskError> {
+    if code == Some(1) && stdout.trim_ascii().is_empty() && stderr.trim_ascii().is_empty() {
+        return Ok(None);
+    }
+    let detail = String::from_utf8_lossy(stderr).trim().to_string();
+    Err(DeskError::Transport(format!(
+        "failed to inspect server PID {pid} ({phase}, exit {code:?}): {detail}"
+    )))
 }
 
 /// Inspects a running process (returns `Ok(None)` on non-Unix platforms).
@@ -815,10 +858,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn parse_live_ps_meta_rejects_empty_or_invalid_stdout() {
+        assert!(parse_live_ps_meta(4242, "").is_err());
+        assert!(parse_live_ps_meta(4242, "   \n").is_err());
+        assert!(parse_live_ps_meta(4242, "501 S\n").is_err());
+        assert!(parse_live_ps_meta(4242, "not-a-uid S Mon Apr 20 12:34:56 2026\n").is_err());
+        let parsed =
+            parse_live_ps_meta(4242, "501 Ss Mon Apr 20 12:34:56 2026\n").expect("valid metadata");
+        assert_eq!(parsed.0, 501);
+        assert_eq!(parsed.1, "Ss");
+        assert_eq!(parsed.2, "Mon Apr 20 12:34:56 2026");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_missing_or_error_distinguishes_absent_pid_from_ps_failure() {
+        assert!(matches!(
+            classify_missing_or_error(4242, "meta", Some(1), b"\n", b""),
+            Ok(None)
+        ));
+        assert!(
+            classify_missing_or_error(4242, "meta", Some(1), b"", b"ps: operation not permitted")
+                .is_err()
+        );
+        assert!(classify_missing_or_error(4242, "meta", Some(2), b"", b"").is_err());
+        assert!(classify_missing_or_error(4242, "args", None, b"", b"").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inspect_process_reads_live_self_process_and_ignores_protected_or_dead() {
         assert!(inspect_process(0).unwrap().is_none());
         assert!(inspect_process(1).unwrap().is_none());
-        assert!(inspect_process(999_999_999).unwrap().is_none());
+        let mut exited = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn exited helper");
+        let dead_pid = exited.id();
+        assert!(exited.wait().expect("reap helper").success());
+        assert!(inspect_process(dead_pid).unwrap().is_none());
 
         let self_id = inspect_process(std::process::id())
             .unwrap()

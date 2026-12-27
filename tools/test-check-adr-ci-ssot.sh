@@ -1847,4 +1847,78 @@ PLAN_SPECS=(
 run_job_pool "plan_cases" "${#PLAN_SPECS[@]}" run_plan_case
 PLAN_CASES="$POOL_PASS_COUNT"
 
+REUSE_BOX="$TMP_DIR/reuse"
+copy_tree "$TEMPLATE_BOX" "$REUSE_BOX"
+cat > "$REUSE_BOX/af-adr-lint-cached" <<'EOF'
+#!/bin/sh
+set -eu
+echo "cached-bin:$*" >> "${MOCK_LOG:?}"
+exit 0
+EOF
+chmod +x "$REUSE_BOX/af-adr-lint-cached"
+cat > "$REUSE_BOX/tools/lint-diff.sh" <<EOF
+#!/bin/sh
+set -eu
+log="\${MOCK_LOG:?}"
+if [ "\${1:-}" = "--print-bin-path" ]; then
+  echo "print-bin-path:\$*" >> "\$log"
+  printf '%s\n' "\${MOCK_CACHED_BIN:-$REUSE_BOX/af-adr-lint-cached}"
+  exit 0
+fi
+echo "fallback-lint-diff:\$*" >> "\$log"
+exit 0
+EOF
+chmod +x "$REUSE_BOX/tools/lint-diff.sh"
+
+REUSE_LOG="$TMP_DIR/reuse.log"
+: > "$REUSE_LOG"
+PATH="$REUSE_BOX/bin:/usr/bin:/bin" CI=true MOCK_LOG="$REUSE_LOG" env -u CARGO_TARGET_DIR \
+  bash "$REUSE_BOX/tools/check-adr-ci.sh" --base main >/dev/null
+PRINT_COUNT="$(grep -c '^print-bin-path:' "$REUSE_LOG" || true)"
+if [ "$PRINT_COUNT" -ne 1 ]; then
+  echo "FAIL: expected exactly 1 --print-bin-path call across Stage 2 and Stage 7, got $PRINT_COUNT" >&2
+  cat "$REUSE_LOG" >&2
+  exit 1
+fi
+if grep -q '^fallback-lint-diff:' "$REUSE_LOG"; then
+  echo "FAIL: expected Stage 2 and Stage 7 to reuse cached binary without fallback" >&2
+  cat "$REUSE_LOG" >&2
+  exit 1
+fi
+grep -Fxq "cached-bin:--repo-root $REUSE_BOX --base main --check-manifests --check-design-tokens --check-pending-zero --check-dead-writes --dead-write-mode ratchet" "$REUSE_LOG"
+grep -Fxq "cached-bin:--repo-root $REUSE_BOX --check-repo-guards --repo-guards-base main" "$REUSE_LOG"
+
+ln -sf "$REUSE_BOX/af-adr-lint-cached" "$REUSE_BOX/af-adr-lint-symlink"
+SYM_LOG="$TMP_DIR/reuse-sym.log"
+: > "$SYM_LOG"
+PATH="$REUSE_BOX/bin:/usr/bin:/bin" CI=true MOCK_LOG="$SYM_LOG" MOCK_CACHED_BIN="$REUSE_BOX/af-adr-lint-symlink" env -u CARGO_TARGET_DIR \
+  bash "$REUSE_BOX/tools/check-adr-ci.sh" --base main >/dev/null
+if grep -q '^cached-bin:' "$SYM_LOG"; then
+  echo "FAIL: symlink binary from --print-bin-path must be rejected" >&2
+  cat "$SYM_LOG" >&2
+  exit 1
+fi
+FALLBACK_SYM="$(grep -c '^fallback-lint-diff:' "$SYM_LOG" || true)"
+if [ "$FALLBACK_SYM" -ne 2 ]; then
+  echo "FAIL: expected 2 fallback lint-diff calls when symlink rejected, got $FALLBACK_SYM" >&2
+  cat "$SYM_LOG" >&2
+  exit 1
+fi
+
+OFF_LOG="$TMP_DIR/reuse-off.log"
+: > "$OFF_LOG"
+PATH="$REUSE_BOX/bin:/usr/bin:/bin" CI=true AF_LINT_FAST_OFF=1 MOCK_LOG="$OFF_LOG" env -u CARGO_TARGET_DIR \
+  bash "$REUSE_BOX/tools/check-adr-ci.sh" --base main >/dev/null
+if grep -q '^print-bin-path:\|^cached-bin:' "$OFF_LOG"; then
+  echo "FAIL: AF_LINT_FAST_OFF=1 must bypass --print-bin-path and cached binary reuse" >&2
+  cat "$OFF_LOG" >&2
+  exit 1
+fi
+FALLBACK_OFF="$(grep -c '^fallback-lint-diff:' "$OFF_LOG" || true)"
+if [ "$FALLBACK_OFF" -ne 2 ]; then
+  echo "FAIL: expected 2 fallback lint-diff calls under AF_LINT_FAST_OFF=1, got $FALLBACK_OFF" >&2
+  cat "$OFF_LOG" >&2
+  exit 1
+fi
+
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"

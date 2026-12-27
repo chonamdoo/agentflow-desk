@@ -117,6 +117,13 @@ class AndroidE2eDefectFixesTest {
         val refreshing = HomeReducer.reduce(failed, HomeUiIntent.Refresh).state
         assertTrue(refreshing.connectionLost)
         assertTrue(refreshing.isHostOffline)
+        assertTrue(refreshing.isReconnecting)
+
+        val failedAgain = HomeReducer.reduce(refreshing, HomeUiIntent.LoadFailed("Failed to connect")).state
+        assertFalse(failedAgain.isReconnecting)
+        val requested = HomeReducer.reduce(failedAgain, HomeUiIntent.Reconnect).state
+        assertTrue(requested.isReconnecting)
+        assertFalse(HomeReducer.reduce(requested, HomeUiIntent.LoadFailed("Failed to connect")).state.isReconnecting)
 
         val recovered = HomeReducer.reduce(refreshing, HomeUiIntent.SnapshotLoaded(snapshot)).state
         assertFalse(recovered.connectionLost)
@@ -170,10 +177,12 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText("연결 끊김").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 연결").assertIsDisplayed().performClick()
         assertEquals(1, retried)
         composeRule.onAllNodesWithText("연결됨").assertCountEquals(0)
-        composeRule.onNodeWithText("연결 다시 시도").assertIsDisplayed()
+        composeRule.onAllNodesWithText("연결 끊김").assertCountEquals(0)
+        composeRule.onAllNodesWithText("연결 다시 시도").assertCountEquals(0)
     }
 
     @Test
@@ -289,7 +298,7 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText(projectSessionLockNoticeText(ProjectSessionComposerLockReason.OFFLINE)).assertIsDisplayed()
+        composeRule.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
         composeRule.onAllNodesWithText(projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY)).assertCountEquals(0)
     }
 

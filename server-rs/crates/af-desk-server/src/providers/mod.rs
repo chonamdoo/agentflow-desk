@@ -119,6 +119,14 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn todo_tracking_capability(
+                self,
+            ) -> af_protocol::session_todos::TodoTrackingCapability {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TODO_TRACKING_CAPABILITY),+
+                }
+            }
+
             pub const fn multi_account_capabilities(self) -> ProviderAccountCapabilities {
                 self.account_capabilities()
             }
@@ -1795,6 +1803,8 @@ pub trait ProviderAdapter:
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
         ProviderAccountCapabilities::DEFAULT_DISABLED;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability::UNKNOWN_FAIL_CLOSED;
     const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
 

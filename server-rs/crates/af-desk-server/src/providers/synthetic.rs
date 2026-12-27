@@ -110,6 +110,13 @@ const WITH_LOGIN: ProviderDescriptor = <SyntheticAdapter as ProviderAdapter>::DE
 
 impl ProviderAdapter for SyntheticAdapter {
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::None,
+            can_disable_native: false,
+            scoped_mcp: false,
+        };
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: REGISTRATION.id,
         aliases: REGISTRATION.aliases,
@@ -209,7 +216,10 @@ impl ProviderAdapter for SyntheticAdapter {
         },
         skills: SkillSpec {
             user_dir: None,
+            extra_user_dirs: &[],
             project_dir: None,
+            user_command_dirs: &[],
+            project_command_dirs: &[],
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,
@@ -335,6 +345,13 @@ fn only_model(id: &str, display_name: &str) -> Value {
 
 impl ProviderAdapter for SyntheticLocalAdapter {
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::None,
+            can_disable_native: false,
+            scoped_mcp: false,
+        };
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: LOCAL_REGISTRATION.id,
         aliases: LOCAL_REGISTRATION.aliases,

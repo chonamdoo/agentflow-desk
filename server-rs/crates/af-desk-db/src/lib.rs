@@ -33,7 +33,9 @@ pub mod direct_api_ledger;
 pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
+pub mod held_queue;
 pub mod history_paging;
+pub mod human_checks;
 pub mod idle_compaction;
 pub mod limit_resume;
 pub mod lsp_install_intents;
@@ -88,6 +90,7 @@ pub mod telegram_receive;
 pub mod test_support;
 mod tool_call_items;
 pub mod tool_schema;
+pub mod turn_results;
 pub use af_desk_db_core::types;
 pub use af_desk_db_core::validation;
 #[cfg(test)]
@@ -220,6 +223,11 @@ pub use doctor_probe::{
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
 };
+pub use held_queue::{
+    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_STATE_HELD,
+    OWNER_REQUIRED_BEHIND_HELD_MESSAGE, OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE,
+    PreStartTurnOutcome, QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
+};
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
@@ -326,7 +334,7 @@ pub use workflow_routine_webhook::{
     ClaimedWorkflowModelHandoff, CompleteWebhookBotWakeInput, FailWebhookBotWakeInput,
     FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
     FinishWorkflowModelHandoffOutcome, ModelHandoffKind, ModelHandoffReviewVerdict,
-    RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
+    RoutineCursorAdvance, RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
     WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord, WebhookBotWakeStore,
     WebhookDeliveryWakeInput, WorkflowModelHandoffClaimRecord, WorkflowTriggerClaimOutcome,
     WorkflowTriggerFiringRecord, WorkflowTriggerKind,

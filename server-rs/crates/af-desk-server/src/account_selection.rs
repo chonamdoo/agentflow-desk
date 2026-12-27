@@ -47,6 +47,38 @@ pub fn account_matches_enabled_provider(account: &Value, norm_provider: &str) ->
             .is_some_and(|kind| normalize_account_provider_kind(kind) == norm_provider)
 }
 
+pub enum AccountLookup {
+    Registered(Value),
+    RegisteredUnavailable(String),
+    HostOrDefault,
+}
+
+pub fn lookup_requested_account_for_provider(
+    accounts: &[Value],
+    provider: &str,
+    requested_account_id: Option<&str>,
+) -> AccountLookup {
+    let norm_provider = normalize_account_provider_kind(provider);
+    let Some(req_id) = requested_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return AccountLookup::HostOrDefault;
+    };
+    if let Some(exact) = accounts.iter().find(|a| {
+        a.get("id").and_then(Value::as_str) == Some(req_id)
+            && !af_protocol::providers::account_source_is_host(
+                a.get("source").and_then(Value::as_str),
+            )
+    }) {
+        if account_matches_enabled_provider(exact, norm_provider) {
+            return AccountLookup::Registered(exact.clone());
+        }
+        return AccountLookup::RegisteredUnavailable(req_id.to_string());
+    }
+    AccountLookup::HostOrDefault
+}
+
 pub fn select_active_account_for_provider(
     accounts: &[Value],
     provider: &str,
@@ -54,16 +86,16 @@ pub fn select_active_account_for_provider(
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
     if let Some(req_id) = requested_account_id {
-        if SupportedProvider::from_id(norm_provider)
-            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
-        {
-            return None;
-        }
-        if let Some(exact) = accounts.iter().find(|a| {
-            a.get("id").and_then(Value::as_str) == Some(req_id)
-                && account_matches_enabled_provider(a, norm_provider)
-        }) {
-            return Some(exact.clone());
+        match lookup_requested_account_for_provider(accounts, provider, Some(req_id)) {
+            AccountLookup::Registered(exact) => return Some(exact),
+            AccountLookup::RegisteredUnavailable(_) => return None,
+            AccountLookup::HostOrDefault => {
+                if SupportedProvider::from_id(norm_provider)
+                    .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
+                {
+                    return None;
+                }
+            }
         }
     }
     accounts
@@ -109,4 +141,40 @@ pub fn write_private_json_file(
         return Err(PrivateJsonWriteError);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AccountLookup, lookup_requested_account_for_provider, select_active_account_for_provider,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn disabled_registered_colliding_account_is_not_treated_as_host_or_other_account() {
+        let disabled_colliding = json!({
+            "id": "default:agy",
+            "providerKind": "agy",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "enabled": false,
+        });
+        let other_enabled = json!({
+            "id": "acc-other",
+            "providerKind": "agy",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "enabled": true,
+        });
+        let accounts = vec![disabled_colliding, other_enabled];
+        assert!(matches!(
+            lookup_requested_account_for_provider(&accounts, "agy", Some("default:agy")),
+            AccountLookup::RegisteredUnavailable(id) if id == "default:agy"
+        ));
+        assert!(
+            select_active_account_for_provider(&accounts, "agy", Some("default:agy")).is_none()
+        );
+        assert!(matches!(
+            lookup_requested_account_for_provider(&accounts, "agy", Some("legacy:agy")),
+            AccountLookup::HostOrDefault
+        ));
+    }
 }

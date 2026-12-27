@@ -1,8 +1,10 @@
 #[path = "chat_transport.rs"]
 mod chat_transport;
+#[path = "inbox_recheck.rs"]
+mod inbox_recheck;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -34,26 +36,27 @@ use desk_protocol::{
     OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
+    QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
+    RealtimeNotice, RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
-    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
-    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
-    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
-    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
-    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
-    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SessionSnapshot, SessionStatus, SessionToolApprovalRecord, SessionTranscriptExport,
+    SessionWorkItem, SessionWorkItemHistoryEntry, SetNetworkPasswordRequest,
+    SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
+    SetupStatusResponse, SlashCommand, StartSessionOutcome, StartSessionRequest,
+    StartSideChatRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
+    TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettingsResponse, VoiceInventoryResponse,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    WorktreeCleanupOutcome, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -63,21 +66,25 @@ use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
 };
 use crate::bot_import_views::BotImportPreviewOutcome;
+use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
+use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
 use crate::thread_pane::{
     ThreadExportFormat, ThreadItemView, ThreadRoleKind, WorkItemOpError, WorkItemsUpdateKind,
 };
+use crate::todo_list::TodoList;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -142,6 +149,7 @@ pub struct ThreadLoadedPayload {
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
     pub archived: bool,
+    pub af_bound: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
@@ -503,6 +511,50 @@ pub enum BackendMsg {
         bindings: Vec<BotChannelBinding>,
     },
     BotApprovalCardsLoaded(Vec<BotApprovalCard>),
+    RecheckInbox,
+    InboxRechecked {
+        round: u64,
+        tool_request: u64,
+        result: crate::inbox_pane::inbox_connection::InboxRecheck,
+    },
+    ToolApprovalsLoaded {
+        load: crate::thread_pane::session_tool_approvals::ToolApprovalLoad,
+        result: Result<
+            Vec<SessionToolApprovalRecord>,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    AllToolApprovalsLoaded {
+        request: u64,
+        result: Result<
+            Vec<SessionToolApprovalRecord>,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    ToolApprovalDecided {
+        approval: SessionToolApprovalRecord,
+        result: Result<
+            SessionToolApprovalRecord,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    SessionToolApprovalChanged {
+        session_id: String,
+    },
+    SessionQueueLoaded {
+        request: u64,
+        session_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueActionResult {
+        session_id: String,
+        message_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueChanged {
+        session_id: String,
+        reason: Option<String>,
+    },
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
@@ -613,6 +665,10 @@ pub enum BackendMsg {
         project_id: String,
         session_id: String,
         result: Result<WorktreeCleanupOutcome, String>,
+    },
+    SessionUnarchived {
+        session_id: String,
+        result: Result<(), &'static str>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -828,6 +884,10 @@ pub enum BackendMsg {
     },
     CloseWorkflowModal,
     WorkflowSaved(Result<String, String>),
+    WorkflowClashed {
+        latest: Box<WorkflowDefinitionRecord>,
+        labels: Vec<&'static str>,
+    },
     WorkflowDryRunResult(Result<WorkflowDryRunResponse, String>),
     WorkflowStepsLoaded {
         select_in_ui: bool,
@@ -973,6 +1033,10 @@ pub enum BackendMsg {
     },
     BotBrowserWall(BotBrowserWallEvent),
     BotBrowserWallResolved {
+        bot_id: String,
+        run_id: Option<String>,
+    },
+    BotBrowserWallResolveFailed {
         bot_id: String,
         run_id: Option<String>,
     },
@@ -1229,6 +1293,7 @@ pub enum BackendMsg {
     SettingsDocumentLoaded {
         connection: u64,
         from_patch: bool,
+        lang_seq: Option<u64>,
         factory_request: u64,
         self_improvement_request: u64,
         result: Result<Box<SettingsDocument>, String>,
@@ -1324,6 +1389,8 @@ pub enum BackendMsg {
 
 const ROOM_MEMBERS_OFFLINE_MESSAGE: &str =
     "서버와 연결이 끊겨 저장하지 못했어요. 다시 연결되면 저장해 주세요.";
+pub(crate) const ROOM_TURN_SEQ_CONFLICT_MESSAGE: &str =
+    "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요.";
 
 fn room_members_refusal(err: &DeskError) -> String {
     let reason = match err.api_error_code().as_deref() {
@@ -1333,6 +1400,7 @@ fn room_members_refusal(err: &DeskError) -> String {
         Some("room_turn_active") => {
             "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
         }
+        Some("turn_seq_conflict") => ROOM_TURN_SEQ_CONFLICT_MESSAGE,
         Some("room_member_not_found") => {
             "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
         }
@@ -1387,15 +1455,18 @@ impl BackendMsg {
                 | Self::WorkItemHistoryLoaded { .. }
                 | Self::HostResumeResult(_)
                 | Self::SubagentStopFailed(_)
+                | Self::SessionUnarchived { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
                 | Self::BotImportApprovalCreated { .. }
                 | Self::BotImportCommitted(_)
+                | Self::BotSettingsPatched { .. }
                 | Self::BotGenUiTriangulated { .. }
                 | Self::RoomCardTriangulated { .. }
                 | Self::RoutineSaved(_)
                 | Self::WorkflowSaved(_)
+                | Self::WorkflowClashed { .. }
                 | Self::BotScopeLoaded { .. }
                 | Self::BotMessagesLoaded { .. }
                 | Self::BotMessagesPageLoaded { .. }
@@ -1433,6 +1504,7 @@ impl BackendMsg {
                 | Self::BotBrowserScreenshot { .. }
                 | Self::BotBrowserWall(_)
                 | Self::BotBrowserWallResolved { .. }
+                | Self::BotBrowserWallResolveFailed { .. }
                 | Self::ConnectorsLoaded(_)
                 | Self::ConnectorUpserted { .. }
                 | Self::ConnectorOAuthStarted { .. }
@@ -1440,6 +1512,15 @@ impl BackendMsg {
                 | Self::McpPreviewLoaded { .. }
                 | Self::McpMarketplaceInstalled(_)
                 | Self::BotApprovalCardsLoaded(_)
+                | Self::InboxRechecked { .. }
+                | Self::ToolApprovalsLoaded { .. }
+                | Self::AllToolApprovalsLoaded { .. }
+                | Self::ToolApprovalDecided { .. }
+                | Self::SessionToolApprovalChanged { .. }
+                | Self::SessionQueueLoaded { .. }
+                | Self::SessionQueueActionResult { .. }
+                | Self::SessionQueueChanged { .. }
+                | Self::SessionTranscriptChanged(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -1631,7 +1712,7 @@ impl ScopedTx {
         }
     }
 
-    fn connection(&self) -> u64 {
+    pub(crate) fn connection(&self) -> u64 {
         self.connection
     }
 
@@ -1711,10 +1792,11 @@ type QaScope = (Option<String>, Option<String>);
 
 #[derive(Default)]
 struct BotPatchQueueEntry {
+    connection: u64,
     latest_issued_gen: u64,
     latest_handled_gen: u64,
     last_completed_gen: u64,
-    tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatchRequest)>>,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatch)>>,
 }
 
 #[derive(Default)]
@@ -2105,7 +2187,13 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         || ctx.tx.is_closed();
                     if cancelled {
                         if let Some(mut server) = restarted.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            if server.is_adopted() {
+                                let _ = tokio::task::spawn_blocking(move || server.leave_running())
+                                    .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || server.shutdown()).await;
+                            }
                         }
                         return;
                     }
@@ -2625,6 +2713,8 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         text: Some(submit.text),
         attachments: submit.attachments,
         create_worktree: None,
+        work_key: submit.work_key,
+        issue: submit.issue,
     }
 }
 
@@ -2813,6 +2903,15 @@ impl BackendController {
             .take();
         if let Some(mut server) = managed {
             server.shutdown();
+        }
+    }
+
+    pub(crate) fn leave_managed_server_running(&self) {
+        self.stop_managed_server_supervisor();
+        if let Ok(mut slot) = self.managed_server_slot.lock()
+            && let Some(server) = slot.take()
+        {
+            server.leave_running();
         }
     }
 
@@ -3022,6 +3121,7 @@ impl BackendController {
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         self.host_status_epoch.fetch_add(1, Ordering::AcqRel);
         self.trigger_manual_reconnect_reset();
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
@@ -3064,6 +3164,7 @@ impl BackendController {
                 .lock()
                 .expect("connection mode slot") = None;
         }
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
@@ -3151,12 +3252,14 @@ impl BackendController {
                     return;
                 }
             };
+            let mut found_pid = None;
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
                 explicit_local_connection(url, token).await
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
                     Ok((discovered, managed_server)) => {
+                        found_pid = Some(discovered.server_pid);
                         build_from_discovered(&args, explicit_token, discovered, managed_server)
                     }
                     Err(err) => Err(err),
@@ -3166,7 +3269,14 @@ impl BackendController {
                 Ok(ResolvedConnection::Connected(mut conn)) => {
                     if *shutdown_rx.borrow() || shutdown_rx.has_changed().unwrap_or(false) {
                         if let Some(mut managed) = conn.managed_server.take() {
-                            let _ = tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            if managed.is_adopted() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.leave_running())
+                                        .await;
+                            } else {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || managed.shutdown()).await;
+                            }
                         }
                         return;
                     }
@@ -3175,14 +3285,17 @@ impl BackendController {
                         auto_discovered,
                         managed_server,
                         remote_tunnel: _,
-                        connection_mode,
+                        mut connection_mode,
                         initial_host_mode,
                     } = *conn;
-                    let has_managed = managed_server.is_some();
-                    let prev_managed = {
-                        let mut guard = managed_slot.lock().expect("managed server slot");
-                        std::mem::replace(&mut *guard, managed_server)
+                    let (has_managed, prev_managed) = {
+                        let mut guard = managed_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let replaced = keep_or_replace(&mut guard, managed_server, found_pid);
+                        (guard.is_some(), replaced)
                     };
+                    if let ConnectionMode::Local { is_standalone, .. } = &mut connection_mode {
+                        *is_standalone = has_managed;
+                    }
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
@@ -3394,6 +3507,8 @@ impl BackendController {
                         .archived_at
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty());
+                    let af_bound =
+                        crate::thread_pane::session_tool_approvals::is_af_bound(&snap.session);
                     let project_archived = snap.project_archived;
                     let project_id = snap.session.project_id.clone();
                     Ok(ThreadLoadedPayload {
@@ -3406,6 +3521,7 @@ impl BackendController {
                         work_items,
                         seq,
                         archived,
+                        af_bound,
                         project_archived,
                         project_id,
                         last_user_prompt,
@@ -3729,6 +3845,207 @@ impl BackendController {
                     result,
                 })
                 .await;
+        });
+    }
+
+    pub fn load_session_tool_approvals(
+        &self,
+        load: crate::thread_pane::session_tool_approvals::ToolApprovalLoad,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ToolApprovalsLoaded {
+                load,
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_tool_approvals(&load.session_id, None)
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::ToolApprovalsLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn load_pending_tool_approvals(&self, request: u64) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::AllToolApprovalsLoaded {
+                request,
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_tool_approvals(None, Some("pending"))
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::AllToolApprovalsLoaded { request, result })
+                .await;
+        });
+    }
+
+    pub fn decide_session_tool_approval(&self, approval: SessionToolApprovalRecord, approve: bool) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ToolApprovalDecided {
+                approval,
+                result: Err(
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable,
+                ),
+            });
+            return;
+        };
+        let decision = if approve { "approve" } else { "deny" };
+        self.runtime.spawn(async move {
+            let result = client
+                .decide_session_tool_approval(
+                    &approval.session_id,
+                    &approval.approval_id,
+                    decision,
+                    &approval.action_hash,
+                    None,
+                )
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::ToolApprovalDecided { approval, result })
+                .await;
+        });
+    }
+
+    pub fn load_session_queue(&self, session_id: String, request: u64) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client.list_session_queue(&session_id).await.map_err(|err| {
+                sanitize_queue_error_ko(
+                    &err,
+                    "대기 중인 메시지를 불러오지 못했어요. 잠시 뒤 다시 확인해 주세요.",
+                )
+            });
+            let _ = tx
+                .send(BackendMsg::SessionQueueLoaded {
+                    request,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn edit_session_queue_message(&self, session_id: String, message_id: String, text: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .edit_session_queue_message(&session_id, &message_id, &text)
+                .await
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 수정하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id,
+                    message_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn delete_session_queue_message(&self, session_id: String, message_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_session_queue_message(&session_id, &message_id)
+                .await
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 삭제하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id,
+                    message_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn send_now_session_queue_message(&self, session_id: String, message_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .send_now_session_queue_message(&session_id, &message_id)
+                .await
+                .map(|resp| resp.messages)
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 지금 보내지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let ok = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id: session_id.clone(),
+                    message_id,
+                    result,
+                })
+                .await;
+            if ok {
+                let _ = tx
+                    .send(BackendMsg::SessionTranscriptChanged(session_id))
+                    .await;
+            }
         });
     }
 
@@ -6354,6 +6671,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: false,
+                    lang_seq: None,
                     factory_request,
                     self_improvement_request,
                     result: res,
@@ -6363,10 +6681,20 @@ impl BackendController {
     }
 
     pub fn patch_settings_document(&self, connection: u64, patch: serde_json::Value) {
+        self.patch_settings_document_with_lang_seq(connection, patch, None);
+    }
+
+    pub fn patch_settings_document_with_lang_seq(
+        &self,
+        connection: u64,
+        patch: serde_json::Value,
+        lang_seq: Option<u64>,
+    ) {
         let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
             let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch: true,
+                lang_seq,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
@@ -6396,6 +6724,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: true,
+                    lang_seq,
                     factory_request: 0,
                     self_improvement_request: 0,
                     result: res,
@@ -7312,8 +7641,12 @@ impl BackendController {
     }
 
     pub fn mark_bot_patch_handled(&self, bot_id: &str, patch_gen: u64) -> bool {
+        let current_conn = self.connection_generation();
         let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
-        let Some(entry) = queues.get_mut(bot_id) else {
+        let Some(entry) = queues
+            .get_mut(bot_id)
+            .filter(|entry| entry.connection == current_conn)
+        else {
             return true;
         };
         entry.latest_handled_gen = entry.latest_handled_gen.max(patch_gen);
@@ -7331,12 +7664,16 @@ impl BackendController {
     }
 
     pub fn has_in_flight_bot_metadata_patch(&self, bot_id: &str) -> bool {
+        let current_conn = self.connection_generation();
         let queue_in_flight = self
             .bot_patch_queues
             .lock()
             .expect("bot patch queues")
             .get(bot_id)
-            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen);
+            .is_some_and(|entry| {
+                entry.connection == current_conn
+                    && entry.latest_issued_gen > entry.latest_handled_gen
+            });
         let direct_in_flight = self
             .active_bot_patches
             .lock()
@@ -7423,53 +7760,77 @@ impl BackendController {
             .remove(bot_id);
     }
 
-    pub fn patch_bot_settings(&self, bot_id: String, patch: BotPatchRequest) -> u64 {
-        let client_opt = self.client_slot.lock().expect("client").clone();
+    pub(crate) fn clear_all_bot_patch_state(&self) {
+        self.bot_patch_queues
+            .lock()
+            .expect("bot patch queues")
+            .clear();
+        self.active_bot_patches
+            .lock()
+            .expect("bot metadata patches")
+            .clear();
+        self.active_bot_model_patches
+            .lock()
+            .expect("bot model patches")
+            .clear();
+        self.last_bot_patch_completed_at
+            .lock()
+            .expect("bot patch completed at")
+            .clear();
+        self.last_bot_model_patch_completed_at
+            .lock()
+            .expect("bot model patch completed at")
+            .clear();
+    }
+
+    pub fn patch_bot_settings(&self, bot_id: String, patch: impl Into<BotPatch>) -> u64 {
+        let patch = patch.into();
+        let seen_subagents = patch.seen_subagents();
+        let (client_opt, tx) = self.scoped_client();
+        let connection = tx.connection();
         let (patch_gen, tx_to_send) = {
             let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
             let entry = queues.entry(bot_id.clone()).or_default();
+            if entry.connection != connection {
+                *entry = BotPatchQueueEntry {
+                    connection,
+                    ..Default::default()
+                };
+            }
             entry.latest_issued_gen = entry.latest_issued_gen.wrapping_add(1).max(1);
             let patch_gen = entry.latest_issued_gen;
             let sender = if client_opt.is_some() {
                 let needs_worker = entry.tx.as_ref().is_none_or(|tx| tx.is_closed());
                 if needs_worker {
                     let (q_tx, mut q_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<(u64, DeskClient, BotPatchRequest)>(
-                        );
+                        tokio::sync::mpsc::unbounded_channel::<(u64, DeskClient, BotPatch)>();
                     let bot_id_worker = bot_id.clone();
-                    let ui_tx = self.ui_tx.clone();
+                    let worker_tx = tx.clone();
                     let queues_ref = self.bot_patch_queues.clone();
                     let completed_ref = self.last_bot_patch_completed_at.clone();
+                    let rt_gen_ref = self.realtime_gen.clone();
                     self.runtime.spawn(async move {
                         while let Some((queued_gen, client, queued_patch)) = q_rx.recv().await {
-                            let mut saved_subagent = None;
-                            let result = match client.patch_bot(&bot_id_worker, &queued_patch).await
-                            {
-                                Ok(bot) => {
-                                    saved_subagent =
-                                        bot.subagent_config.or(queued_patch.subagent_config);
-                                    Ok(BotChatSettings {
-                                        execution_mode: bot.execution_mode,
-                                        instructions_md: queued_patch.instructions_md,
-                                    })
-                                }
-                                Err(err) => Err(err.to_string()),
-                            };
+                            let PatchedBot { result, subagents } =
+                                queued_patch.send(&client, &bot_id_worker).await;
                             let completed_at = Instant::now();
-                            if let Ok(mut queues) = queues_ref.lock()
+                            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+                            if same_connection
+                                && let Ok(mut queues) = queues_ref.lock()
                                 && let Some(entry) = queues.get_mut(&bot_id_worker)
+                                && entry.connection == connection
                             {
                                 entry.last_completed_gen = entry.last_completed_gen.max(queued_gen);
+                                if let Ok(mut completed) = completed_ref.lock() {
+                                    completed.insert(bot_id_worker.clone(), completed_at);
+                                }
                             }
-                            if let Ok(mut completed) = completed_ref.lock() {
-                                completed.insert(bot_id_worker.clone(), completed_at);
-                            }
-                            let _ = ui_tx
+                            let _ = worker_tx
                                 .send(BackendMsg::BotSettingsPatched {
                                     bot_id: bot_id_worker.clone(),
                                     patch_gen: queued_gen,
                                     result,
-                                    subagent_config: saved_subagent,
+                                    subagent_config: subagents,
                                 })
                                 .await;
                         }
@@ -7486,11 +7847,11 @@ impl BackendController {
         };
 
         let Some(client) = client_opt else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
-                subagent_config: None,
+                subagent_config: seen_subagents,
             });
             return patch_gen;
         };
@@ -7498,11 +7859,11 @@ impl BackendController {
         if let Some(q_tx) = tx_to_send
             && let Err(err) = q_tx.send((patch_gen, client, patch))
         {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err(err.to_string()),
-                subagent_config: None,
+                subagent_config: seen_subagents,
             });
         }
         patch_gen
@@ -7727,6 +8088,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_patches = self.active_bot_patches.clone();
@@ -7742,10 +8105,15 @@ impl BackendController {
                     },
                 )
                 .await;
-            decrement_bot_patch_counter(&active_patches, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_patches, &bot_id);
+            }
             let result = match patch_res {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7838,6 +8206,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7860,10 +8230,15 @@ impl BackendController {
                 }
                 Err(err) => Err(err),
             };
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(()) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7883,6 +8258,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_model_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_model_patches.clone();
         let completed_ref = self.last_bot_model_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -7893,10 +8270,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     let result =
                         fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -7924,6 +8306,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7935,10 +8319,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7957,6 +8346,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7968,10 +8359,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -8577,6 +8973,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -8618,10 +9016,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),
@@ -8633,6 +9036,7 @@ impl BackendController {
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id });
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Nara server".to_string(),
             )));
@@ -8663,7 +9067,12 @@ impl BackendController {
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id })
+                        .await;
+                    Err(err.to_string())
+                }
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
@@ -9480,35 +9889,6 @@ impl BackendController {
         });
     }
 
-    /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
-    pub fn save_usage_settings(&self, request_gen: u64, settings: UsageSettings) {
-        let connection = self.connection_generation();
-        let Some(client) = self.client_for_view(connection) else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
-                connection,
-                request_gen,
-                saved: true,
-                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
-            });
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
-                .put_usage_settings(&settings)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx
-                .send(BackendMsg::UsageSettingsLoaded {
-                    connection,
-                    request_gen,
-                    saved: true,
-                    result: res,
-                })
-                .await;
-        });
-    }
-
     /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
     pub fn load_usage_session(
         &self,
@@ -9767,7 +10147,7 @@ impl BackendController {
     pub fn patch_bot_workflow(
         &self,
         bot_id: String,
-        workflow_id: String,
+        saved: Box<WorkflowDefinitionRecord>,
         patch: PatchBotWorkflowRequest,
     ) {
         let (client, tx) = self.scoped_client();
@@ -9779,11 +10159,14 @@ impl BackendController {
         };
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let res = match client
-                .patch_bot_workflow(&bot_id, &workflow_id, &patch)
-                .await
-            {
-                Ok(saved) => {
+            let res = match send_workflow_edits(&client, &saved, &patch).await {
+                Ok(WorkflowEditOutcome::Clash { latest, labels }) => {
+                    let _ = tx
+                        .send(BackendMsg::WorkflowClashed { latest, labels })
+                        .await;
+                    return;
+                }
+                Ok(WorkflowEditOutcome::Saved) => {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.workflow_id)
                 }
@@ -11721,6 +12104,7 @@ impl BackendController {
                 prev.clear_ws_connection_id();
             }
         }
+        self.clear_all_bot_patch_state();
         if let Some((_, _, handle)) = self
             .computer_stream_slot
             .lock()
@@ -13225,13 +13609,15 @@ async fn refresh_resolved_inbox_and_emit(
         .await;
 }
 
-async fn refresh_connection_snapshot(
+pub(crate) async fn refresh_connection_snapshot(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
-) {
-    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+) -> bool {
+    fetch_and_emit_snapshot(client, rt_slot, tx, scope, false)
+        .await
+        .is_some()
 }
 
 async fn fetch_and_emit_snapshot(
@@ -13249,7 +13635,11 @@ async fn fetch_and_emit_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let snap = client.get_snapshot().await.ok()?;
-    let captured_projects = capture_projects.then(|| snap.projects.clone());
+    let captured_projects = if capture_projects {
+        snap.projects.clone()
+    } else {
+        Vec::new()
+    };
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
@@ -13282,8 +13672,7 @@ async fn fetch_and_emit_snapshot(
         Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),
         None => BackendMsg::StateUpdated(state),
     };
-    let _ = tx.send(message).await;
-    captured_projects
+    tx.send(message).await.ok().map(|()| captured_projects)
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -13292,9 +13681,20 @@ pub fn map_realtime_notice_to_backend_msg(
     connection: u64,
 ) -> Option<BackendMsg> {
     match notice {
-        RealtimeNotice::SessionTranscriptChanged { session_id } => {
-            Some(BackendMsg::SessionTranscriptChanged(session_id))
-        }
+        RealtimeNotice::SessionTranscriptChanged { session_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionTranscriptChanged(session_id)),
+        }),
+        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionToolApprovalChanged { session_id }),
+        }),
+        RealtimeNotice::SessionQueueUpdated {
+            session_id, reason, ..
+        } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionQueueChanged { session_id, reason }),
+        }),
         RealtimeNotice::SessionTurnProgress {
             session_id,
             turn_id,
@@ -14129,21 +14529,65 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         group.sort_by_key(|r| r.position);
     }
 
+    let mut queued_turn_ids: HashSet<&str> = HashSet::new();
     for turn in &snap.turns {
-        if turn.session_id != snap.session.id {
+        if turn.session_id == snap.session.id && turn.status == TurnStatus::Queued {
+            queued_turn_ids.insert(turn.id.as_str());
+        }
+    }
+
+    for turn in &snap.turns {
+        if turn.session_id != snap.session.id || turn.status == TurnStatus::Queued {
             continue;
         }
         if let Some(mut records) = items_by_turn.remove(turn.id.as_str()) {
-            records.retain(|rec| rec.thread_id == turn.thread_id);
+            records.retain(|rec| {
+                rec.thread_id == turn.thread_id
+                    && !is_hidden_queued_owner_message(rec, &queued_turn_ids)
+            });
             collect_item_views(&records, Some(turn), &mut dated_user_days, &mut out);
         }
     }
 
-    let mut remaining: Vec<&desk_protocol::ItemRecord> =
-        items_by_turn.into_values().flatten().collect();
+    let mut remaining: Vec<&desk_protocol::ItemRecord> = items_by_turn
+        .into_values()
+        .flatten()
+        .filter(|rec| !is_hidden_queued_owner_message(rec, &queued_turn_ids))
+        .collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
     out
+}
+
+fn is_hidden_queued_owner_message(
+    rec: &desk_protocol::ItemRecord,
+    queued_turn_ids: &HashSet<&str>,
+) -> bool {
+    let Item::UserMessage(u) = &rec.item else {
+        return false;
+    };
+    if u.input.origin.as_deref() != Some("owner") {
+        return false;
+    }
+    queued_turn_ids.contains(rec.turn_id.as_str()) || u.status == ItemStatus::Cancelled
+}
+
+fn sanitize_queue_error_ko(err: &DeskError, fallback: &str) -> String {
+    if err.is_read_only_device() {
+        return "보기 전용이라 대기 메시지를 바꿀 수 없어요.".to_string();
+    }
+    if matches!(err, DeskError::SessionRevoked)
+        || matches!(err, DeskError::HttpStatus { status: 401, .. })
+    {
+        return "로그인이 풀렸어요. 다시 로그인한 뒤 시도해 주세요.".to_string();
+    }
+    if err.is_host_boot_hold() {
+        return "서버가 새 작업을 받지 않는 상태예요. 잠시 뒤 다시 시도해 주세요.".to_string();
+    }
+    if let Some(msg) = err.refusal_message() {
+        return msg;
+    }
+    fallback.to_string()
 }
 
 fn collect_item_views(
@@ -14816,13 +15260,13 @@ fn format_other_item(
 
     let lower_kind = kind.trim().to_ascii_lowercase();
     if lower_kind == "todo_list"
-        && let Some(todo_summary) = format_codex_todo_list_summary(v)
+        && let Some(list) = TodoList::from_item(v, turn_ended)
     {
         return Some(ThreadItemView {
             id,
-            badge: "할 일".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
+            badge: list.title(),
+            body: list.plain_text(),
+            role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -14986,41 +15430,6 @@ fn summarize_output_text(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
-fn format_codex_todo_list_summary(v: &serde_json::Value) -> Option<String> {
-    let items = v.get("items").and_then(serde_json::Value::as_array)?;
-    let formatted: Vec<String> = items
-        .iter()
-        .filter_map(|entry| {
-            let text = entry
-                .get("text")
-                .or_else(|| entry.get("title"))
-                .or_else(|| entry.get("summary"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(clean_non_json_inline)?;
-            let done = entry
-                .get("completed")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let marker = if done { "[✓]" } else { "[ ]" };
-            Some(format!("{marker} {text}"))
-        })
-        .collect();
-    if formatted.is_empty() {
-        return None;
-    }
-    let total = formatted.len();
-    let preview = formatted
-        .into_iter()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if total > 3 {
-        Some(format!("{preview} 외 {}건", total - 3))
-    } else {
-        Some(preview)
-    }
-}
-
 fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
     if let Some(text) = v
         .get("text")
@@ -15182,9 +15591,6 @@ fn summarize_json_value_depth(
                 for_output,
             ) {
                 return Some(target);
-            }
-            if let Some(todo) = format_codex_todo_list_summary(val) {
-                return Some(todo);
             }
             None
         }
@@ -16801,6 +17207,7 @@ Idle: 2
                         text: body.into(),
                         attachments: vec![],
                         from: None,
+                        origin: None,
                     },
                 }),
             );
@@ -16933,6 +17340,7 @@ Idle: 2
                             text: "<codeden_status>meta</codeden_status>\n\n안녕 봇!".to_string(),
                             attachments: Vec::new(),
                             from: None,
+                            origin: None,
                         },
                     }),
                 ),
@@ -17001,7 +17409,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,
@@ -18110,6 +18521,43 @@ Idle: 2
     }
 
     #[test]
+    fn session_tool_approval_queue_and_transcript_notices_are_connection_scoped() {
+        for notice in [
+            RealtimeNotice::SessionTranscriptChanged {
+                session_id: "s-1".to_string(),
+            },
+            RealtimeNotice::SessionToolApprovalUpdated {
+                session_id: "s-1".to_string(),
+                approval_id: None,
+                event_type: "session.tool_approval.created".to_string(),
+            },
+            RealtimeNotice::SessionQueueUpdated {
+                session_id: "s-1".to_string(),
+                message_id: None,
+                event_type: "session.queue.added".to_string(),
+                reason: None,
+            },
+        ] {
+            let mapped = map_realtime_notice_to_backend_msg(notice, 9).expect("mapped notice");
+            assert!(mapped.for_connection(10).is_none());
+        }
+        assert!(BackendMsg::SessionTranscriptChanged("s-1".to_string()).is_connection_scoped());
+        assert!(
+            BackendMsg::SessionToolApprovalChanged {
+                session_id: "s-1".to_string(),
+            }
+            .is_connection_scoped()
+        );
+        assert!(
+            BackendMsg::SessionQueueChanged {
+                session_id: "s-1".to_string(),
+                reason: None,
+            }
+            .is_connection_scoped()
+        );
+    }
+
+    #[test]
     fn room_members_refusal_maps_codes_and_masks_raw_http_errors() {
         let http = |status, message: &str| DeskError::HttpStatus {
             status,
@@ -18128,6 +18576,13 @@ Idle: 2
                 r#"{"error":{"code":"room_turn_active","message":"active"}}"#
             )),
             "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(
+                409,
+                r#"{"error":{"code":"turn_seq_conflict","message":"conflict"}}"#
+            )),
+            "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요."
         );
         assert_eq!(
             room_members_refusal(&http(500, "<html>secret stack trace</html>")),
@@ -18378,11 +18833,12 @@ Idle: 2
         backend.clear_bot_patch_state("bot-2");
         assert!(!backend.has_in_flight_bot_patch("bot-2"));
 
+        let connection = backend.connection_generation();
         let mut received_gens = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let BackendMsg::BotSettingsPatched {
+            if let Some(BackendMsg::BotSettingsPatched {
                 bot_id, patch_gen, ..
-            } = msg
+            }) = msg.for_connection(connection)
             {
                 received_gens.push((bot_id, patch_gen));
             }
@@ -19507,6 +19963,19 @@ Idle: 2
             Some("작업 폴더에서 새 대화 시작")
         );
         assert_eq!(built_req.create_worktree, None);
+        assert_eq!(built_req.work_key, None);
+        assert_eq!(built_req.issue, None);
+
+        let mut linked_submit = submit.clone();
+        linked_submit.work_key = Some("issue:42".to_string());
+        linked_submit.issue = Some(desk_protocol::StartSessionIssueRef {
+            number: 42,
+            url: "https://github.com/acme/desk/issues/42".to_string(),
+            title: "Login crash".to_string(),
+        });
+        let linked_req = build_new_session_start_request(linked_submit.clone());
+        assert_eq!(linked_req.work_key.as_deref(), Some("issue:42"));
+        assert_eq!(linked_req.issue, linked_submit.issue);
 
         let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -19972,6 +20441,10 @@ Idle: 2
             BackendMsg::BotImportCommitted(old_result()),
             BackendMsg::RoutineSaved(old_result()),
             BackendMsg::WorkflowSaved(old_result()),
+            BackendMsg::WorkflowClashed {
+                latest: Box::default(),
+                labels: Vec::new(),
+            },
             BackendMsg::BotSkillsLoaded {
                 bot_id: "bot-1".to_string(),
                 skills: Vec::new(),
@@ -20188,7 +20661,7 @@ Idle: 2
         backend.create_bot_routine("bot-1".to_string(), CreateBotRoutineRequest::default());
         backend.patch_bot_workflow(
             "bot-1".to_string(),
-            "workflow-1".to_string(),
+            Box::default(),
             PatchBotWorkflowRequest::default(),
         );
         backend.run_bot_inline_prompt("bot-1".to_string(), "old choice".to_string());
@@ -21051,6 +21524,69 @@ Idle: 2
     }
 
     #[test]
+    fn a_todo_list_shows_the_same_for_every_provider() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let todo = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "todo_list",
+                    "id": "todo-1",
+                    "status": "in_progress",
+                    "todos": [
+                        { "text": "읽기", "status": "completed" },
+                        { "text": "고치기", "status": "in_progress" }
+                    ]
+                }))
+                .expect("todo list"),
+            )
+        };
+        let lists_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::TodoList(list) => Some((view.badge, list)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = lists_for(provider, vec![reply(), todo()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "할 일 1/2", "{provider}");
+            assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
+            assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
     fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
         let mut days = HashSet::new();
         let mk_record = |item: Item| ItemRecord {
@@ -21067,17 +21603,25 @@ Idle: 2
             &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
                 "kind": "todo_list",
-                "items": [
-                    { "text": "Inspect providers", "completed": true },
-                    { "text": "Wire WorkingCard", "completed": false }
+                "status": "in_progress",
+                "todos": [
+                    { "text": "Inspect providers", "status": "completed" },
+                    { "text": "Wire WorkingCard", "status": "in_progress" }
                 ]
             }))),
             None,
             &mut days,
         )
         .expect("todo_list view");
-        assert_eq!(todo.badge, "할 일");
-        assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
+        assert_eq!(todo.badge, "할 일 1/2");
+        assert_eq!(
+            todo.body,
+            "- Inspect providers (완료)\n- Wire WorkingCard (진행 중)"
+        );
+        let ThreadRoleKind::TodoList(list) = &todo.role_kind else {
+            panic!("todo_list must render as a list, got {:?}", todo.role_kind);
+        };
+        assert_eq!(list.entries.len(), 2);
 
         let plan = item_to_view(
             &mk_record(Item::Other(serde_json::json!({
@@ -22746,5 +23290,95 @@ Idle: 2
             assert!(!shown.contains("<script"));
             assert!(!shown.contains("<html"));
         }
+    }
+
+    #[test]
+    fn build_thread_items_filters_queued_and_cancelled_owner_user_messages() {
+        let snap: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 5,
+            "session": {
+                "id": "s1",
+                "provider": "fake",
+                "status": "running"
+            },
+            "turns": [
+                { "id": "t-done", "threadId": "th1", "sessionId": "s1", "status": "completed" },
+                { "id": "t-q", "threadId": "th1", "sessionId": "s1", "status": "queued" }
+            ],
+            "items": [
+                {
+                    "id": "i-ok",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 1,
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "item": {
+                        "id": "i-ok",
+                        "kind": "user_message",
+                        "status": "completed",
+                        "input": { "text": "visible owner", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-queued",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-q",
+                    "position": 2,
+                    "createdAt": "2026-12-01T00:01:00Z",
+                    "item": {
+                        "id": "i-queued",
+                        "kind": "user_message",
+                        "status": "in_progress",
+                        "input": { "text": "hidden queued", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 3,
+                    "createdAt": "2026-12-01T00:02:00Z",
+                    "item": {
+                        "id": "i-cancelled",
+                        "kind": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "hidden cancelled", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-non-owner-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 4,
+                    "createdAt": "2026-12-01T00:03:00Z",
+                    "item": {
+                        "id": "i-non-owner-cancelled",
+                        "kind": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "visible non-owner", "attachments": [], "origin": "system" }
+                    }
+                }
+            ]
+        }))
+        .expect("parse queued snapshot");
+
+        let views = build_thread_items(&snap);
+        let bodies: Vec<&str> = views.iter().map(|v| v.body.as_str()).collect();
+        assert_eq!(bodies, vec!["visible owner", "visible non-owner"]);
+    }
+
+    #[test]
+    fn sanitize_queue_error_ko_never_leaks_raw_http_body() {
+        let raw = DeskError::HttpStatus {
+            status: 500,
+            message: "internal trace sk-secret-123".to_string(),
+        };
+        let shown = sanitize_queue_error_ko(&raw, "대기 메시지를 수정하지 못했어요.");
+        assert_eq!(shown, "대기 메시지를 수정하지 못했어요.");
+        assert!(!shown.contains("sk-secret"));
     }
 }

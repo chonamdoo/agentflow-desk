@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.BuildConfig
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.google.android.gms.tasks.Task
 import com.google.android.play.core.appupdate.AppUpdateInfo
 import com.google.android.play.core.appupdate.AppUpdateManager
@@ -357,7 +358,7 @@ class GooglePlayAppReleaseUpdateSource @Inject constructor(
             if (sdkInt < Build.VERSION_CODES.R) {
                 return AppInstallerVerification.UnsupportedSdk
             }
-            val installer = runCatching {
+            val installer = runSuspendCatching {
                 context.packageManager.getInstallSourceInfo(packageName).installingPackageName
             }.getOrNull()
             return if (installer == GOOGLE_PLAY_PACKAGE) {

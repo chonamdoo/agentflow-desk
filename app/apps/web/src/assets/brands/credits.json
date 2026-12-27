@@ -1,0 +1,12 @@
+{
+  "Gmail": {
+    "owner": "Google",
+    "source": "app/apps/web/src/assets/brands/Gmail.svg",
+    "license": "Drawn in this repository to identify the service. Not an official asset. Trademark rights retained by its owner. No separate license asserted."
+  },
+  "Slack": {
+    "owner": "Slack Technologies",
+    "source": "app/apps/web/src/assets/brands/Slack.svg",
+    "license": "Drawn in this repository to identify the service. Not an official asset. Trademark rights retained by its owner. No separate license asserted."
+  }
+}

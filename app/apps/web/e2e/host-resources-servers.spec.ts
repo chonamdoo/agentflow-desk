@@ -1,8 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import type { HostStatusResponse } from "../src/generated/contracts";
+import { startE2eServer } from "./support/server";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -368,5 +369,58 @@ test("real server local project servers list, sorting, pagination, copy, routing
     expect(openedOnMobile).toEqual([]);
   } finally {
     await Promise.all(spawned.map((item) => stopChild(item.child)));
+  }
+});
+
+test("low disk space cannot be hidden, and a restarting server shows one reconnecting line", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, current) => {
+      const bin = join(base, "df-bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "df"),
+        "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho '/dev/disk1 100000000 99000000 1000000 99% /'\n",
+        { mode: 0o755 },
+      );
+      return { ...current, PATH: `${bin}:${current.PATH}` };
+    },
+  });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    for (const [method, path, data] of [
+      ["POST", "setup/complete", {}],
+      ["PATCH", "settings", { appearance: { language: "ko" } }],
+    ] as const) {
+      const res = await page.request.fetch(`${server.url}/api/${path}`, { method, headers, data });
+      expect(res.ok(), path).toBe(true);
+    }
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/inbox`);
+    await page.getByTestId("host-resource-bar-view").click();
+    const sheet = page.getByTestId("host-resources-sheet");
+    const note = sheet.locator("[data-pressure-kind]");
+    await expect(note).toBeVisible();
+    if ((await note.getAttribute("data-pressure-kind")) !== "disk") {
+      await note.getByTestId("host-alert-more").click();
+      await note.getByTestId("host-alert-mute-hour").click();
+    }
+    await expect(note).toHaveAttribute("data-pressure-kind", "disk");
+    await expect(note).toContainText("저장 공간이 부족해요");
+    await expect(note.getByRole("button")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+
+    const banner = page.getByTestId("host-disconnect-banner");
+    const restarted = server.restart();
+    await expect(banner).toContainText(/에 다시 연결하는 중|연결이 끊겼어요/);
+    await restarted;
+    await page.goto(server.launchUrl);
+    await expect(page.getByTestId("host-resource-bar-view")).toBeVisible();
+    await expect(banner).toHaveCount(0);
+  } finally {
+    await server.stop();
   }
 });

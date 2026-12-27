@@ -8,6 +8,13 @@ pub type WorkflowRunCancelMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::
 
 pub trait RoomDeviceRoster: Send + Sync {
     fn has_room_mobile_sender(&self, valid: &dyn Fn(&str) -> bool) -> bool;
+    fn live_standard_mobile_device_ids(&self) -> HashSet<String> {
+        HashSet::new()
+    }
+    fn sweep_expired_mobile_device_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn record_expired_mobile_device_ids(&self, _ids: Vec<String>) {}
 }
 
 struct NoRoomDevices;

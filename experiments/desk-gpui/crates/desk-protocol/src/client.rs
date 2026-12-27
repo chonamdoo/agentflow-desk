@@ -30,11 +30,15 @@ use crate::sessions::{
     ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
     StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
 };
-use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
+use crate::transcript::{
+    DeleteQueuedMessageResponse, EditQueuedMessageResponse, QueuedMessageRecord,
+    QueuedMessagesResponse, SendMessageResponse, SendNowQueuedMessageResponse, SessionSnapshot,
+    WhenBusy,
+};
 use crate::types::{
-    DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
-    SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, SlashCommand,
-    Snapshot, StartSideChatRequest, StartSideChatResponse,
+    ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
+    Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
+    SlashCommand, Snapshot, StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -1235,6 +1239,71 @@ impl DeskClient {
         self.post_url_json(url, &body).await
     }
 
+    pub async fn list_session_queue(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let url = self.session_url(session_id, "queue")?;
+        let res: QueuedMessagesResponse = self.get_url_json(url).await?;
+        Ok(res.messages)
+    }
+
+    pub async fn edit_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: EditQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn delete_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: DeleteQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn send_now_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<SendNowQueuedMessageResponse, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid)
+            .push("send-now");
+        self.post_url_json(url, &serde_json::json!({})).await
+    }
+
     pub async fn stop_subagent(&self, plan: &crate::SubagentStopPlan) -> Result<(), DeskError> {
         let session = validate_safe_path_segment(&plan.session_id, "session")?;
         if session == "."
@@ -1622,7 +1691,7 @@ impl DeskClient {
         &self,
         project_id: &str,
         cursor: Option<&str>,
-    ) -> Result<(Vec<Session>, Option<String>), DeskError> {
+    ) -> Result<(Vec<ArchivedSession>, Option<String>), DeskError> {
         let project_id = validate_orchestration_project_id(project_id)?;
         let mut url = self.config.http_url("api/projects")?;
         url.path_segments_mut()
@@ -1648,6 +1717,20 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
+        decode_json_response(response).await
+    }
+
+    pub async fn unarchive_session(
+        &self,
+        session_id: &str,
+    ) -> Result<ArchiveSessionResponse, DeskError> {
+        let url = self.session_url(session_id, "unarchive")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
         decode_json_response(response).await
     }
 
@@ -1862,7 +1945,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+    pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),
@@ -2177,12 +2260,12 @@ async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>,
 fn parse_archived_sessions_page(
     mut page: serde_json::Value,
     project_id: &str,
-) -> Result<(Vec<Session>, Option<String>), DeskError> {
+) -> Result<(Vec<ArchivedSession>, Option<String>), DeskError> {
     let rows = page
         .get_mut("sessions")
         .ok_or_else(|| DeskError::Protocol("missing project archive sessions".into()))?;
-    let sessions: Vec<Session> = serde_json::from_value(rows.take())?;
-    if sessions.iter().any(|session| {
+    let sessions: Vec<ArchivedSession> = serde_json::from_value(rows.take())?;
+    if sessions.iter().any(|ArchivedSession { session, .. }| {
         session.project_id.as_deref() != Some(project_id)
             || session.archived_at.as_deref().is_none_or(str::is_empty)
     }) {
@@ -2993,12 +3076,14 @@ mod tests {
         let mut page = json!({
             "sessions": [{
                 "id": "old", "projectId": "p", "role": "pm", "status": "archived",
-                "archivedAt": "2026-12-04T00:00:00Z", "title": "오래된 대화"
+                "archivedAt": "2026-12-04T00:00:00Z", "title": "오래된 대화",
+                "worktreeRemovedAt": "2026-12-05T00:00:00Z"
             }],
             "nextCursor": "2026-12-04T00:00:00+00:00|old"
         });
         let (sessions, cursor) = parse_archived_sessions_page(page.clone(), "p").unwrap();
-        assert_eq!(sessions[0].id, "old");
+        assert_eq!(sessions[0].session.id, "old");
+        assert!(sessions[0].worktree_removed());
         assert_eq!(cursor.as_deref(), Some("2026-12-04T00:00:00+00:00|old"));
         assert!(parse_archived_sessions_page(page.clone(), "other").is_err());
         page["sessions"][0]["archivedAt"] = json!(null);
@@ -3389,6 +3474,8 @@ mod tests {
                 text: Some("hello".to_string()),
                 attachments: Vec::new(),
                 create_worktree: Some(false),
+                work_key: None,
+                issue: None,
             })
             .await
             .unwrap();

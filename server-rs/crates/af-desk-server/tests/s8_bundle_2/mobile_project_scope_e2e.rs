@@ -4451,6 +4451,77 @@ async fn a_binding_preview_names_only_bots_from_the_phone_projects() {
     fx.stop().await;
 }
 
+#[tokio::test]
+async fn binding_save_refusal_hides_foreign_bot_identifiers_from_restricted_phone() {
+    let fx = start_scope_fixture("binding-refusal-scope").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    db.upsert_provider_binding(
+        "bind-shared-open",
+        &json!({"harness": "codex", "model": "model-before", "authMode": "host_cli_login"}),
+    )
+    .expect("create binding");
+    for (bot, project) in [
+        ("bot-save-alpha", "proj-alpha"),
+        ("bot-save-bravosecret", "proj-bravosecret"),
+    ] {
+        db.create_bot_with_actor(
+            &json!({
+                "botId": bot,
+                "slug": bot,
+                "displayName": bot,
+                "projectId": project,
+                "agentHarness": "codex",
+                "bindingId": "bind-shared-open"
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO external_connectors (id, kind, label, transport_mode, state, created_at, updated_at) \
+             VALUES ('conn-open', 'telegram', 'Open', 'polling', 'connected', 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_channel_bindings (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-save-bravosecret', 'conn-open', 'read_only', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed open channel binding");
+
+    let payload = json!({"harness": "codex", "model": "model-after", "authMode": "host_cli_login"});
+    let path = "/api/bots/provider-bindings/bind-shared-open";
+    let (status, answer, raw) =
+        send_json(fx.port, "cds_2616_alpha_std", "PUT", path, Some(&payload)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert_eq!(answer["error"]["code"], "project_forbidden", "{raw}");
+    assert!(
+        !raw.contains("bot-save-bravosecret") && !raw.contains("bravosecret"),
+        "restricted phone must not see foreign bot id in refusal: {raw}"
+    );
+
+    let (status, answer, raw) = send_json(
+        fx.port,
+        "cds_2616_unrestricted",
+        "PUT",
+        path,
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert_eq!(answer["error"]["botId"], "bot-save-bravosecret", "{raw}");
+    assert!(raw.contains("bot-save-bravosecret"), "{raw}");
+
+    let (status, answer, raw) = send_json(fx.port, TEST_TOKEN, "PUT", path, Some(&payload)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert_eq!(answer["error"]["botId"], "bot-save-bravosecret", "{raw}");
+    assert!(raw.contains("bot-save-bravosecret"), "{raw}");
+    fx.stop().await;
+}
+
 async fn assert_a_project_named_like_the_path_word_keeps_the_refusal(
     word: &str,
     body: impl Fn(&Path) -> Value,

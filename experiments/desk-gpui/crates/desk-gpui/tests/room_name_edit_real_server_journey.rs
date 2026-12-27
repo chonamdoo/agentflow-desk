@@ -230,6 +230,21 @@ impl Room {
         let room = reply.get("room").unwrap_or(&reply);
         room["name"].as_str().expect("name").to_string()
     }
+
+    fn turn_seq(&self) -> i64 {
+        let (status, reply) = http_json(
+            &self.address,
+            "GET",
+            &format!("/api/rooms/{}", self.id),
+            None,
+        );
+        assert_eq!(status, 200, "{reply}");
+        let room = reply.get("room").unwrap_or(&reply);
+        room["turnSeq"]
+            .as_i64()
+            .or_else(|| room["turn_seq"].as_i64())
+            .unwrap_or(0)
+    }
 }
 
 fn known_room(app: &DeskApp, cx: &gpui::App, id: &str) -> Option<RoomSummary> {
@@ -259,6 +274,52 @@ impl Editor<'_> {
             })
             .map_err(|err| err.to_string())?;
         draw_window(self.window, self.cx)
+    }
+
+    fn open_named(
+        &mut self,
+        room: &RoomSummary,
+        members: &[&str],
+        name: &str,
+    ) -> Result<(), String> {
+        self.app
+            .update(self.cx, |app, cx| {
+                app.bots_pane.update(cx, |pane, cx| {
+                    pane.choose_room_members(room, members, cx);
+                    pane.type_room_name(name, cx);
+                });
+            })
+            .map_err(|err| err.to_string())?;
+        draw_window(self.window, self.cx)
+    }
+
+    fn retry_save(&mut self, room: &RoomSummary) -> Result<(), String> {
+        self.app
+            .update(self.cx, |app, cx| {
+                app.bots_pane.update(cx, |pane, cx| {
+                    pane.save_room_members(room, cx);
+                });
+            })
+            .map_err(|err| err.to_string())?;
+        draw_window(self.window, self.cx)
+    }
+
+    async fn wait_for_turn_seq(
+        &mut self,
+        id: &str,
+        min_turn_seq: i64,
+    ) -> Result<RoomSummary, String> {
+        let app = self.app.clone();
+        let mut found = None;
+        wait_for(self.cx, "the app to refresh room turn_seq", WAIT, |cx| {
+            found = app
+                .read_with(cx, |app, cx| known_room(app, cx, id))
+                .map_err(|err| err.to_string())?
+                .filter(|room| room.turn_seq >= min_turn_seq);
+            Ok(found.is_some())
+        })
+        .await?;
+        found.ok_or_else(|| "room".to_string())
     }
 
     fn typed_name(&mut self) -> Result<Option<String>, String> {
@@ -336,7 +397,8 @@ async fn renaming(editor: &mut Editor<'_>, room: &Room, known: &RoomSummary) -> 
         room.saved(),
         (ids(&[third, second, first]), first.to_string()),
     )?;
-    editor.save_named(known, &[first, second, third], "   ")?;
+    let current = editor.wait_for_turn_seq(&room.id, room.turn_seq()).await?;
+    editor.save_named(&current, &[first, second, third], "   ")?;
     let (chosen, reason) = editor.settled("empty name").await?;
     same(
         "the list with an empty name",
@@ -349,7 +411,8 @@ async fn renaming(editor: &mut Editor<'_>, room: &Room, known: &RoomSummary) -> 
         room.name().as_str(),
         "출시 팀",
     )?;
-    editor.save_named(known, &[first, third], "배포 팀")?;
+    let current = editor.wait_for_turn_seq(&room.id, room.turn_seq()).await?;
+    editor.save_named(&current, &[first, third], "배포 팀")?;
     same(
         "a name and members",
         editor.settled("rename and members").await?,
@@ -361,7 +424,8 @@ async fn renaming(editor: &mut Editor<'_>, room: &Room, known: &RoomSummary) -> 
         room.saved(),
         (ids(&[first, third]), first.to_string()),
     )?;
-    editor.save_named(known, &[first, "a-bot-that-is-gone"], "거절될 이름")?;
+    let current = editor.wait_for_turn_seq(&room.id, room.turn_seq()).await?;
+    editor.save_named(&current, &[first, "a-bot-that-is-gone"], "거절될 이름")?;
     let (chosen, reason) = editor.settled("refused name").await?;
     same(
         "the list after a refusal",
@@ -378,7 +442,52 @@ async fn renaming(editor: &mut Editor<'_>, room: &Room, known: &RoomSummary) -> 
         editor.typed_name()?,
         Some("거절될 이름".to_string()),
     )?;
-    same("the name after a refusal", room.name().as_str(), "배포 팀")
+    same("the name after a refusal", room.name().as_str(), "배포 팀")?;
+
+    let stale = editor.wait_for_turn_seq(&room.id, room.turn_seq()).await?;
+    let _ = known;
+    editor.open_named(&stale, &[third, first], "충돌 복구 팀")?;
+    let (status, reply) = room.change(json!({"turnSeq": stale.turn_seq, "name": "다른 기기 이름"}));
+    same("external concurrent change", status, 200).map_err(|err| format!("{err} {reply}"))?;
+    let external_seq = room.turn_seq();
+    editor.retry_save(&stale)?;
+    let (chosen, reason) = editor.settled("conflict save").await?;
+    if external_seq > stale.turn_seq {
+        same(
+            "the list after a turn_seq conflict",
+            chosen,
+            Some(ids(&[third, first])),
+        )?;
+        same(
+            "the reason after a turn_seq conflict",
+            reason.as_str(),
+            crate::backend::ROOM_TURN_SEQ_CONFLICT_MESSAGE,
+        )?;
+        same(
+            "the typed name after a turn_seq conflict",
+            editor.typed_name()?,
+            Some("충돌 복구 팀".to_string()),
+        )?;
+        let refreshed = editor.wait_for_turn_seq(&room.id, external_seq).await?;
+        editor.retry_save(&refreshed)?;
+        same(
+            "retry save after conflict",
+            editor.settled("retry after conflict").await?,
+            (None, String::new()),
+        )?;
+    } else {
+        same(
+            "non-incrementing change settled",
+            (chosen, reason),
+            (None, String::new()),
+        )?;
+    }
+    same("the recovered name", room.name().as_str(), "충돌 복구 팀")?;
+    same(
+        "the recovered members",
+        room.saved(),
+        (ids(&[third, first]), first.to_string()),
+    )
 }
 
 async fn run_journey(editor: &mut Editor<'_>, room: &Room) -> Result<(), String> {

@@ -38,6 +38,7 @@ pub enum RealtimeEventScopePolicy {
     PayloadProjectIdNoMobileReadonly(&'static [&'static str]),
     FilterProjectIdList(&'static str),
     SessionBound,
+    ArtifactBound,
     InboxBound,
     AutomationBound,
     QaBound,
@@ -1099,6 +1100,7 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         "af.delegation.updated",
         RealtimeEventScopePolicy::PayloadProjectId(&["/projectId"]),
     ),
+    event_policy("artifact.created", RealtimeEventScopePolicy::ArtifactBound),
     event_policy("session.archived", RealtimeEventScopePolicy::SessionBound),
     event_policy("session.created", RealtimeEventScopePolicy::SessionBound),
     event_policy(
@@ -2222,6 +2224,29 @@ pub fn record_in_scope(
     }
 }
 
+fn check_artifact_bound(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    event_session_id: Option<&str>,
+    payload: &Value,
+) -> Result<bool, DbError> {
+    let project_id = payload_first_project_id(payload, &["/artifact/projectId", "/projectId"]);
+    let session_id = non_empty_pointer(payload, "/artifact/sessionId")
+        .or_else(|| non_empty_pointer(payload, "/sessionId"))
+        .or_else(|| event_session_id.map(str::trim).filter(|s| !s.is_empty()));
+    let in_scope = record_in_scope(db, aliases, scope, project_id, session_id)?;
+    if !in_scope {
+        return Ok(false);
+    }
+    if project_id.is_some()
+        && let Some(sid) = session_id
+    {
+        return Ok(session_binding(db, aliases, scope, sid)? != Binding::Foreign);
+    }
+    Ok(true)
+}
+
 fn check_inbox_bound(
     db: &DeskDb,
     aliases: &Registry,
@@ -2787,6 +2812,14 @@ pub fn filter_persisted_ws_event_for_viewer(
             event.session_id.as_deref(),
             &event.payload,
         ),
+        RealtimeEventScopePolicy::ArtifactBound => check_artifact_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        )
+        .unwrap_or(false),
         RealtimeEventScopePolicy::InboxBound => check_inbox_bound(
             db,
             aliases,
@@ -2964,6 +2997,14 @@ fn filter_ephemeral_ws_event_for_viewer(
             event.session_id.as_deref(),
             &event.payload,
         ),
+        RealtimeEventScopePolicy::ArtifactBound => check_artifact_bound(
+            db,
+            aliases,
+            scope,
+            event.session_id.as_deref(),
+            &event.payload,
+        )
+        .unwrap_or(false),
         RealtimeEventScopePolicy::InboxBound => check_inbox_bound(
             db,
             aliases,

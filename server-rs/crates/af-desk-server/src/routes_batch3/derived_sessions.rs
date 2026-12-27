@@ -316,7 +316,7 @@ fn clip_str(raw: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn session_workdir(session: &SessionRecord) -> PathBuf {
+pub(crate) fn session_workdir(session: &SessionRecord) -> PathBuf {
     session
         .worktree_path
         .as_deref()
@@ -1465,18 +1465,24 @@ async fn run_handoff_or_review(
             &data_dir_derived,
             created,
         );
-        let turn_info = db.append_session_turn_message(
-            &created.id,
-            "messages",
-            &json!({ "text": brief_clone, "from": "codeden" }),
-            TurnOrigin::Host,
-        )?;
         let recorded_provenance = crate::policy_shadow::derived_turn_provenance(
             derived_provenance,
             effective_grant,
             derived_attended,
         );
-        crate::policy_shadow::record_last_turn_provenance_db(db, &created.id, recorded_provenance)?;
+        let last_key = crate::policy_shadow::last_turn_provenance_key(&created.id);
+        let last_val = recorded_provenance.encode();
+        let last_prov = af_desk_db::write_sessions::LastTurnProvenanceWrite {
+            key: &last_key,
+            value: &last_val,
+        };
+        let turn_info = db.append_session_turn_message_with_provenance(
+            &created.id,
+            "messages",
+            &json!({ "text": brief_clone, "from": "codeden" }),
+            TurnOrigin::Host,
+            &last_prov,
+        )?;
         Ok((created, turn_info, recorded_provenance))
     })
     .await;

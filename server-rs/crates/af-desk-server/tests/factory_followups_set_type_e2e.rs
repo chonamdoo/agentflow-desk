@@ -1302,6 +1302,8 @@ async fn archived_project_rejects_factory_writes_with_project_archived() {
     let fake_gh = write_fake_gh(&root, &log_file);
     let (port, data_dir, _srv) = spawn_test_server(&root, &fake_gh);
     let repo = setup_repo_dir(&root, "repo-archived", Some("acme/demo"));
+    fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir .agent-flow");
+    fs::write(repo.join(".agent-flow/VISION.md"), "# Original Vision\n").expect("seed vision");
 
     let (st, created) = http_req(
         port,
@@ -1414,6 +1416,16 @@ async fn archived_project_rejects_factory_writes_with_project_archived() {
             format!("/api/projects/{pid}/factory/lessons/lesson-1"),
             None,
         ),
+        (
+            Method::PUT,
+            format!("/api/projects/{pid}/vision"),
+            Some(json!({ "vision": "# Blocked Update\n", "path": "VISION.md" })),
+        ),
+        (
+            Method::PUT,
+            format!("/api/projects/{pid}/vision"),
+            Some(json!({ "vision": "# Blocked Overwrite\n" })),
+        ),
     ];
 
     for (method, path, body) in cases {
@@ -1457,6 +1469,27 @@ async fn archived_project_rejects_factory_writes_with_project_archived() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], item_id);
     assert_eq!(items[0]["stage"], "queued");
+    assert_eq!(
+        fs::read_to_string(repo.join(".agent-flow/VISION.md")).expect("vision untouched"),
+        "# Original Vision\n"
+    );
+    assert!(!repo.join("VISION.md").exists());
+    for dir in [repo.as_path(), repo.join(".agent-flow").as_path()] {
+        let temps: Vec<_> = fs::read_dir(dir)
+            .expect("read repo dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(".vision.tmp-") || name.starts_with(".vision.backup-")
+            })
+            .collect();
+        assert!(
+            temps.is_empty(),
+            "temp file leaked in {}: {temps:?}",
+            dir.display()
+        );
+    }
 }
 
 #[tokio::test]

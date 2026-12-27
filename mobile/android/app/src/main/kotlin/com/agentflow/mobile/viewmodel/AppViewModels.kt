@@ -318,6 +318,8 @@ class HomeViewModel internal constructor(
                         errorMessage = null,
                         authExpired = false,
                         connectionLost = false,
+                        failedLoads = 0,
+                        reconnectRequested = false,
                     )
                     onClearAlerts()
                     return@collect
@@ -362,10 +364,12 @@ class HomeViewModel internal constructor(
         val reduction = HomeReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
         reduction.effects.forEach { effectChannel.trySend(it) }
-        if (intent == HomeUiIntent.Refresh) {
+        if (intent == HomeUiIntent.Refresh || intent == HomeUiIntent.Reconnect) {
             refresh()
         }
     }
+
+    fun reconnect() = dispatch(HomeUiIntent.Reconnect)
 
     fun selectFilter(filter: BoardFilter) = dispatch(HomeUiIntent.SelectFilter(filter))
 
@@ -3856,7 +3860,13 @@ class SettingsViewModel @Inject constructor(
         loadJob?.cancel(); val gen = ++loadGeneration; val conn = connectionEpoch
         mutableAccountFailover.update { it.copy(isLoading = true, errorMessage = null) }
         loadJob = viewModelScope.launch {
-            accountFailoverRepository.load()
+            val result = try {
+                accountFailoverRepository.load()
+            } catch (cancelled: CancellationException) {
+                if (gen == loadGeneration && conn == connectionEpoch) publishFailoverState(false, null)
+                throw cancelled
+            }
+            result
                 .onSuccess { loaded ->
                     if (gen != loadGeneration || conn != connectionEpoch) return@onSuccess
                     failoverSnapshot = loaded.copy(policies = persistentMapOf())

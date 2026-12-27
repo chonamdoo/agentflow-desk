@@ -1,8 +1,10 @@
 pub(crate) mod recall;
+mod restore;
 use crate::theme::{component_size, dim};
 use crate::ui_components::{render_fill_row, render_wrap_row_tight_clamped};
+pub(crate) use restore::archived_entry;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -561,11 +563,32 @@ struct Directory {
     pick: Option<DirectoryPick>,
     load: Option<Task<()>>,
     load_error: Option<&'static str>,
+    restore: Option<restore::DirectoryRestore>,
 }
 
 impl Directory {
     fn entry(&self, index: usize) -> Option<&DirectoryEntry> {
         self.entries.get(*self.matches.get(index)?)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn lines(&self) -> Vec<String> {
+        (0..self.matches.len())
+            .filter_map(|ix| self.entry(ix))
+            .map(|entry| {
+                let detail = self.refusal(&entry.id).unwrap_or(&entry.detail);
+                format!("{} | {detail}", entry.title)
+            })
+            .chain(self.restored().map(str::to_string))
+            .collect()
+    }
+
+    fn refusal(&self, id: &str) -> Option<&'static str> {
+        self.restore.as_ref()?.refusal(id)
+    }
+
+    fn restored(&self) -> Option<&str> {
+        self.restore.as_ref()?.restored()
     }
 }
 
@@ -600,6 +623,7 @@ pub struct GlobalSearchModal {
     gen_state: SearchGenState,
     debounce_task: Option<Task<()>>,
     directory: Option<Directory>,
+    restoring_sessions: HashSet<String>,
     callbacks: GlobalSearchCallbacks,
     pub click_probe: Option<GlobalSearchClickProbe>,
 }
@@ -635,6 +659,7 @@ impl GlobalSearchModal {
             gen_state: SearchGenState::new(),
             debounce_task: None,
             directory: None,
+            restoring_sessions: HashSet::new(),
             callbacks,
             recall: Default::default(),
             memory_change_pending: false,
@@ -660,6 +685,7 @@ impl GlobalSearchModal {
             pick,
             load: None,
             load_error: None,
+            restore: None,
         });
         cx.notify();
     }
@@ -694,6 +720,11 @@ impl GlobalSearchModal {
     #[cfg(feature = "test-support")]
     pub(crate) fn directory_count(&self) -> Option<usize> {
         self.directory.as_ref().map(|d| d.matches.len())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn directory_lines(&self) -> Vec<String> {
+        self.directory.iter().flat_map(Directory::lines).collect()
     }
 
     #[cfg(feature = "test-support")]
@@ -885,6 +916,7 @@ impl GlobalSearchModal {
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
         self.recall = Default::default();
         self.leave_directory();
+        self.restoring_sessions.clear();
         self.gen_state.reset_connection();
         self.clear_search_state();
         self.query_buffer.clear();
@@ -1437,12 +1469,22 @@ impl GlobalSearchModal {
                     format!("{} · {count}개", directory.title)
                 },
             );
+        let restored = directory
+            .restored()
+            .map(|text| restore::render_restored_note(text.to_string(), palette));
+        let heading = div()
+            .w_full()
+            .flex_shrink_0()
+            .child(heading)
+            .children(restored);
         let body = div().flex_1().min_h_0().w_full().overflow_hidden();
         let body = if count == 0 {
             let message = if directory.load.is_some() {
                 "보관한 대화를 불러오는 중입니다."
             } else if let Some(error) = directory.load_error {
                 error
+            } else if directory.entries.is_empty() && directory.restore.is_some() {
+                "보관한 대화가 없어요."
             } else if directory.entries.is_empty() {
                 "표시할 항목이 없습니다."
             } else {
@@ -1461,10 +1503,18 @@ impl GlobalSearchModal {
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let mut rows = Vec::with_capacity(range.len());
                         for ix in range {
-                            let Some(entry) = this.directory.as_ref().and_then(|d| d.entry(ix))
+                            let Some((directory, entry)) = this
+                                .directory
+                                .as_ref()
+                                .and_then(|d| d.entry(ix).map(|entry| (d, entry)))
                             else {
                                 continue;
                             };
+                            let refusal = directory.refusal(&entry.id);
+                            let actions = directory
+                                .restore
+                                .as_ref()
+                                .map(|_| this.render_restore_actions(ix, &entry.id, palette, cx));
                             let id = entry.id.clone();
                             let selected = ix == this.selected_index;
                             rows.push(
@@ -1475,8 +1525,8 @@ impl GlobalSearchModal {
                                     .px(px(space::S4U))
                                     .py(px(space::S2U))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(space::S1U))
+                                    .items_center()
+                                    .gap(px(space::S3U))
                                     .bg(if selected {
                                         rgb(palette.s2)
                                     } else {
@@ -1495,19 +1545,35 @@ impl GlobalSearchModal {
                                     }))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(type_scale::BODY))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg))
-                                            .child(directory_label(&entry.title)),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(space::S1U))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::BODY))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(directory_label(&entry.title)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .text_color(rgb(if refusal.is_some() {
+                                                        palette.failed
+                                                    } else {
+                                                        palette.fg2
+                                                    }))
+                                                    .child(refusal.map_or_else(
+                                                        || entry.detail.clone(),
+                                                        str::to_string,
+                                                    )),
+                                            ),
                                     )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(entry.detail.clone()),
-                                    ),
+                                    .children(actions),
                             );
                         }
                         rows
@@ -2709,6 +2775,7 @@ impl Render for GlobalSearchModal {
             } else {
                 map.remove("global-search-load-more");
             }
+            self.probe_restore_actions(&mut map, cx);
         }
 
         let card = if let Some(directory) = &self.directory {

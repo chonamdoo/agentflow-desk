@@ -353,11 +353,18 @@ pub fn strip_client_policy_start_meta(body: &mut Value) {
 }
 
 fn is_legacy_row_before_actor_tracking(db: &DeskDb, row_created_ms: Option<i64>) -> bool {
+    is_legacy_row_before_actor_tracking_with(AutonomyLookup::Db(db), row_created_ms)
+}
+
+fn is_legacy_row_before_actor_tracking_with(
+    lookup: AutonomyLookup<'_>,
+    row_created_ms: Option<i64>,
+) -> bool {
     let Some(created_ms) = row_created_ms else {
         return false;
     };
     let tracking_since =
-        match db.get_policy_flag(af_desk_db::write::POLICY_ACTOR_TRACKING_SINCE_KEY) {
+        match lookup.get_policy_flag(af_desk_db::write::POLICY_ACTOR_TRACKING_SINCE_KEY) {
             Ok(Some(raw)) => raw.trim().parse::<i64>().ok(),
             Ok(None) | Err(_) => return false,
         };
@@ -365,17 +372,22 @@ fn is_legacy_row_before_actor_tracking(db: &DeskDb, row_created_ms: Option<i64>)
 }
 
 pub fn automation_stored_elevation_grant(db: &DeskDb, automation_id: &str) -> ElevationGrant {
+    automation_stored_elevation_grant_with(AutonomyLookup::Db(db), automation_id)
+}
+
+fn automation_stored_elevation_grant_with(
+    lookup: AutonomyLookup<'_>,
+    automation_id: &str,
+) -> ElevationGrant {
     let key = format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{automation_id}");
-    match db.get_policy_flag(&key) {
+    match lookup.get_policy_flag(&key) {
         Ok(Some(actor)) => elevation_grant_for_actor(&actor),
         Ok(None) => {
-            let created_ms = db
+            let created_ms = lookup
                 .get_automation_created_at(automation_id)
-                .ok()
-                .flatten()
                 .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
                 .map(|dt| dt.timestamp_millis());
-            if is_legacy_row_before_actor_tracking(db, created_ms) {
+            if is_legacy_row_before_actor_tracking_with(lookup, created_ms) {
                 ElevationGrant::Owner
             } else {
                 ElevationGrant::Absent
@@ -513,10 +525,18 @@ pub fn take_queued_turn_provenance_db(
     raw.as_deref().and_then(TurnProvenance::decode)
 }
 
+pub fn verified_sender_device(
+    device: Option<&crate::auth::VerifiedMobileDevice>,
+) -> Option<af_desk_db::held_queue::VerifiedSenderDevice> {
+    device.map(|device| af_desk_db::held_queue::VerifiedSenderDevice {
+        device_id: device.session_id.clone(),
+        device_name: Some(device.label.clone()),
+    })
+}
+
 pub fn clear_queued_turn_provenance_db(db: &DeskDb, session_id: &str) {
-    let prefix = format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:");
-    if let Err(err) = db.delete_policy_flags_by_prefix(&prefix) {
-        eprintln!("policy_shadow: failed to clear queued turn provenance '{prefix}': {err}");
+    if let Err(err) = db.clear_non_held_queued_turn_provenance(session_id) {
+        eprintln!("policy_shadow: failed to clear queued turn provenance '{session_id}': {err}");
     }
 }
 
@@ -527,6 +547,10 @@ pub fn record_last_turn_provenance_db(
 ) -> Result<(), DbError> {
     let key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
     db.set_policy_flag(&key, &provenance.encode())
+}
+
+pub fn queued_turn_provenance_key(session_id: &str, turn_id: &str) -> String {
+    format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}")
 }
 
 pub fn last_turn_provenance_key(session_id: &str) -> String {
@@ -665,15 +689,22 @@ pub fn clear_room_turn_grants_db(db: &DeskDb, room_id: &str) {
 }
 
 pub fn is_unattended_session_on_db(db: &DeskDb, session: &SessionRecord) -> bool {
+    is_unattended_session_with(AutonomyLookup::Db(db), session)
+}
+
+fn is_unattended_session_with(lookup: AutonomyLookup<'_>, session: &SessionRecord) -> bool {
     crate::session_runner::is_unattended_session(session)
-        || match db.find_automation_id_for_session(&session.id) {
+        || match lookup.find_automation_id_for_session(&session.id) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => true,
         }
 }
 
-fn automation_id_for_session_on_db(db: &DeskDb, session: &SessionRecord) -> Option<String> {
+fn automation_id_for_session_with(
+    lookup: AutonomyLookup<'_>,
+    session: &SessionRecord,
+) -> Option<String> {
     session
         .started_by
         .get("automationId")
@@ -683,7 +714,8 @@ fn automation_id_for_session_on_db(db: &DeskDb, session: &SessionRecord) -> Opti
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            db.find_automation_id_for_session(&session.id)
+            lookup
+                .find_automation_id_for_session(&session.id)
                 .ok()
                 .flatten()
         })
@@ -691,6 +723,13 @@ fn automation_id_for_session_on_db(db: &DeskDb, session: &SessionRecord) -> Opti
 
 pub fn session_stored_elevation_grant_on_db(
     db: &DeskDb,
+    session: &SessionRecord,
+) -> ElevationGrant {
+    session_stored_elevation_grant_with(AutonomyLookup::Db(db), session)
+}
+
+fn session_stored_elevation_grant_with(
+    lookup: AutonomyLookup<'_>,
     session: &SessionRecord,
 ) -> ElevationGrant {
     if let Some(raw_val) = session
@@ -701,8 +740,8 @@ pub fn session_stored_elevation_grant_on_db(
     {
         return elevation_grant_from_str(raw_val.as_str()).unwrap_or(ElevationGrant::Absent);
     }
-    if let Some(auto_id) = automation_id_for_session_on_db(db, session) {
-        return automation_stored_elevation_grant(db, &auto_id);
+    if let Some(auto_id) = automation_id_for_session_with(lookup, session) {
+        return automation_stored_elevation_grant_with(lookup, &auto_id);
     }
     if crate::session_runner::is_unattended_session(session) {
         ElevationGrant::Absent
@@ -752,12 +791,8 @@ fn forked_from_session_id_of(session: &SessionRecord) -> Option<&str> {
     }
 }
 
-fn forked_from_session_id_on_db(db: &DeskDb, session: &SessionRecord) -> Option<String> {
-    if let Some(id) = forked_from_session_id_of(session) {
-        return Some(id.to_string());
-    }
-    let raw = db.get_session_raw_forked_from(&session.id).ok().flatten()?;
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+fn parse_raw_forked_from_id(raw: &str) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
         match parsed {
             Value::String(s) => {
                 let trimmed = s.trim();
@@ -773,17 +808,29 @@ fn forked_from_session_id_on_db(db: &DeskDb, session: &SessionRecord) -> Option<
             _ => None,
         }
     } else {
-        Some(raw)
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 
-fn effective_parent_session_id_of(
-    db: &DeskDb,
+fn forked_from_session_id_with(
+    lookup: AutonomyLookup<'_>,
+    session: &SessionRecord,
+) -> Option<String> {
+    if let Some(id) = forked_from_session_id_of(session) {
+        return Some(id.to_string());
+    }
+    let raw = lookup.get_session_raw_forked_from(&session.id)?;
+    parse_raw_forked_from_id(&raw)
+}
+
+fn effective_parent_session_id_with(
+    lookup: AutonomyLookup<'_>,
     session: &SessionRecord,
     grant: ElevationGrant,
 ) -> Option<String> {
     let pid = parent_session_id_of(session)?;
-    let fork_src = forked_from_session_id_on_db(db, session);
+    let fork_src = forked_from_session_id_with(lookup, session);
     if grant == ElevationGrant::Owner && fork_src.as_deref() == Some(pid) {
         None
     } else {
@@ -814,6 +861,14 @@ pub fn resolve_parent_cap_by_id(
     settings: &Value,
     parent_id: Option<&str>,
 ) -> AutonomyLevel {
+    resolve_parent_cap_by_id_with(AutonomyLookup::Db(db), settings, parent_id)
+}
+
+fn resolve_parent_cap_by_id_with(
+    lookup: AutonomyLookup<'_>,
+    settings: &Value,
+    parent_id: Option<&str>,
+) -> AutonomyLevel {
     let mut visited = std::collections::HashSet::new();
     let mut current_id = parent_id.map(ToString::to_string);
     let mut cap = AutonomyLevel::Full;
@@ -824,12 +879,22 @@ pub fn resolve_parent_cap_by_id(
         if !visited.insert(pid.clone()) {
             break;
         }
-        let Ok(parent) = db.get_session_for_permission_cap(&pid) else {
+        let Some(parent) = lookup.get_session_for_permission_cap(&pid) else {
             return AutonomyLevel::ReadOnly;
         };
-        let parent_req =
-            crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, &parent);
-        let parent_grant = session_stored_elevation_grant_on_db(db, &parent);
+        let parent_project = match parent.project_id.as_deref() {
+            Some(project_id) => match lookup.get_project(project_id) {
+                Ok(project) => project,
+                Err(()) => return AutonomyLevel::ReadOnly,
+            },
+            None => None,
+        };
+        let parent_req = crate::session_runner::resolve_raw_session_autonomy_with(
+            parent_project.as_ref(),
+            settings,
+            &parent,
+        );
+        let parent_grant = session_stored_elevation_grant_with(lookup, &parent);
         let parent_input = AutonomyInput {
             requested: AutonomyLevel::from_str_lossy(Some(&parent_req))
                 .unwrap_or(AutonomyLevel::WorkspaceAuto),
@@ -842,7 +907,7 @@ pub fn resolve_parent_cap_by_id(
             ),
             parent_cap: AutonomyLevel::Full,
             grant: parent_grant,
-            attended: !is_unattended_session_on_db(db, &parent),
+            attended: !is_unattended_session_with(lookup, &parent),
             is_blackbox: is_blackbox_session_fields(
                 &parent.role,
                 parent.start_meta.as_ref(),
@@ -853,23 +918,27 @@ pub fn resolve_parent_cap_by_id(
         };
         let (parent_eff, _) = effective_autonomy(&parent_input);
         cap = cap.min(parent_eff);
-        current_id = effective_parent_session_id_of(db, &parent, parent_grant);
+        current_id = effective_parent_session_id_with(lookup, &parent, parent_grant);
     }
     cap
 }
 
-fn resolve_parent_cap_for_session(
-    db: &DeskDb,
+fn resolve_parent_cap_for_session_with(
+    lookup: AutonomyLookup<'_>,
     settings: &Value,
     session: &SessionRecord,
     grant: ElevationGrant,
 ) -> AutonomyLevel {
-    let eff_pid = effective_parent_session_id_of(db, session, grant);
-    let mut cap = resolve_parent_cap_by_id(db, settings, eff_pid.as_deref());
+    let eff_pid = effective_parent_session_id_with(lookup, session, grant);
+    let mut cap = resolve_parent_cap_by_id_with(lookup, settings, eff_pid.as_deref());
     if grant != ElevationGrant::Owner
-        && let Some(fork_src_id) = forked_from_session_id_on_db(db, session)
+        && let Some(fork_src_id) = forked_from_session_id_with(lookup, session)
     {
-        cap = cap.min(resolve_parent_cap_by_id(db, settings, Some(&fork_src_id)));
+        cap = cap.min(resolve_parent_cap_by_id_with(
+            lookup,
+            settings,
+            Some(&fork_src_id),
+        ));
     }
     cap
 }
@@ -1022,6 +1091,304 @@ pub fn build_side_chat_autonomy_input(
     input
 }
 
+#[derive(Clone, Copy)]
+enum AutonomyLookup<'a> {
+    Db(&'a DeskDb),
+    Cache(&'a SessionAutonomyCache),
+}
+
+impl AutonomyLookup<'_> {
+    fn get_project(&self, id: &str) -> Result<Option<af_desk_db::ProjectRecord>, ()> {
+        match self {
+            Self::Db(db) => match db.get_project(id) {
+                Ok(project) => Ok(Some(project)),
+                Err(DbError::NotFound { .. }) => Ok(None),
+                Err(_) => Err(()),
+            },
+            Self::Cache(cache) => {
+                if cache.projects_load_failed {
+                    Err(())
+                } else {
+                    Ok(cache.projects.get(id).cloned())
+                }
+            }
+        }
+    }
+
+    fn find_automation_id_for_session(&self, sid: &str) -> Result<Option<String>, ()> {
+        match self {
+            Self::Db(db) => db.find_automation_id_for_session(sid).map_err(|_| ()),
+            Self::Cache(cache) => {
+                if cache.automation_lookup_failed {
+                    Err(())
+                } else {
+                    Ok(cache.automation_ids.get(sid).cloned())
+                }
+            }
+        }
+    }
+
+    fn get_policy_flag(&self, key: &str) -> Result<Option<String>, ()> {
+        match self {
+            Self::Db(db) => db.get_policy_flag(key).map_err(|_| ()),
+            Self::Cache(cache) => {
+                if cache.policy_flag_lookup_failed {
+                    Err(())
+                } else {
+                    Ok(cache.policy_flags.get(key).cloned())
+                }
+            }
+        }
+    }
+
+    fn get_automation_created_at(&self, automation_id: &str) -> Option<String> {
+        match self {
+            Self::Db(db) => db.get_automation_created_at(automation_id).ok().flatten(),
+            Self::Cache(cache) => cache.automation_created_at.get(automation_id).cloned(),
+        }
+    }
+
+    fn get_session_raw_forked_from(&self, sid: &str) -> Option<String> {
+        match self {
+            Self::Db(db) => db.get_session_raw_forked_from(sid).ok().flatten(),
+            Self::Cache(cache) => cache.raw_forked_from.get(sid).cloned(),
+        }
+    }
+
+    fn get_session_for_permission_cap(&self, sid: &str) -> Option<SessionRecord> {
+        match self {
+            Self::Db(db) => db.get_session_for_permission_cap(sid).ok(),
+            Self::Cache(cache) => cache.cap_sessions.get(sid).cloned(),
+        }
+    }
+
+    fn running_auto_turn_origin_autonomy(&self, sid: &str) -> Result<Option<String>, ()> {
+        match self {
+            Self::Db(db) => db.running_auto_turn_origin_autonomy(sid).map_err(|_| ()),
+            Self::Cache(cache) => {
+                if cache.auto_origin_lookup_failed {
+                    Err(())
+                } else {
+                    Ok(cache.running_auto_origins.get(sid).cloned())
+                }
+            }
+        }
+    }
+
+    fn running_turn_id(&self, sid: &str) -> Result<Option<String>, ()> {
+        match self {
+            Self::Db(db) => db
+                .list_running_turn_ids_for_sessions(&[sid.to_string()])
+                .map(|rows| rows.into_iter().next().map(|(_, tid)| tid))
+                .map_err(|_| ()),
+            Self::Cache(cache) => {
+                if cache.running_turn_lookup_failed {
+                    Err(())
+                } else {
+                    Ok(cache.running_turn_ids.get(sid).cloned())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionAutonomyCache {
+    projects: std::collections::HashMap<String, af_desk_db::ProjectRecord>,
+    automation_ids: std::collections::HashMap<String, String>,
+    policy_flags: std::collections::HashMap<String, String>,
+    automation_created_at: std::collections::HashMap<String, String>,
+    raw_forked_from: std::collections::HashMap<String, String>,
+    cap_sessions: std::collections::HashMap<String, SessionRecord>,
+    running_auto_origins: std::collections::HashMap<String, String>,
+    running_turn_ids: std::collections::HashMap<String, String>,
+    projects_load_failed: bool,
+    parent_lookup_failed: bool,
+    automation_lookup_failed: bool,
+    policy_flag_lookup_failed: bool,
+    auto_origin_lookup_failed: bool,
+    running_turn_lookup_failed: bool,
+}
+
+impl SessionAutonomyCache {
+    fn has_lookup_failure(&self) -> bool {
+        self.projects_load_failed
+            || self.parent_lookup_failed
+            || self.automation_lookup_failed
+            || self.policy_flag_lookup_failed
+            || self.auto_origin_lookup_failed
+            || self.running_turn_lookup_failed
+    }
+
+    fn load(db: &DeskDb, sessions: &[SessionRecord]) -> Self {
+        let mut cache = Self::default();
+        if sessions.is_empty() {
+            return cache;
+        }
+        match db.list_projects(true) {
+            Ok(projects) => {
+                for project in projects {
+                    cache.projects.insert(project.id.clone(), project);
+                }
+            }
+            Err(_) => {
+                cache.projects_load_failed = true;
+            }
+        }
+        let mut root_ids: Vec<String> = Vec::with_capacity(sessions.len());
+        let mut seen_sids = std::collections::HashSet::new();
+        for session in sessions {
+            if seen_sids.insert(session.id.clone()) {
+                root_ids.push(session.id.clone());
+            }
+        }
+        let mut frontier: Vec<SessionRecord> = sessions.to_vec();
+        let mut loaded_cap_ids = std::collections::HashSet::new();
+        let mut loaded_raw_ids = std::collections::HashSet::new();
+        for _ in 0..=MAX_PARENT_SESSION_HOPS {
+            let need_raw: Vec<String> = frontier
+                .iter()
+                .filter(|s| forked_from_session_id_of(s).is_none())
+                .map(|s| s.id.clone())
+                .filter(|id| loaded_raw_ids.insert(id.clone()))
+                .collect();
+            if !need_raw.is_empty() {
+                match db.list_raw_forked_from(&need_raw) {
+                    Ok(rows) => {
+                        for (sid, raw) in rows {
+                            cache.raw_forked_from.insert(sid, raw);
+                        }
+                    }
+                    Err(_) => {
+                        cache.parent_lookup_failed = true;
+                    }
+                }
+            }
+            let mut next_ids: Vec<String> = Vec::new();
+            for session in &frontier {
+                if let Some(pid) = parent_session_id_of(session)
+                    && loaded_cap_ids.insert(pid.to_string())
+                {
+                    next_ids.push(pid.to_string());
+                }
+                let fork_id = forked_from_session_id_of(session)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        cache
+                            .raw_forked_from
+                            .get(&session.id)
+                            .and_then(|raw| parse_raw_forked_from_id(raw))
+                    });
+                if let Some(fid) = fork_id
+                    && loaded_cap_ids.insert(fid.clone())
+                {
+                    next_ids.push(fid);
+                }
+            }
+            if next_ids.is_empty() {
+                break;
+            }
+            let parents = match db.list_sessions_for_permission_cap(&next_ids) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    cache.parent_lookup_failed = true;
+                    break;
+                }
+            };
+            for parent in &parents {
+                cache.cap_sessions.insert(parent.id.clone(), parent.clone());
+            }
+            frontier = parents;
+        }
+        let mut all_auto_check_ids = root_ids.clone();
+        for sid in cache.cap_sessions.keys() {
+            if seen_sids.insert(sid.clone()) {
+                all_auto_check_ids.push(sid.clone());
+            }
+        }
+        match db.list_automation_ids_for_sessions(&all_auto_check_ids) {
+            Ok(rows) => {
+                for (sid, auto_id) in rows {
+                    cache.automation_ids.insert(sid, auto_id);
+                }
+            }
+            Err(_) => {
+                cache.automation_lookup_failed = true;
+            }
+        }
+        let mut auto_id_set = std::collections::HashSet::new();
+        for session in sessions.iter().chain(cache.cap_sessions.values()) {
+            let from_started_by = session
+                .started_by
+                .get("automationId")
+                .or_else(|| session.started_by.get("automation_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(auto_id) =
+                from_started_by.or_else(|| cache.automation_ids.get(&session.id).cloned())
+            {
+                auto_id_set.insert(auto_id);
+            }
+        }
+        let auto_ids: Vec<String> = auto_id_set.into_iter().collect();
+        match db.list_running_turn_ids_for_sessions(&root_ids) {
+            Ok(rows) => {
+                for (sid, turn_id) in rows {
+                    cache.running_turn_ids.insert(sid, turn_id);
+                }
+            }
+            Err(_) => {
+                cache.running_turn_lookup_failed = true;
+            }
+        }
+        let mut flag_keys: Vec<String> =
+            Vec::with_capacity(auto_ids.len() + cache.running_turn_ids.len() * 2 + 1);
+        flag_keys.push(af_desk_db::write::POLICY_ACTOR_TRACKING_SINCE_KEY.to_string());
+        for auto_id in &auto_ids {
+            flag_keys.push(format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{auto_id}"));
+        }
+        for (sid, turn_id) in &cache.running_turn_ids {
+            flag_keys.push(format!("{TURN_SENDER_PREFIX}{sid}:{turn_id}"));
+            flag_keys.push(format!("{LAST_TURN_PROVENANCE_PREFIX}{sid}"));
+        }
+        match db.list_policy_flags_by_keys(&flag_keys) {
+            Ok(rows) => {
+                for (k, v) in rows {
+                    cache.policy_flags.insert(k, v);
+                }
+            }
+            Err(_) => {
+                cache.policy_flag_lookup_failed = true;
+            }
+        }
+        if !auto_ids.is_empty() {
+            match db.list_automation_created_at(&auto_ids) {
+                Ok(rows) => {
+                    for (id, created_at) in rows {
+                        cache.automation_created_at.insert(id, created_at);
+                    }
+                }
+                Err(_) => {
+                    cache.automation_lookup_failed = true;
+                }
+            }
+        }
+        match db.list_running_auto_turn_origins(&root_ids) {
+            Ok(rows) => {
+                for (sid, origin) in rows {
+                    cache.running_auto_origins.insert(sid, origin);
+                }
+            }
+            Err(_) => {
+                cache.auto_origin_lookup_failed = true;
+            }
+        }
+        cache
+    }
+}
+
 pub fn build_session_autonomy_input(
     db: &DeskDb,
     settings: &Value,
@@ -1030,21 +1397,39 @@ pub fn build_session_autonomy_input(
     effective_model: Option<&str>,
     turn_provenance: Option<TurnProvenance>,
 ) -> AutonomyInput {
-    let stored_grant = session_stored_elevation_grant_on_db(db, session);
+    build_session_autonomy_input_with(
+        AutonomyLookup::Db(db),
+        settings,
+        session,
+        requested_raw,
+        effective_model,
+        turn_provenance,
+    )
+}
+
+fn build_session_autonomy_input_with(
+    lookup: AutonomyLookup<'_>,
+    settings: &Value,
+    session: &SessionRecord,
+    requested_raw: &str,
+    effective_model: Option<&str>,
+    turn_provenance: Option<TurnProvenance>,
+) -> AutonomyInput {
+    let stored_grant = session_stored_elevation_grant_with(lookup, session);
     let grant = match turn_provenance {
         Some(tp) => narrow_elevation_grant(stored_grant, tp.grant),
         None => stored_grant,
     };
     let attended = match turn_provenance {
         Some(tp) => tp.attended,
-        None => !is_unattended_session_on_db(db, session),
+        None => !is_unattended_session_with(lookup, session),
     };
     let shape_cap = session_shape_cap(
         &session.role,
         session.plan_mode,
         session.forked_from.as_ref(),
     );
-    let parent_cap = resolve_parent_cap_for_session(db, settings, session, grant);
+    let parent_cap = resolve_parent_cap_for_session_with(lookup, settings, session, grant);
     let model_for_bb = effective_model
         .and_then(|m| normalize_requested_model(Some(m)))
         .or_else(|| normalize_requested_model(session.model.as_deref()));
@@ -1057,7 +1442,7 @@ pub fn build_session_autonomy_input(
     );
     let requested =
         AutonomyLevel::from_str_lossy(Some(requested_raw)).unwrap_or(AutonomyLevel::WorkspaceAuto);
-    let requested = match db.running_auto_turn_origin_autonomy(&session.id) {
+    let requested = match lookup.running_auto_turn_origin_autonomy(&session.id) {
         Ok(None) => requested,
         Ok(Some(origin)) => {
             let cap = crate::completion_checks::parse_autonomy_level_fail_closed(&origin);
@@ -1088,9 +1473,36 @@ pub fn evaluate_session_autonomy_on_db(
     effective_model: Option<&str>,
     turn_provenance: Option<TurnProvenance>,
 ) -> (AutonomyLevel, ApprovalAskPolicy) {
-    let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, settings, session);
-    let input = build_session_autonomy_input(
-        db,
+    evaluate_session_autonomy_with(
+        AutonomyLookup::Db(db),
+        settings,
+        session,
+        effective_model,
+        turn_provenance,
+    )
+}
+
+fn evaluate_session_autonomy_with(
+    lookup: AutonomyLookup<'_>,
+    settings: &Value,
+    session: &SessionRecord,
+    effective_model: Option<&str>,
+    turn_provenance: Option<TurnProvenance>,
+) -> (AutonomyLevel, ApprovalAskPolicy) {
+    let project = match session.project_id.as_deref() {
+        Some(pid) => match lookup.get_project(pid) {
+            Ok(project) => project,
+            Err(()) => return (AutonomyLevel::ReadOnly, ApprovalAskPolicy::Reject),
+        },
+        None => None,
+    };
+    let raw = crate::session_runner::resolve_raw_session_autonomy_with(
+        project.as_ref(),
+        settings,
+        session,
+    );
+    let input = build_session_autonomy_input_with(
+        lookup,
         settings,
         session,
         &raw,
@@ -1098,6 +1510,210 @@ pub fn evaluate_session_autonomy_on_db(
         turn_provenance,
     );
     effective_autonomy(&input)
+}
+
+fn load_settings_for_effective_autonomy(data_dir: &Path) -> Option<Value> {
+    af_desk_db::settings::try_read_settings_json(data_dir).ok()
+}
+
+fn resolve_running_turn_provenance_with(
+    lookup: AutonomyLookup<'_>,
+    session_id: &str,
+) -> Option<TurnProvenance> {
+    let turn_id = match lookup.running_turn_id(session_id) {
+        Ok(Some(tid)) => tid,
+        Ok(None) => return None,
+        Err(()) => return Some(TurnProvenance::narrowest()),
+    };
+    let sender_key = format!("{TURN_SENDER_PREFIX}{session_id}:{turn_id}");
+    let sender = match lookup.get_policy_flag(&sender_key) {
+        Ok(Some(raw)) => {
+            Some(TurnProvenance::decode(&raw).unwrap_or_else(TurnProvenance::narrowest))
+        }
+        Ok(None) => None,
+        Err(()) => return Some(TurnProvenance::narrowest()),
+    };
+    let last_key = format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}");
+    let last = match lookup.get_policy_flag(&last_key) {
+        Ok(Some(raw)) => {
+            Some(TurnProvenance::decode(&raw).unwrap_or_else(TurnProvenance::narrowest))
+        }
+        Ok(None) => None,
+        Err(()) => return Some(TurnProvenance::narrowest()),
+    };
+    match (sender, last) {
+        (Some(s), Some(l)) => Some(narrow_turn_provenance(s, l)),
+        (Some(s), None) => Some(s),
+        (None, Some(l)) => Some(l),
+        (None, None) => Some(TurnProvenance::narrowest()),
+    }
+}
+
+pub fn populate_session_effective_autonomy_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &mut SessionRecord,
+) {
+    let Some(settings) = load_settings_for_effective_autonomy(data_dir) else {
+        session.effective_autonomy = Some(AutonomyLevel::ReadOnly.as_str().to_string());
+        return;
+    };
+    let turn_prov = resolve_running_turn_provenance_with(AutonomyLookup::Db(db), &session.id);
+    let (autonomy, _) = evaluate_session_autonomy_on_db(db, &settings, session, None, turn_prov);
+    session.effective_autonomy = Some(autonomy.as_str().to_string());
+}
+
+pub fn populate_sessions_effective_autonomy_with_settings(
+    db: &DeskDb,
+    settings: &Value,
+    sessions: &mut [SessionRecord],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    let cache = SessionAutonomyCache::load(db, sessions);
+    let lookup = AutonomyLookup::Cache(&cache);
+    for session in sessions {
+        let turn_prov = resolve_running_turn_provenance_with(lookup, &session.id);
+        let (autonomy, _) =
+            evaluate_session_autonomy_with(lookup, settings, session, None, turn_prov);
+        session.effective_autonomy = Some(autonomy.as_str().to_string());
+    }
+}
+
+pub fn populate_sessions_effective_autonomy_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    sessions: &mut [SessionRecord],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    let Some(settings) = load_settings_for_effective_autonomy(data_dir) else {
+        for session in sessions {
+            session.effective_autonomy = Some(AutonomyLevel::ReadOnly.as_str().to_string());
+        }
+        return;
+    };
+    populate_sessions_effective_autonomy_with_settings(db, &settings, sessions);
+}
+
+fn set_event_effective_autonomy(event: &mut af_desk_db::models::EventRecord, level: &str) {
+    if let Some(obj) = event
+        .payload
+        .get_mut("session")
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert(
+            "effectiveAutonomy".to_string(),
+            Value::String(level.to_string()),
+        );
+    }
+}
+
+pub fn enrich_session_events_effective_autonomy(
+    db: &DeskDb,
+    data_dir: &Path,
+    events: &mut [af_desk_db::models::EventRecord],
+    is_replay: bool,
+) {
+    if is_replay {
+        return;
+    }
+    let mut targets: Vec<(usize, Option<String>, Option<SessionRecord>)> = Vec::new();
+    let mut unique_ids: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(
+            ev.event_type.as_str(),
+            "session.created" | "session.updated" | "session.archived"
+        ) && let Some(session_val) = ev.payload.get("session").filter(|v| v.is_object())
+        {
+            let payload_sid = session_val.get("id").and_then(Value::as_str);
+            let ev_sid = ev.session_id.as_deref();
+            let sid = match (payload_sid, ev_sid) {
+                (Some(p), Some(e)) if p == e => p,
+                (Some(p), None) => p,
+                (None, Some(e)) => e,
+                _ => {
+                    targets.push((idx, None, None));
+                    continue;
+                }
+            };
+            if sid.is_empty() || sid.contains(char::is_whitespace) {
+                targets.push((idx, None, None));
+                continue;
+            }
+            let parsed = serde_json::from_value::<SessionRecord>(session_val.clone())
+                .ok()
+                .filter(|snap| snap.id == sid);
+            if parsed.is_some() && seen.insert(sid.to_string()) {
+                unique_ids.push(sid.to_string());
+            }
+            targets.push((idx, Some(sid.to_string()), parsed));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let read_only = AutonomyLevel::ReadOnly.as_str();
+    let Some(settings) = load_settings_for_effective_autonomy(data_dir) else {
+        for (idx, _, _) in targets {
+            set_event_effective_autonomy(&mut events[idx], read_only);
+        }
+        return;
+    };
+    let db_by_id: std::collections::HashMap<String, SessionRecord> = if unique_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let Ok(rows) = db.list_active_sessions_for_permission_cap(&unique_ids) else {
+            for (idx, _, _) in targets {
+                set_event_effective_autonomy(&mut events[idx], read_only);
+            }
+            return;
+        };
+        rows.into_iter().map(|s| (s.id.clone(), s)).collect()
+    };
+    let mut eval_sessions: Vec<SessionRecord> = Vec::with_capacity(targets.len());
+    let mut resolved_idx: Vec<(usize, bool)> = Vec::with_capacity(targets.len());
+    for (ev_idx, sid, parsed) in targets {
+        match (sid.as_deref(), parsed) {
+            (Some(sid_str), Some(mut snap)) => {
+                if let Some(db_row) = db_by_id.get(sid_str) {
+                    snap.start_meta = db_row.start_meta.clone();
+                    resolved_idx.push((ev_idx, true));
+                    eval_sessions.push(snap);
+                } else {
+                    resolved_idx.push((ev_idx, false));
+                }
+            }
+            _ => {
+                resolved_idx.push((ev_idx, false));
+            }
+        }
+    }
+    let cache = SessionAutonomyCache::load(db, &eval_sessions);
+    if cache.has_lookup_failure() {
+        for (ev_idx, _) in resolved_idx {
+            set_event_effective_autonomy(&mut events[ev_idx], read_only);
+        }
+        return;
+    }
+    let lookup = AutonomyLookup::Cache(&cache);
+    let mut eval_cursor = 0usize;
+    for (ev_idx, has_session) in resolved_idx {
+        let eff = if has_session {
+            let sess = &eval_sessions[eval_cursor];
+            eval_cursor += 1;
+            let turn_prov = resolve_running_turn_provenance_with(lookup, &sess.id);
+            let (autonomy, _) =
+                evaluate_session_autonomy_with(lookup, &settings, sess, None, turn_prov);
+            autonomy.as_str()
+        } else {
+            read_only
+        };
+        set_event_effective_autonomy(&mut events[ev_idx], eff);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2643,6 +3259,7 @@ pub async fn activate_estop_and_sweep(
     let sweep_result = crate::http_primitives::run_db(db, move |d| {
         let mut first_err = None;
         let mut touched_ids = Vec::new();
+        let mut cleared_wakes: Vec<(String, Vec<String>)> = Vec::new();
         let mut open_ids = d.list_non_af_sessions_with_open_turns()?;
         for cid in &cancelled_session_ids {
             if !open_ids.contains(cid) {
@@ -2655,6 +3272,13 @@ pub async fn activate_estop_and_sweep(
             {
                 continue;
             }
+            let non_held_turn_ids = match d.list_non_held_queued_turn_ids(&id) {
+                Ok(ids) => Some(ids),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    None
+                }
+            };
             touched_ids.push(id.clone());
             match d.append_session_turn_message(
                 &id,
@@ -2665,7 +3289,11 @@ pub async fn activate_estop_and_sweep(
                 }),
                 TurnOrigin::Host,
             ) {
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(ids) = non_held_turn_ids {
+                        cleared_wakes.push((id, ids));
+                    }
+                }
                 Err(DbError::Conflict {
                     code: "role_session_archived" | "session_archived",
                     ..
@@ -2682,13 +3310,15 @@ pub async fn activate_estop_and_sweep(
         if let Err(err) = d.cancel_active_automation_runs_for_estop() {
             first_err.get_or_insert(err);
         }
-        first_err.map_or(Ok(touched_ids), Err)
+        first_err.map_or(Ok(cleared_wakes), Err)
     })
     .await;
 
-    if let Ok(ref touched_ids) = sweep_result {
-        for id in touched_ids {
-            state.clear_queued_turn_wakes(id);
+    if let Ok(ref cleared_wakes) = sweep_result {
+        for (id, turn_ids) in cleared_wakes {
+            for turn_id in turn_ids {
+                state.take_queued_turn_wake(id, turn_id);
+            }
         }
     }
     crate::event_hub::sync_db_events_and_notify(db, realtime).await;
@@ -3951,5 +4581,779 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn session_effective_autonomy_batch_matches_single_eval() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-autonomy-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({
+            "autonomy": { "ownerCap": "supervised" }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let parent = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let child = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "parentSessionId": parent.id,
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let read_only = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "cwd": "/tmp"
+            }),
+        );
+        let blackbox = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        db.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE sessions SET start_meta = ?2 WHERE id = ?1",
+                af_desk_db::rusqlite::params![blackbox.id, r#"{"blackbox":true}"#],
+            )?)
+        })
+        .unwrap();
+        let blackbox = db.get_session(&blackbox.id).unwrap();
+        let mut sessions = vec![
+            parent.clone(),
+            child.clone(),
+            read_only.clone(),
+            blackbox.clone(),
+        ];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut sessions);
+        for sess in &sessions {
+            let (expected, _) = evaluate_session_autonomy_on_db(&db, &settings, sess, None, None);
+            assert_eq!(sess.autonomy, "full");
+            assert_eq!(sess.effective_autonomy.as_deref(), Some(expected.as_str()));
+        }
+        assert_eq!(
+            sessions[0].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        assert_eq!(
+            sessions[1].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        assert_eq!(sessions[2].effective_autonomy.as_deref(), Some("read_only"));
+        assert_eq!(
+            sessions[3].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let full_settings = json!({
+            "autonomy": { "ownerCap": "full" }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&full_settings).unwrap(),
+        )
+        .unwrap();
+        let mut bb_sessions = vec![blackbox.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut bb_sessions);
+        assert_eq!(bb_sessions[0].effective_autonomy.as_deref(), Some("auto"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_fails_closed_to_read_only_for_single_and_batch() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-corrupt-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), "{not-valid-json").unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let mut single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut single);
+        assert_eq!(single.effective_autonomy.as_deref(), Some("read_only"));
+
+        let mut batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut batch);
+        assert_eq!(batch[0].effective_autonomy.as_deref(), Some("read_only"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_turn_provenance_narrows_effective_autonomy_single_and_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-eff-running-turn-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let mut idle_sess = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut idle_sess);
+        assert_eq!(idle_sess.effective_autonomy.as_deref(), Some("full"));
+
+        let turn_owner = "turn-owner-1";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_owner, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_owner,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        );
+        let mut owner_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut owner_single);
+        assert_eq!(owner_single.effective_autonomy.as_deref(), Some("full"));
+        let mut owner_batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut owner_batch);
+        assert_eq!(owner_batch[0].effective_autonomy.as_deref(), Some("full"));
+
+        let turn_id = "turn-mobile-2";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sess.id, turn_owner],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:01:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_id, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_id,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        );
+        let mut single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut single);
+        assert_eq!(single.effective_autonomy.as_deref(), Some("supervised"));
+
+        let mut batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut batch);
+        assert_eq!(batch[0].effective_autonomy.as_deref(), Some("supervised"));
+
+        let turn_fallback_owner = "turn-last-owner-3";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sess.id, turn_id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:02:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_fallback_owner, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut fallback_owner_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut fallback_owner_single);
+        assert_eq!(
+            fallback_owner_single.effective_autonomy.as_deref(),
+            Some("full")
+        );
+        let mut fallback_owner_batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut fallback_owner_batch);
+        assert_eq!(
+            fallback_owner_batch[0].effective_autonomy.as_deref(),
+            Some("full")
+        );
+
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut fallback_mobile_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut fallback_mobile_single);
+        assert_eq!(
+            fallback_mobile_single.effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let mut fallback_mobile_batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut fallback_mobile_batch);
+        assert_eq!(
+            fallback_mobile_batch[0].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+
+        let last_key = last_turn_provenance_key(&sess.id);
+        db.delete_policy_flags_by_prefix(&last_key).unwrap();
+        let mut missing_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut missing_single);
+        assert_eq!(
+            missing_single.effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let mut missing_batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut missing_batch);
+        assert_eq!(
+            missing_batch[0].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_owner_turn_mobile_send_now_narrows_effective_autonomy_single_and_batch() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-send-now-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let turn_id = "turn-queued-owner-1";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_id, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_id,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        );
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut single);
+        assert_eq!(single.effective_autonomy.as_deref(), Some("supervised"));
+        let mut batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut batch);
+        assert_eq!(batch[0].effective_autonomy.as_deref(), Some("supervised"));
+
+        let turn_reverse = "turn-mobile-sender-2";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sess.id, turn_id],
+            )?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, 'running', '2026-12-25T00:01:00Z')",
+                af_desk_db::rusqlite::params![sess.id, turn_reverse, sess.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        remember_turn_sender_db(
+            &db,
+            &sess.id,
+            turn_reverse,
+            TurnProvenance {
+                grant: ElevationGrant::MobileStandard,
+                attended: true,
+            },
+        );
+        record_last_turn_provenance_db(
+            &db,
+            &sess.id,
+            TurnProvenance {
+                grant: ElevationGrant::Owner,
+                attended: true,
+            },
+        )
+        .unwrap();
+        let mut rev_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut rev_single);
+        assert_eq!(rev_single.effective_autonomy.as_deref(), Some("supervised"));
+        let mut rev_batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut rev_batch);
+        assert_eq!(
+            rev_batch[0].effective_autonomy.as_deref(),
+            Some("supervised")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_list_load_failure_fails_closed_to_read_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-eff-proj-fail-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({
+            "autonomy": { "default": "full", "ownerCap": "full" }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "ReadOnly Project",
+                "path": dir.display().to_string(),
+                "autonomy": "read_only"
+            }))
+            .unwrap();
+        let sess = create_stored_session(
+            &db,
+            &json!({
+                "projectId": project.id,
+                "provider": "claude",
+                "role": "agent",
+                "cwd": dir.display().to_string()
+            }),
+        );
+        let mut ok_batch = vec![sess.clone()];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut ok_batch);
+        assert_eq!(ok_batch[0].effective_autonomy.as_deref(), Some("read_only"));
+
+        let failed_cache = SessionAutonomyCache {
+            projects_load_failed: true,
+            ..Default::default()
+        };
+        let (eff_failed, _) = evaluate_session_autonomy_with(
+            AutonomyLookup::Cache(&failed_cache),
+            &settings,
+            &sess,
+            None,
+            None,
+        );
+        assert_eq!(eff_failed, AutonomyLevel::ReadOnly);
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA legacy_alter_table = ON; ALTER TABLE projects RENAME TO projects_hidden;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut db_err_single = sess.clone();
+        populate_session_effective_autonomy_on_db(&db, &dir, &mut db_err_single);
+        assert_eq!(
+            db_err_single.effective_autonomy.as_deref(),
+            Some("read_only")
+        );
+        let mut db_err_batch = vec![sess];
+        populate_sessions_effective_autonomy_on_db(&db, &dir, &mut db_err_batch);
+        assert_eq!(
+            db_err_batch[0].effective_autonomy.as_deref(),
+            Some("read_only")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrich_session_events_preserves_event_snapshot_and_fails_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("af-eff-ev-snap-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let sess_plan = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "planMode": true,
+                "cwd": "/tmp"
+            }),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET plan_mode = 0 WHERE id = ?1",
+                af_desk_db::rusqlite::params![sess_plan.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sess_now = db.get_session(&sess_plan.id).unwrap();
+        assert!(!sess_now.plan_mode);
+
+        let mut events = vec![
+            af_desk_db::models::EventRecord {
+                seq: 1,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.created".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_plan).unwrap() }),
+                ts: "2026-12-25T00:00:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 2,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+                ts: "2026-12-25T00:01:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 3,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.archived".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+                ts: "2026-12-25T00:02:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 4,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "id": sess_plan.id, "autonomy": "full" } }),
+                ts: "2026-12-25T00:03:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 5,
+                session_id: None,
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "effectiveAutonomy": "full" } }),
+                ts: "2026-12-25T00:04:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 6,
+                session_id: Some("missing-session".to_string()),
+                event_type: "session.updated".to_string(),
+                payload: json!({ "session": { "id": "missing-session", "effectiveAutonomy": "full" } }),
+                ts: "2026-12-25T00:05:00Z".to_string(),
+            },
+        ];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut events, false);
+        assert_eq!(
+            events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(events[1].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(events[2].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(
+            events[3].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[4].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[5].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+
+        let mut replay_events = vec![
+            af_desk_db::models::EventRecord {
+                seq: 10,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.created".to_string(),
+                payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_plan).unwrap() }),
+                ts: "2026-12-25T00:00:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 11,
+                session_id: Some(sess_plan.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": {
+                        "id": sess_plan.id,
+                        "effectiveAutonomy": "supervised"
+                    }
+                }),
+                ts: "2026-12-25T00:01:00Z".to_string(),
+            },
+        ];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut replay_events, true);
+        assert!(
+            replay_events[0].payload["session"]
+                .get("effectiveAutonomy")
+                .is_none()
+        );
+        assert_eq!(
+            replay_events[1].payload["session"]["effectiveAutonomy"],
+            "supervised"
+        );
+
+        std::fs::write(dir.join("settings.json"), "{invalid").unwrap();
+        let mut corrupt_events = vec![af_desk_db::models::EventRecord {
+            seq: 12,
+            session_id: Some(sess_plan.id.clone()),
+            event_type: "session.updated".to_string(),
+            payload: json!({ "session": af_desk_db::models::serialize_session_record_value(&sess_now).unwrap() }),
+            ts: "2026-12-25T00:06:00Z".to_string(),
+        }];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut corrupt_events, false);
+        assert_eq!(
+            corrupt_events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrich_session_events_rejects_mismatched_ids_deleted_targets_and_db_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-eff-ev-guards-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({ "autonomy": { "ownerCap": "full" } });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let (_db_dir, db) = temp_db();
+        let parent_ro = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "read_only",
+                "cwd": "/tmp"
+            }),
+        );
+        let child_of_deleted_parent = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "parentSessionId": parent_ro.id,
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let deleted_target = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        let active_full = create_stored_session(
+            &db,
+            &json!({
+                "provider": "claude",
+                "role": "agent",
+                "autonomy": "full",
+                "cwd": "/tmp"
+            }),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET deleted_at = '2026-12-27T00:00:00Z' WHERE id IN (?1, ?2)",
+                af_desk_db::rusqlite::params![parent_ro.id, deleted_target.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut padded_payload_val =
+            af_desk_db::models::serialize_session_record_value(&active_full).unwrap();
+        padded_payload_val["id"] = json!(format!(" {} ", active_full.id));
+        let mut events = vec![
+            af_desk_db::models::EventRecord {
+                seq: 1,
+                session_id: Some("other-session".to_string()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&active_full).unwrap()
+                }),
+                ts: "2026-12-27T00:00:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 2,
+                session_id: Some(deleted_target.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&deleted_target).unwrap()
+                }),
+                ts: "2026-12-27T00:01:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 3,
+                session_id: Some(child_of_deleted_parent.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&child_of_deleted_parent).unwrap()
+                }),
+                ts: "2026-12-27T00:02:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 4,
+                session_id: Some(active_full.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&active_full).unwrap()
+                }),
+                ts: "2026-12-27T00:03:00Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 5,
+                session_id: Some(" ".to_string()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": af_desk_db::models::serialize_session_record_value(&active_full).unwrap()
+                }),
+                ts: "2026-12-27T00:03:10Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 6,
+                session_id: Some(active_full.id.clone()),
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": padded_payload_val.clone()
+                }),
+                ts: "2026-12-27T00:03:20Z".to_string(),
+            },
+            af_desk_db::models::EventRecord {
+                seq: 7,
+                session_id: None,
+                event_type: "session.updated".to_string(),
+                payload: json!({
+                    "session": padded_payload_val
+                }),
+                ts: "2026-12-27T00:03:30Z".to_string(),
+            },
+        ];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut events, false);
+        assert_eq!(
+            events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[1].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[2].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(events[3].payload["session"]["effectiveAutonomy"], "full");
+        assert_eq!(
+            events[4].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[5].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        assert_eq!(
+            events[6].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA legacy_alter_table = ON; ALTER TABLE turns RENAME TO turns_hidden;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let mut db_fail_events = vec![af_desk_db::models::EventRecord {
+            seq: 5,
+            session_id: Some(active_full.id.clone()),
+            event_type: "session.updated".to_string(),
+            payload: json!({
+                "session": af_desk_db::models::serialize_session_record_value(&active_full).unwrap()
+            }),
+            ts: "2026-12-27T00:04:00Z".to_string(),
+        }];
+        enrich_session_events_effective_autonomy(&db, &dir, &mut db_fail_events, false);
+        assert_eq!(
+            db_fail_events[0].payload["session"]["effectiveAutonomy"],
+            "read_only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

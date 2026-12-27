@@ -278,6 +278,15 @@ pub async fn create(
         Some(Value::String(raw)) => raw.clone(),
         Some(_) => return invalid_request(ctx, "Invalid account id"),
     };
+    if af_protocol::providers::is_host_login_account_id(&id) {
+        return crate::routes_wave0::json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "reserved_account_id",
+            "Account id is reserved for the host CLI login",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     if !is_account_id(&id) {
         return invalid_request(ctx, "Invalid account id");
     }
@@ -474,5 +483,80 @@ pub(super) async fn delete(
             json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
         }
         Err(failure) => failure_response(failure, capability, ctx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create;
+    use http::StatusCode;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn direct_api_create_rejects_reserved_ids_before_syntax_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-direct-reserved-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(None).expect("db"));
+        let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = crate::auth::IngressMode::Local;
+        let ctx = crate::routes_batch2::Batch2Context {
+            db: &db,
+            state: &state,
+            server_state: None,
+            tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &ingress,
+            attach_session: None,
+            actor: "desktop_owner:local-human",
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &dir,
+            host_state: &host_state,
+            model_discovery: None,
+            install_token: "",
+            version: "test",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: Some("application/json"),
+            body: &[],
+        };
+        for reserved in [
+            "default:claude",
+            "host:codex",
+            "DEFAULT",
+            " default ",
+            "host",
+            "HOST",
+            " host ",
+        ] {
+            let body = json!({
+                "id": reserved,
+                "providerKind": "openai-responses",
+                "label": "Reserved Direct",
+                "authMode": "api_key",
+                "apiKey": "sk-test-placeholder-0000",
+            });
+            let res = create(&ctx, body, "openai-responses").await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{reserved:?}");
+            let bytes = res.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(
+                parsed["error"]["code"], "reserved_account_id",
+                "{reserved:?}"
+            );
+        }
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

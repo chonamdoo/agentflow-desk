@@ -1,5 +1,6 @@
 import { AlertCircle, Check, ChevronRight, Loader2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { cn } from "@/lib/utils";
 
 export type NaraRunState = "running" | "waiting" | "failed" | "offline" | "done";
@@ -50,6 +51,7 @@ export function NaraRun({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const connectionLost = useLiveConnectionLost();
   const expandable =
     subtasks.length > 0 ||
     typeof watchCheckedCount === "number" ||
@@ -70,7 +72,10 @@ export function NaraRun({
       >
         <span className="grid size-5 shrink-0 place-items-center text-[var(--fg3)]">
           {state === "running" ? (
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            <Loader2
+              className={cn("size-4", !connectionLost && "animate-spin")}
+              aria-hidden="true"
+            />
           ) : state === "failed" ? (
             <AlertCircle className="size-4 text-[var(--failed)]" aria-hidden="true" />
           ) : state === "done" ? (

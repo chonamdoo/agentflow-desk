@@ -13,7 +13,7 @@ use desk_protocol::{
     UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
     UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
     UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
-    UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    UsageSessionSummary, UsageSettingsResponse, usage_edit::UsageSettingsEdit,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Div, ElementId, ElementInputHandler, Entity,
@@ -42,6 +42,8 @@ use crate::ui_components::{
 };
 
 actions!(desk_reports, [ReportsPaste]);
+
+const DEFAULT_RATE_WARN: i64 = 85;
 
 const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
@@ -182,7 +184,7 @@ pub struct ReportsPaneCallbacks {
     pub on_load_limits: Arc<dyn Fn() + Send + Sync>,
     pub on_load_budgets: Arc<dyn Fn(u64, i32) + Send + Sync>,
     pub on_load_settings: Arc<dyn Fn(u64) + Send + Sync>,
-    pub on_save_settings: Arc<dyn Fn(u64, UsageSettings) + Send + Sync>,
+    pub on_save_settings: Arc<dyn Fn(u64, Vec<UsageSettingsEdit>) + Send + Sync>,
     pub on_load_session: Arc<dyn Fn(u64, String, UsageReportQuery) + Send + Sync>,
     pub on_load_project: Arc<dyn Fn(u64, String) + Send + Sync>,
     pub on_export_csv: Arc<dyn Fn(UsageReportQuery) + Send + Sync>,
@@ -256,16 +258,20 @@ pub fn format_usd(amount: f64) -> String {
     format!("${}", format_grouped_int(rounded))
 }
 
-pub fn format_nullable_cost_ko(
+pub fn format_nullable_cost(
     cost_usd: Option<f64>,
     known_cost_usd: f64,
     unpriced_turns: i64,
+    lang: NaraDisplayLang,
 ) -> String {
     if unpriced_turns > 0 || cost_usd.is_none() {
         if known_cost_usd > 0.0 {
-            format!("미책정 (확인 {})", format_usd(known_cost_usd))
+            match lang {
+                NaraDisplayLang::Ko => format!("미책정 (확인 {})", format_usd(known_cost_usd)),
+                NaraDisplayLang::En => format!("Unpriced (known {})", format_usd(known_cost_usd)),
+            }
         } else {
-            "미책정".to_string()
+            lang.text("미책정", "Unpriced").to_string()
         }
     } else {
         format_usd(cost_usd.unwrap_or(0.0))
@@ -409,6 +415,44 @@ pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
+#[derive(Default)]
+struct SettingsRequestTracker {
+    seq: u64,
+    load_gen: u64,
+    save_gen: u64,
+}
+
+impl SettingsRequestTracker {
+    fn next_load(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.load_gen = self.seq;
+        self.load_gen
+    }
+
+    fn next_save(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.save_gen = self.seq;
+        self.save_gen
+    }
+
+    fn reset(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.load_gen = 0;
+        self.save_gen = 0;
+    }
+
+    fn on_save_succeeded(&mut self) {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.load_gen = self.seq;
+    }
+
+    fn classify(&self, request_gen: u64, saved: bool) -> (bool, bool) {
+        let is_save = should_apply_report_response(self.save_gen, request_gen);
+        let is_load = !saved && should_apply_report_response(self.load_gen, request_gen);
+        (is_save, is_load)
+    }
+}
+
 /// Checks if an async session-detail response matches the active selected session, date scope, and generation.
 #[allow(clippy::too_many_arguments)]
 pub fn should_apply_session_response(
@@ -478,6 +522,7 @@ pub struct ReportsPane {
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
     theme_mode: ThemeMode,
+    pub display_lang: NaraDisplayLang,
     registry: ProviderRegistry,
     tz_offset_minutes: i32,
     preset: ReportRangePreset,
@@ -501,8 +546,8 @@ pub struct ReportsPane {
     budgets: Option<UsageBudgetsResponse>,
     budgets_error: Option<String>,
     budgets_gen: u64,
-    settings_resp: Option<UsageSettingsResponse>,
-    settings_gen: u64,
+    pub(crate) settings_resp: Option<UsageSettingsResponse>,
+    settings_tracker: SettingsRequestTracker,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
@@ -515,16 +560,16 @@ pub struct ReportsPane {
     adding_budget: bool,
     draft_budget_project_id: Option<String>,
     draft_budget_period: String,
-    limit_input: ComposerBuffer,
+    pub(crate) limit_input: ComposerBuffer,
     warn_input: ComposerBuffer,
-    rate_warn_input: ComposerBuffer,
+    pub(crate) rate_warn_input: ComposerBuffer,
     active_input: BudgetInputField,
     input_bounds: [Option<Bounds<Pixels>>; 3],
     caret_xs: [Option<Pixels>; 3],
-    saving_settings: bool,
+    pub(crate) saving_settings: bool,
     show_prices_panel: bool,
     exporting_csv: bool,
-    notice: Option<(String, bool)>,
+    pub(crate) notice: Option<(String, bool)>,
     callbacks: ReportsPaneCallbacks,
 }
 
@@ -546,6 +591,7 @@ impl ReportsPane {
             cursor_blink: CursorBlink::default(),
             scroll_handle: ScrollHandle::new(),
             theme_mode: ThemeMode::Dark,
+            display_lang: NaraDisplayLang::Ko,
             registry: ProviderRegistry::default(),
             tz_offset_minutes,
             preset: ReportRangePreset::ThirtyDays,
@@ -570,7 +616,7 @@ impl ReportsPane {
             budgets_error: None,
             budgets_gen: 0,
             settings_resp: None,
-            settings_gen: 0,
+            settings_tracker: SettingsRequestTracker::default(),
             selected_session_id: None,
             session_gen: 0,
             session_usage: None,
@@ -678,15 +724,9 @@ impl ReportsPane {
         (self.callbacks.on_load_budgets)(self.budgets_gen, self.tz_offset_minutes);
     }
 
-    fn request_settings(&mut self) {
-        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
-        (self.callbacks.on_load_settings)(self.settings_gen);
-    }
-
-    fn save_settings(&mut self, next: UsageSettings) {
-        self.settings_gen = self.settings_gen.wrapping_add(1).max(1);
-        self.saving_settings = true;
-        (self.callbacks.on_save_settings)(self.settings_gen, next);
+    pub(crate) fn request_settings(&mut self) {
+        let req_gen = self.settings_tracker.next_load();
+        (self.callbacks.on_load_settings)(req_gen);
     }
 
     fn request_project(&mut self, pid: String) {
@@ -932,7 +972,7 @@ impl ReportsPane {
         self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
         self.session_gen = self.session_gen.wrapping_add(1);
         self.budgets_gen = self.budgets_gen.wrapping_add(1);
-        self.settings_gen = self.settings_gen.wrapping_add(1);
+        self.settings_tracker.reset();
         self.project_gen = self.project_gen.wrapping_add(1);
         self.loaded_scope = None;
         self.last_loaded_at = None;
@@ -946,6 +986,7 @@ impl ReportsPane {
         self.budgets = None;
         self.budgets_error = None;
         self.settings_resp = None;
+        self.rate_warn_input.clear();
         self.saving_settings = false;
         self.selected_session_id = None;
         self.session_usage = None;
@@ -1029,10 +1070,13 @@ impl ReportsPane {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
-        if !should_apply_report_response(self.settings_gen, request_gen) {
+        let (is_save, is_load) = self.settings_tracker.classify(request_gen, saved);
+        if !is_save && !is_load {
             return;
         }
-        self.saving_settings = false;
+        if is_save && saved {
+            self.saving_settings = false;
+        }
         match result {
             Ok(mut resp) => {
                 if resp.bundled_prices.is_empty()
@@ -1040,16 +1084,23 @@ impl ReportsPane {
                 {
                     resp.bundled_prices = prev.bundled_prices.clone();
                 }
-                self.rate_warn_input.clear();
-                self.rate_warn_input.replace_text_in_range(
-                    None,
-                    &resp.settings.rate_limit_warn_percent.to_string(),
-                );
+                let rate_warn = resp.settings.rate_limit_warn_percent;
+                if self
+                    .unsaved_rate_warn()
+                    .is_none_or(|typed| typed == rate_warn)
+                {
+                    self.rate_warn_input.clear();
+                    self.rate_warn_input
+                        .replace_text_in_range(None, &rate_warn.to_string());
+                }
                 self.settings_resp = Some(resp);
                 if saved {
+                    self.settings_tracker.on_save_succeeded();
                     self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
+                    self.request_budgets();
+                } else if is_save {
                     self.request_budgets();
                 } else {
                     self.mark_loaded_if_ready();
@@ -1164,7 +1215,10 @@ impl ReportsPane {
         }
     }
 
-    fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_new_budget(&mut self, cx: &mut Context<Self>) {
+        if self.saving_settings {
+            return;
+        }
         let limit: f64 = self.limit_input.text().trim().parse().unwrap_or(0.0);
         if !limit.is_finite() || limit <= 0.0 {
             self.notice = Some((
@@ -1181,89 +1235,95 @@ impl ReportsPane {
             .parse::<i64>()
             .unwrap_or(80)
             .clamp(1, 100);
-        let rate_warn: i64 = self
-            .rate_warn_input
-            .text()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(85)
-            .clamp(1, 100);
-
-        let mut next = self
-            .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        next.budgets.push(UsageBudget {
+        let mut edits = vec![UsageSettingsEdit::AddBudget(UsageBudget {
             id: format!("budget-{now_ms:x}"),
             project_id: self.draft_budget_project_id.clone(),
             period: self.draft_budget_period.clone(),
             limit_usd: limit,
             warn_at_percent: warn,
             enabled: true,
-        });
-        next.rate_limit_warn_percent = rate_warn;
+        })];
+        edits.extend(self.unsaved_rate_warn().map(|percent| {
+            UsageSettingsEdit::SetRateLimitWarnPercent {
+                shown: self.shown_rate_warn(),
+                percent,
+            }
+        }));
         self.adding_budget = false;
         self.notice = None;
-        self.save_settings(next);
-        cx.notify();
+        self.send_edits(edits, cx);
     }
 
-    fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
-        let mut next = self
-            .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        next.budgets.retain(|b| b.id != budget_id);
-        self.save_settings(next);
-        cx.notify();
+    pub(crate) fn delete_budget(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+        self.send_edits(
+            vec![UsageSettingsEdit::RemoveBudget {
+                id: budget_id.to_string(),
+            }],
+            cx,
+        );
     }
 
-    fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
-        let mut next = self
+    pub(crate) fn toggle_budget_enabled(&mut self, budget_id: &str, cx: &mut Context<Self>) {
+        let shown = self
             .settings_resp
-            .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        if let Some(target) = next.budgets.iter_mut().find(|b| b.id == budget_id) {
-            target.enabled = !target.enabled;
-        } else if let Some(entry) = self
-            .budgets
-            .as_ref()
-            .and_then(|resp| resp.budgets.iter().find(|e| e.budget.id == budget_id))
-        {
-            let mut cloned = entry.budget.clone();
-            cloned.enabled = !cloned.enabled;
-            next.budgets.push(cloned);
-        } else {
+            .iter()
+            .flat_map(|resp| &resp.settings.budgets)
+            .chain(
+                self.budgets
+                    .iter()
+                    .flat_map(|resp| resp.budgets.iter().map(|entry| &entry.budget)),
+            )
+            .find(|budget| budget.id == budget_id)
+            .map(|budget| budget.enabled);
+        let Some(shown) = shown else {
+            return;
+        };
+        self.notice = None;
+        self.send_edits(
+            vec![UsageSettingsEdit::SetBudgetEnabled {
+                id: budget_id.to_string(),
+                enabled: !shown,
+            }],
+            cx,
+        );
+    }
+
+    pub(crate) fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
+        let edit = UsageSettingsEdit::SetRateLimitWarnPercent {
+            shown: self.shown_rate_warn(),
+            percent: self.typed_rate_warn().unwrap_or(DEFAULT_RATE_WARN),
+        };
+        self.send_edits(vec![edit], cx);
+    }
+
+    fn send_edits(&mut self, edits: Vec<UsageSettingsEdit>, cx: &mut Context<Self>) {
+        if self.saving_settings {
             return;
         }
-        self.notice = None;
-        self.save_settings(next);
+        let req_gen = self.settings_tracker.next_save();
+        self.saving_settings = true;
+        (self.callbacks.on_save_settings)(req_gen, edits);
         cx.notify();
     }
 
-    fn save_rate_limit_warn_percent(&mut self, cx: &mut Context<Self>) {
-        let rate_warn: i64 = self
-            .rate_warn_input
-            .text()
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(85)
-            .clamp(1, 100);
-        let mut next = self
-            .settings_resp
+    fn shown_rate_warn(&self) -> Option<i64> {
+        self.settings_resp
             .as_ref()
-            .map(|r| r.settings.clone())
-            .unwrap_or_default();
-        next.rate_limit_warn_percent = rate_warn;
-        self.save_settings(next);
-        cx.notify();
+            .map(|resp| resp.settings.rate_limit_warn_percent)
+    }
+
+    fn typed_rate_warn(&self) -> Option<i64> {
+        let typed = self.rate_warn_input.text().trim().parse::<i64>().ok()?;
+        Some(typed.clamp(1, 100))
+    }
+
+    fn unsaved_rate_warn(&self) -> Option<i64> {
+        let shown = self.shown_rate_warn().unwrap_or(DEFAULT_RATE_WARN);
+        self.typed_rate_warn().filter(|typed| *typed != shown)
     }
 
     fn active_buckets(&self) -> &[UsageBucket] {
@@ -1651,6 +1711,7 @@ fn render_kpi_tile(
     value: String,
     sub: String,
     state: PartState,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let (shown_value, shown_comparison) = kpi_tile_content(state, value, sub);
@@ -1663,7 +1724,7 @@ fn render_kpi_tile(
             limit_ratio: None,
             measured_at: None,
             state,
-            lang: NaraDisplayLang::Ko,
+            lang,
         },
         false,
         None,
@@ -1679,6 +1740,7 @@ fn render_kpi_row(
     report_loading: bool,
     has_report_error: bool,
     has_report: bool,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let avg_day = totals.cost_usd / (day_count.max(1) as f64);
@@ -1701,40 +1763,65 @@ fn render_kpi_row(
         .flex_wrap()
         .gap(px(space::S2_5U))
         .child(render_kpi_tile(
-            "집계 비용 (추정 포함)",
+            lang.text("집계 비용 (추정 포함)", "Total cost (incl. est.)"),
             cost_val,
-            format!("일 평균 {}", format_usd(avg_day)),
+            match lang {
+                NaraDisplayLang::Ko => format!("일 평균 {}", format_usd(avg_day)),
+                NaraDisplayLang::En => format!("Avg/day {}", format_usd(avg_day)),
+            },
             cost_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "총 토큰",
+            lang.text("총 토큰", "Total tokens"),
             tokens_val,
-            format!(
-                "입력 {} · 출력 {} · 캐시 {}",
-                format_tokens_compact(totals.input_tokens),
-                format_tokens_compact(totals.output_tokens),
-                format_tokens_compact(totals.cache_read_tokens),
-            ),
+            match lang {
+                NaraDisplayLang::Ko => format!(
+                    "입력 {} · 출력 {} · 캐시 {}",
+                    format_tokens_compact(totals.input_tokens),
+                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.cache_read_tokens),
+                ),
+                NaraDisplayLang::En => format!(
+                    "In {} · Out {} · Cache {}",
+                    format_tokens_compact(totals.input_tokens),
+                    format_tokens_compact(totals.output_tokens),
+                    format_tokens_compact(totals.cache_read_tokens),
+                ),
+            },
             tokens_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "캐시 적중률",
+            lang.text("캐시 적중률", "Cache hit rate"),
             cache_val,
-            format!(
-                "쓰기 {} · 추론 {}",
-                format_tokens_compact(totals.cache_write_tokens),
-                format_tokens_compact(totals.reasoning_tokens),
-            ),
+            match lang {
+                NaraDisplayLang::Ko => format!(
+                    "쓰기 {} · 추론 {}",
+                    format_tokens_compact(totals.cache_write_tokens),
+                    format_tokens_compact(totals.reasoning_tokens),
+                ),
+                NaraDisplayLang::En => format!(
+                    "Write {} · Reasoning {}",
+                    format_tokens_compact(totals.cache_write_tokens),
+                    format_tokens_compact(totals.reasoning_tokens),
+                ),
+            },
             cache_state,
+            lang,
             palette,
         ))
         .child(render_kpi_tile(
-            "누적 턴",
+            lang.text("누적 턴", "Total turns"),
             turns_val,
-            format!("{day_count}일 기준 집계"),
+            match lang {
+                NaraDisplayLang::Ko => format!("{day_count}일 기준 집계"),
+                NaraDisplayLang::En => format!("Across {day_count}d"),
+            },
             turns_state,
+            lang,
             palette,
         ))
 }
@@ -1862,11 +1949,28 @@ fn render_daily_bar_chart(
     bars_row
 }
 
+fn format_breakdown_bucket_cost(bucket: &UsageBucket, lang: NaraDisplayLang) -> String {
+    if bucket.totals.unpriced_turns > 0 {
+        format_nullable_cost(
+            None,
+            bucket
+                .totals
+                .known_cost_usd
+                .unwrap_or(bucket.totals.cost_usd),
+            bucket.totals.unpriced_turns,
+            lang,
+        )
+    } else {
+        format_usd(bucket.totals.cost_usd)
+    }
+}
+
 fn render_breakdown_rows(
     buckets: &[UsageBucket],
     total_cost: f64,
     total_tokens: i64,
     metric: ReportChartMetric,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     if buckets.is_empty() {
@@ -1972,20 +2076,10 @@ fn render_breakdown_rows(
                                 .child(format_fraction_percent(share)),
                         ),
                 )
-                .child(render_mono_label_strong(palette).child(
-                    if bucket.totals.unpriced_turns > 0 {
-                        format_nullable_cost_ko(
-                            None,
-                            bucket
-                                .totals
-                                .known_cost_usd
-                                .unwrap_or(bucket.totals.cost_usd),
-                            bucket.totals.unpriced_turns,
-                        )
-                    } else {
-                        format_usd(bucket.totals.cost_usd)
-                    },
-                ))
+                .child(
+                    render_mono_label_strong(palette)
+                        .child(format_breakdown_bucket_cost(bucket, lang)),
+                )
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
@@ -2008,6 +2102,7 @@ fn render_af_run_usage_section(
     af_tasks: &[AfTaskUsageRow],
     af_run_summary: Option<&AfRunUsageSummary>,
     dimension: UsageBreakdownDimension,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Option<Div> {
     let is_af_dim = matches!(
@@ -2037,9 +2132,9 @@ fn render_af_run_usage_section(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child(if show_tasks {
-                        "작업별 토큰 효율"
+                        lang.text("작업별 토큰 효율", "Token efficiency by task")
                     } else {
-                        "실행 · 작업별 토큰 효율"
+                        lang.text("실행 · 작업별 토큰 효율", "Token efficiency by run & task")
                     }),
             ),
         );
@@ -2054,18 +2149,27 @@ fn render_af_run_usage_section(
             .map(|v| format_tokens_compact(v.round() as i64))
             .unwrap_or_else(|| "—".to_string());
         let (cost_text, cost_sub) = if summary.turns == 0 {
-            ("—".to_string(), "집계된 턴 없음".to_string())
+            (
+                "—".to_string(),
+                lang.text("집계된 턴 없음", "No tracked turns").to_string(),
+            )
         } else {
             (
-                format_nullable_cost_ko(
+                format_nullable_cost(
                     summary.cost_usd,
                     summary.known_cost_usd,
                     summary.unpriced_turns,
+                    lang,
                 ),
                 if summary.unpriced_turns > 0 {
-                    format!("미책정 {}턴", summary.unpriced_turns)
+                    match lang {
+                        NaraDisplayLang::Ko => format!("미책정 {}턴", summary.unpriced_turns),
+                        NaraDisplayLang::En => {
+                            format!("{} unpriced turns", summary.unpriced_turns)
+                        }
+                    }
                 } else {
-                    "전 턴 단가 반영".to_string()
+                    lang.text("전 턴 단가 반영", "All turns priced").to_string()
                 },
             )
         };
@@ -2079,26 +2183,40 @@ fn render_af_run_usage_section(
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &per_run);
                     render_kpi_tile(
-                        "완료 실행당 토큰",
+                        lang.text("완료 실행당 토큰", "Tokens / completed run"),
                         per_run,
-                        format!(
-                            "완료 {}/{} 실행",
-                            summary.completed_runs, summary.total_runs
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "완료 {}/{} 실행",
+                                summary.completed_runs, summary.total_runs
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{}/{} runs completed",
+                                summary.completed_runs, summary.total_runs
+                            ),
+                        },
                         state,
+                        lang,
                         palette,
                     )
                 })
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &per_task);
                     render_kpi_tile(
-                        "완료 작업당 토큰",
+                        lang.text("완료 작업당 토큰", "Tokens / completed task"),
                         per_task,
-                        format!(
-                            "완료 {}/{} 작업",
-                            summary.completed_tasks, summary.total_tasks
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "완료 {}/{} 작업",
+                                summary.completed_tasks, summary.total_tasks
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{}/{} tasks completed",
+                                summary.completed_tasks, summary.total_tasks
+                            ),
+                        },
                         state,
+                        lang,
                         palette,
                     )
                 })
@@ -2106,20 +2224,35 @@ fn render_af_run_usage_section(
                     let val = format_tokens_compact(summary.total_tokens);
                     let state = resolve_kpi_tile_state(false, false, true, &val);
                     render_kpi_tile(
-                        "추적 실행 토큰",
+                        lang.text("추적 실행 토큰", "Tracked run tokens"),
                         val,
-                        format!(
-                            "{}턴 · {}세션",
-                            format_grouped_int(summary.turns),
-                            format_grouped_int(summary.sessions)
-                        ),
+                        match lang {
+                            NaraDisplayLang::Ko => format!(
+                                "{}턴 · {}세션",
+                                format_grouped_int(summary.turns),
+                                format_grouped_int(summary.sessions)
+                            ),
+                            NaraDisplayLang::En => format!(
+                                "{} turns · {} sessions",
+                                format_grouped_int(summary.turns),
+                                format_grouped_int(summary.sessions)
+                            ),
+                        },
                         state,
+                        lang,
                         palette,
                     )
                 })
                 .child({
                     let state = resolve_kpi_tile_state(false, false, true, &cost_text);
-                    render_kpi_tile("추적 실행 비용", cost_text, cost_sub, state, palette)
+                    render_kpi_tile(
+                        lang.text("추적 실행 비용", "Tracked run cost"),
+                        cost_text,
+                        cost_sub,
+                        state,
+                        lang,
+                        palette,
+                    )
                 }),
         );
     }
@@ -2135,17 +2268,20 @@ fn render_af_run_usage_section(
                     .justify_center()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("집계된 작업 사용량이 없습니다."),
+                    .child(lang.text(
+                        "집계된 작업 사용량이 없습니다.",
+                        "No tracked task usage yet.",
+                    )),
             );
         }
         for row in af_tasks.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
-                ("완료", StatusTone::Done)
+                (lang.text("완료", "Done"), StatusTone::Done)
             } else {
-                ("진행 중", StatusTone::Idle)
+                (lang.text("진행 중", "Running"), StatusTone::Idle)
             };
             let cost_text =
-                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+                format_nullable_cost(row.cost_usd, row.known_cost_usd, row.unpriced_turns, lang);
             let title = truncate_utf8_preview(
                 &if row.af_run.is_empty() {
                     row.af_task.clone()
@@ -2173,17 +2309,25 @@ fn render_af_run_usage_section(
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
                 NaraHistRow {
-                    timestamp: format!("{}/{}실행", row.completed_runs, row.runs),
+                    timestamp: match lang {
+                        NaraDisplayLang::Ko => format!("{}/{}실행", row.completed_runs, row.runs),
+                        NaraDisplayLang::En => {
+                            format!("{}/{} runs", row.completed_runs, row.runs)
+                        }
+                    },
                     summary: title,
-                    actor: format!("{}턴", row.turns),
+                    actor: match lang {
+                        NaraDisplayLang::Ko => format!("{}턴", row.turns),
+                        NaraDisplayLang::En => format!("{} turns", row.turns),
+                    },
                     revertable: false,
-                    non_revert_reason: Some("감시 기록".to_string()),
+                    non_revert_reason: Some(lang.text("감시 기록", "Audit log").to_string()),
                     state: if row.completed {
                         PartState::Done
                     } else {
                         PartState::Running
                     },
-                    lang: NaraDisplayLang::Ko,
+                    lang,
                 },
                 false,
                 Some(trailing),
@@ -2200,21 +2344,24 @@ fn render_af_run_usage_section(
                     .justify_center()
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("집계된 실행 사용량이 없습니다."),
+                    .child(lang.text(
+                        "집계된 실행 사용량이 없습니다.",
+                        "No tracked run usage yet.",
+                    )),
             );
         }
         for row in af_runs.iter().take(12) {
             let (badge_label, badge_tone) = if row.completed {
-                ("완료", StatusTone::Done)
+                (lang.text("완료", "Done"), StatusTone::Done)
             } else {
-                ("진행 중", StatusTone::Idle)
+                (lang.text("진행 중", "Running"), StatusTone::Idle)
             };
             let label = match row.af_task.as_deref() {
                 Some(task) => format!("{} ({task})", row.af_run),
                 None => row.af_run.clone(),
             };
             let cost_text =
-                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+                format_nullable_cost(row.cost_usd, row.known_cost_usd, row.unpriced_turns, lang);
             let trailing = div()
                 .flex()
                 .flex_wrap()
@@ -2233,17 +2380,23 @@ fn render_af_run_usage_section(
                 .into_any_element();
             list = list.child(nara_hist_with_actions(
                 NaraHistRow {
-                    timestamp: format!("{}세션", row.sessions),
+                    timestamp: match lang {
+                        NaraDisplayLang::Ko => format!("{}세션", row.sessions),
+                        NaraDisplayLang::En => format!("{} sessions", row.sessions),
+                    },
                     summary: truncate_utf8_preview(&label, 34, "…"),
-                    actor: format!("{}턴", row.turns),
+                    actor: match lang {
+                        NaraDisplayLang::Ko => format!("{}턴", row.turns),
+                        NaraDisplayLang::En => format!("{} turns", row.turns),
+                    },
                     revertable: false,
-                    non_revert_reason: Some("감시 기록".to_string()),
+                    non_revert_reason: Some(lang.text("감시 기록", "Audit log").to_string()),
                     state: if row.completed {
                         PartState::Done
                     } else {
                         PartState::Running
                     },
-                    lang: NaraDisplayLang::Ko,
+                    lang,
                 },
                 false,
                 Some(trailing),
@@ -2299,6 +2452,7 @@ fn render_rate_limits_section(
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
     limits_error: Option<&str>,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let mut header_right = div()
@@ -2369,11 +2523,12 @@ fn render_rate_limits_section(
         );
     }
 
-    card.child(render_quota_grid(
+    card.child(render_quota_grid_for_lang(
         registry,
         windows,
         accounts,
         warn_percent,
+        lang,
         palette,
     ))
 }
@@ -2383,6 +2538,24 @@ pub(crate) fn render_quota_grid(
     windows: &[UsageRateLimitWindowRecord],
     accounts: &[ReportQuotaAccount],
     warn_percent: i64,
+    palette: &'static ThemePalette,
+) -> Div {
+    render_quota_grid_for_lang(
+        registry,
+        windows,
+        accounts,
+        warn_percent,
+        NaraDisplayLang::Ko,
+        palette,
+    )
+}
+
+pub(crate) fn render_quota_grid_for_lang(
+    registry: &ProviderRegistry,
+    windows: &[UsageRateLimitWindowRecord],
+    accounts: &[ReportQuotaAccount],
+    warn_percent: i64,
+    lang: NaraDisplayLang,
     palette: &'static ThemePalette,
 ) -> Div {
     let now = chrono::Utc::now().timestamp();
@@ -2482,7 +2655,7 @@ pub(crate) fn render_quota_grid(
                 limit_ratio: None,
                 measured_at: None,
                 state: PartState::Idle,
-                lang: NaraDisplayLang::Ko,
+                lang,
             },
             false,
             Some(body.into_any_element()),
@@ -2545,6 +2718,7 @@ pub struct ReportsLiveControls<'a> {
     pub limit_box: Option<AnyElement>,
     pub warn_box: Option<AnyElement>,
     pub rate_warn_box: Option<AnyElement>,
+    pub display_lang: NaraDisplayLang,
 }
 
 /// Renders the inner vertical stack of [`ReportsPane`] sections for both live UI and layout verification.
@@ -2555,6 +2729,10 @@ pub fn render_reports_inner(
 ) -> Div {
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let pane_entity = live.as_ref().map(|l| l.pane.clone());
+    let lang = live
+        .as_ref()
+        .map(|l| l.display_lang)
+        .unwrap_or(NaraDisplayLang::Ko);
 
     let mut preset_row = div()
         .flex()
@@ -2922,6 +3100,7 @@ pub fn render_reports_inner(
             breakdown_total_cost,
             breakdown_total_tokens,
             snap.metric,
+            lang,
             palette,
         ));
     }
@@ -3714,6 +3893,7 @@ pub fn render_reports_inner(
             report_loading,
             has_report_error,
             has_report,
+            lang,
             palette,
         ))
         .child(spend_card);
@@ -3722,6 +3902,7 @@ pub fn render_reports_inner(
         snap.af_tasks,
         snap.af_run_summary,
         snap.dimension,
+        lang,
         palette,
     ) {
         content = content.child(af_card);
@@ -3733,6 +3914,7 @@ pub fn render_reports_inner(
             snap.quota_accounts,
             snap.rate_limit_warn_percent,
             limits_error,
+            lang,
             palette,
         ))
         .child(bottom_row)
@@ -3974,6 +4156,7 @@ impl Render for ReportsPane {
             limit_box: Some(limit_box),
             warn_box: Some(warn_box),
             rate_warn_box: Some(rate_warn_box),
+            display_lang: self.display_lang,
         };
 
         render_reports_surface(&snap, &self.scroll_handle, Some(live), palette)
@@ -4523,13 +4706,100 @@ mod tests {
 
     #[test]
     fn nullable_cost_label_never_shows_zero_dollars_when_unpriced() {
-        assert_eq!(format_nullable_cost_ko(None, 0.0, 1), "미책정");
-        assert_eq!(format_nullable_cost_ko(None, 0.4, 1), "미책정 (확인 $0.40)");
-        assert_eq!(format_nullable_cost_ko(Some(0.4), 0.4, 0), "$0.40");
+        assert_eq!(
+            format_nullable_cost(None, 0.0, 1, NaraDisplayLang::Ko),
+            "미책정"
+        );
+        assert_eq!(
+            format_nullable_cost(None, 0.4, 1, NaraDisplayLang::Ko),
+            "미책정 (확인 $0.40)"
+        );
+        assert_eq!(
+            format_nullable_cost(Some(0.4), 0.4, 0, NaraDisplayLang::Ko),
+            "$0.40"
+        );
+        assert_eq!(
+            format_nullable_cost(None, 0.0, 1, NaraDisplayLang::En),
+            "Unpriced"
+        );
+        assert_eq!(
+            format_nullable_cost(None, 0.4, 1, NaraDisplayLang::En),
+            "Unpriced (known $0.40)"
+        );
+        assert_eq!(
+            format_nullable_cost(Some(0.4), 0.4, 0, NaraDisplayLang::En),
+            "$0.40"
+        );
         assert_eq!(UsageBreakdownDimension::AfRun.as_str(), "af_run");
         assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
         assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");
         assert_eq!(UsageBreakdownDimension::AfTask.label_ko(), "작업");
+    }
+
+    #[test]
+    fn breakdown_bucket_cost_follows_display_language_when_unpriced() {
+        let unpriced_only = UsageBucket {
+            key: "anthropic".to_string(),
+            label: "anthropic".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 1_200,
+                cost_usd: 0.0,
+                known_cost_usd: None,
+                unpriced_turns: 2,
+                turns: 2,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&unpriced_only, NaraDisplayLang::Ko),
+            "미책정"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&unpriced_only, NaraDisplayLang::En),
+            "Unpriced"
+        );
+
+        let mixed = UsageBucket {
+            key: "openai".to_string(),
+            label: "openai".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 2_400,
+                cost_usd: 0.4,
+                known_cost_usd: Some(0.4),
+                unpriced_turns: 1,
+                turns: 3,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&mixed, NaraDisplayLang::Ko),
+            "미책정 (확인 $0.40)"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&mixed, NaraDisplayLang::En),
+            "Unpriced (known $0.40)"
+        );
+
+        let priced = UsageBucket {
+            key: "gemini".to_string(),
+            label: "gemini".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 500,
+                cost_usd: 1.25,
+                known_cost_usd: Some(1.25),
+                unpriced_turns: 0,
+                turns: 1,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            format_breakdown_bucket_cost(&priced, NaraDisplayLang::Ko),
+            "$1.25"
+        );
+        assert_eq!(
+            format_breakdown_bucket_cost(&priced, NaraDisplayLang::En),
+            "$1.25"
+        );
     }
 
     #[test]
@@ -4664,5 +4934,18 @@ mod tests {
             kpi_tile_content(PartState::Idle, "0".into(), "7일 기준 집계".into()),
             (Some("0".into()), Some("7일 기준 집계".into()))
         );
+    }
+
+    #[test]
+    fn stale_settings_load_is_ignored_after_save_succeeds() {
+        let mut tracker = SettingsRequestTracker::default();
+        let old_load = tracker.next_load();
+        let save = tracker.next_save();
+        assert_eq!(tracker.classify(old_load, false), (false, true));
+        assert_eq!(tracker.classify(save, true), (true, false));
+        tracker.on_save_succeeded();
+        assert_eq!(tracker.classify(old_load, false), (false, false));
+        let fresh_load = tracker.next_load();
+        assert_eq!(tracker.classify(fresh_load, false), (false, true));
     }
 }

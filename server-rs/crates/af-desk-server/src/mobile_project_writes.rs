@@ -16,7 +16,7 @@ use crate::mobile_project_scope::{
 use crate::phone_send::is_send_execute;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Refusal {
+pub struct Refusal {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
@@ -265,12 +265,16 @@ impl WriteScope<'_> {
     }
 
     fn named_binding(&self, named: &NamedItem) -> Result<Binding, DbError> {
-        let raw = self.item_binding(named.item, &named.id)?;
+        let mut binding = self.item_binding(named.item, &named.id)?;
         let decoded = try_decode_uri_component(&named.id);
-        if decoded == named.id {
-            return Ok(raw);
+        if decoded != named.id {
+            binding = binding.or(self.item_binding(named.item, &decoded)?);
         }
-        Ok(raw.or(self.item_binding(named.item, &decoded)?))
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() && trimmed != named.id && trimmed != decoded {
+            binding = binding.or(self.item_binding(named.item, trimmed)?);
+        }
+        Ok(binding)
     }
 
     fn shared_automation_refusal(
@@ -572,5 +576,88 @@ mod tests {
         ] {
             assert_eq!(names_folder(key), expected, "{key}");
         }
+    }
+
+    #[test]
+    fn named_binding_trims_padded_item_ids_before_scope_lookup() {
+        let root = std::env::temp_dir().join(format!("af-named-trim-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        std::fs::create_dir_all(&dir_a).expect("mkdir alpha");
+        std::fs::create_dir_all(&dir_b).expect("mkdir bravo");
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("in-memory db");
+        db.create_project(&serde_json::json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&serde_json::json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        for (bot, project) in [("bot-alpha", "proj-alpha"), ("bot-bravo", "proj-bravo")] {
+            db.create_bot_with_actor(
+                &serde_json::json!({
+                    "botId": bot,
+                    "slug": bot,
+                    "displayName": bot,
+                    "projectId": project
+                }),
+                "desktop_owner:local-human",
+            )
+            .expect("create bot");
+        }
+        db.with_conn(|conn| {
+            for (approval_id, bot_id) in [
+                ("approval-alpha", "bot-alpha"),
+                ("approval-bravo", "bot-bravo"),
+            ] {
+                conn.execute(
+                    "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
+                     reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+                     VALUES (?1, ?2, 'run-1', 'act-1', 'write_external', 0, 1, \
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'pending', 1, 9999999999999)",
+                    [approval_id, bot_id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed approvals");
+        let aliases = Registry::aliases(&db).expect("aliases");
+        let scope = RecallProjectScope::from_allowed(Some(vec!["proj-alpha".to_string()]));
+        let writes = WriteScope {
+            db: &db,
+            aliases: &aliases,
+            scope: &scope,
+            starts_held: false,
+        };
+        for foreign in [
+            "approval-bravo",
+            "approval-bravo ",
+            "approval-bravo%20",
+            "%20approval-bravo%20",
+        ] {
+            let named = NamedItem::new(
+                Item::BotOwned(BotOwned::Approval),
+                foreign,
+                "approval_not_found",
+                format!("Approval {foreign} not found"),
+            );
+            assert_eq!(
+                writes.named_binding(&named).expect("named binding"),
+                Binding::Foreign,
+                "{foreign}"
+            );
+        }
+        for allowed in ["approval-alpha", "approval-alpha ", "approval-alpha%20"] {
+            let named = NamedItem::new(
+                Item::BotOwned(BotOwned::Approval),
+                allowed,
+                "approval_not_found",
+                format!("Approval {allowed} not found"),
+            );
+            assert_eq!(
+                writes.named_binding(&named).expect("named binding"),
+                Binding::Visible,
+                "{allowed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

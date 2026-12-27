@@ -9,7 +9,7 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, Bounds, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -116,9 +116,42 @@ enum CacheEntryValue {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+    })
+}
+
+fn read_validated_file_stamp(path: &Path) -> Option<FileStamp> {
+    if !path.is_absolute()
+        || has_forbidden_path_component(path)
+        || !is_supported_image_extension(path)
+    {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if has_forbidden_path_component(&canonical) || !is_supported_image_extension(&canonical) {
+        return None;
+    }
+    read_file_stamp(&canonical)
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     value: CacheEntryValue,
+    stamp: Option<FileStamp>,
     last_used_tick: u64,
     decoded_bytes: usize,
 }
@@ -153,15 +186,32 @@ impl LocalImageCache {
 
     pub fn load_or_get(&mut self, path: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
         let now = Instant::now();
+        if !path.is_absolute() || has_forbidden_path_component(path) {
+            return Err(ImageLoadError::ForbiddenPath);
+        }
+        if !is_supported_image_extension(path) {
+            return Err(ImageLoadError::UnsupportedExtension);
+        }
         if let Some(entry) = self.entries.get_mut(path) {
             match &entry.value {
                 CacheEntryValue::Loaded(decoded) => {
-                    self.tick += 1;
-                    entry.last_used_tick = self.tick;
-                    return Ok(decoded.clone());
+                    let current_stamp = read_validated_file_stamp(path);
+                    if current_stamp.is_some() && entry.stamp == current_stamp {
+                        self.tick += 1;
+                        entry.last_used_tick = self.tick;
+                        return Ok(decoded.clone());
+                    }
                 }
                 CacheEntryValue::Failed { error, cached_at } => {
-                    if error.is_permanent() || now.duration_since(*cached_at) < FAILED_ENTRY_TTL {
+                    if error.is_permanent() {
+                        self.tick += 1;
+                        entry.last_used_tick = self.tick;
+                        return Err(*error);
+                    }
+                    let current_stamp = read_validated_file_stamp(path);
+                    if now.duration_since(*cached_at) < FAILED_ENTRY_TTL
+                        && entry.stamp == current_stamp
+                    {
                         self.tick += 1;
                         entry.last_used_tick = self.tick;
                         return Err(*error);
@@ -171,8 +221,20 @@ impl LocalImageCache {
         }
 
         self.disk_loads += 1;
-        let result = decode_local_image_from_disk(path);
-        self.insert_result(path.to_path_buf(), &result, now);
+        let (stamp, result) = match validate_local_image_path(path) {
+            Ok((canonical, _)) => {
+                let stamp = read_file_stamp(&canonical);
+                let result = decode_validated_local_image(&canonical);
+                (stamp, result)
+            }
+            Err(
+                err @ (ImageLoadError::TooLarge
+                | ImageLoadError::NotRegularFile
+                | ImageLoadError::DecodeFailed),
+            ) => (read_validated_file_stamp(path), Err(err)),
+            Err(err) => (None, Err(err)),
+        };
+        self.insert_result(path.to_path_buf(), &result, stamp, now);
         result
     }
 
@@ -190,6 +252,7 @@ impl LocalImageCache {
         &mut self,
         key: PathBuf,
         result: &Result<DecodedLocalImage, ImageLoadError>,
+        stamp: Option<FileStamp>,
         now: Instant,
     ) {
         if let Some(previous) = self.entries.remove(&key) {
@@ -218,6 +281,7 @@ impl LocalImageCache {
             key,
             CacheEntry {
                 value,
+                stamp,
                 last_used_tick: self.tick,
                 decoded_bytes,
             },
@@ -366,9 +430,8 @@ fn image_format_from_extension(path: &Path) -> Option<ImageFormat> {
     }
 }
 
-fn decode_local_image_from_disk(path: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
-    let (canonical, _) = validate_local_image_path(path)?;
-    let file = File::open(&canonical).map_err(|err| {
+fn decode_validated_local_image(canonical: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
+    let file = File::open(canonical).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             ImageLoadError::Missing
         } else {
@@ -392,7 +455,7 @@ fn decode_local_image_from_disk(path: &Path) -> Result<DecodedLocalImage, ImageL
         .with_guessed_format()
         .map_err(|_| ImageLoadError::DecodeFailed)?;
     if reader.format().is_none() {
-        if let Some(ext_format) = image_format_from_extension(&canonical) {
+        if let Some(ext_format) = image_format_from_extension(canonical) {
             reader.set_format(ext_format);
         } else {
             return Err(ImageLoadError::UnsupportedExtension);
@@ -434,7 +497,7 @@ fn decode_local_image_from_disk(path: &Path) -> Result<DecodedLocalImage, ImageL
         height,
         file_bytes,
         decoded_bytes,
-        canonical_path: canonical,
+        canonical_path: canonical.to_path_buf(),
     })
 }
 
@@ -1814,6 +1877,135 @@ http://127.0.0.1:9999/ignored
         std::fs::write(&gif_path, gif_bytes).expect("write gif");
         let gif_decoded = cache.load_or_get(&gif_path).expect("decode gif");
         assert_eq!((gif_decoded.width, gif_decoded.height), (4, 5));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reloads_cached_local_image_when_file_is_overwritten_or_deleted() {
+        let root = unique_temp_dir("cache-overwrite");
+        let path = root.join("chart.png");
+        write_tiny_png(&path, 16, 12);
+
+        let mut cache = LocalImageCache::new(4, MAX_CACHED_DECODED_BYTES);
+        let first = cache.load_or_get(&path).expect("initial load");
+        assert_eq!((first.width, first.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let hit = cache.load_or_get(&path).expect("unchanged hit");
+        assert_eq!((hit.width, hit.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        write_tiny_png(&path, 32, 24);
+        let reloaded = cache.load_or_get(&path).expect("reloaded after overwrite");
+        assert_eq!((reloaded.width, reloaded.height), (32, 24));
+        assert_eq!(cache.disk_load_count(), 2);
+
+        std::fs::remove_file(&path).expect("remove image");
+        assert_eq!(
+            cache.load_or_get(&path).unwrap_err(),
+            ImageLoadError::Missing
+        );
+        assert_eq!(cache.disk_load_count(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reloads_cached_local_image_on_atomic_rename_with_same_size_and_mtime() {
+        let root = unique_temp_dir("cache-rename-same-stamp");
+        let path = root.join("chart.png");
+        let replacement = root.join("chart-next.png");
+
+        let write_solid_png = |dest: &Path, shade: u8| {
+            use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+            let pixels = vec![shade; 16 * 12 * 4];
+            let mut bytes = Vec::new();
+            PngEncoder::new(&mut bytes)
+                .write_image(&pixels, 16, 12, ExtendedColorType::Rgba8)
+                .expect("encode solid png");
+            std::fs::write(dest, bytes).expect("write solid png");
+        };
+
+        write_solid_png(&path, 40);
+        std::fs::copy(&path, &replacement).expect("copy replacement png");
+        let len_a = std::fs::metadata(&path).expect("meta a").len();
+        let len_b = std::fs::metadata(&replacement).expect("meta b").len();
+        assert_eq!(len_a, len_b);
+        let mtime = std::fs::metadata(&path)
+            .expect("meta a")
+            .modified()
+            .expect("mtime a");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .expect("open replacement")
+            .set_modified(mtime)
+            .expect("set matching mtime");
+        assert_eq!(
+            std::fs::metadata(&replacement)
+                .expect("meta b")
+                .modified()
+                .expect("mtime b"),
+            mtime
+        );
+
+        let mut cache = LocalImageCache::new(4, MAX_CACHED_DECODED_BYTES);
+        let _ = cache.load_or_get(&path).expect("initial load");
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let ino_before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+        std::fs::rename(&replacement, &path).expect("atomic rename");
+        let ino_after = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+        assert_ne!(ino_before, ino_after);
+
+        let _ = cache.load_or_get(&path).expect("reload after rename");
+        assert_eq!(cache.disk_load_count(), 2);
+
+        assert_eq!(
+            cache.load_or_get(Path::new("/etc/passwd.png")).unwrap_err(),
+            ImageLoadError::ForbiddenPath
+        );
+        assert_eq!(cache.disk_load_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caches_symlink_image_hit_and_too_large_failure_stamp() {
+        let root = unique_temp_dir("cache-symlink-and-too-large");
+        let target = root.join("target.png");
+        let link = root.join("link.png");
+        write_tiny_png(&target, 16, 12);
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let mut cache = LocalImageCache::new(4, MAX_CACHED_DECODED_BYTES);
+        let first = cache.load_or_get(&link).expect("first symlink load");
+        assert_eq!((first.width, first.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let second = cache.load_or_get(&link).expect("cached symlink hit");
+        assert_eq!((second.width, second.height), (16, 12));
+        assert_eq!(cache.disk_load_count(), 1);
+
+        let oversize = root.join("oversize.png");
+        let file = File::create(&oversize).expect("create oversize file");
+        file.set_len(MAX_LOCAL_IMAGE_BYTES + 1)
+            .expect("set oversize len");
+        drop(file);
+
+        assert_eq!(
+            cache.load_or_get(&oversize).unwrap_err(),
+            ImageLoadError::TooLarge
+        );
+        assert_eq!(cache.disk_load_count(), 2);
+        assert_eq!(
+            cache.load_or_get(&oversize).unwrap_err(),
+            ImageLoadError::TooLarge
+        );
+        assert_eq!(cache.disk_load_count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

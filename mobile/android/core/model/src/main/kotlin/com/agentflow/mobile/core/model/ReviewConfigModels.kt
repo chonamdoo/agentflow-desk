@@ -346,7 +346,7 @@ object ReviewPolicyDrafts {
             else -> "한도 상태 미확인" to StatusTone.IDLE
         }
         val reset = window.resetsAt?.let { "다음 조회 기준 $it" } ?: "초기화 시각 미확인"
-        val pct = window.usedPercent?.let { "사용 ${Math.round(it)}%" } ?: "사용량 미확인"
+        val pct = window.usedPercent?.let { "${(100L - Math.round(it)).coerceIn(0L, 100L)}% 남음" } ?: "사용량 미확인"
         val detail = if (window.stale || status == "expired") "마지막 조회 값은 현재 한도를 보장하지 않습니다 · $pct" else "$pct · $reset"
         return ReviewLifecycleBadge(
             if (fiveHour) ReviewLifecycleKind.QUOTA_5H else ReviewLifecycleKind.QUOTA_WEEKLY,
