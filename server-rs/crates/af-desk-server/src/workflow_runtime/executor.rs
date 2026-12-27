@@ -36,6 +36,22 @@ use crate::workflow_runtime::types::{
 
 const WORKFLOW_RUNTIME_POLL_SECS: u64 = 5;
 const MAX_CONCURRENT_WORKFLOW_STEPS: usize = 4;
+const EXPIRED_UNCLAIMED_HANDOFF_EXISTS_SQL: &str = "SELECT EXISTS( \
+     SELECT 1 \
+     FROM workflow_handoffs h \
+     JOIN workflow_runs r ON r.workflow_run_id = h.workflow_run_id \
+     WHERE h.kind IN ('ai', 'review') \
+       AND h.state IN ('queued', 'dispatched') \
+       AND h.deadline_at <= ?1 \
+       AND r.status = 'WAITING_HANDOFF' \
+       AND h.step_index = r.current_step_index \
+       AND NOT EXISTS ( \
+         SELECT 1 FROM workflow_model_handoff_claims c \
+         WHERE c.workflow_run_id = h.workflow_run_id \
+           AND c.step_index = h.step_index \
+           AND c.generation = h.generation \
+       ) \
+ )";
 
 #[derive(Debug, Clone)]
 pub struct PendingModelHandoff {
@@ -837,7 +853,28 @@ impl WorkflowExecutor {
         let cap = limit.clamp(1, 100) as i64;
         let db_exp = Arc::clone(&self.db);
         let transitioned = run_db(&db_exp, move |db| {
+            let has_expired = db.try_with_conn_maintenance(|conn| {
+                conn.query_row(
+                    EXPIRED_UNCLAIMED_HANDOFF_EXISTS_SQL,
+                    params![now_ms],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(DbError::from)
+            })?;
+            if has_expired == Some(false) {
+                return Ok(0);
+            }
             db.with_conn(|conn| {
+                if has_expired.is_none() {
+                    let exists: bool = conn.query_row(
+                        EXPIRED_UNCLAIMED_HANDOFF_EXISTS_SQL,
+                        params![now_ms],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        return Ok(0);
+                    }
+                }
                 with_immediate_tx(conn, |tx| {
                     let mut stmt = tx.prepare(
                         "SELECT h.handoff_id, h.workflow_run_id, h.step_index \
@@ -1175,5 +1212,131 @@ mod tests {
         .expect("db error must block execution fail-closed");
         assert_eq!(db_err.code, "workflow_cancel_check_failed");
         assert!(db_err.uncertain_dispatch);
+    }
+
+    struct NoopWorkflowRunner;
+
+    impl WorkflowStepRunner for NoopWorkflowRunner {
+        fn execute_step<'a>(
+            &'a self,
+            request: &'a WorkflowStepExecutionRequest,
+        ) -> WorkflowStepFuture<'a> {
+            let generation = request.generation;
+            Box::pin(async move {
+                Ok(crate::workflow_runtime::WorkflowStepResult::ai(
+                    generation,
+                    "noop",
+                    json!({}),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_expired_unclaimed_handoffs_skips_write_tx_when_empty_and_recovers_expired() {
+        use af_desk_db::rusqlite::hooks::{
+            AuthAction, AuthContext, Authorization, TransactionOperation,
+        };
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let rt = Arc::new(Batch4State::default());
+        let exec = WorkflowExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&rt),
+            PathBuf::from("/tmp/af-wf-exp"),
+            Arc::new(NoopWorkflowRunner),
+            "exec-exp-test",
+        );
+
+        let begins = Arc::new(AtomicU64::new(0));
+        let b = Arc::clone(&begins);
+        db.with_conn(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    b.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })
+        .expect("authorizer");
+
+        std::thread::sleep(Duration::from_millis(25));
+        let idle_before = db.idle_millis();
+        let now = now_millis();
+        assert_eq!(
+            exec.recover_expired_unclaimed_handoffs(now, 10)
+                .await
+                .expect("empty recover"),
+            0
+        );
+        assert!(db.idle_millis() >= idle_before);
+        assert_eq!(begins.load(Ordering::Relaxed), 0);
+
+        let steps_json = json!([
+            { "kind": "ai", "stepName": "exp", "goalPrompt": "test", "outputKey": "out" }
+        ]);
+        let started = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+                     VALUES ('bot-exp', 'bot-exp', 'Exp Bot', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+                    params![sha256_lower_hex(b"bot-exp"), now],
+                )?;
+                Ok(())
+            })
+            .and_then(|()| {
+                let wf = db.create_bot_workflow_definition(
+                    "bot-exp",
+                    &json!({
+                        "name": "Exp",
+                        "enabled": true,
+                        "trigger": { "type": "manual" },
+                        "steps": steps_json,
+                    }),
+                )?;
+                let wf_id = wf["workflowId"].as_str().expect("wf_id").to_string();
+                db.start_bot_workflow_run_with_delegate_af(
+                    "bot-exp",
+                    &wf_id,
+                    &json!({ "dryRun": false }),
+                )
+            })
+            .expect("seed workflow run");
+        let run_id = started["workflowRun"]["workflowRunId"]
+            .as_str()
+            .expect("run_id")
+            .to_string();
+        let hid = started["outcome"]["pendingHandoff"]["handoffId"]
+            .as_str()
+            .expect("hid")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_handoffs SET deadline_at = ?2 WHERE handoff_id = ?1",
+                params![hid, now - 1_000],
+            )?;
+            Ok(())
+        })
+        .expect("set past deadline");
+
+        begins.store(0, Ordering::Relaxed);
+        assert_eq!(
+            exec.recover_expired_unclaimed_handoffs(now, 10)
+                .await
+                .expect("recover expired"),
+            1
+        );
+        assert!(begins.load(Ordering::Relaxed) >= 1);
+        let trace = db.list_workflow_steps(&run_id).expect("trace");
+        assert_eq!(trace["workflowRun"]["status"], "NEEDS_YOU");
+        assert_eq!(trace["handoffs"][0]["state"], "expired");
     }
 }

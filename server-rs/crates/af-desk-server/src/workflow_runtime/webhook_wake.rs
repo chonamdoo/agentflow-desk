@@ -30,7 +30,33 @@ pub const CONNECTOR_WEBHOOK_RATE_LIMIT_PER_MIN: usize = 60;
 pub const BOT_WEBHOOK_RATE_LIMIT_PER_MIN: usize = 10;
 const RATE_WINDOW_MS: i64 = 60_000;
 const WEBHOOK_WAKE_POLL_SECS: u64 = 5;
+const WEBHOOK_WAKE_IDLE_FALLBACK_SECS: u64 = 60;
 const DEFAULT_STALE_CLAIM_MS: i64 = 120_000;
+
+pub(super) fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
+    db.try_with_conn_maintenance(|conn| {
+        let total = conn.total_changes();
+        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok((total, data_version))
+    })
+    .ok()
+    .flatten()
+}
+
+fn probe_active_webhook_wakes(db: &DeskDb) -> Option<((u64, i64), bool)> {
+    db.try_with_conn_maintenance(|conn| {
+        let total = conn.total_changes();
+        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let has_active: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM webhook_bot_wake_jobs WHERE status IN ('pending', 'claimed'))",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(((total, data_version), has_active))
+    })
+    .ok()
+    .flatten()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookRateLimitExceeded {
@@ -641,30 +667,71 @@ pub fn spawn_webhook_wake_worker(
         });
     };
     tokio::spawn(async move {
-        let boot_now = now_millis();
-        let _ = worker.recover_stale_wakes(boot_now, 100, boot_now).await;
-        spawn_one_by_one(&worker, &sem);
+        let mut last_idle_token = match run_db(&db, |d| Ok(probe_active_webhook_wakes(d)))
+            .await
+            .ok()
+            .flatten()
+        {
+            Some((token, false)) => Some(token),
+            Some((_, true)) | None => {
+                let boot_now = now_millis();
+                let _ = worker.recover_stale_wakes(boot_now, 100, boot_now).await;
+                spawn_one_by_one(&worker, &sem);
+                None
+            }
+        };
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(WEBHOOK_WAKE_POLL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
         loop {
+            let wait = if last_idle_token.is_some() {
+                Duration::from_secs(WEBHOOK_WAKE_IDLE_FALLBACK_SECS)
+            } else {
+                Duration::from_secs(WEBHOOK_WAKE_POLL_SECS)
+            };
             tokio::select! {
                 _ = notify.notified() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
+                    last_idle_token = None;
                     spawn_one_by_one(&worker, &sem);
                 }
-                _ = ticker.tick() => {
+                () = tokio::time::sleep(wait) => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let now = now_millis();
-                    let _ = worker
-                        .recover_stale_wakes(now.saturating_sub(DEFAULT_STALE_CLAIM_MS), 100, now)
-                        .await;
-                    spawn_one_by_one(&worker, &sem);
+                    if let Some(idle_token) = last_idle_token {
+                        let current = run_db(&db, |d| Ok(read_db_change_token(d)))
+                            .await
+                            .ok()
+                            .flatten();
+                        if current == Some(idle_token) {
+                            continue;
+                        }
+                    }
+                    match run_db(&db, |d| Ok(probe_active_webhook_wakes(d)))
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some((token, false)) => {
+                            last_idle_token = Some(token);
+                        }
+                        Some((_, true)) => {
+                            last_idle_token = None;
+                            let now = now_millis();
+                            let _ = worker
+                                .recover_stale_wakes(
+                                    now.saturating_sub(DEFAULT_STALE_CLAIM_MS),
+                                    100,
+                                    now,
+                                )
+                                .await;
+                            spawn_one_by_one(&worker, &sem);
+                        }
+                        None => {
+                            last_idle_token = None;
+                        }
+                    }
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -674,4 +741,197 @@ pub fn spawn_webhook_wake_worker(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    use af_desk_db::WebhookDeliveryWakeInput;
+    use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
+    use af_desk_db::rusqlite::hooks::{
+        AuthAction, AuthContext, Authorization, TransactionOperation,
+    };
+
+    use super::*;
+    use crate::runtime_state::{BotRuntimeState, ExecEnvState};
+    use crate::session_state::SessionRuntimeState;
+
+    struct RecordingWebhookRunner {
+        seen: Arc<Mutex<Vec<String>>>,
+        notified: Arc<tokio::sync::Notify>,
+    }
+
+    impl WebhookWakeRunner for RecordingWebhookRunner {
+        fn execute_wake<'a>(&'a self, job: &'a WebhookBotWakeJobRecord) -> WebhookWakeFuture<'a> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(job.delivery_key.clone());
+                self.notified.notify_one();
+                Ok(())
+            })
+        }
+    }
+
+    fn open_test_db() -> Arc<DeskDb> {
+        Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        )
+    }
+
+    fn test_state() -> Arc<Batch3State> {
+        Arc::new(Batch3State::assemble(Arc::new(SessionRuntimeState::new(
+            Arc::new(BotRuntimeState::new(Arc::new(ExecEnvState::default()))),
+        ))))
+    }
+
+    fn install_counters(db: &DeskDb) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        let selects = Arc::new(AtomicU64::new(0));
+        let begins = Arc::new(AtomicU64::new(0));
+        let s = Arc::clone(&selects);
+        let b = Arc::clone(&begins);
+        db.with_conn(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                match ctx.action {
+                    AuthAction::Select => {
+                        s.fetch_add(1, Ordering::Relaxed);
+                    }
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } => {
+                        b.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })
+        .expect("authorizer");
+        (selects, begins)
+    }
+
+    fn seed_webhook_target(db: &DeskDb, now_ms: i64) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO external_connectors \
+                 (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+                 VALUES ('slack-wh', 'slack', 'Slack WH', 'webhook', 'connected', 'vault:connector.slack.wh', '{}', '{}', '{}', ?1, ?1)",
+                [now_ms],
+            )?;
+            conn.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, policy_epoch, created_at, updated_at) \
+                 VALUES ('bot-wh', 'bot-wh', 'WH Bot', 'specialist', 'assistant', ?1, 'active', 1, ?2, ?2)",
+                af_desk_db::rusqlite::params![af_desk_db::write::sha256_lower_hex(b"bot-wh"), now_ms],
+            )?;
+            conn.execute(
+                "INSERT INTO bot_channel_bindings \
+                 (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+                 VALUES ('bot-wh', 'slack-wh', 'owner_chat', 0, '{}', ?1, ?1)",
+                [now_ms],
+            )?;
+            Ok(())
+        })
+        .expect("seed webhook target");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webhook_wake_idle_loop_skips_selects_and_write_txs() {
+        let db = open_test_db();
+        let state = test_state();
+        let realtime = Arc::new(Batch4State::default());
+        let (selects, begins) = install_counters(&db);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        spawn_webhook_wake_worker(
+            Arc::clone(&db),
+            Arc::clone(&state),
+            Arc::clone(&realtime),
+            PathBuf::from("/tmp/af-wh-idle"),
+            shutdown_rx,
+        );
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while selects.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < wait_deadline, "initial probe did not run");
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::task::yield_now().await;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+        let after_initial = selects.load(Ordering::Relaxed);
+        assert!(after_initial >= 1);
+        assert_eq!(begins.load(Ordering::Relaxed), 0);
+        let idle_before = db.idle_millis();
+
+        tokio::time::advance(Duration::from_secs(125)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(selects.load(Ordering::Relaxed), after_initial);
+        assert_eq!(begins.load(Ordering::Relaxed), 0);
+        assert!(db.idle_millis() >= idle_before);
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn webhook_wake_wakes_immediately_on_notify() {
+        let db = open_test_db();
+        let state = test_state();
+        let realtime = Arc::new(Batch4State::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let executed = Arc::new(tokio::sync::Notify::new());
+        *state
+            .test_webhook_wake_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(RecordingWebhookRunner {
+            seen: Arc::clone(&seen),
+            notified: Arc::clone(&executed),
+        }));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        spawn_webhook_wake_worker(
+            Arc::clone(&db),
+            Arc::clone(&state),
+            Arc::clone(&realtime),
+            PathBuf::from("/tmp/af-wh-wake"),
+            shutdown_rx,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let now = now_millis();
+        seed_webhook_target(&db, now);
+        db.record_signed_webhook_delivery_and_enqueue_wake(WebhookDeliveryWakeInput {
+            delivery: RecordSignedWebhookDeliveryInput {
+                provider: "slack",
+                connector_id: "slack-wh",
+                envelope_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                body_digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                explicit_delivery_id: Some("dlv-fast-1"),
+                body_event_id: None,
+                ttl_ms: 60_000,
+            },
+            bot_id: "bot-wh",
+            payload_json: "{\"text\":\"hello\"}",
+            taint_level: 1,
+            authority_ceiling: 1,
+            now_ms: now,
+        })
+        .expect("enqueue");
+
+        let started = Instant::now();
+        state.bot.webhook_wake_notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(200), executed.notified())
+            .await
+            .expect("webhook wake must fire within 200ms");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(seen.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
+
+        let _ = shutdown_tx.send(true);
+    }
 }
