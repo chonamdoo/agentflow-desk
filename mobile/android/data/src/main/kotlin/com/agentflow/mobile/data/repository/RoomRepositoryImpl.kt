@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.domain.repository.HeldExecutionState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.MobileScope
@@ -176,7 +177,7 @@ class RoomRepositoryImpl @Inject constructor(
     private val expiry: SessionExpiry,
 ) : RoomRepository {
 
-    override suspend fun listRooms(): Result<List<RoomSummary>> = runCatching {
+    override suspend fun listRooms(): Result<List<RoomSummary>> = runSuspendCatching {
         val (active, snap) = requireConnectedSession()
         val response = api.getRooms()
         if (response.code() == 401) {
@@ -245,7 +246,7 @@ class RoomRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> = runCatching {
+    override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> = runSuspendCatching {
         val (host, endpoint) = endpoint()
         val response = api.getRoom(roomId, endpoint.binding)
         if (registry.snapshot() !== endpoint || hostRepository.activeProfile.value?.id != host.id) throw HostNotConnectedException()
@@ -289,7 +290,7 @@ class RoomRepositoryImpl @Inject constructor(
         roomId: String,
         beforeSeq: String?,
         limit: Int,
-    ): Result<RoomMessagesPage> = runCatching {
+    ): Result<RoomMessagesPage> = runSuspendCatching {
         val (active, snap) = requireConnectedSession()
         val response = api.getRoomMessagesPage(
             roomId = roomId,
@@ -317,7 +318,7 @@ class RoomRepositoryImpl @Inject constructor(
         maxHops: Int?,
         coordinatorBotId: String?,
         starterPrompt: String?,
-    ): Result<RoomSummary> = runCatching {
+    ): Result<RoomSummary> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanMembers = botIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         require(cleanMembers.size >= 2) { "그룹 대화는 2명 이상의 봇을 선택해야 합니다" }
@@ -366,7 +367,7 @@ class RoomRepositoryImpl @Inject constructor(
         maxHops: Int?,
         coordinatorBotId: String?,
         turnSeq: Int?,
-    ): Result<RoomSummary> = runCatching {
+    ): Result<RoomSummary> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanMembers = botIds?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()
         if (cleanMembers != null) {
@@ -399,7 +400,7 @@ class RoomRepositoryImpl @Inject constructor(
         DeskMappers.decodeRoomPayload(body)
     }
 
-    override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = runCatching {
+    override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission): Result<RoomSendResult> = runSuspendCatching {
         requireMutableScope()
         val (content, turnSeq, attachments, sendMode, resume, deepDrill, replyTarget) = submission
         val cleanContent = content.trim()
@@ -427,7 +428,7 @@ class RoomRepositoryImpl @Inject constructor(
         outbox.deliver(key(context), request, null) { post(context, it) }
     }
 
-    override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
+    override suspend fun retry(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runSuspendCatching {
         requireMutableScope()
         val deliveryState = checkHeldExecution(context, pending.id, resumeToken = null)
             .getOrElse { error ->
@@ -464,7 +465,7 @@ class RoomRepositoryImpl @Inject constructor(
         context: RoomDeliveryContext,
         pending: PendingRoomDelivery,
         resumeToken: String,
-    ): Result<RoomSendResult> = runCatching {
+    ): Result<RoomSendResult> = runSuspendCatching {
         requireMutableScope()
         val cleanToken = resumeToken.trim()
         require(cleanToken.isNotEmpty()) { "재개 토큰이 비어 있습니다. 상태를 다시 확인해 주세요." }
@@ -486,7 +487,7 @@ class RoomRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runCatching {
+    override suspend fun discard(context: RoomDeliveryContext, pending: PendingRoomDelivery) = runSuspendCatching {
         outbox.discard(key(context), pending)
     }
 
@@ -539,7 +540,7 @@ class RoomRepositoryImpl @Inject constructor(
         roomId: String,
         reason: String?,
         botId: String?,
-    ): Result<RoomSummary> = runCatching {
+    ): Result<RoomSummary> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
         val cleanBotId = botId?.trim()?.takeIf { it.isNotEmpty() }
@@ -569,7 +570,7 @@ class RoomRepositoryImpl @Inject constructor(
         actionKind: RoomCardActionKind,
         optionId: String?,
         params: Map<String, String>?,
-    ): Result<RoomCardCommitResult> = runCatching {
+    ): Result<RoomCardCommitResult> = runSuspendCatching {
         val (active, snap) = requireMutableSession()
         val cleanCardId = cardId.trim()
         require(cleanCardId.isNotEmpty()) { "처리할 카드 정보가 비어 있습니다." }

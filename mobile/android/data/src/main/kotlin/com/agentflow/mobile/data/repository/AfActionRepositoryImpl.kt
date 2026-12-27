@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.EvidenceTarget
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers

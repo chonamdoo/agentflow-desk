@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
@@ -74,7 +75,7 @@ class WorkspaceRepository @Inject constructor(
 
     private fun <T> Response<T>.value(): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
-        val refusal = errorBody()?.use { if (code() == 403) runCatching { it.string() }.getOrNull() else null }
+        val refusal = errorBody()?.use { if (code() == 403) runSuspendCatching { it.string() }.getOrNull() else null }
         if (code() == 401) throw UnauthorizedSessionException()
         throw Rejected(when (code()) {
             403 -> refusal?.let(::parseApiError)?.message ?: "이 기기에는 권한이 없습니다."
@@ -86,7 +87,7 @@ class WorkspaceRepository @Inject constructor(
     private fun <T> Response<T>.unarchiveValue(): T {
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         if (code() == 401) throw UnauthorizedSessionException()
-        throw Rejected(unarchiveFailureMessage(code(), errorBody()?.use { runCatching { it.string() }.getOrNull() }))
+        throw Rejected(unarchiveFailureMessage(code(), errorBody()?.use { runSuspendCatching { it.string() }.getOrNull() }))
     }
 
     override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =

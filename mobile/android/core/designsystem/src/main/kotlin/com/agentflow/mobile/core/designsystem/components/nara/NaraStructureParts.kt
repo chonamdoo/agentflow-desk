@@ -146,25 +146,6 @@ fun NaraReconnectionNote(
 }
 
 @Composable
-fun NaraResourceBanner(
-    title: String,
-    valueText: String,
-    onView: () -> Unit,
-    modifier: Modifier = Modifier,
-    offline: Boolean = false,
-) {
-    if (offline) return
-    NaraNote(
-        title = title,
-        reason = valueText,
-        actionLabel = "보기",
-        onAction = onView,
-        isError = false,
-        modifier = modifier.testTag("nara-resource-banner"),
-    )
-}
-
-@Composable
 fun NaraRow(
     title: String,
     modifier: Modifier = Modifier,

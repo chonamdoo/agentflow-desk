@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import android.content.Context
 import com.agentflow.mobile.core.model.ApprovalOutcome
@@ -656,11 +657,11 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : SessionRecoveryRepository {
 
-    override suspend fun loadResumableSessions(): Result<List<ResumableSession>> = runCatching {
+    override suspend fun loadResumableSessions(): Result<List<ResumableSession>> = runSuspendCatching {
         hostRepository.requireHost()
         val response = api.getResumableSessions()
         if (response.code() == 401) throw UnauthorizedSessionException()
-        if (response.code() == 404 || response.code() == 405) return@runCatching emptyList()
+        if (response.code() == 404 || response.code() == 405) return@runSuspendCatching emptyList()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             val err = parseApiError(response.errorBody()?.string())
@@ -673,7 +674,7 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
         body.sessions.filter { it.id.isNotBlank() }.map(DeskMappers::mapResumableSession)
     }
 
-    override suspend fun resumeSession(sessionId: String): Result<ResumeRecoveryResult> = runCatching {
+    override suspend fun resumeSession(sessionId: String): Result<ResumeRecoveryResult> = runSuspendCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         if (!MobileScope.isMobileOwner(active.scope)) {
             throw IllegalStateException("거부 — 보기만 권한에서는 대화를 재개할 수 없습니다 (mobile_readonly)")
@@ -963,14 +964,6 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             )
         mapped
     }
-}
-
-internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
-    Result.success(block())
-} catch (e: CancellationException) {
-    throw e
-} catch (e: Throwable) {
-    Result.failure(e)
 }
 
 private suspend fun fetchSessionDetailWithSnapshot(
