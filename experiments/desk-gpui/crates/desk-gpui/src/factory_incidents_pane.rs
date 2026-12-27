@@ -15,13 +15,13 @@ use desk_protocol::ops_studios::{
 };
 use desk_protocol::{
     Capabilities, CapabilityId, DEFAULT_MAX_CONCURRENT_BUILDS, DEFAULT_MAX_FIX_ATTEMPTS,
-    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLessonRecord,
-    FactoryLoopRecord, FactoryProjectState, FactoryScorecard, FactoryTuningSettings,
-    FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse, MAX_FACTORY_FIX_ATTEMPTS,
-    PostMergeHumanReason, PostMergeResult, PostMergeRevertCheck, PostMergeSignalSource,
-    PostMergeState, PostMergeWatchSettings, ProjectVisionResponse, ProjectVisionSave,
-    build_factory_autonomy_patch, is_capability_available, parse_vision_conflict,
-    sanitize_factory_limits_payload,
+    DeskClient, DeskError, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
+    FactoryTuningSettings, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
+    MAX_FACTORY_FIX_ATTEMPTS, PostMergeHumanReason, PostMergeResult, PostMergeRevertCheck,
+    PostMergeSignalSource, PostMergeState, PostMergeWatchSettings, ProjectVisionResponse,
+    ProjectVisionSave, build_factory_autonomy_patch, is_capability_available,
+    parse_vision_conflict, sanitize_factory_limits_payload,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -279,6 +279,18 @@ fn outgoing_limits_map(current_limits: Option<&Value>) -> serde_json::Map<String
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     map.remove("postMergeWatch");
+    if let Some(value) = map.get_mut("maxFixAttempts")
+        && let Some(n) = value.as_u64()
+        && n > u64::from(MAX_FACTORY_FIX_ATTEMPTS)
+    {
+        *value = Value::from(MAX_FACTORY_FIX_ATTEMPTS);
+    }
+    if let Some(value) = map.get_mut("maxConcurrentBuilds")
+        && let Some(n) = value.as_u64()
+        && n < 1
+    {
+        *value = Value::from(DEFAULT_MAX_CONCURRENT_BUILDS);
+    }
     map
 }
 
@@ -406,49 +418,86 @@ pub fn saved_learn_from_reviews(loop_record: Option<&FactoryLoopRecord>) -> bool
         .effective_learn_from_reviews()
 }
 
+fn apply_saved_tuning_to_factory_state(
+    state: &mut FactoryProjectState,
+    saved_loop: FactoryLoopRecord,
+    enabled: bool,
+) {
+    if let Some(loop_rec) = state.loop_state.as_mut() {
+        if let Some(saved_tuning) = saved_loop.loop_data.get("tuning") {
+            if let Some(obj) = loop_rec.loop_data.as_object_mut() {
+                obj.insert("tuning".to_string(), saved_tuning.clone());
+            }
+        } else if let Some(obj) = loop_rec.loop_data.as_object_mut() {
+            let tuning = obj.entry("tuning".to_string()).or_insert_with(|| json!({}));
+            if let Some(tuning_obj) = tuning.as_object_mut() {
+                tuning_obj.insert("learnFromReviews".to_string(), Value::Bool(enabled));
+            }
+        }
+    } else {
+        state.loop_state = Some(saved_loop);
+    }
+}
+
+fn can_edit_factory_tuning_flags(
+    busy: bool,
+    loading: bool,
+    has_client: bool,
+    has_project: bool,
+    has_mode: bool,
+    has_loaded_limits: bool,
+) -> bool {
+    !busy && !loading && has_client && has_project && has_mode && has_loaded_limits
+}
+
 pub fn build_autonomy_payload_with_max_concurrent_builds(
     mode: FactoryAutonomyMode,
     current_limits: Option<&Value>,
     value: u32,
-) -> Option<Value> {
+) -> Result<Value, DeskError> {
     if value < 1 {
-        return None;
+        return Err(DeskError::InvalidConfig(
+            "maxConcurrentBuilds must be a positive integer".to_string(),
+        ));
     }
     let mut map = outgoing_limits_map(current_limits);
     map.insert("maxConcurrentBuilds".to_string(), Value::from(value));
     if mode == FactoryAutonomyMode::DarkFactory {
         map.insert("specApproval".to_string(), Value::Bool(false));
     }
-    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None).ok()
+    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None)
 }
 
 pub fn build_autonomy_payload_with_max_fix_attempts(
     mode: FactoryAutonomyMode,
     current_limits: Option<&Value>,
     value: u32,
-) -> Option<Value> {
+) -> Result<Value, DeskError> {
     if value > MAX_FACTORY_FIX_ATTEMPTS {
-        return None;
+        return Err(DeskError::InvalidConfig(format!(
+            "maxFixAttempts must be an integer between 0 and {MAX_FACTORY_FIX_ATTEMPTS}"
+        )));
     }
     let mut map = outgoing_limits_map(current_limits);
     map.insert("maxFixAttempts".to_string(), Value::from(value));
     if mode == FactoryAutonomyMode::DarkFactory {
         map.insert("specApproval".to_string(), Value::Bool(false));
     }
-    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None).ok()
+    build_factory_autonomy_patch(mode, Some(&Value::Object(map)), None)
 }
 
 pub fn build_autonomy_payload_with_learn_from_reviews(
     mode: FactoryAutonomyMode,
     enabled: bool,
-) -> Value {
-    json!({
-        "mode": mode.as_str(),
-        "tuning": FactoryTuningSettings {
+) -> Result<Value, DeskError> {
+    build_factory_autonomy_patch(
+        mode,
+        None,
+        Some(&FactoryTuningSettings {
             spot_check_percent: None,
             learn_from_reviews: Some(enabled),
-        },
-    })
+        }),
+    )
 }
 
 pub fn factory_fix_attempts_badge(item: &FactoryItemRecord) -> Option<(String, StatusTone)> {
@@ -458,11 +507,13 @@ pub fn factory_fix_attempts_badge(item: &FactoryItemRecord) -> Option<(String, S
     }
     let max = item.max_fix_attempts();
     let label = match max {
+        Some(limit) if attempts > limit => format!("수정 {attempts}회 (상한 {limit}회)"),
         Some(limit) => format!("수정 {attempts}/{limit}회"),
         None => format!("수정 {attempts}회"),
     };
-    let tone = match max {
-        Some(limit) if attempts >= limit => StatusTone::Needs,
+    let tone = match item.stage.as_str() {
+        "held" => StatusTone::Needs,
+        "merged" | "watching" | "rejected" | "reverted" | "failed" => StatusTone::Idle,
         _ => StatusTone::Running,
     };
     Some((label, tone))
@@ -3454,10 +3505,18 @@ impl FactoryIncidentsPane {
     }
 
     fn can_edit_factory_tuning(&self) -> bool {
-        !self.busy
-            && self.client.is_some()
-            && self.resolved_autonomy_mode().is_some()
-            && self.has_loaded_limits_context()
+        can_edit_factory_tuning_flags(
+            self.busy,
+            self.loading,
+            self.client.is_some(),
+            self.active_project_id.is_some(),
+            self.resolved_autonomy_mode().is_some(),
+            self.has_loaded_limits_context(),
+        )
+    }
+
+    fn can_edit_learn_from_reviews(&self) -> bool {
+        self.can_edit_factory_tuning() && self.factory_state.is_some()
     }
 
     fn apply_factory_tuning_mutation(
@@ -3509,23 +3568,8 @@ impl FactoryIncidentsPane {
                             }
                             if let Some(enabled) = update_learn_from_reviews
                                 && let Some(state) = pane.factory_state.as_mut()
-                                && let Some(loop_rec) = state.loop_state.as_mut()
                             {
-                                if let Some(saved_tuning) = saved_loop.loop_data.get("tuning") {
-                                    if let Some(obj) = loop_rec.loop_data.as_object_mut() {
-                                        obj.insert("tuning".to_string(), saved_tuning.clone());
-                                    }
-                                } else if let Some(obj) = loop_rec.loop_data.as_object_mut() {
-                                    let tuning = obj
-                                        .entry("tuning".to_string())
-                                        .or_insert_with(|| json!({}));
-                                    if let Some(tuning_obj) = tuning.as_object_mut() {
-                                        tuning_obj.insert(
-                                            "learnFromReviews".to_string(),
-                                            Value::Bool(enabled),
-                                        );
-                                    }
-                                }
+                                apply_saved_tuning_to_factory_state(state, saved_loop, enabled);
                             }
                             pane.status_message = Some(success_message);
                             pane.reload(cx);
@@ -3546,16 +3590,21 @@ impl FactoryIncidentsPane {
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
         };
-        let Some(payload) = build_autonomy_payload_with_max_concurrent_builds(
+        let payload = match build_autonomy_payload_with_max_concurrent_builds(
             mode,
             self.effective_factory_limits(),
             value,
-        ) else {
-            return;
+        ) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
         };
         let Some(next_limits) = payload.get("limits").cloned().map(|next| {
             merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
         }) else {
+            self.record_error("동시 빌드 수 설정을 만들지 못했습니다.", cx);
             return;
         };
         self.apply_factory_tuning_mutation(
@@ -3574,16 +3623,21 @@ impl FactoryIncidentsPane {
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
         };
-        let Some(payload) = build_autonomy_payload_with_max_fix_attempts(
+        let payload = match build_autonomy_payload_with_max_fix_attempts(
             mode,
             self.effective_factory_limits(),
             value,
-        ) else {
-            return;
+        ) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
         };
         let Some(next_limits) = payload.get("limits").cloned().map(|next| {
             merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
         }) else {
+            self.record_error("리뷰 수정 횟수 설정을 만들지 못했습니다.", cx);
             return;
         };
         self.apply_factory_tuning_mutation(
@@ -3596,14 +3650,20 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn toggle_learn_from_reviews(&mut self, cx: &mut Context<Self>) {
-        if !self.can_edit_factory_tuning() {
+        if !self.can_edit_learn_from_reviews() {
             return;
         }
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
         };
         let next_enabled = !saved_learn_from_reviews(self.active_loop_record());
-        let payload = build_autonomy_payload_with_learn_from_reviews(mode, next_enabled);
+        let payload = match build_autonomy_payload_with_learn_from_reviews(mode, next_enabled) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.record_error(&err.to_string(), cx);
+                return;
+            }
+        };
         let message = if next_enabled {
             "리뷰 학습을 켰습니다."
         } else {
@@ -5321,9 +5381,11 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let can_edit = self.can_edit_factory_tuning();
+        let learn_loaded = self.factory_state.is_some();
+        let can_edit_learn = self.can_edit_learn_from_reviews();
         let concurrent = saved_max_concurrent_builds(self.effective_factory_limits());
         let max_fixes = saved_max_fix_attempts(self.effective_factory_limits());
-        let learn_enabled = saved_learn_from_reviews(self.active_loop_record());
+        let learn_enabled = learn_loaded && saved_learn_from_reviews(self.active_loop_record());
         let can_dec = can_edit && concurrent > 1;
         let dec_value = concurrent.saturating_sub(1).max(1);
         let inc_value = concurrent.saturating_add(1);
@@ -5363,7 +5425,7 @@ impl FactoryIncidentsPane {
         let concurrent_row = div()
             .id("fi-max-concurrent-row")
             .w_full()
-            .px(px(space::legacy::PX11))
+            .px(px(space::S3U))
             .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
@@ -5442,7 +5504,7 @@ impl FactoryIncidentsPane {
         let fix_row = div()
             .id("fi-max-fix-row")
             .w_full()
-            .px(px(space::legacy::PX11))
+            .px(px(space::S3U))
             .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
@@ -5477,23 +5539,18 @@ impl FactoryIncidentsPane {
             )
             .child(fix_group);
 
-        let (learn_badge, learn_tone) = if learn_enabled {
-            ("켜짐", StatusTone::Done)
+        let (learn_badge, learn_tone, learn_btn_label) = if !learn_loaded {
+            ("불러오는 중", StatusTone::Idle, "학습 설정")
+        } else if learn_enabled {
+            ("켜짐", StatusTone::Done, "학습 끄기")
         } else {
-            ("꺼짐", StatusTone::Idle)
+            ("꺼짐", StatusTone::Idle, "학습 켜기")
         };
-        let mut learn_btn = render_secondary_button(
-            "fi-learn-from-reviews-toggle",
-            if learn_enabled {
-                "학습 끄기"
-            } else {
-                "학습 켜기"
-            },
-            palette,
-        )
-        .px(px(space::S2_5U))
-        .py(px(space::S1_5U));
-        if can_edit {
+        let mut learn_btn =
+            render_secondary_button("fi-learn-from-reviews-toggle", learn_btn_label, palette)
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U));
+        if can_edit_learn {
             learn_btn =
                 learn_btn
                     .text_color(rgb(palette.fg))
@@ -5509,7 +5566,7 @@ impl FactoryIncidentsPane {
         let learn_row = div()
             .id("fi-learn-from-reviews-row")
             .w_full()
-            .px(px(space::legacy::PX11))
+            .px(px(space::S3U))
             .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
@@ -10323,6 +10380,7 @@ mod tests {
         assert_eq!(conc_payload["limits"]["maxConcurrentBuilds"], 4);
         assert_eq!(conc_payload["limits"]["maxFixAttempts"], 1);
         assert_eq!(conc_payload["limits"]["dailyBudgetUsd"], 20.0);
+        assert_eq!(conc_payload["limits"]["specApproval"], true);
         assert!(conc_payload["limits"].get("autoMerge").is_none());
         assert!(conc_payload["limits"].get("allowDeploy").is_none());
         assert!(conc_payload["limits"].get("postMergeWatch").is_none());
@@ -10332,7 +10390,54 @@ mod tests {
                 Some(&existing),
                 0,
             )
-            .is_none()
+            .is_err()
+        );
+
+        let legacy_high_fix = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "specApproval": true,
+            "maxConcurrentBuilds": 1,
+            "maxFixAttempts": 9
+        });
+        let conc_clamped = super::build_autonomy_payload_with_max_concurrent_builds(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&legacy_high_fix),
+            3,
+        )
+        .expect("clamps legacy maxFixAttempts=9");
+        assert_eq!(conc_clamped["limits"]["maxConcurrentBuilds"], 3);
+        assert_eq!(conc_clamped["limits"]["maxFixAttempts"], 2);
+        assert_eq!(conc_clamped["limits"]["specApproval"], true);
+        assert_eq!(conc_clamped["limits"]["dailyBudgetUsd"], 20.0);
+
+        let legacy_zero_conc = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "specApproval": true,
+            "maxConcurrentBuilds": 0,
+            "maxFixAttempts": 1
+        });
+        let fix_normalized = super::build_autonomy_payload_with_max_fix_attempts(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&legacy_zero_conc),
+            2,
+        )
+        .expect("normalizes legacy maxConcurrentBuilds=0");
+        assert_eq!(fix_normalized["limits"]["maxConcurrentBuilds"], 1);
+        assert_eq!(fix_normalized["limits"]["maxFixAttempts"], 2);
+        assert_eq!(fix_normalized["limits"]["specApproval"], true);
+        assert_eq!(fix_normalized["limits"]["dailyBudgetUsd"], 20.0);
+
+        let corrupted_limits = serde_json::json!({
+            "dailyBudgetUsd": 20.0,
+            "maxFixAttempts": "invalid"
+        });
+        assert!(
+            super::build_autonomy_payload_with_max_concurrent_builds(
+                super::FactoryAutonomyMode::SoftwareFactory,
+                Some(&corrupted_limits),
+                2,
+            )
+            .is_err()
         );
 
         let fix_payload = super::build_autonomy_payload_with_max_fix_attempts(
@@ -10343,6 +10448,8 @@ mod tests {
         .expect("valid maxFixAttempts payload");
         assert_eq!(fix_payload["limits"]["maxFixAttempts"], 0);
         assert_eq!(fix_payload["limits"]["specApproval"], false);
+        assert_eq!(fix_payload["limits"]["maxConcurrentBuilds"], 2);
+        assert_eq!(fix_payload["limits"]["dailyBudgetUsd"], 20.0);
         assert!(fix_payload["limits"].get("autoMerge").is_none());
         assert!(fix_payload["limits"].get("postMergeWatch").is_none());
         assert!(
@@ -10351,13 +10458,14 @@ mod tests {
                 Some(&existing),
                 3,
             )
-            .is_none()
+            .is_err()
         );
 
         let learn_payload = super::build_autonomy_payload_with_learn_from_reviews(
             super::FactoryAutonomyMode::SoftwareFactory,
             false,
-        );
+        )
+        .expect("learnFromReviews patch");
         assert_eq!(learn_payload["mode"], "software_factory");
         assert_eq!(learn_payload["tuning"]["learnFromReviews"], false);
         assert!(learn_payload.get("limits").is_none());
@@ -10370,6 +10478,35 @@ mod tests {
             updated_at: String::new(),
         };
         assert!(!super::saved_learn_from_reviews(Some(&loop_off)));
+
+        let mut empty_state = super::FactoryProjectState {
+            project_id: "p1".to_string(),
+            ..Default::default()
+        };
+        super::apply_saved_tuning_to_factory_state(&mut empty_state, loop_off.clone(), false);
+        assert_eq!(empty_state.loop_state, Some(loop_off));
+
+        assert!(super::can_edit_factory_tuning_flags(
+            false, false, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            true, false, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, true, true, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, false, true, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, false, true, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, true, false, true
+        ));
+        assert!(!super::can_edit_factory_tuning_flags(
+            false, false, true, true, true, false
+        ));
 
         let zero_fix = super::FactoryItemRecord {
             id: "i-0".to_string(),
@@ -10394,6 +10531,32 @@ mod tests {
             Some(("수정 1/2회".to_string(), super::StatusTone::Running))
         );
 
+        let last_building = super::FactoryItemRecord {
+            id: "i-2b".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:2b".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&last_building),
+            Some(("수정 2/2회".to_string(), super::StatusTone::Running))
+        );
+
+        let merged_done = super::FactoryItemRecord {
+            id: "i-2m".to_string(),
+            stage: "merged".to_string(),
+            work_key: "issue:2m".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 2 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&merged_done),
+            Some(("수정 2/2회".to_string(), super::StatusTone::Idle))
+        );
+
         let cap_fix = super::FactoryItemRecord {
             id: "i-2".to_string(),
             stage: "held".to_string(),
@@ -10405,6 +10568,19 @@ mod tests {
         assert_eq!(
             super::factory_fix_attempts_badge(&cap_fix),
             Some(("수정 2/2회".to_string(), super::StatusTone::Needs))
+        );
+
+        let over_cap_held = super::FactoryItemRecord {
+            id: "i-3".to_string(),
+            stage: "held".to_string(),
+            work_key: "issue:4".to_string(),
+            item: serde_json::json!({ "fixAttempts": 2, "maxFixAttempts": 1 }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(
+            super::factory_fix_attempts_badge(&over_cap_held),
+            Some(("수정 2회 (상한 1회)".to_string(), super::StatusTone::Needs))
         );
     }
 }
