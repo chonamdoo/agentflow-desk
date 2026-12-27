@@ -72,10 +72,6 @@ export function checkState(status: string, conclusion: string | null): CheckStat
   return CONCLUSIONS[(conclusion ?? "").toLowerCase()] ?? "failed";
 }
 
-export function checkLabel(status: string, conclusion: string | null): string {
-  return t(CHECK_STATES[checkState(status, conclusion)].label);
-}
-
 /** Counts of a PR's checks by what they show, for the progress bar. */
 export interface ChecksBreakdown {
   passed: number;

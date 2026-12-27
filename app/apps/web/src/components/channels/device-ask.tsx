@@ -267,7 +267,7 @@ function Questions({ target }: { target: Target }) {
           }
         }
       : skipToken,
-    refetchInterval: 5_000,
+    refetchInterval: open ? 5_000 : false,
     gcTime: 0,
     retry: false,
   });

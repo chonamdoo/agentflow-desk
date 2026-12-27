@@ -70,8 +70,6 @@ export function isMacPlatform(nav?: NavigatorPlatformLike | null): boolean {
   return MAC_PLATFORM_RE.test(candidate);
 }
 
-export const isMac = isMacPlatform();
-
 export interface ComboFormatOptions {
   mac?: boolean;
 }

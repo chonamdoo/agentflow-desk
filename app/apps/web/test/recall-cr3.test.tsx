@@ -7,7 +7,7 @@ import type {
 } from "@codeden/contracts";
 import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
@@ -421,6 +421,10 @@ describe("round 1 review: the new chat re-checks right before sending", () => {
   ])("blocks a send with memory left out while the memory list is %s", async (_label, list) => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const box = await openDraft(
       clientWith(
         { quote: ON, memory: ON },
@@ -430,7 +434,7 @@ describe("round 1 review: the new chat re-checks right before sending", () => {
     );
     await sendText(box, "보내기");
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 300));
+      await vi.advanceTimersByTimeAsync(300);
     });
     expect(start).not.toHaveBeenCalled();
   });

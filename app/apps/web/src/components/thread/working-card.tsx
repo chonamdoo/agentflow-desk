@@ -8,6 +8,7 @@ import {
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
+import { useSecondClock } from "@/lib/second-clock";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import { threadItems } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
@@ -542,12 +543,7 @@ export function WorkingCard({
     startedAt !== undefined &&
     startedAt !== null;
 
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isTicking) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [isTicking]);
+  const now = useSecondClock(isTicking);
 
   const startEpoch = toEpochMs(startedAt);
   const activityEpoch = toEpochMs(lastActivityAt) ?? startEpoch;

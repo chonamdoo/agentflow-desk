@@ -379,34 +379,3 @@ export function summarizeWork(steps: WorkStep[]): string {
 export function hooksRan(n: number): string {
   return n === 1 ? t("thread.work.hooksRanOne") : t("thread.work.hooksRanMany", { count: n });
 }
-
-/** What a work group shows, in order: a step, or a run of hooks that succeeded one after another. */
-export type WorkSegment =
-  | { type: "step"; step: WorkStep }
-  | { type: "hooks"; key: string; runs: HookRun[] };
-
-/**
- * The rows of an open work group: consecutive succeeded hook runs collapse into one "3 hooks ran"
- * segment (busy hooks waste no space); every other step, a lone succeeded run included, is its
- * own. Pure.
- */
-export function workSegments(steps: WorkStep[]): WorkSegment[] {
-  const out: WorkSegment[] = [];
-  let batch: HookRun[] = [];
-  const flush = () => {
-    const [first] = batch;
-    if (batch.length === 1 && first) out.push({ type: "step", step: first });
-    else if (first) out.push({ type: "hooks", key: `hooks:${first.id}`, runs: batch });
-    batch = [];
-  };
-  for (const step of steps) {
-    if (step.kind === "hook_run" && step.outcome === "succeeded") {
-      batch.push(step);
-      continue;
-    }
-    flush();
-    out.push({ type: "step", step });
-  }
-  flush();
-  return out;
-}
