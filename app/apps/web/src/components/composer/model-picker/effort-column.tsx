@@ -1,12 +1,12 @@
 import type { ReasoningEffort } from "@codeden/contracts";
 import { Check } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, useId } from "react";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
 import { EFFORT_NAME } from "./logic";
 
 const ROW =
-  "flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[13px] outline-none hover:bg-accent focus-visible:bg-accent";
+  "relative flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:var(--t-ui)] hover:bg-accent has-focus-visible:bg-accent";
 
 /** Up and Down move between levels; Left goes back to the search box. */
 function onColumnKeyDown(e: KeyboardEvent<HTMLDivElement>, onBack: () => void) {
@@ -16,9 +16,20 @@ function onColumnKeyDown(e: KeyboardEvent<HTMLDivElement>, onBack: () => void) {
     onBack();
     return;
   }
+  if (e.key === "ArrowRight") {
+    e.preventDefault();
+    return;
+  }
+  if (e.key === "Enter") {
+    e.preventDefault();
+    if (e.target instanceof HTMLInputElement) e.target.click();
+    return;
+  }
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-  const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>("[data-effort]"));
-  const index = rows.indexOf(document.activeElement as HTMLButtonElement);
+  const rows = Array.from(
+    e.currentTarget.querySelectorAll<HTMLInputElement>("[data-effort] input"),
+  );
+  const index = rows.indexOf(document.activeElement as HTMLInputElement);
   const next =
     e.key === "Home"
       ? rows[0]
@@ -53,6 +64,7 @@ export function EffortColumn({
   onPick: (effort: ReasoningEffort) => void;
   onBack: () => void;
 }) {
+  const name = useId();
   return (
     <div
       data-picker-effort
@@ -80,24 +92,26 @@ export function EffortColumn({
           {levels.map((level, i) => {
             const selected = level === value;
             return (
-              // biome-ignore lint/a11y/useSemanticElements: a row button with roving focus; picking it also closes the picker.
-              <button
+              <label
                 key={level}
-                type="button"
-                role="radio"
-                aria-checked={selected}
                 data-effort={level}
-                tabIndex={selected || (value === null && i === 0) ? 0 : -1}
                 className={cn(ROW, selected && "text-foreground")}
-                onClick={() => onPick(level)}
               >
+                <input
+                  type="radio"
+                  name={name}
+                  checked={selected}
+                  readOnly
+                  onClick={() => onPick(level)}
+                  className="sr-only"
+                />
                 <EffortGlyph level={i + 1} of={levels.length} />
                 <span className="min-w-0 flex-1 truncate">{EFFORT_NAME[level]}</span>
                 {level === defaultEffort && !selected && (
                   <span className="text-2xs text-muted-foreground/80">Default</span>
                 )}
                 {selected && <Check className="size-3.5" aria-hidden />}
-              </button>
+              </label>
             );
           })}
         </div>
@@ -110,8 +124,8 @@ export function EffortColumn({
 export function focusEffort(root: HTMLElement | null): boolean {
   const column = root?.querySelector("[data-picker-effort]");
   const row =
-    column?.querySelector<HTMLElement>('[data-effort][aria-checked="true"]') ??
-    column?.querySelector<HTMLElement>("[data-effort]");
+    column?.querySelector<HTMLElement>("[data-effort] input:checked") ??
+    column?.querySelector<HTMLElement>("[data-effort] input");
   row?.focus();
   return Boolean(row);
 }

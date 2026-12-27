@@ -194,7 +194,7 @@ export function DismissView({
             </AlertDialogDescription>
           </AlertDialogHeader>
           {named.length > 0 && (
-            <div className="min-w-0 text-[13px]" data-testid="dismiss-staying">
+            <div className="min-w-0 text-[length:var(--t-ui)]" data-testid="dismiss-staying">
               <div className="mb-1.5 text-2xs text-muted-foreground">Staying</div>
               <ul className="space-y-1">
                 {named.map((s) => (

@@ -143,7 +143,7 @@ export function EmailSocialCards({
       {gate?.blocked ? (
         <div
           data-testid="connectors-gate-banner"
-          className="flex items-center gap-2 rounded-[12px] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3.5 py-2.5 text-xs font-medium text-foreground"
+          className="flex items-center gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3.5 py-2.5 text-xs font-medium text-foreground"
         >
           <ShieldAlert className="size-4 shrink-0 text-[var(--ember)]" />
           <span>
@@ -155,7 +155,7 @@ export function EmailSocialCards({
       ) : null}
 
       {banner ? (
-        <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-xs text-foreground">
+        <div className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-xs text-foreground">
           {banner}
         </div>
       ) : null}
@@ -174,7 +174,7 @@ export function EmailSocialCards({
               <div
                 key={item.kind}
                 data-testid={`unified-card-${item.kind}`}
-                className="flex flex-col gap-3 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4"
+                className="flex flex-col gap-3 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4"
                 style={{ boxShadow: "inset 0 1px 0 var(--hl), var(--lift-1)" }}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -188,8 +188,8 @@ export function EmailSocialCards({
                       <span className="text-sm font-semibold text-foreground">{item.title}</span>
                       <Badge tone={pill.tone}>{pill.label}</Badge>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                      <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px]">
+                    <div className="flex flex-wrap items-center gap-2 text-[length:var(--t-2xs)] text-muted-foreground">
+                      <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[length:var(--t-2xs)]">
                         {item.transportLabel}
                       </span>
                       {existing?.accountLabel ? (
@@ -223,7 +223,7 @@ export function EmailSocialCards({
                 </div>
 
                 {existing ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[length:var(--t-2xs)] text-muted-foreground">
                     <span>연결된 봇 {existing.boundBotCount}개</span>
                     <div className="flex items-center gap-1.5">
                       <Button
@@ -275,7 +275,7 @@ export function EmailSocialCards({
             앱 커넥터 (MCP 마켓플레이스 연동)
           </h3>
         </div>
-        <div className="rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 text-xs text-muted-foreground">
+        <div className="rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 text-xs text-muted-foreground">
           {mcpConnectors.length === 0 ? (
             <p>
               GitHub, Linear, Notion, Calendar 등 MCP 앱 커넥터는 봇 설정의 MCP 마켓플레이스에서
@@ -286,7 +286,7 @@ export function EmailSocialCards({
               {mcpConnectors.map((item) => (
                 <div
                   key={`${item.botId}:${item.connectorId}`}
-                  className="flex items-center justify-between rounded-[10px] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                  className="flex items-center justify-between rounded-[var(--r-md)] bg-[var(--sunk,var(--panel))] px-3 py-2"
                 >
                   <span className="font-mono text-foreground">{item.connectorId}</span>
                   <span>

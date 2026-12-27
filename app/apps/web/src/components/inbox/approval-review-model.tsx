@@ -328,7 +328,7 @@ export function ApprovalFileEvidenceList({
               aria-expanded={expanded}
               data-testid={`approval-file-toggle-${file.path}`}
               onClick={() => togglePath(file.path)}
-              className="flex w-full items-center gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-left text-xs text-[var(--fg,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+              className="flex w-full items-center gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-left text-xs text-[var(--fg,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/50 focus-visible:outline-2 focus-visible:outline-offset-[calc(-1*var(--border-thick))] focus-visible:outline-[var(--ring)]"
             >
               <FileText className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
               <span className="min-w-0 flex-1 break-all font-mono text-2xs">{file.path}</span>

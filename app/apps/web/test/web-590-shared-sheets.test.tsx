@@ -157,7 +157,7 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     fireEvent.click(trigger);
     const modal = await screen.findByTestId("room-create-modal");
     expect(modal.getAttribute("data-sheet-width")).toBe("590");
-    expect(modal.className).toContain("max-w-[590px]");
+    expect(modal.className).toContain("max-w-147.5");
     const modalHeader = modal.querySelector('[data-slot="dialog-header"]');
     const modalCloseBtn = within(modal).getByTestId("action-sheet-close-btn");
     expect(modalHeader?.contains(modalCloseBtn)).toBe(true);
@@ -165,7 +165,7 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     const overlay = document.querySelector('[data-slot="dialog-overlay"]');
     expect(overlay).toBeTruthy();
     expect(overlay?.className).toContain("bg-[var(--sheet-scrim)]");
-    expect(overlay?.className).toContain("backdrop-blur-[3px]");
+    expect(overlay?.className).toContain("backdrop-blur-xs");
 
     const submitBtn = within(modal).getByTestId("room-create-submit-btn") as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);

@@ -108,7 +108,7 @@ function HitRow({
       }}
       className="lrow block px-4 py-3.5 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
     >
-      <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
+      <div className="flex min-w-0 items-center gap-2 text-[length:var(--t-ui)]">
         {session && <StatusDot status={session.status} />}
         <span className="min-w-0 truncate font-semibold text-foreground">
           {session ? (session.title ?? session.purpose) : t("search.sessionFallback")}

@@ -160,7 +160,7 @@ export function isTyping(target: EventTarget | null): boolean {
   if (!el) return false;
   return (
     el.isContentEditable ||
-    ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) ||
+    (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) && !el.matches?.("[type=radio]")) ||
     Boolean(el.closest?.(".cm-editor, .xterm"))
   );
 }

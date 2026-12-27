@@ -114,7 +114,7 @@ function ItemTitle({ projectId, entry }: { projectId: string; entry: SpotCheckEn
     <Link
       to="/projects/$projectId/factory/$itemId"
       params={{ projectId, itemId: entry.itemId }}
-      className="truncate text-[12.5px] font-medium text-foreground/90 hover:underline"
+      className="truncate text-[length:var(--t-ui)] font-medium text-foreground/90 hover:underline"
     >
       {entry.title}
     </Link>

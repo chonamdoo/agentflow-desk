@@ -63,7 +63,7 @@ export function CommandOutput({
             const el = e.currentTarget;
             pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
           }}
-          className="max-h-64 overflow-auto px-3 py-2 font-mono text-[11.5px] leading-[1.55] whitespace-pre-wrap wrap-anywhere text-muted-foreground scroll-thin"
+          className="max-h-64 overflow-auto px-3 py-2 font-mono text-[length:var(--t-2xs)] leading-[1.55] whitespace-pre-wrap wrap-anywhere text-muted-foreground scroll-thin"
         >
           {output}
           {running && (
@@ -71,7 +71,7 @@ export function CommandOutput({
           )}
         </pre>
       ) : (
-        <div className="px-3 py-2 font-mono text-[11.5px] text-muted-foreground/60">
+        <div className="px-3 py-2 font-mono text-[length:var(--t-2xs)] text-muted-foreground/60">
           {running ? "Waiting for output…" : "No output"}
         </div>
       )}

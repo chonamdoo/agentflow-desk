@@ -27,7 +27,7 @@ export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-xs font-semibold text-foreground">검증 범위 요약</h3>
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-[length:var(--t-2xs)] text-muted-foreground">
             확인된 항목과 직접 확인이 필요한 항목을 나누어 보여줍니다.
           </p>
         </div>
@@ -39,7 +39,7 @@ export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
       <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
         <div
           data-testid="review-alpha-verified"
-          className="flex flex-col gap-1.5 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[11px]"
+          className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[length:var(--t-2xs)]"
         >
           <span className="font-semibold text-[var(--done,var(--status-done))]">
             확인됨 ({receipt.verifiedScope.length})
@@ -60,7 +60,7 @@ export function ReviewAlphaCard({ receipt }: ReviewAlphaCardProps) {
 
         <div
           data-testid="review-alpha-unverified"
-          className="flex flex-col gap-1.5 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[11px]"
+          className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2.5 text-[length:var(--t-2xs)]"
         >
           <span className="font-semibold text-[var(--needs,var(--status-needs))]">
             미확인 · 수동 확인 ({receipt.unverifiedScope.length})

@@ -47,7 +47,7 @@ function PmThread({ session, projectId }: { session: Session; projectId: string 
           transcript={latest.transcript}
           threadId={threadId}
           sessionId={session.id}
-          contentClassName="max-w-none px-3 pt-3 pb-2 text-[13px]"
+          contentClassName="max-w-none px-3 pt-3 pb-2 text-[length:var(--t-ui)]"
         />
       ) : isLoading ? (
         <div className="flex-1 space-y-3 p-3">
@@ -87,7 +87,7 @@ export function QuickChat({
         }
       >
         <Bot className="size-4 text-primary" aria-hidden />
-        <h2 className="text-[13px] font-medium">Project manager</h2>
+        <h2 className="text-[length:var(--t-ui)] font-medium">Project manager</h2>
         {session && (
           <span className="text-3xs text-muted-foreground">
             {session.status === "running" ? "answering…" : null}

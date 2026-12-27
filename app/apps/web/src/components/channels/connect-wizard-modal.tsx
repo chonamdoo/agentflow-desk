@@ -445,7 +445,7 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[22px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-7 scroll-pb-7 scroll-thin"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
         style={{ boxShadow: "inset 0 1px 0 var(--hl-2), var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
@@ -465,7 +465,7 @@ export function ConnectWizardModal({
         {gateBlocked ? (
           <div
             data-testid="wizard-gate-banner"
-            className="rounded-[12px] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3 py-2 text-xs font-medium text-foreground"
+            className="rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--ember)_45%,transparent)] bg-[color-mix(in_oklch,var(--ember)_10%,transparent)] px-3 py-2 text-xs font-medium text-foreground"
           >
             전체 봇 멈춤 또는 재개 대기 상태에서는 연결이 일시 멈춤 상태로 저장됩니다.
           </div>
@@ -474,7 +474,7 @@ export function ConnectWizardModal({
         {error ? (
           <div
             data-testid="wizard-error-banner"
-            className="rounded-[10px] border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
+            className="rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
           >
             {error}
           </div>
@@ -483,7 +483,7 @@ export function ConnectWizardModal({
         {infoMessage ? (
           <div
             data-testid="wizard-info-banner"
-            className="rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 text-xs text-foreground"
+            className="rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 text-xs text-foreground"
           >
             {infoMessage}
           </div>
@@ -491,14 +491,14 @@ export function ConnectWizardModal({
 
         {oauthKind ? (
           <div className="flex flex-col gap-3">
-            <div className="grid grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
               {WIZARD_PRESETS.map((item) => (
                 <button
                   key={item.kind}
                   type="button"
                   data-testid={`wizard-kind-${item.kind}`}
                   onClick={() => handleSelectKind(item.kind)}
-                  className={`rounded-[10px] border px-2.5 py-2 text-left text-xs font-medium transition ${
+                  className={`rounded-[var(--r-md)] border px-2.5 py-2 text-left text-xs font-medium transition ${
                     kind === item.kind
                       ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
                       : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
@@ -509,7 +509,7 @@ export function ConnectWizardModal({
               ))}
             </div>
 
-            <div className="flex flex-col gap-3 rounded-[14px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] p-4">
+            <div className="flex flex-col gap-3 rounded-[var(--r-lg)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] p-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <p className="text-sm font-semibold text-foreground">{preset.title} 연결</p>
@@ -521,7 +521,7 @@ export function ConnectWizardModal({
                         : "credentials.json을 불러오거나 고급 설정에서 Client ID를 입력한 뒤 브라우저에서 로그인하세요."}
                   </p>
                 </div>
-                <span className="shrink-0 rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 text-[10px] text-muted-foreground">
+                <span className="shrink-0 rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                   {preset.transportBadge}
                 </span>
               </div>
@@ -550,7 +550,7 @@ export function ConnectWizardModal({
                   >
                     {busy ? "브라우저 여는 중…" : OAUTH_CONNECT_LABELS[kind]}
                   </Button>
-                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] leading-relaxed text-muted-foreground">
                     버튼을 누르면 시스템 브라우저가 열립니다. 비밀번호를 이 화면에 입력하지 않으며,
                     로그인 후 돌아오면 자동으로 연결됩니다.
                   </p>
@@ -586,14 +586,14 @@ export function ConnectWizardModal({
                           : "브라우저로 인증하기"}
                     </Button>
                   </div>
-                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  <p className="text-[length:var(--t-2xs)] leading-relaxed text-muted-foreground">
                     버튼을 누르면 시스템 브라우저가 열립니다. 비밀번호를 이 화면에 입력하지 않으며,
                     로그인 후 돌아오면 자동으로 연결됩니다.
                   </p>
                   {loadedCredentialsName ? (
                     <div
                       data-testid="wizard-credentials-loaded-badge"
-                      className="flex items-center gap-1.5 rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 text-xs text-foreground"
+                      className="flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5 text-xs text-foreground"
                     >
                       <CheckCircle2 className="size-3.5 shrink-0" />
                       <span>{loadedCredentialsName} 불러옴</span>
@@ -605,7 +605,7 @@ export function ConnectWizardModal({
               {oauthAuthUrl ? (
                 <div
                   data-testid="wizard-oauth-pending-banner"
-                  className="flex flex-col gap-2 rounded-[10px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
+                  className="flex flex-col gap-2 rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-3 text-xs"
                 >
                   <p className="font-medium text-foreground">
                     {oauthMode === "loopback"
@@ -617,7 +617,7 @@ export function ConnectWizardModal({
                       href={oauthAuthUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-[8px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-xs font-medium text-foreground hover:opacity-90"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-xs font-medium text-foreground hover:opacity-90"
                     >
                       <ExternalLink className="size-3" />
                       브라우저 다시 열기
@@ -629,7 +629,7 @@ export function ConnectWizardModal({
                           setInfoMessage("인증 주소를 클립보드에 복사했습니다.");
                         });
                       }}
-                      className="inline-flex items-center gap-1 rounded-[8px] border border-[var(--line,var(--border))] px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--line,var(--border))] px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
                     >
                       <Copy className="size-3" />
                       인증 주소 복사
@@ -662,9 +662,9 @@ export function ConnectWizardModal({
 
             <div
               data-testid="wizard-safety-authority"
-              className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground"
+              className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground"
             >
-              <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+              <p className="mb-1.5 flex items-center gap-1.5 text-[length:var(--t-2xs)] font-semibold text-foreground">
                 <ShieldCheck className="size-3.5" />
                 안전한 연결 원칙
               </p>
@@ -694,14 +694,14 @@ export function ConnectWizardModal({
             {showAdvanced ? (
               <div
                 data-testid="wizard-advanced-panel"
-                className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5"
+                className="flex flex-col gap-2.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5"
               >
                 <div className="flex gap-2">
                   <button
                     type="button"
                     data-testid="wizard-oauth-mode-auto"
                     onClick={() => setOauthMode("loopback")}
-                    className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
+                    className={`flex-1 rounded-[var(--r-md)] border px-2.5 py-1.5 text-xs ${
                       oauthMode === "loopback"
                         ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
                         : "border-[var(--line)] text-muted-foreground"
@@ -713,7 +713,7 @@ export function ConnectWizardModal({
                     type="button"
                     data-testid="wizard-oauth-mode-paste"
                     onClick={() => setOauthMode("paste_code")}
-                    className={`flex-1 rounded-[9px] border px-2.5 py-1.5 text-xs ${
+                    className={`flex-1 rounded-[var(--r-md)] border px-2.5 py-1.5 text-xs ${
                       oauthMode === "paste_code"
                         ? "border-foreground bg-[var(--s2)] font-semibold text-foreground"
                         : "border-[var(--line)] text-muted-foreground"
@@ -838,7 +838,7 @@ export function ConnectWizardModal({
             {testOutcome ? (
               <div
                 data-testid="wizard-test-outcome"
-                className={`flex items-center gap-2 rounded-[12px] border p-3 text-xs ${
+                className={`flex items-center gap-2 rounded-[var(--r-md)] border p-3 text-xs ${
                   testOutcome.ok
                     ? "border-[color-mix(in_oklch,var(--done)_40%,transparent)] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] text-foreground"
                     : "border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] text-[var(--failed)]"
@@ -857,14 +857,14 @@ export function ConnectWizardModal({
           <>
             {step === 1 ? (
               <div className="flex flex-col gap-3">
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   {WIZARD_PRESETS.map((item) => (
                     <button
                       key={item.kind}
                       type="button"
                       data-testid={`wizard-kind-${item.kind}`}
                       onClick={() => handleSelectKind(item.kind)}
-                      className={`rounded-[10px] border px-2.5 py-2 text-left text-xs font-medium transition ${
+                      className={`rounded-[var(--r-md)] border px-2.5 py-2 text-left text-xs font-medium transition ${
                         kind === item.kind
                           ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
                           : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
@@ -875,10 +875,10 @@ export function ConnectWizardModal({
                   ))}
                 </div>
 
-                <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground">
+                <div className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3 text-xs text-muted-foreground">
                   <div className="mb-1 flex items-center justify-between gap-2">
                     <span className="font-semibold text-foreground">{preset.title}</span>
-                    <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[10px]">
+                    <span className="rounded-full border border-[var(--line,var(--border))] px-2 py-0.5 font-mono text-[length:var(--t-2xs)]">
                       {preset.transportBadge}
                     </span>
                   </div>
@@ -975,9 +975,9 @@ export function ConnectWizardModal({
               <div className="flex flex-col gap-3">
                 <div
                   data-testid="wizard-safety-authority"
-                  className="authority rounded-[12px] border border-[color-mix(in_oklch,var(--fg,var(--foreground))_20%,transparent)] bg-[var(--s2,var(--secondary))] p-3.5 text-xs"
+                  className="authority rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--fg,var(--foreground))_20%,transparent)] bg-[var(--s2,var(--secondary))] p-3.5 text-xs"
                 >
-                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-bold tracking-[0.08em] uppercase">
+                  <p className="mb-2 flex items-center gap-1.5 text-[length:var(--t-2xs)] font-bold tracking-[0.08em] uppercase">
                     <ShieldCheck className="size-3.5" />
                     안전 기본값 확인
                   </p>
@@ -1015,7 +1015,7 @@ export function ConnectWizardModal({
                   />
                 </div>
 
-                <label className="flex cursor-pointer items-center gap-2 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs font-medium text-foreground">
+                <label className="flex cursor-pointer items-center gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs font-medium text-foreground">
                   <input
                     type="checkbox"
                     data-testid="wizard-confirm-policy-checkbox"
@@ -1029,7 +1029,7 @@ export function ConnectWizardModal({
 
             {step === 3 ? (
               <div className="flex flex-col gap-3">
-                <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5 text-xs">
+                <div className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3.5 text-xs">
                   <p className="font-semibold text-foreground">암호화 금고 저장 및 연결 확인</p>
                   <p className="mt-1 text-muted-foreground">
                     인증 정보는 기기 내 암호화 금고에만 저장되며 외부 메시지를 발송하지 않는 읽기
@@ -1039,7 +1039,7 @@ export function ConnectWizardModal({
                 {testOutcome ? (
                   <div
                     data-testid="wizard-test-outcome"
-                    className={`flex items-center gap-2 rounded-[12px] border p-3 text-xs ${
+                    className={`flex items-center gap-2 rounded-[var(--r-md)] border p-3 text-xs ${
                       testOutcome.ok
                         ? "border-[color-mix(in_oklch,var(--done)_40%,transparent)] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] text-foreground"
                         : "border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] text-[var(--failed)]"
@@ -1059,7 +1059,7 @@ export function ConnectWizardModal({
         )}
 
         <div className="flex items-center justify-between border-t border-[var(--line,var(--border))] pt-3">
-          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
             <Lock className="size-3.5" />
             <span>암호화 금고 보호</span>
           </div>

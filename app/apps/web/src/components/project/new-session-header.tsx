@@ -31,7 +31,7 @@ export function NewSessionHeader({
   return (
     <header
       data-project-id={project.id}
-      className="ph @container h-[52px] shrink-0 bg-[var(--bg)] px-4 sm:px-6"
+      className="ph @container h-13 shrink-0 bg-[var(--bg)] px-4 sm:px-6"
     >
       <MobileNavButton />
       <span className="pi shrink-0">
@@ -85,7 +85,10 @@ export function NewSessionHeader({
             align="end"
             className="w-80 space-y-2 border-[var(--line-2)] bg-[var(--s2)] shadow-[var(--lift-3)]"
           >
-            <Label htmlFor="new-session-work-key" className="text-[13px] text-[var(--fg)]">
+            <Label
+              htmlFor="new-session-work-key"
+              className="text-[length:var(--t-ui)] text-[var(--fg)]"
+            >
               Work key <span className="font-normal text-[var(--fg4)]">(optional)</span>
             </Label>
             <div className="flex items-center gap-1">
@@ -94,7 +97,7 @@ export function NewSessionHeader({
                 value={workKey}
                 onChange={(e) => onWorkKey(e.target.value)}
                 placeholder="issue:151"
-                className="font-mono text-[13px]"
+                className="font-mono text-[length:var(--t-ui)]"
               />
               {workKey && (
                 <Button

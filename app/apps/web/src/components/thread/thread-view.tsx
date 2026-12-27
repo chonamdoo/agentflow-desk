@@ -349,7 +349,7 @@ export function ThreadView({
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
           <FirstMessage input={firstMessage} status={session.status} />
           {requestCards && (
-            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+            <div className="mx-auto w-full max-w-202 px-[var(--s6u)] pb-[var(--s6u)]">
               {requestCards}
             </div>
           )}
@@ -362,7 +362,7 @@ export function ThreadView({
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
           {requestCards && (
-            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+            <div className="mx-auto w-full max-w-202 px-[var(--s6u)] pb-[var(--s6u)]">
               {requestCards}
             </div>
           )}

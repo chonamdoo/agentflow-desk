@@ -18,7 +18,7 @@ export function SpotCheckSection({ item, projectId }: { item: FactoryItem; proje
   return (
     <section data-testid="spot-check">
       <SectionLabel className="mb-2">Spot-check</SectionLabel>
-      <div className="space-y-2 rounded-xl border border-border bg-card p-4 text-[13px]">
+      <div className="space-y-2 rounded-xl border border-border bg-card p-4 text-[length:var(--t-ui)]">
         {check.state === "pending" ? (
           <>
             <p className="flex items-start gap-2">

@@ -166,7 +166,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
             <div
               key={item.id}
               data-testid={`bot-call-outgoing-${item.id}`}
-              className="flex items-center justify-between gap-2 rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[11.5px]"
+              className="flex items-center justify-between gap-2 rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[length:var(--t-2xs)]"
             >
               <span className="min-w-0 flex-1 truncate font-medium text-[var(--fg2,var(--foreground))]">
                 ➤ {item.modeLabel} {item.targetName}
@@ -186,7 +186,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
             <details
               key={item.id}
               data-testid={`bot-call-incoming-${item.id}`}
-              className="group rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[11.5px]"
+              className="group rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[length:var(--t-2xs)]"
             >
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
                 <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -208,7 +208,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
                 <ChevronRight className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-90" />
               </summary>
               {item.preview ? (
-                <div className="mt-1.5 border-t border-[var(--line,var(--border))] pt-1.5 text-[11.5px] leading-relaxed text-[var(--fg2,var(--foreground))]">
+                <div className="mt-1.5 border-t border-[var(--line,var(--border))] pt-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2,var(--foreground))]">
                   {item.modeLabel} · {item.preview}
                 </div>
               ) : null}
@@ -220,7 +220,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
           <details
             key={item.id}
             data-testid={`bot-call-reply-${item.id}`}
-            className="group rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[11.5px]"
+            className="group rounded-[var(--r-md,9px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5 text-[length:var(--t-2xs)]"
           >
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none">
               <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -242,7 +242,7 @@ export function BotCallCardList({ items, className }: BotCallCardListProps) {
               <ChevronRight className="size-3.5 shrink-0 text-[var(--fg3,var(--muted-foreground))] transition-transform group-open:rotate-90" />
             </summary>
             {item.preview ? (
-              <div className="mt-1.5 border-t border-[var(--line,var(--border))] pt-1.5 text-[11.5px] leading-relaxed text-[var(--fg2,var(--foreground))]">
+              <div className="mt-1.5 border-t border-[var(--line,var(--border))] pt-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2,var(--foreground))]">
                 {item.preview}
               </div>
             ) : null}
@@ -340,7 +340,7 @@ export function MentionHighlightedText({ text, botNames, className }: MentionHig
           <span
             key={part.start}
             data-testid="mention-pill"
-            className="mx-0.5 inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--ember,var(--primary))_38%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_14%,transparent)] px-2 py-0.5 text-[12px] font-semibold text-[var(--ember,var(--primary))]"
+            className="mx-0.5 inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--ember,var(--primary))_38%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_14%,transparent)] px-2 py-0.5 text-[length:var(--t-2xs)] font-semibold text-[var(--ember,var(--primary))]"
           >
             {part.value}
           </span>

@@ -57,7 +57,7 @@ export function HeldFollowUps({
         <button
           type="button"
           className={cn(
-            "text-[10px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-primary",
+            "text-[length:var(--t-2xs)] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-primary",
             className,
           )}
           data-testid="held-follow-ups"
@@ -67,7 +67,7 @@ export function HeldFollowUps({
       </PopoverTrigger>
       <PopoverContent className="w-96 gap-0 p-0">
         <div className="border-b border-border px-3 py-2">
-          <div className="text-[13px] font-medium">Held review follow-ups</div>
+          <div className="text-[length:var(--t-ui)] font-medium">Held review follow-ups</div>
           <p className="mt-0.5 text-2xs text-muted-foreground">{HELD_FOLLOW_UPS_HELP}</p>
         </div>
         <ul className="max-h-80 overflow-y-auto" aria-label="Held review follow-ups">
@@ -78,7 +78,7 @@ export function HeldFollowUps({
                 key={h.id}
                 className="flex flex-col gap-1 border-b border-border px-3 py-2 last:border-0"
               >
-                <span className="text-[12px] leading-snug">{h.title}</span>
+                <span className="text-[length:var(--t-2xs)] leading-snug">{h.title}</span>
                 <span className="flex items-center gap-1.5 text-3xs text-muted-foreground">
                   <span
                     className={cn(

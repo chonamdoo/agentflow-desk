@@ -425,7 +425,7 @@ export function ProjectTile({ project, className }: { project: Project; classNam
   return (
     <span
       className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-[5px] text-3xs font-bold uppercase",
+        "inline-flex size-4 shrink-0 items-center justify-center rounded-[var(--r-sm)] text-3xs font-bold uppercase",
         className,
       )}
       style={{ background: `oklch(0.7 0.11 ${hue} / 0.2)`, color: `oklch(0.75 0.13 ${hue})` }}
@@ -716,7 +716,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           onScroll={(event) => {
             scrollTop.current = event.currentTarget.scrollTop;
           }}
-          className="scroll-thin mt-[var(--shell-inset)] mr-[var(--shell-inset)] mb-[calc(var(--s2u)-var(--shell-stroke))] ml-3 flex max-h-[180px] flex-col overflow-y-auto border-l border-line pr-[var(--shell-inset)] pl-[var(--shell-child-gap)]"
+          className="scroll-thin mt-[var(--shell-inset)] mr-[var(--shell-inset)] mb-[calc(var(--s2u)-var(--shell-stroke))] ml-3 flex max-h-45 flex-col overflow-y-auto border-l border-line pr-[var(--shell-inset)] pl-[var(--shell-child-gap)]"
         >
           {childTasks.map((task) => (
             <ChildTaskRow key={task.id} task={task} />

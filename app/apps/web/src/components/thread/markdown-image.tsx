@@ -57,7 +57,7 @@ export function MarkdownImage({ srcSet: _srcSet, sizes: _sizes, ...props }: Imag
     <span
       data-streamdown="image-blocked"
       title={remote?.url}
-      className="my-1 inline-flex max-w-full items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1 align-middle text-[12.5px] text-muted-foreground"
+      className="my-1 inline-flex max-w-full items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1 align-middle text-[length:var(--t-ui)] text-muted-foreground"
     >
       <ImageOff className="size-3.5 shrink-0" aria-hidden />
       <span className="min-w-0 truncate">

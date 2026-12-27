@@ -1001,7 +1001,7 @@ export function ProjectPage({
               }}
               className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin"
             >
-              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-[calc(var(--s8u)+var(--s2u))] md:px-6 md:pt-4">
+              <div className="mx-auto w-full max-w-280 space-y-6 px-4 pt-3 pb-[calc(var(--s8u)+var(--s2u))] md:px-6 md:pt-4">
                 <AfHoldBanner projectId={effectiveAfProjId} />
 
                 {effectiveWorkSection === "tasks" ? (
@@ -1158,7 +1158,7 @@ export function ProjectPage({
           {drawerOpen &&
             (() => {
               const drawerClassName =
-                "flex min-h-0 w-[360px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin focus:outline-none md:ds-drawer-enter max-md:fixed max-md:inset-0 max-md:z-50 max-md:h-[100dvh] max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:bg-[var(--bg)] max-md:shadow-none max-md:[animation:none]";
+                "flex min-h-0 w-90 shrink-0 flex-col gap-3 overflow-y-auto border-l border-[var(--line)] bg-[var(--s1)] p-4 pb-12 shadow-[var(--lift-2)] scroll-pb-12 scroll-thin focus:outline-none md:ds-drawer-enter max-md:fixed max-md:inset-0 max-md:z-50 max-md:h-[100dvh] max-md:w-full max-md:max-w-none max-md:border-l-0 max-md:bg-[var(--bg)] max-md:shadow-none max-md:[animation:none]";
               const drawerContent = selectedRun ? (
                 <AfRunPanel
                   run={selectedRun}

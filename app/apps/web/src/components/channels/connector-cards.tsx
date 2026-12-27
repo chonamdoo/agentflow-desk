@@ -252,7 +252,7 @@ export function ConnectorCards({
                             : "Paused"
                           : "Not configured"}
                     </Badge>
-                    <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-fg3">
+                    <span className="rounded-full border border-line px-2 py-0.5 font-mono text-[length:var(--t-2xs)] text-fg3">
                       {transportBadgeLabel(connector.provider, connector.mode)}
                     </span>
                   </div>

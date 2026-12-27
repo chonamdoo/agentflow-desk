@@ -30,8 +30,8 @@ export function HooksList({ projectId }: { projectId: string | null }) {
     <div data-testid="hooks-list">
       <div className="mb-3 flex items-end justify-between gap-4">
         <div>
-          <h2 className="text-[15px] font-semibold tracking-tight">Hooks</h2>
-          <p className="text-[13px] text-muted-foreground">
+          <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">Hooks</h2>
+          <p className="text-[length:var(--t-ui)] text-muted-foreground">
             Commands your agents run on lifecycle events, read from each provider settings file.
           </p>
         </div>
@@ -95,7 +95,7 @@ function HookRow({ hook: h, offByFile }: { hook: HookEntry; offByFile: boolean }
     <div data-hook={h.event} className="lrow">
       <Webhook className="g size-4 shrink-0 text-fg4" />
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+        <div className="flex flex-wrap items-center gap-2 text-[length:var(--t-ui)] font-medium">
           <span className={cn(off ? "text-fg3" : "text-fg", !h.enabled && "line-through")}>
             {h.event}
           </span>

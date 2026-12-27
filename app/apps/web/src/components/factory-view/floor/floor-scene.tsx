@@ -282,7 +282,7 @@ export function FloorScene({
           />
           {stats && (
             <p
-              className="pointer-events-none absolute top-2 right-2 z-10 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] leading-tight text-white"
+              className="pointer-events-none absolute top-2 right-2 z-10 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[length:var(--t-2xs)] leading-tight text-white"
               data-testid="factory-view-floor-stats"
             >
               {stats}

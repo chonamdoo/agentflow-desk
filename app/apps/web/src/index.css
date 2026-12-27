@@ -2784,22 +2784,22 @@
   @apply text-base;
 }
 .markdown h3 {
-  @apply text-[14.5px];
+  @apply text-[length:var(--t-body)];
 }
 .markdown [data-streamdown="inline-code"] {
-  @apply rounded-[5px] border border-border bg-muted px-[0.35em] py-[0.05em] font-mono text-[0.86em] text-foreground;
+  @apply rounded-[var(--r-sm)] border border-border bg-muted px-[var(--s1u)] font-mono text-[0.86em] text-foreground;
 }
 .markdown [data-streamdown="code-block"] {
   @apply my-3 overflow-hidden rounded-lg border border-border bg-sunk;
 }
 .markdown [data-streamdown="code-block"] pre {
-  @apply font-mono text-[12.5px] leading-relaxed;
+  @apply font-mono text-[length:var(--t-ui)] leading-relaxed;
 }
 .markdown [data-streamdown="table-wrapper"] {
   @apply my-3 overflow-hidden rounded-lg border border-border;
 }
 .markdown [data-streamdown="table"] {
-  @apply w-full border-collapse text-[13px];
+  @apply w-full border-collapse text-[length:var(--t-ui)];
 }
 .markdown [data-streamdown="table-header-cell"] {
   @apply bg-muted/60 px-3 py-1.5 text-left font-medium text-muted-foreground;
@@ -2820,7 +2820,7 @@
   @apply max-sm:px-2;
 }
 .factory-guide [data-streamdown="table"] {
-  @apply max-sm:text-[12.5px];
+  @apply max-sm:text-[length:var(--t-ui)];
 }
 .factory-guide [data-streamdown="table-wrapper"] {
   @apply max-sm:p-0;

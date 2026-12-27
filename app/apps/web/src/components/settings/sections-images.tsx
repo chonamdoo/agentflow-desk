@@ -81,7 +81,7 @@ export function ImageSettings() {
               key={e.id}
               className="rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1)]"
             >
-              <div className="flex items-center gap-2 text-[13px] font-medium">
+              <div className="flex items-center gap-2 text-[length:var(--t-ui)] font-medium">
                 <StatusDot tone={e.available ? "done" : "idle"} /> {e.label}
                 {active?.engine === e.id && (
                   <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">

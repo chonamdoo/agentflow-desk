@@ -120,7 +120,7 @@ function RunTableRow({
           </span>
         </span>
       </td>
-      <td className="min-w-[180px] whitespace-normal">
+      <td className="min-w-45 whitespace-normal">
         <Link
           to="/projects/$projectId/automations/$automationId"
           params={{ projectId, automationId: run.automationId }}

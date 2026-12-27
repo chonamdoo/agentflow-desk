@@ -47,7 +47,7 @@ function Column({ title, count, children }: { title: string; count: number; chil
 }
 
 const rowCls =
-  "flex items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] transition-colors hover:bg-[var(--s2)]";
+  "flex items-center gap-2 rounded-md px-2 py-1.5 text-[length:var(--t-ui)] transition-colors hover:bg-[var(--s2)]";
 
 function ItemLink({
   projectId,
@@ -191,7 +191,7 @@ export function ChecksColumn({
           params={{ projectId, itemId: pr.itemId }}
           className="block rounded-md px-2 py-1.5 transition-colors hover:bg-[var(--s2)]"
         >
-          <div className="mb-1.5 flex items-center gap-1.5 text-[12.5px]">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[length:var(--t-ui)]">
             <span className="font-mono text-3xs text-fg3">#{pr.prNumber}</span>
             <span className="truncate">{pr.title}</span>
           </div>

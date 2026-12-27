@@ -180,7 +180,7 @@ export function ConflictCard({
               onChange={(e) => setReason(e.target.value)}
               placeholder="Why start a duplicate? (recorded)"
               aria-label="Reason to start anyway"
-              className="h-8 min-w-[200px] flex-1 text-[13px]"
+              className="h-8 min-w-50 flex-1 text-[length:var(--t-ui)]"
             />
             <Button
               size="sm"

@@ -190,7 +190,7 @@ export function PrDetailsView({
           onClick={() => platform.openExternal(pr.url)}
           className="group flex w-full items-start gap-2 text-left"
         >
-          <span className="flex-1 text-[14px] font-medium group-hover:underline">
+          <span className="flex-1 text-[length:var(--t-body)] font-medium group-hover:underline">
             {pr.title} <span className="font-normal text-muted-foreground">#{pr.number}</span>
           </span>
           <ExternalLink className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
@@ -230,10 +230,12 @@ export function PrDetailsView({
                 type="button"
                 disabled={!c.url}
                 onClick={() => c.url && platform.openExternal(c.url)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] enabled:hover:bg-accent/40"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[length:var(--t-ui)] enabled:hover:bg-accent/40"
               >
                 <CheckIcon status={c.status} conclusion={c.conclusion} />
-                <span className="flex-1 truncate font-mono text-[12px]">{c.name}</span>
+                <span className="flex-1 truncate font-mono text-[length:var(--t-2xs)]">
+                  {c.name}
+                </span>
                 <CheckLabel status={c.status} conclusion={c.conclusion} />
               </button>
             ))}
@@ -282,7 +284,7 @@ export function PrDetailsView({
 
       {pr.body.trim() && (
         <Section title={t("github.description")}>
-          <Markdown className="text-[13px]">{pr.body}</Markdown>
+          <Markdown className="text-[length:var(--t-ui)]">{pr.body}</Markdown>
         </Section>
       )}
     </div>

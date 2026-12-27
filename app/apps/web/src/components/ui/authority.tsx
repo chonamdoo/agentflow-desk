@@ -78,7 +78,7 @@ export function ReadOnlyDelegationLink({
       {href ? (
         <a
           href={href}
-          className="inline-flex items-center gap-[7px] t-2xs text-human underline underline-offset-2"
+          className="inline-flex items-center gap-[var(--s2u)] t-2xs text-human underline underline-offset-2"
         >
           <DsIcon name="chevR" size={13} />
           <span>{label}</span>
@@ -87,13 +87,13 @@ export function ReadOnlyDelegationLink({
         <button
           type="button"
           onClick={onOpen}
-          className="inline-flex cursor-pointer items-center gap-[7px] border-0 bg-transparent p-0 t-2xs text-human underline underline-offset-2"
+          className="inline-flex cursor-pointer items-center gap-[var(--s2u)] border-0 bg-transparent p-0 t-2xs text-human underline underline-offset-2"
         >
           <DsIcon name="chevR" size={13} />
           <span>{label}</span>
         </button>
       )}
-      {note && <p className="mt-[7px] t-3xs ink4">{note}</p>}
+      {note && <p className="mt-[var(--s2u)] t-3xs ink4">{note}</p>}
     </div>
   );
 }

@@ -88,7 +88,7 @@ export function WhisperTest({
         )}
       </div>
       {result && (
-        <div className="rounded-lg border border-border bg-background/50 px-3 py-2 text-[13px]">
+        <div className="rounded-lg border border-border bg-background/50 px-3 py-2 text-[length:var(--t-ui)]">
           <div className={cn(!result.text && "text-muted-foreground italic")}>
             {result.text ? `“${result.text}”` : "No speech was heard."}
           </div>

@@ -281,8 +281,8 @@ export function AfIncidentTrackingPanel({
           <div>
             <h3 className="t-title text-fg">B. 수정·배포 추적</h3>
             <p className="mt-1 text-xs text-fg3">
-              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core의 승인 절차를 따르며, Nara는 별도 PR
-              생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
+              확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core의 승인 절차를 따르며, Nara는 별도
+              PR 생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
             </p>
           </div>
           <Badge
@@ -510,7 +510,7 @@ export function AfIncidentTrackingPanel({
             <h4 className="text-xs font-semibold text-fg">
               4. 배포 확인 (#180 빌드 증거 + 계약 전제 표본)
             </h4>
-            <p className="mt-1 text-[11px] text-muted-foreground">
+            <p className="mt-1 text-[length:var(--t-2xs)] text-muted-foreground">
               병합만 됐거나 표본이 없으면 상태는 반드시 <strong>배포 확인 대기</strong>로 남습니다.
             </p>
             <div className="mt-2 flex flex-col gap-2 text-xs">

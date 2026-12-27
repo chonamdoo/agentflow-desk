@@ -73,9 +73,11 @@ function DigestCard({ item }: { item: InboxItem }) {
         tone="border-border text-muted-foreground"
       />
       <div className="space-y-3 px-4 py-3">
-        <h3 className="text-[14px] font-medium">{item.title.replace(/^Factory digest: /, "")}</h3>
+        <h3 className="text-[length:var(--t-body)] font-medium">
+          {item.title.replace(/^Factory digest: /, "")}
+        </h3>
         {item.body && (
-          <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[13px] scroll-thin">
+          <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
             <Markdown>{item.body}</Markdown>
           </div>
         )}
@@ -164,9 +166,11 @@ function SpecCard({ item }: { item: InboxItem }) {
         tone={open ? WAITING : SETTLED}
       />
       <div className="space-y-3 px-4 py-3">
-        <h3 className="text-[14px] font-medium">{item.title.replace(/^Approve the spec: /, "")}</h3>
+        <h3 className="text-[length:var(--t-body)] font-medium">
+          {item.title.replace(/^Approve the spec: /, "")}
+        </h3>
         {item.body && (
-          <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[13px] scroll-thin">
+          <div className="max-h-80 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 text-[length:var(--t-ui)] scroll-thin">
             <Markdown>{item.body}</Markdown>
           </div>
         )}

@@ -160,7 +160,7 @@ export function BotMessageSearch({
             aria-label={title}
             placeholder={title}
             value={query}
-            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] [&::-webkit-search-cancel-button]:hidden"
+            className="min-w-0 flex-1 rounded-[var(--r-lg)] border bg-background px-[var(--s2u)] text-sm min-h-[var(--sz-control-lg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] [&::-webkit-search-cancel-button]:hidden"
             onChange={(event) => {
               setQuery(event.target.value);
               setCurrent(null);

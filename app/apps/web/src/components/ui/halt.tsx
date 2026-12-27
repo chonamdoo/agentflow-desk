@@ -27,7 +27,7 @@ export function HoldControls({
         <span className="min-w-0 flex-1 t-ui text-fg">자동 작업 잠김 · {repoName}</span>
         {generation !== undefined && <Chip>gen {generation}</Chip>}
       </div>
-      <div className="flex flex-wrap items-center gap-[11px]">
+      <div className="flex flex-wrap items-center gap-[var(--s3u)]">
         <Button variant="action" onClick={onPause}>
           <DsIcon name="paused" size={14} />
           <span>멈춤</span>
@@ -71,7 +71,7 @@ export function ContainmentGradeBanner({
         className,
       )}
     >
-      <p className="flex items-start gap-[9px]">
+      <p className="flex items-start gap-[var(--s2u)]">
         <span className="mt-px shrink-0 text-refusal">
           <DsIcon name="shield" size={15} />
         </span>

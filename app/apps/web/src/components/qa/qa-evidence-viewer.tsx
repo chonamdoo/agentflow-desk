@@ -142,11 +142,11 @@ export function QaEvidenceViewer({
           <img
             src={imageUrl}
             alt={`${platform} attempt ${attempt} ${artifact.artifactId}`}
-            className="max-h-[420px] rounded-[var(--r-md)] object-contain [box-shadow:var(--lift-2)]"
+            className="max-h-105 rounded-[var(--r-md)] object-contain [box-shadow:var(--lift-2)]"
           />
         </div>
       ) : content?.text !== null && content?.text !== undefined ? (
-        <pre className="code max-h-[320px] overflow-auto text-xs">{content.text}</pre>
+        <pre className="code max-h-80 overflow-auto text-xs">{content.text}</pre>
       ) : (
         <div className="well p-3 text-xs text-[var(--fg3)]">
           미리보기를 지원하지 않는 형식입니다. 위 내려받기 버튼으로 세션 인증을 거쳐 열어 보세요.

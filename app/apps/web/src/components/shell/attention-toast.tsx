@@ -39,7 +39,7 @@ export function AttentionToast(props: AttentionToastProps) {
           <Hourglass className="size-3.5" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="text-[12.5px] font-semibold">
+          <div className="text-[length:var(--t-ui)] font-semibold">
             {t(headingKey[item.kind] ?? "attention.waitingOnYou")}
           </div>
           <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{item.title}</div>

@@ -138,7 +138,7 @@ function FileRow({
       aria-expanded={open}
       onClick={onToggle}
       className={cn(
-        "flex w-full items-center gap-2 bg-background px-3 py-1.5 text-left text-[12px] hover:bg-accent/40",
+        "flex w-full items-center gap-2 bg-background px-3 py-1.5 text-left text-[length:var(--t-2xs)] hover:bg-accent/40",
         open && "sticky top-0 z-10",
       )}
     >

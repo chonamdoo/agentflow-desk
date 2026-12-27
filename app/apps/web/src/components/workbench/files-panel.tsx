@@ -250,7 +250,7 @@ function TreeNode({
         onClick={() => (isDir ? setOpen((v) => !v) : onSelect(node.path))}
         style={{ paddingLeft: 8 + depth * 14 }}
         className={cn(
-          "flex h-[26px] w-full items-center gap-1.5 rounded-[var(--r-sm)] pr-2 text-left text-[12.5px] text-[var(--fg2,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/70",
+          "flex h-[var(--sz-control-sm)] w-full items-center gap-1.5 rounded-[var(--r-sm)] pr-2 text-left text-[length:var(--t-ui)] text-[var(--fg2,var(--foreground))] hover:bg-[var(--s2,var(--accent))]/70",
           selected === node.path &&
             "bg-[var(--s2,var(--accent))] text-[var(--fg,var(--foreground))]",
         )}
@@ -896,7 +896,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           ) : file.data ? (
             showMarkdownPreview ? (
               <div
-                className="p-4 text-[13px] leading-relaxed text-[var(--fg,var(--foreground))]"
+                className="p-4 text-[length:var(--t-ui)] leading-relaxed text-[var(--fg,var(--foreground))]"
                 data-testid="files-markdown-preview"
               >
                 <Markdown>{file.data.content}</Markdown>

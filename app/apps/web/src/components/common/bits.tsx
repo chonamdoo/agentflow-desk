@@ -35,7 +35,7 @@ export function EmptyState({
     >
       <div
         className={cn(
-          "mb-1 flex items-center justify-center [&_svg]:size-[18px]",
+          "mb-1 flex items-center justify-center [&_svg]:size-4.5",
           !tone &&
             "size-10 rounded-[var(--r-lg)] border border-line bg-s1 text-fg3 shadow-[var(--lift-1)]",
           tone && "size-12",
@@ -111,7 +111,7 @@ export function IssueBadge({ issue, className }: { issue: GitHubIssueRef; classN
   return (
     <span
       className={cn(
-        "inline-flex h-[18px] items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
+        "inline-flex h-4.5 items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
         className,
       )}
       title={issue.title}
@@ -140,7 +140,7 @@ export function PrBadge({ pr, className }: { pr: GitHubPrRef; className?: string
   return (
     <span
       className={cn(
-        "inline-flex h-[18px] items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
+        "inline-flex h-4.5 items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
         className,
       )}
       title={`${pr.title ?? "Pull request"} (${pr.state})`}
@@ -155,7 +155,7 @@ export function Hotkey({ keys, className }: { keys: string; className?: string }
   return (
     <span className={cn("inline-flex items-center gap-0.5", className)}>
       {keys.split(" ").map((k) => (
-        <kbd key={k} className="kbd min-w-[19px] justify-center">
+        <kbd key={k} className="kbd min-w-5 justify-center">
           {k}
         </kbd>
       ))}

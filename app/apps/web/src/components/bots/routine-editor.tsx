@@ -564,7 +564,7 @@ export function RoutineEditor({
                   data-testid={`routine-weekday-${day.key}`}
                   aria-pressed={selected}
                   onClick={() => toggleWeekday(day.key)}
-                  className={`${selected ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
+                  className={`${selected ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                 >
                   {day.label}
                 </button>
@@ -591,9 +591,11 @@ export function RoutineEditor({
       {previewCron ? (
         <div
           data-testid="routine-next-runs-preview"
-          className="rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[11px] text-muted-foreground"
+          className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
         >
-          <div className="font-mono text-[10.5px] text-foreground">Cron: {previewCron}</div>
+          <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
+            Cron: {previewCron}
+          </div>
           <div>
             다음 3회:{" "}
             {nextPreviewRuns.length > 0
@@ -651,7 +653,7 @@ export function RoutineEditor({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+        <label className="inline-flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
           <input
             type="checkbox"
             checked={quietEnabled}
@@ -665,14 +667,14 @@ export function RoutineEditor({
               type="text"
               value={quietStart}
               onChange={(e) => setQuietStart(e.target.value)}
-              className={`${AF_INPUT_CLASS} w-[68px] text-center font-mono`}
+              className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
             />
             <span>–</span>
             <input
               type="text"
               value={quietEnd}
               onChange={(e) => setQuietEnd(e.target.value)}
-              className={`${AF_INPUT_CLASS} w-[68px] text-center font-mono`}
+              className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
             />
           </div>
         ) : null}
@@ -703,7 +705,7 @@ export function RoutineEditor({
           data-testid="routine-prompt-input"
           value={promptDraft}
           onChange={(e) => setPromptDraft(e.target.value)}
-          className={`${AF_INPUT_CLASS} block min-h-[84px] w-full resize-y leading-relaxed`}
+          className={`${AF_INPUT_CLASS} block min-h-21 w-full resize-y leading-relaxed`}
         />
       </label>
     </fieldset>
@@ -718,7 +720,7 @@ export function RoutineEditor({
             setCreating(false);
             setEditingId(null);
           }}
-          className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+          className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           취소
         </button>
@@ -727,7 +729,7 @@ export function RoutineEditor({
           data-testid="routine-save-btn"
           disabled={viewOnly || busyKeys.has(busyKey)}
           onClick={onSubmit}
-          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           {submitLabel}
         </button>
@@ -738,7 +740,7 @@ export function RoutineEditor({
   return (
     <div className="flex flex-col gap-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-muted-foreground">
+        <span className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
           예약 스케줄 ({routines.length})
         </span>
         <button
@@ -746,7 +748,7 @@ export function RoutineEditor({
           data-testid="routine-create-btn"
           disabled={viewOnly}
           onClick={openCreator}
-          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           + 새 스케줄 만들기
         </button>
@@ -756,7 +758,7 @@ export function RoutineEditor({
         <div
           data-testid="routine-boothold-banner"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--needs,var(--status-waiting))]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
         >
           재개 대기(boot-hold) 상태이므로 스케줄 실행과 안전 테스트가 잠시 잠겨 있습니다.
         </div>
@@ -764,7 +766,7 @@ export function RoutineEditor({
         <div
           data-testid="routine-estop-banner"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--refusal)]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--refusal)]"
         >
           전체 봇 멈춤이 켜져 있어 예약 실행을 새로 켤 수 없습니다.
         </div>
@@ -774,7 +776,7 @@ export function RoutineEditor({
         <div
           role="alert"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
         >
           {errorMsg}
         </div>
@@ -783,7 +785,7 @@ export function RoutineEditor({
       {creating ? (
         <div
           data-testid="routine-creator-panel"
-          className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
+          className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
         >
           <div className="mb-1 font-semibold text-foreground">새 스케줄 만들기 (기본 멈춤)</div>
           {renderScheduleForm(() => void handleCreate(), "스케줄 추가", "__create__")}
@@ -791,7 +793,7 @@ export function RoutineEditor({
       ) : null}
 
       {routines.length === 0 && !creating ? (
-        <div className="rounded-[12px] border border-dashed border-[var(--line,var(--border))] px-3 py-4 text-center text-xs text-muted-foreground">
+        <div className="rounded-[var(--r-md)] border border-dashed border-[var(--line,var(--border))] px-3 py-4 text-center text-xs text-muted-foreground">
           등록된 자동 실행 루틴이 없습니다.
         </div>
       ) : null}
@@ -806,7 +808,7 @@ export function RoutineEditor({
           <div
             key={routine.routineId}
             data-testid={`routine-card-${routine.routineId}`}
-            className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
+            className="flex flex-col gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-40 flex-1">
@@ -833,7 +835,7 @@ export function RoutineEditor({
                   onClick={() => {
                     void handleSafeDryRun(routine.routineId);
                   }}
-                  className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+                  className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
                 >
                   {isDryRunning ? "테스트 중..." : "안전 테스트 실행"}
                 </button>
@@ -842,7 +844,7 @@ export function RoutineEditor({
                   data-testid={`routine-edit-btn-${routine.routineId}`}
                   disabled={viewOnly && !isEditing}
                   onClick={() => (isEditing ? setEditingId(null) : openEditor(routine))}
-                  className={`${AF_BTN_SECONDARY} px-2 py-1 text-[11px]`}
+                  className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                 >
                   {isEditing ? "닫기" : "편집"}
                 </button>
@@ -853,7 +855,7 @@ export function RoutineEditor({
                     aria-label={isPaused ? `Enable ${routine.name}` : `Pause ${routine.name}`}
                     disabled={viewOnly || (blockedByGuard && isPaused)}
                     onClick={() => onToggleRoutine(routine.routineId, !isPaused)}
-                    className={`${AF_BTN_SECONDARY} px-2 py-1 text-[11px]`}
+                    className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                   >
                     {isPaused ? "다시 켜기" : "멈춤"}
                   </button>
@@ -867,7 +869,7 @@ export function RoutineEditor({
                       confirmDeleteId === routine.routineId ? null : routine.routineId,
                     )
                   }
-                  className={`${AF_BTN_DANGER} px-2 py-1 text-[11px]`}
+                  className={`${AF_BTN_DANGER} px-2 py-1 text-[length:var(--t-2xs)]`}
                 >
                   삭제
                 </button>
@@ -875,13 +877,13 @@ export function RoutineEditor({
             </div>
 
             {confirmDeleteId === routine.routineId ? (
-              <div className="flex items-center justify-between gap-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-2 text-[length:var(--t-2xs)]">
                 <span>이 스케줄을 삭제할까요?</span>
                 <div className="flex gap-1.5">
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteId(null)}
-                    className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
+                    className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                   >
                     취소
                   </button>
@@ -902,7 +904,7 @@ export function RoutineEditor({
               <div
                 data-testid={`routine-dry-run-result-${routine.routineId}`}
                 style={toneSurfaceStyle()}
-                className="rounded-[9px] px-2.5 py-2 text-[11px]"
+                className="rounded-[var(--r-md)] px-2.5 py-2 text-[length:var(--t-2xs)]"
               >
                 <div className="font-semibold text-foreground">
                   {dryRunHeading(dryRun.state)} · 외부 쓰기 {dryRun.externalWritesAttempted}건 ·
@@ -911,13 +913,13 @@ export function RoutineEditor({
                 </div>
                 <p className="mt-0.5 text-muted-foreground">{dryRun.summary}</p>
                 {dryRun.dryRun.nextRunLabel ? (
-                  <div className="mt-1 text-[10.5px] text-muted-foreground">
+                  <div className="mt-1 text-[length:var(--t-2xs)] text-muted-foreground">
                     다음 예정: {dryRun.dryRun.nextRunLabel}
                   </div>
                 ) : null}
                 {dryRun.dryRun.warnings.length > 0 ? (
                   <div
-                    className="mt-1 text-[10.5px] text-muted-foreground"
+                    className="mt-1 text-[length:var(--t-2xs)] text-muted-foreground"
                     title={dryRun.dryRun.warnings.join(", ")}
                   >
                     경고: {dryRun.dryRun.warnings.map(formatDryRunCodeLabel).join(", ")}
@@ -925,7 +927,7 @@ export function RoutineEditor({
                 ) : null}
                 {dryRun.dryRun.errors.length > 0 ? (
                   <div
-                    className="mt-1 text-[10.5px] text-[var(--failed,var(--status-failed))]"
+                    className="mt-1 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
                     title={dryRun.dryRun.errors.join(", ")}
                   >
                     오류: {dryRun.dryRun.errors.map(formatDryRunCodeLabel).join(", ")}
