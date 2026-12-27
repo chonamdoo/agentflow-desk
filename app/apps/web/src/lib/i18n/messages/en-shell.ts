@@ -385,6 +385,7 @@ export const enShell = {
   "nav.filterUnread": "Unread",
   "nav.filterEmpty": "No matching conversations.",
   "nav.filterReset": "Show all",
+  "thread.fromSideChat": "Delivered from side chat “{title}”",
   "thread.forking": "Forking the session…",
   "thread.forked": "Forked into a new session",
   "thread.forkedFromTurn": "It has the code as it was after that turn and the recent conversation (up to 12 turns). The original is unchanged.",

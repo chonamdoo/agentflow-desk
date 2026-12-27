@@ -284,6 +284,8 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
   );
 }
 
+const SIDE_CHAT_HEADER = /^\[From side chat [^\]\n]*\]\r?\n\r?\n/;
+
 /**
  * User message: a soft right-aligned bubble with attachments above the text. The status digest
  * CodeDen adds for role sessions is folded away; automatic wake-ups become a quiet divider.
@@ -298,19 +300,25 @@ export function UserMessage({
   item: ItemOf<"user_message">;
   timestamp?: string;
 }) {
-  const { lang } = useI18n();
+  const { lang, t } = useI18n();
   const { attachments, from: recorded } = item.input;
+  const delivery = item.sideChatDelivery;
   const folded = useMemo(() => foldDigest(item.input.text), [item.input.text]);
   const sender = useMemo(() => splitSender(folded.text, recorded), [folded.text, recorded]);
   if (folded.wake && attachments.length === 0) {
     return <WakeLine folded={folded} timestamp={timestamp} />;
   }
   const from = sender.from === "user" ? null : sender.from;
-  const text = folded.text;
+  const text = delivery ? folded.text.replace(SIDE_CHAT_HEADER, "") : folded.text;
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
     <div className="group flex flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
+      {delivery && (
+        <p data-testid="side-chat-delivery" className="px-1 text-3xs text-[var(--fg3)] break-words">
+          {t("thread.fromSideChat", { title: delivery.title || delivery.sessionId.slice(0, 8) })}
+        </p>
+      )}
       {attachments.length > 0 && <Attachments id={item.id} attachments={attachments} />}
       {from ? (
         <SenderMessage from={from} text={sender.text} timestamp={timestamp} />

@@ -389,6 +389,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.filterUnread": "안 읽음",
   "nav.filterEmpty": "맞는 대화가 없어요.",
   "nav.filterReset": "전체 보기",
+  "thread.fromSideChat": "사이드 챗 “{title}”에서 전달",
   "thread.forking": "세션을 갈라내는 중…",
   "thread.forked": "새 세션으로 갈라냈어요",
   "thread.forkedFromTurn": "그 턴 직후의 코드와 최근 대화(최대 12턴)를 넘겼어요. 원본은 그대로예요.",
