@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig,
+    AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig, DeskError,
     ProviderAccountAuthMode, StartSideChatRequest, UpdateProviderAccountRequest,
 };
 use serde_json::{Value, json};
@@ -498,7 +498,18 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
     let bad_provider = client
         .list_session_slash_commands(&session_id, Some("unsupported-provider-x"))
         .await;
-    assert!(bad_provider.is_err());
+    match bad_provider {
+        Err(DeskError::HttpStatus {
+            status: 400,
+            message,
+        }) => {
+            assert!(
+                message.contains("invalid_request"),
+                "expected invalid_request in 400 body: {message}"
+            );
+        }
+        other => panic!("expected 400 invalid_request, got {other:?}"),
+    }
 
     let bad_turn = client
         .start_side_chat(
@@ -509,12 +520,18 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
             },
         )
         .await;
-    let bad_turn_err = bad_turn.expect_err("invalid turnId must fail closed");
-    assert!(
-        bad_turn_err.to_string().contains("turn_not_found")
-            || bad_turn_err.to_string().contains("404"),
-        "unexpected side-chat error: {bad_turn_err}"
-    );
+    match bad_turn {
+        Err(DeskError::HttpStatus {
+            status: 404,
+            message,
+        }) => {
+            assert!(
+                message.contains("turn_not_found"),
+                "expected turn_not_found in 404 body: {message}"
+            );
+        }
+        other => panic!("expected 404 turn_not_found, got {other:?}"),
+    }
 
     let work = client
         .create_provider_account(&CreateProviderAccountRequest {
@@ -590,6 +607,34 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
         .position(|id| *id == work.account.id)
         .expect("work present");
     assert!(personal_pos < work_pos);
+
+    let after_reorder = client
+        .list_provider_accounts()
+        .await
+        .expect("list after reorder");
+    let mut ready_accounts = after_reorder.accounts.clone();
+    for entry in &mut ready_accounts {
+        entry.status.auth_state = AccountAuthState::Ready;
+    }
+    let mut view_state = desk_gpui::provider_accounts_view::ProviderAccountsViewState {
+        accounts: ready_accounts,
+        ..Default::default()
+    };
+    assert_eq!(
+        view_state
+            .active_account_ids_by_provider()
+            .get("claude")
+            .map(String::as_str),
+        Some(personal.account.id.as_str())
+    );
+    view_state.accounts.reverse();
+    assert_eq!(
+        view_state
+            .active_account_ids_by_provider()
+            .get("claude")
+            .map(String::as_str),
+        Some(personal.account.id.as_str())
+    );
 
     let patched_disabled = client
         .update_provider_account(

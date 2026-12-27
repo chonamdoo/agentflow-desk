@@ -65,6 +65,9 @@ pub(crate) mod project_home_confirm;
 pub mod project_home_starters;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod project_home_starters;
+#[cfg(feature = "test-support")]
+pub mod provider_accounts_view;
+#[cfg(not(feature = "test-support"))]
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
@@ -1879,6 +1882,65 @@ impl PendingSessionArchiveRollback {
     }
 }
 
+pub(crate) fn normalize_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let norm = normalize_session_provider_id(registry, trimmed);
+    if norm.is_empty() || norm.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    Some(norm)
+}
+
+pub(crate) fn select_draft_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    candidates: &[Option<String>],
+) -> Option<String> {
+    for candidate in candidates.iter().flatten() {
+        let Some(norm) = normalize_session_slash_provider(registry, candidate) else {
+            continue;
+        };
+        if !provider_accounts_view::is_provider_in_disabled_list(
+            registry,
+            &norm,
+            disabled_providers,
+        ) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_slash_commands_loaded(
+    active_connection: u64,
+    latest_request_seq: u64,
+    active_scope_key: &mut Option<String>,
+    msg_connection: u64,
+    msg_request_seq: u64,
+    msg_scope_key: &str,
+    result: Result<Vec<desk_protocol::SlashCommand>, String>,
+) -> Option<Vec<desk_protocol::SlashCommand>> {
+    if msg_connection != active_connection
+        || msg_request_seq != latest_request_seq
+        || active_scope_key.as_deref() != Some(msg_scope_key)
+    {
+        return None;
+    }
+    match result {
+        Ok(commands) => Some(commands),
+        Err(_) => {
+            *active_scope_key = None;
+            None
+        }
+    }
+}
+
 pub(crate) fn normalize_session_provider_id(
     registry: &desk_protocol::ProviderRegistry,
     id: &str,
@@ -2727,6 +2789,7 @@ pub struct DeskApp {
     pub(crate) sessions_meta: HashMap<String, SessionModelMeta>,
     side_chat_sessions: HashSet<String>,
     slash_commands_scope_key: Option<String>,
+    slash_commands_request_seq: u64,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -5870,6 +5933,7 @@ impl DeskApp {
             sessions_meta: HashMap::new(),
             side_chat_sessions: HashSet::new(),
             slash_commands_scope_key: None,
+            slash_commands_request_seq: 0,
             project_defaults: HashMap::new(),
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -8776,7 +8840,9 @@ impl DeskApp {
     }
 
     fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        let connection = self.quota_connection_generation.load(Ordering::Acquire);
         let pane_provider = self.thread_pane.read(cx).selected_provider_id();
+        let disabled = &self.provider_accounts_state.disabled_providers;
         if let Some(sid) = self.active_session_id.clone() {
             let raw_provider = pane_provider.or_else(|| {
                 self.session_providers_slot
@@ -8786,14 +8852,17 @@ impl DeskApp {
                     .cloned()
             });
             let provider = raw_provider
-                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
-                .filter(|p| !p.is_empty());
+                .as_deref()
+                .and_then(|p| normalize_session_slash_provider(&self.provider_registry, p));
             let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
             if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
                 return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
             self.slash_commands_scope_key = Some(key.clone());
-            self.backend.load_session_slash_commands(key, sid, provider);
+            self.backend
+                .load_session_slash_commands(connection, request_seq, key, sid, provider);
         } else if let Some(pid) = self
             .draft_project_slot
             .lock()
@@ -8801,57 +8870,67 @@ impl DeskApp {
             .clone()
             .or_else(|| self.active_project_id.clone())
         {
-            let raw_provider = self
+            let draft_slot = self
                 .draft_model_slot
                 .lock()
                 .expect("draft_model")
                 .as_ref()
-                .map(|m| m.provider.clone())
-                .or_else(|| {
-                    self.draft_models_by_project
-                        .lock()
-                        .expect("draft_models_by_project")
-                        .get(&pid)
-                        .map(|m| m.provider.clone())
-                })
-                .or_else(|| {
-                    self.project_defaults
-                        .get(&pid)
-                        .and_then(|d| d.provider.clone())
-                })
-                .or_else(|| self.picker_providers.first().map(|p| p.id.clone()));
-            let provider = raw_provider
-                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
-                .filter(|p| !p.is_empty());
+                .map(|m| m.provider.clone());
+            let draft_project = self
+                .draft_models_by_project
+                .lock()
+                .expect("draft_models_by_project")
+                .get(&pid)
+                .map(|m| m.provider.clone());
+            let project_default = self
+                .project_defaults
+                .get(&pid)
+                .and_then(|d| d.provider.clone());
+            let first_enabled = self
+                .enabled_picker_providers()
+                .first()
+                .map(|p| p.id.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_project, project_default, first_enabled],
+            );
             let key = format!("project:{pid}:{}", provider.as_deref().unwrap_or("all"));
             if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
                 return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
             self.slash_commands_scope_key = Some(key.clone());
-            self.backend.load_project_slash_commands(key, pid, provider);
+            self.backend
+                .load_project_slash_commands(connection, request_seq, key, pid, provider);
         } else {
-            let raw_provider = self
+            let draft_slot = self
                 .draft_model_slot
                 .lock()
                 .expect("draft_model")
                 .as_ref()
-                .map(|m| m.provider.clone())
-                .or_else(|| {
-                    self.draft_home_model
-                        .lock()
-                        .expect("draft_home_model")
-                        .as_ref()
-                        .map(|m| m.provider.clone())
-                });
-            let provider = raw_provider
-                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
-                .filter(|p| !p.is_empty());
+                .map(|m| m.provider.clone());
+            let draft_home = self
+                .draft_home_model
+                .lock()
+                .expect("draft_home_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_home],
+            );
             let key = format!("global:{}", provider.as_deref().unwrap_or("all"));
             if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
                 return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
             self.slash_commands_scope_key = Some(key.clone());
-            self.backend.load_global_slash_commands(key, provider);
+            self.backend
+                .load_global_slash_commands(connection, request_seq, key, provider);
         }
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_slash_commands(Vec::new(), cx);
@@ -9822,6 +9901,11 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
                 self.sync_thread_side_chat_context(cx);
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
@@ -10879,10 +10963,21 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
                 scope_key,
-                commands,
+                result,
             } => {
-                if self.slash_commands_scope_key.as_deref() == Some(scope_key.as_str()) {
+                let active_connection = self.quota_connection_generation.load(Ordering::Acquire);
+                if let Some(commands) = apply_slash_commands_loaded(
+                    active_connection,
+                    self.slash_commands_request_seq,
+                    &mut self.slash_commands_scope_key,
+                    connection,
+                    request_seq,
+                    &scope_key,
+                    result,
+                ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.set_slash_commands(commands, cx);
                     });
@@ -11830,6 +11925,11 @@ impl DeskApp {
                 self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
                 self.sync_thread_side_chat_context(cx);
                 self.resolved_inbox.clear();
                 self.last_snapshot_inbox.clear();
@@ -33884,6 +33984,100 @@ mod tests {
                 Some(NaraAutonomyLevel::Full),
             ),
             Some(NaraAutonomyLevel::Full)
+        );
+    }
+
+    #[test]
+    fn slash_commands_loaded_drops_stale_seq_old_connection_and_clears_key_on_error() {
+        let cmd = |name: &str| desk_protocol::SlashCommand {
+            name: name.to_string(),
+            description: String::new(),
+            kind: desk_protocol::SlashCommandKind::Command,
+            provider: None,
+            argument_hint: None,
+        };
+
+        let mut scope = Some("project:p1:alpha".to_string());
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                1,
+                "project:p1:alpha",
+                Ok(vec![cmd("stale-a")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                1,
+                3,
+                "project:p1:alpha",
+                Ok(vec![cmd("old-conn")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                3,
+                "project:p1:alpha",
+                Err("network error".to_string()),
+            ),
+            None
+        );
+        assert_eq!(scope, None);
+
+        let mut scope_ok = Some("project:p1:alpha".to_string());
+        let loaded = apply_slash_commands_loaded(
+            2,
+            4,
+            &mut scope_ok,
+            2,
+            4,
+            "project:p1:alpha",
+            Ok(vec![cmd("fresh-a")]),
+        )
+        .expect("latest matching response");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "fresh-a");
+    }
+
+    #[test]
+    fn draft_slash_provider_skips_auto_and_disabled_candidates() {
+        let registry = desk_protocol::ProviderRegistry::default();
+        let disabled = vec!["alpha".to_string()];
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[
+                    Some("auto".to_string()),
+                    Some("alpha".to_string()),
+                    Some("beta".to_string()),
+                ],
+            ),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[Some("AUTO".to_string()), Some("alpha".to_string())],
+            ),
+            None
         );
     }
 }

@@ -51,9 +51,9 @@ fn floor_char_boundary(text: &str, idx: usize) -> usize {
     i
 }
 
-/// Parses a leading `/btw` or `/side` command at prompt start.
+/// Parses a leading `/btw` or `/side` command at prompt start (ignoring leading whitespace).
 pub fn parse_side_chat_draft(text: &str) -> Option<ParsedSideChatDraft> {
-    let rest = text.strip_prefix('/')?;
+    let rest = text.trim_start().strip_prefix('/')?;
     let mut token_end = 0usize;
     for (idx, ch) in rest.char_indices() {
         if ch.is_whitespace() {
@@ -481,6 +481,20 @@ mod tests {
             Some(ParsedSideChatDraft {
                 command: SideChatVerb::Side,
                 question: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_side_chat_draft(" /btw leading question"),
+            Some(ParsedSideChatDraft {
+                command: SideChatVerb::Btw,
+                question: "leading question".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_side_chat_draft("\t/side check"),
+            Some(ParsedSideChatDraft {
+                command: SideChatVerb::Side,
+                question: "check".to_string(),
             })
         );
         assert_eq!(parse_side_chat_draft("/btween"), None);

@@ -1681,6 +1681,37 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerSpecialRoute {
+    SideChat(slash_commands::ParsedSideChatDraft),
+    InspectWorkflow,
+    Compact,
+}
+
+fn resolve_composer_special_route(
+    text: &str,
+    workflow_btw_priority: bool,
+    has_side_chat_handler: bool,
+    has_session: bool,
+) -> Option<ComposerSpecialRoute> {
+    if let Some(parsed) = parse_side_chat_draft(text) {
+        if parsed.command == SideChatVerb::Btw && (workflow_btw_priority || !has_side_chat_handler)
+        {
+            return Some(ComposerSpecialRoute::InspectWorkflow);
+        }
+        if has_side_chat_handler {
+            return Some(ComposerSpecialRoute::SideChat(parsed));
+        }
+    }
+    if is_workflow_lookup(text) && (workflow_btw_priority || !has_side_chat_handler) {
+        return Some(ComposerSpecialRoute::InspectWorkflow);
+    }
+    if is_compact_draft(text) && has_session {
+        return Some(ComposerSpecialRoute::Compact);
+    }
+    None
+}
+
 pub struct WorkItemOpError {
     pub message: String,
     pub code: Option<String>,
@@ -7207,80 +7238,81 @@ impl ThreadPane {
             self.submit_queue_edit(cx);
             return;
         }
-        if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
-            if parsed.command == SideChatVerb::Btw
-                && (self.workflow_btw_priority || self.on_side_chat.is_none())
-            {
+        match resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        ) {
+            Some(ComposerSpecialRoute::InspectWorkflow) => {
                 cx.emit(InspectWorkflow(self.session_id.clone()));
                 return;
             }
-            if let Some(handler) = self.on_side_chat.clone() {
-                if let Some(reason) = self.side_chat_disabled_reason() {
-                    self.error_message = Some(reason.to_string());
-                    cx.notify();
-                    return;
-                }
-                if self.side_chat_submitting {
-                    return;
-                }
-                if let Some(sid) = self.session_id.clone() {
-                    let question = (!parsed.question.is_empty()).then_some(parsed.question);
-                    if self.pending_attachments.is_empty() {
-                        self.composer.clear();
-                        self.composer_scroll_y = px(0.0);
-                        self.reset_slash_nav();
-                        self.pending_side_chat_child = None;
-                        self.side_chat_submitting = true;
-                        self.error_message = None;
-                        handler(sid, question, Vec::new(), None);
+            Some(ComposerSpecialRoute::SideChat(parsed)) => {
+                if let Some(handler) = self.on_side_chat.clone() {
+                    if let Some(reason) = self.side_chat_disabled_reason() {
+                        self.error_message = Some(reason.to_string());
                         cx.notify();
                         return;
                     }
-                    let encoded = match crate::composer::build_protocol_attachments(
-                        &self.pending_attachments,
-                    ) {
-                        Ok(items) => items,
-                        Err(err) => {
-                            self.error_message = Some(err);
+                    if self.side_chat_submitting {
+                        return;
+                    }
+                    if let Some(sid) = self.session_id.clone() {
+                        let question = (!parsed.question.is_empty()).then_some(parsed.question);
+                        if self.pending_attachments.is_empty() {
+                            self.composer.clear();
+                            self.composer_scroll_y = px(0.0);
+                            self.reset_slash_nav();
+                            self.pending_side_chat_child = None;
+                            self.side_chat_submitting = true;
+                            self.error_message = None;
+                            handler(sid, question, Vec::new(), None);
                             cx.notify();
                             return;
                         }
-                    };
-                    let existing_child_id = self
-                        .pending_side_chat_child
-                        .as_ref()
-                        .filter(|(parent, _)| parent == &sid)
-                        .map(|(_, child)| child.clone());
-                    self.side_chat_submitting = true;
+                        let encoded = match crate::composer::build_protocol_attachments(
+                            &self.pending_attachments,
+                        ) {
+                            Ok(items) => items,
+                            Err(err) => {
+                                self.error_message = Some(err);
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        let existing_child_id = self
+                            .pending_side_chat_child
+                            .as_ref()
+                            .filter(|(parent, _)| parent == &sid)
+                            .map(|(_, child)| child.clone());
+                        self.side_chat_submitting = true;
+                        self.error_message = None;
+                        handler(sid, question, encoded, existing_child_id);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            Some(ComposerSpecialRoute::Compact) => {
+                if let (Some(sid), Some(handler)) =
+                    (self.session_id.clone(), self.on_compact_session.clone())
+                {
+                    if self.is_turn_active() || self.sending() {
+                        self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    self.composer.clear();
+                    self.composer_scroll_y = px(0.0);
+                    self.reset_slash_nav();
                     self.error_message = None;
-                    handler(sid, question, encoded, existing_child_id);
+                    handler(sid);
                     cx.notify();
                     return;
                 }
             }
-        }
-        if is_workflow_lookup(self.composer.text())
-            && (self.workflow_btw_priority || self.on_side_chat.is_none())
-        {
-            cx.emit(InspectWorkflow(self.session_id.clone()));
-            return;
-        }
-        if is_compact_draft(self.composer.text())
-            && let (Some(sid), Some(handler)) =
-                (self.session_id.clone(), self.on_compact_session.clone())
-        {
-            if self.is_turn_active() || self.sending() {
-                self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
-                cx.notify();
-                return;
-            }
-            self.composer.clear();
-            self.composer_scroll_y = px(0.0);
-            self.reset_slash_nav();
-            self.error_message = None;
-            handler(sid);
-            cx.notify();
-            return;
+            None => {}
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() {
             return;
@@ -9481,10 +9513,13 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let lookup = (is_workflow_lookup(self.composer.text())
-            && (self.workflow_btw_priority || self.on_side_chat.is_none()))
-            || parse_side_chat_draft(self.composer.text()).is_some()
-            || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
+        let lookup = resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        )
+        .is_some();
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
@@ -17938,6 +17973,27 @@ mod tests {
             slash_commands::parse_side_chat_draft("/btw current blocker?").expect("btw draft");
         assert_eq!(parsed.command, slash_commands::SideChatVerb::Btw);
         assert_eq!(parsed.question, "current blocker?");
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, true, true),
+            Some(ComposerSpecialRoute::SideChat(
+                slash_commands::ParsedSideChatDraft {
+                    command: slash_commands::SideChatVerb::Btw,
+                    question: "q".to_string(),
+                }
+            ))
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", true, true, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, false, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route("hello /btw q", false, true, true),
+            None
+        );
     }
 
     #[test]

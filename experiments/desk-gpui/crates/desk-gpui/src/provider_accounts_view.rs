@@ -934,7 +934,7 @@ impl ProviderAccountsViewState {
     }
 
     pub fn active_account_ids_by_provider(&self) -> HashMap<String, String> {
-        let mut selected: HashMap<String, (u8, u32, String)> = HashMap::new();
+        let mut selected: HashMap<String, (u8, u32, &str, &str)> = HashMap::new();
         for item in &self.accounts {
             if !item.account.enabled
                 || item.account.archived_at.is_some()
@@ -953,23 +953,23 @@ impl ProviderAccountsViewState {
                 _ => continue,
             };
             let provider_key = self.registry.normalize_or_raw(&item.account.provider_kind);
-            let candidate_rank = (tier, item.account.priority, item.account.id.as_str());
+            let candidate_rank = (
+                tier,
+                item.account.priority,
+                item.account.created_at.as_str(),
+                item.account.id.as_str(),
+            );
             let replace = match selected.get(&provider_key) {
                 None => true,
-                Some((best_tier, best_priority, best_id)) => {
-                    candidate_rank < (*best_tier, *best_priority, best_id.as_str())
-                }
+                Some(best_rank) => candidate_rank < *best_rank,
             };
             if replace {
-                selected.insert(
-                    provider_key,
-                    (tier, item.account.priority, item.account.id.clone()),
-                );
+                selected.insert(provider_key, candidate_rank);
             }
         }
         selected
             .into_iter()
-            .map(|(provider, (_, _, id))| (provider, id))
+            .map(|(provider, (_, _, _, id))| (provider, id.to_string()))
             .collect()
     }
 
@@ -1556,6 +1556,7 @@ fn build_account_meter(
     }
 }
 
+#[cfg(test)]
 fn account_quota_detail(raw: &[&RateLimitWindow], subscribed: bool, now: i64) -> String {
     account_quota_detail_with_mode(raw, subscribed, false, now)
 }
@@ -4116,6 +4117,37 @@ mod tests {
                 .get("claude")
                 .map(String::as_str),
             Some("claude-high-priority")
+        );
+
+        let mut same_prio_newer = mk_acct(
+            "claude-a-newer",
+            "claude",
+            "Claude Newer",
+            AccountAuthState::Ready,
+            true,
+        );
+        same_prio_newer.account.priority = 10;
+        same_prio_newer.account.created_at = "2026-01-02T00:00:00Z".to_string();
+        let mut same_prio_older = mk_acct(
+            "claude-z-older",
+            "claude",
+            "Claude Older",
+            AccountAuthState::Ready,
+            true,
+        );
+        same_prio_older.account.priority = 10;
+        same_prio_older.account.created_at = "2026-01-01T00:00:00Z".to_string();
+        let tie_state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![same_prio_newer, same_prio_older],
+            ..Default::default()
+        };
+        assert_eq!(
+            tie_state
+                .active_account_ids_by_provider()
+                .get("claude")
+                .map(String::as_str),
+            Some("claude-z-older")
         );
     }
 
