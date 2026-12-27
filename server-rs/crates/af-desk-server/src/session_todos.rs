@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::session_todos::{
@@ -51,6 +52,7 @@ pub struct LiveTodoPlanPersistCtx<'a> {
     pub authorized_estop_epoch: i64,
     pub op_seq: u64,
     pub seed_entries: &'a [NormalizedTodoEntry],
+    pub aborted: Option<&'a AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -61,6 +63,8 @@ pub enum LiveTodoPlanPersistOutcome {
     SkippedIncompleteOrUnconfirmed,
     SkippedStaleTurnOrEstop,
     SkippedConflict,
+    SkippedCapExceeded,
+    SkippedAborted,
     Error(DbError),
 }
 
@@ -699,31 +703,43 @@ fn compare_numeric_cursor(
     }
 }
 
-fn cursor_advances_within_attempt(
+fn is_aborted(ctx: LiveTodoPlanPersistCtx<'_>) -> bool {
+    ctx.aborted.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn should_record_cursor_on_noop(
     existing: &SessionTodoState,
     turn_id: &str,
     attempt_id: &str,
     incoming_cursor: Option<&str>,
 ) -> bool {
-    if !is_same_turn_attempt(existing, turn_id, attempt_id) {
+    let Some(next) = incoming_cursor else {
         return false;
+    };
+    if !is_same_turn_attempt(existing, turn_id, attempt_id) {
+        return true;
     }
-    match (existing.source_cursor.as_deref(), incoming_cursor) {
-        (Some(_), Some(_)) => {
-            compare_numeric_cursor(existing.source_cursor.as_deref(), incoming_cursor)
+    match existing.source_cursor.as_deref() {
+        Some(_) => {
+            compare_numeric_cursor(existing.source_cursor.as_deref(), Some(next))
                 == Some(std::cmp::Ordering::Greater)
         }
-        (None, Some(_)) => true,
-        _ => false,
+        None => true,
     }
+}
+
+enum InitialSeedMerge {
+    NotApplicable,
+    Materialized(NormalizedTodoPlanChange),
+    CapExceeded,
 }
 
 fn materialize_initial_patch_from_seed(
     change: &NormalizedTodoPlanChange,
     seed_entries: &[NormalizedTodoEntry],
-) -> Option<NormalizedTodoPlanChange> {
+) -> InitialSeedMerge {
     if change.semantics != NormalizedTodoChangeSemantics::PatchById || seed_entries.is_empty() {
-        return None;
+        return InitialSeedMerge::NotApplicable;
     }
     let mut merged: Vec<NormalizedTodoEntry> = seed_entries.to_vec();
     if !change.remove_ids.is_empty() {
@@ -745,11 +761,11 @@ fn materialize_initial_patch_from_seed(
         } else if merged.len() < af_protocol::session_todos::SESSION_TODO_MAX_ENTRIES {
             merged.push(patch_entry.clone());
         } else {
-            return None;
+            return InitialSeedMerge::CapExceeded;
         }
     }
     let explicit_empty = merged.is_empty();
-    Some(NormalizedTodoPlanChange {
+    InitialSeedMerge::Materialized(NormalizedTodoPlanChange {
         provider_item_id: change.provider_item_id.clone(),
         item_status: change.item_status,
         semantics: if explicit_empty {
@@ -788,6 +804,12 @@ fn advance_source_cursor_on_db(
     }
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
+        if is_aborted(ctx) {
+            return Err(DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                message: "live todo cursor update aborted".to_string(),
+            });
+        }
         let current_settings = read_settings_fail_closed_for_write(ctx.data_dir)?;
         if settings_fingerprint(&current_settings)? != expected_settings_sha {
             return Err(DbError::Conflict {
@@ -830,11 +852,24 @@ fn advance_source_cursor_on_db(
         let Some((rev, turn_id, attempt_id, stored_cursor)) = row else {
             return Ok(false);
         };
-        if u64::try_from(rev).ok() != Some(expected_plan_revision)
-            || turn_id != ctx.turn_id
-            || attempt_id != ctx.attempt_id
-        {
+        if u64::try_from(rev).ok() != Some(expected_plan_revision) {
             return Ok(false);
+        }
+        if is_aborted(ctx) {
+            return Err(DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                message: "live todo cursor update aborted".to_string(),
+            });
+        }
+        if turn_id != ctx.turn_id || attempt_id != ctx.attempt_id {
+            tx.execute(
+                "UPDATE session_todo_plans
+                 SET turn_id = ?2, attempt_id = ?3, source_cursor = ?4
+                 WHERE session_id = ?1",
+                params![ctx.session_id, ctx.turn_id, ctx.attempt_id, next_cursor],
+            )?;
+            tx.commit()?;
+            return Ok(true);
         }
         let advances = match stored_cursor.as_deref() {
             Some(_) => {
@@ -992,6 +1027,9 @@ fn persist_live_todo_plan_change_once(
     change: &NormalizedTodoPlanChange,
     capability_override: Option<TodoTrackingCapability>,
 ) -> LiveTodoPlanPersistOutcome {
+    if is_aborted(ctx) {
+        return LiveTodoPlanPersistOutcome::SkippedAborted;
+    }
     if !change.confirmed
         || matches!(
             change.semantics,
@@ -1078,7 +1116,13 @@ fn persist_live_todo_plan_change_once(
     };
 
     let seeded_change = if existing.is_none() {
-        materialize_initial_patch_from_seed(change, ctx.seed_entries)
+        match materialize_initial_patch_from_seed(change, ctx.seed_entries) {
+            InitialSeedMerge::NotApplicable => None,
+            InitialSeedMerge::Materialized(merged) => Some(merged),
+            InitialSeedMerge::CapExceeded => {
+                return LiveTodoPlanPersistOutcome::SkippedCapExceeded;
+            }
+        }
     } else {
         None
     };
@@ -1105,7 +1149,7 @@ fn persist_live_todo_plan_change_once(
     preserve_patch_positions(existing.as_ref(), &mut envelope);
     if is_noop_envelope(existing.as_ref(), &envelope) {
         if let Some(prev) = existing.as_ref()
-            && cursor_advances_within_attempt(
+            && should_record_cursor_on_noop(
                 prev,
                 ctx.turn_id,
                 ctx.attempt_id,
@@ -1125,7 +1169,13 @@ fn persist_live_todo_plan_change_once(
                 Err(DbError::Conflict {
                     code: ERR_TODO_PERMISSION_CHANGED,
                     ..
-                }) => return LiveTodoPlanPersistOutcome::SkippedStaleTurnOrEstop,
+                }) => {
+                    return if is_aborted(ctx) {
+                        LiveTodoPlanPersistOutcome::SkippedAborted
+                    } else {
+                        LiveTodoPlanPersistOutcome::SkippedStaleTurnOrEstop
+                    };
+                }
                 Err(err) => return LiveTodoPlanPersistOutcome::Error(err),
             }
         }
@@ -1136,6 +1186,12 @@ fn persist_live_todo_plan_change_once(
         &envelope,
         expected_decision.mode,
         |tx, current| {
+            if is_aborted(ctx) {
+                return Err(DbError::Conflict {
+                    code: ERR_TODO_PERMISSION_CHANGED,
+                    message: "live todo write aborted before commit".to_string(),
+                });
+            }
             let current_settings = read_settings_fail_closed_for_write(ctx.data_dir)?;
             let current_sha = settings_fingerprint(&current_settings)?;
             if current_sha != expected_settings_sha {
@@ -1170,6 +1226,12 @@ fn persist_live_todo_plan_change_once(
                         .to_string(),
                 });
             }
+            if is_aborted(ctx) {
+                return Err(DbError::Conflict {
+                    code: ERR_TODO_PERMISSION_CHANGED,
+                    message: "live todo write aborted before commit".to_string(),
+                });
+            }
             Ok(())
         },
     ) {
@@ -1178,7 +1240,13 @@ fn persist_live_todo_plan_change_once(
             code: ERR_TODO_SESSION_ARCHIVED | ERR_TODO_PERMISSION_CHANGED,
             ..
         })
-        | Err(DbError::NotFound { .. }) => LiveTodoPlanPersistOutcome::SkippedStaleTurnOrEstop,
+        | Err(DbError::NotFound { .. }) => {
+            if is_aborted(ctx) {
+                LiveTodoPlanPersistOutcome::SkippedAborted
+            } else {
+                LiveTodoPlanPersistOutcome::SkippedStaleTurnOrEstop
+            }
+        }
         Err(DbError::Conflict {
             code:
                 ERR_TODO_REVISION_CONFLICT
@@ -2168,6 +2236,7 @@ mod tests {
             authorized_estop_epoch: epoch,
             op_seq,
             seed_entries: &[],
+            aborted: None,
         };
 
         let first = sample_change(
@@ -2366,6 +2435,7 @@ mod tests {
                     authorized_estop_epoch: epoch,
                     op_seq: 1,
                     seed_entries: &[],
+                    aborted: None,
                 },
                 &change,
             ),
@@ -2384,6 +2454,7 @@ mod tests {
                     authorized_estop_epoch: epoch,
                     op_seq: 1,
                     seed_entries: &[],
+                    aborted: None,
                 },
                 &change,
             ),
@@ -2402,6 +2473,7 @@ mod tests {
                     authorized_estop_epoch: epoch + 1,
                     op_seq: 1,
                     seed_entries: &[],
+                    aborted: None,
                 },
                 &change,
             ),
@@ -2420,6 +2492,7 @@ mod tests {
                     authorized_estop_epoch: epoch,
                     op_seq: 1,
                     seed_entries: &[],
+                    aborted: None,
                 },
                 &change,
             ),
@@ -2441,6 +2514,7 @@ mod tests {
                     authorized_estop_epoch: epoch,
                     op_seq: 1,
                     seed_entries: &[],
+                    aborted: None,
                 },
                 &change,
             ),
@@ -2498,6 +2572,7 @@ mod tests {
                 authorized_estop_epoch: epoch,
                 op_seq: 1,
                 seed_entries: &[],
+                aborted: None,
             },
             &change,
             Some(fallback_cap),
@@ -2538,6 +2613,7 @@ mod tests {
             authorized_estop_epoch: epoch,
             op_seq,
             seed_entries: &[],
+            aborted: None,
         };
         let clear = sample_change(
             NormalizedTodoChangeSemantics::ExplicitClear,
@@ -2600,6 +2676,7 @@ mod tests {
                 authorized_estop_epoch: epoch,
                 op_seq,
                 seed_entries: &[],
+                aborted: None,
             };
 
         let snap_a_10 = sample_change(
@@ -2764,6 +2841,7 @@ mod tests {
                 authorized_estop_epoch: epoch,
                 op_seq: 1,
                 seed_entries: &seed_entries,
+                aborted: None,
             },
             &patch,
         ) {
@@ -2780,6 +2858,242 @@ mod tests {
             }
             other => panic!("expected seeded snapshot, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn seed_merge_overflow_skips_instead_of_overwriting_and_last_removal_clears() {
+        use crate::providers::live_progress::{NormalizedTodoEntry, NormalizedTodoStatus};
+
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        seed_live_session_and_turn(&db, "s-cap", "claude", "turn-cap", "running");
+        seed_live_session_and_turn(&db, "s-rmlast", "claude", "turn-rm", "running");
+        let epoch = db.get_estop_epoch().expect("estop epoch");
+
+        let full_seed: Vec<NormalizedTodoEntry> = (0
+            ..af_protocol::session_todos::SESSION_TODO_MAX_ENTRIES)
+            .map(|i| NormalizedTodoEntry {
+                id: Some(format!("legacy-{i}")),
+                text: format!("Legacy step {i}"),
+                status: NormalizedTodoStatus::Pending,
+            })
+            .collect();
+        let create_257th = sample_change(
+            NormalizedTodoChangeSemantics::PatchById,
+            vec![NormalizedTodoEntry {
+                id: Some("extra-257".to_string()),
+                text: "Overflow entry".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            }],
+            Vec::new(),
+            false,
+            true,
+            Some("1"),
+        );
+        assert!(matches!(
+            persist_live_todo_plan_change_on_db(
+                &db,
+                LiveTodoPlanPersistCtx {
+                    data_dir: &data_dir,
+                    actor: LIVE_SESSION_TODO_ACTOR,
+                    session_id: "s-cap",
+                    root_thread_id: "thr-s-cap",
+                    turn_id: "turn-cap",
+                    attempt_id: "att-cap",
+                    authorized_estop_epoch: epoch,
+                    op_seq: 1,
+                    seed_entries: &full_seed,
+                    aborted: None,
+                },
+                &create_257th,
+            ),
+            LiveTodoPlanPersistOutcome::SkippedCapExceeded
+        ));
+        assert!(db.get_session_todos("s-cap").expect("read s-cap").is_none());
+
+        let one_seed = vec![NormalizedTodoEntry {
+            id: Some("only-1".to_string()),
+            text: "Sole legacy item".to_string(),
+            status: NormalizedTodoStatus::Pending,
+        }];
+        let remove_last = sample_change(
+            NormalizedTodoChangeSemantics::PatchById,
+            Vec::new(),
+            vec!["only-1".to_string()],
+            false,
+            true,
+            Some("1"),
+        );
+        match persist_live_todo_plan_change_on_db(
+            &db,
+            LiveTodoPlanPersistCtx {
+                data_dir: &data_dir,
+                actor: LIVE_SESSION_TODO_ACTOR,
+                session_id: "s-rmlast",
+                root_thread_id: "thr-s-rmlast",
+                turn_id: "turn-rm",
+                attempt_id: "att-rm",
+                authorized_estop_epoch: epoch,
+                op_seq: 1,
+                seed_entries: &one_seed,
+                aborted: None,
+            },
+            &remove_last,
+        ) {
+            LiveTodoPlanPersistOutcome::Persisted(o) => {
+                assert_eq!(o.state.snapshot.plan_revision, 1);
+                assert!(!o.state.snapshot.active);
+                assert!(o.state.snapshot.entries.is_empty());
+            }
+            other => panic!("expected explicit clear when last seed removed, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn new_attempt_noop_records_baseline_cursor_and_drops_stale_followup() {
+        use crate::providers::live_progress::{NormalizedTodoEntry, NormalizedTodoStatus};
+
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-base-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        seed_live_session_and_turn(&db, "s-base", "claude", "turn-1", "running");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, kind, status, started_at)
+                 VALUES ('s-base', 'turn-2', 'thr-s-base', 'messages', 'running', '2026-12-26T00:01:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn-2");
+        let epoch = db.get_estop_epoch().expect("estop epoch");
+        let ctx =
+            |turn_id: &'static str, attempt_id: &'static str, op_seq: u64| LiveTodoPlanPersistCtx {
+                data_dir: &data_dir,
+                actor: LIVE_SESSION_TODO_ACTOR,
+                session_id: "s-base",
+                root_thread_id: "thr-s-base",
+                turn_id,
+                attempt_id,
+                authorized_estop_epoch: epoch,
+                op_seq,
+                seed_entries: &[],
+                aborted: None,
+            };
+
+        let state_a = |cursor: &str| {
+            sample_change(
+                NormalizedTodoChangeSemantics::ReplaceComplete,
+                vec![NormalizedTodoEntry {
+                    id: Some("a".to_string()),
+                    text: "Same item".to_string(),
+                    status: NormalizedTodoStatus::InProgress,
+                }],
+                Vec::new(),
+                true,
+                true,
+                Some(cursor),
+            )
+        };
+        assert!(matches!(
+            persist_live_todo_plan_change_on_db(&db, ctx("turn-1", "att-1", 1), &state_a("5")),
+            LiveTodoPlanPersistOutcome::Persisted(ref o) if o.state.snapshot.plan_revision == 1
+        ));
+        assert!(matches!(
+            persist_live_todo_plan_change_on_db(&db, ctx("turn-2", "att-2", 1), &state_a("12")),
+            LiveTodoPlanPersistOutcome::SkippedNoop
+        ));
+        let after_baseline = db
+            .get_session_todos("s-base")
+            .expect("read after baseline")
+            .expect("plan exists");
+        assert_eq!(after_baseline.snapshot.plan_revision, 1);
+        assert_eq!(after_baseline.snapshot.turn_id, "turn-2");
+        assert_eq!(after_baseline.attempt_id, "att-2");
+        assert_eq!(after_baseline.source_cursor.as_deref(), Some("12"));
+
+        let stale_11 = sample_change(
+            NormalizedTodoChangeSemantics::ReplaceComplete,
+            vec![NormalizedTodoEntry {
+                id: Some("a".to_string()),
+                text: "Stale regression".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            }],
+            Vec::new(),
+            true,
+            true,
+            Some("11"),
+        );
+        assert!(matches!(
+            persist_live_todo_plan_change_on_db(&db, ctx("turn-2", "att-2", 2), &stale_11),
+            LiveTodoPlanPersistOutcome::SkippedNoop
+        ));
+        let final_state = db
+            .get_session_todos("s-base")
+            .expect("read final")
+            .expect("plan exists");
+        assert_eq!(final_state.snapshot.plan_revision, 1);
+        assert_eq!(final_state.snapshot.entries[0].text, "Same item");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn aborted_flag_prevents_live_todo_mutation_and_commit() {
+        use crate::providers::live_progress::{NormalizedTodoEntry, NormalizedTodoStatus};
+
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-abort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        seed_live_session_and_turn(&db, "s-abort", "claude", "turn-abort", "running");
+        let epoch = db.get_estop_epoch().expect("estop epoch");
+        let aborted = AtomicBool::new(true);
+        let change = sample_change(
+            NormalizedTodoChangeSemantics::ReplaceComplete,
+            vec![NormalizedTodoEntry {
+                id: Some("ab1".to_string()),
+                text: "Must not commit".to_string(),
+                status: NormalizedTodoStatus::Pending,
+            }],
+            Vec::new(),
+            true,
+            true,
+            Some("1"),
+        );
+        assert!(matches!(
+            persist_live_todo_plan_change_on_db(
+                &db,
+                LiveTodoPlanPersistCtx {
+                    data_dir: &data_dir,
+                    actor: LIVE_SESSION_TODO_ACTOR,
+                    session_id: "s-abort",
+                    root_thread_id: "thr-s-abort",
+                    turn_id: "turn-abort",
+                    attempt_id: "att-abort",
+                    authorized_estop_epoch: epoch,
+                    op_seq: 1,
+                    seed_entries: &[],
+                    aborted: Some(&aborted),
+                },
+                &change,
+            ),
+            LiveTodoPlanPersistOutcome::SkippedAborted
+        ));
+        assert!(
+            db.get_session_todos("s-abort")
+                .expect("read s-abort")
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

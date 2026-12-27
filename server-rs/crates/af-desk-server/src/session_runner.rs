@@ -9043,6 +9043,29 @@ struct LiveTodoPlanWorker {
     handle: tokio::task::JoinHandle<()>,
 }
 
+struct TodoPersistAbortGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl TodoPersistAbortGuard {
+    fn new(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TodoPersistAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn spawn_live_todo_plan_worker(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
@@ -9064,6 +9087,9 @@ fn spawn_live_todo_plan_worker(
             let tid = root_thread_id.clone();
             let trid = turn_id.clone();
             let db_for_op = Arc::clone(&db);
+            let op_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let op_aborted_for_db = Arc::clone(&op_aborted);
+            let mut abort_guard = TodoPersistAbortGuard::new(Arc::clone(&op_aborted));
             let outcome = tokio::time::timeout(
                 LIVE_TODO_PLAN_OP_TIMEOUT,
                 run_db(&db_for_op, move |d| {
@@ -9079,12 +9105,18 @@ fn spawn_live_todo_plan_worker(
                             authorized_estop_epoch,
                             op_seq,
                             seed_entries: &seed_entries,
+                            aborted: Some(&op_aborted_for_db),
                         },
                         &change,
                     ))
                 }),
             )
             .await;
+            if outcome.is_ok() {
+                abort_guard.disarm();
+            } else {
+                drop(abort_guard);
+            }
             match outcome {
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Persisted(applied))) => {
                     if !applied.deduplicated {
@@ -9098,6 +9130,16 @@ fn spawn_live_todo_plan_worker(
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedConflict)) => {
                     eprintln!(
                         "Skipped live session todo plan after retry conflict for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedCapExceeded)) => {
+                    eprintln!(
+                        "Skipped live session todo plan seed merge past 256-entry cap for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedAborted)) => {
+                    eprintln!(
+                        "Skipped live session todo plan after abort/timeout for {session_id}:{turn_id}"
                     );
                 }
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Error(err))) => {
