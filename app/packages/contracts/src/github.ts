@@ -7,8 +7,6 @@ import { GitHubIssueRef, GitHubPrRef, Id, Timestamp } from "./common";
  * `/diff`) and `/api/sessions/:id/github`. Local-only projects never have any of this.
  */
 
-// ---------------------------------------------------------------- connection
-
 /** Where the GitHub token came from: `gh auth token` at runtime, or the OS keychain. */
 export const GithubTokenSource = z.enum(["gh", "keychain"]);
 export type GithubTokenSource = z.infer<typeof GithubTokenSource>;
@@ -34,8 +32,6 @@ export const GithubSyncStatus = z.object({
   nextSyncAt: Timestamp.nullable(),
 });
 export type GithubSyncStatus = z.infer<typeof GithubSyncStatus>;
-
-// ---------------------------------------------------------------- entities
 
 /**
  * Why a closed issue was closed, as GitHub says (`state_reason`): done, not planned, or a
@@ -243,8 +239,6 @@ export function parseGithubPrId(id: string): { projectId: string; number: number
   return { projectId: id.slice(0, at), number };
 }
 
-// ---------------------------------------------------------------- events
-
 const issuePayload = { issue: GithubIssue };
 
 /** A new comment on an issue, as carried by `issue.commented`. */
@@ -302,8 +296,6 @@ export const GITHUB_EVENT_PAYLOADS = {
 } as const;
 export type GithubEventType = keyof typeof GITHUB_EVENT_PAYLOADS;
 export const GITHUB_EVENT_TYPES = Object.keys(GITHUB_EVENT_PAYLOADS) as GithubEventType[];
-
-// ---------------------------------------------------------------- HTTP shapes
 
 export const GithubListQuery = z.object({
   state: z.enum(["open", "closed", "all"]).default("open"),
