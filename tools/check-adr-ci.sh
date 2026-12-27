@@ -15,11 +15,15 @@ ONLY_STAGE=""
 ONLY_STAGE10_SUBSTEPS=""
 COMPLETION_REPORT=""
 STAGE10_TMP_REPORT=""
+STAGE12_TMP_DIR=""
 CI_LINT_BIN=""
 CI_LINT_BIN_CHECKED=0
 cleanup_ci_tmp() {
   if [ -n "$STAGE10_TMP_REPORT" ]; then
     rm -f -- "$STAGE10_TMP_REPORT"
+  fi
+  if [ -n "$STAGE12_TMP_DIR" ]; then
+    rm -rf -- "$STAGE12_TMP_DIR"
   fi
 }
 trap cleanup_ci_tmp EXIT
@@ -1323,8 +1327,75 @@ run_stage_11() {
     cargo test --locked --manifest-path "$GPUI_MANIFEST" -p "$DESK_PROTOCOL_PKG" --lib "${STAGE11_GPUI_TEST_ARGS[@]}"
 }
 
+stage12_run_batch() {
+  local pool_dir="$1"
+  local jobs="$2"
+  local repo_root="$3"
+  local runner_bin="$4"
+  local server_bin="$5"
+  local expect_fail="$6"
+  shift 6
+  local -a paths=("$@")
+  local total="${#paths[@]}"
+  if [ "$total" -eq 0 ]; then
+    return 0
+  fi
+  local claim_dir="$pool_dir/claims"
+  mkdir -p "$claim_dir"
+  local workers="$jobs"
+  if [ "$workers" -gt "$total" ]; then
+    workers="$total"
+  fi
+  local -a pids=()
+  local w=0 pid
+  while [ "$w" -lt "$workers" ]; do
+    (
+      set -uo pipefail
+      local i=0 rc rel_path
+      while [ "$i" -lt "$total" ]; do
+        if mkdir "$claim_dir/$i" 2>/dev/null; then
+          rel_path="${paths[$i]}"
+          set +e
+          if [ "$expect_fail" -eq 1 ]; then
+            (cd "$repo_root" && "$runner_bin" run --tier fake --server-bin "$server_bin" --expect-fail --only "$rel_path") >"$pool_dir/$i.out" 2>&1
+          else
+            (cd "$repo_root" && "$runner_bin" run --tier fake --server-bin "$server_bin" --only "$rel_path") >"$pool_dir/$i.out" 2>&1
+          fi
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" >"$pool_dir/$i.rc"
+        fi
+        i=$((i + 1))
+      done
+    ) &
+    pids+=("$!")
+    w=$((w + 1))
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+}
+
+resolve_stage12_jobs() {
+  local raw="4"
+  if [ -n "${AF_STAGE12_JOBS+x}" ]; then
+    raw="$AF_STAGE12_JOBS"
+  fi
+  case "$raw" in
+    ""|*[!0-9]*|0*)
+      echo "check-adr-ci.sh: Stage 12 failed (AF_STAGE12_JOBS must be a positive integer, got '$raw')" >&2
+      exit 2
+      ;;
+  esac
+  if [ "${#raw}" -gt 4 ] || [ "$raw" -gt 8 ]; then
+    printf '8'
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 run_stage_12() {
-  local target_dir desk_server_bin journey_runner_bin
+  local target_dir desk_server_bin journey_runner_bin stage12_jobs
   target_dir="$(resolve_server_target_dir)"
   desk_server_bin="$target_dir/dist/$DESK_SERVER_PKG"
   journey_runner_bin="$target_dir/release/$JOURNEY_RUNNER_PKG"
@@ -1336,87 +1407,210 @@ run_stage_12() {
     echo "check-adr-ci.sh: Stage 12 failed (missing executable $journey_runner_bin; Stage 6 builds it)" >&2
     exit 1
   fi
+  stage12_jobs="$(resolve_stage12_jobs)"
 
   local journeys_raw=""
   if [ -d "$REPO_ROOT/tests/journeys" ]; then
     journeys_raw="$(cd "$REPO_ROOT" && find tests/journeys -type f -name '*.journey.json' ! -name 'TEMPLATE.journey.json' | LC_ALL=C sort)"
   fi
-
-  local journey_total=0
-  local journey_pass=0
-  local journey_fail=0
-  local regression_fail=0
-  local rel_path out rc
+  local -a journey_paths=()
+  local rel_path
   while IFS= read -r rel_path; do
     [ -n "$rel_path" ] || continue
-    journey_total=$((journey_total + 1))
-    set +e
-    out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --only "$rel_path" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-      journey_pass=$((journey_pass + 1))
-      echo "  [journey PASS rc=0] $rel_path"
-    else
-      journey_fail=$((journey_fail + 1))
-      case "$rel_path" in
-        tests/journeys/regression/*)
-          regression_fail=$((regression_fail + 1))
-          echo "  [journey FAIL rc=${rc} (regression-floor)] $rel_path" >&2
-          if [ -n "$out" ]; then
-            printf '%s\n' "$out" | sed 's/^/    /' >&2
-          fi
-          ;;
-        *)
-          echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
-          if [ -n "$out" ]; then
-            printf '%s\n' "$out" | sed 's/^/    /'
-          fi
-          ;;
-      esac
-    fi
+    journey_paths+=("$rel_path")
   done <<EOF
 $journeys_raw
 EOF
-  echo "[stage 12/${TOTAL_STAGES}] journeys summary: total=${journey_total} pass=${journey_pass} fail=${journey_fail} regression_fail=${regression_fail}"
 
   local redlist_raw=""
   if [ -d "$REPO_ROOT/tests/journeys-redlist" ]; then
     redlist_raw="$(cd "$REPO_ROOT" && find tests/journeys-redlist -type f -name '*.journey.json' ! -name 'TEMPLATE.journey.json' | LC_ALL=C sort)"
   fi
+  local -a redlist_paths=()
+  while IFS= read -r rel_path; do
+    [ -n "$rel_path" ] || continue
+    redlist_paths+=("$rel_path")
+  done <<EOF
+$redlist_raw
+EOF
+
+  STAGE12_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-stage12.XXXXXX")"
+
+  local journey_total=0
+  local journey_pass=0
+  local journey_fail=0
+  local journey_harness_error=0
+  local regression_fail=0
+  local out rc i
+  if [ "$stage12_jobs" -eq 1 ]; then
+    for rel_path in ${journey_paths[@]+"${journey_paths[@]}"}; do
+      journey_total=$((journey_total + 1))
+      set +e
+      out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --only "$rel_path" 2>&1)"
+      rc=$?
+      set -e
+      if [ "$rc" -eq 0 ]; then
+        journey_pass=$((journey_pass + 1))
+        echo "  [journey PASS rc=0] $rel_path"
+      else
+        journey_fail=$((journey_fail + 1))
+        case "$rel_path" in
+          tests/journeys/regression/*)
+            regression_fail=$((regression_fail + 1))
+            echo "  [journey FAIL rc=${rc} (regression-floor)] $rel_path" >&2
+            if [ -n "$out" ]; then
+              printf '%s\n' "$out" | sed 's/^/    /' >&2
+            fi
+            ;;
+          *)
+            echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
+            if [ -n "$out" ]; then
+              printf '%s\n' "$out" | sed 's/^/    /'
+            fi
+            ;;
+        esac
+      fi
+    done
+  elif [ "${#journey_paths[@]}" -gt 0 ]; then
+    local journeys_pool="$STAGE12_TMP_DIR/journeys"
+    stage12_run_batch "$journeys_pool" "$stage12_jobs" "$REPO_ROOT" "$journey_runner_bin" "$desk_server_bin" 0 "${journey_paths[@]}"
+    i=0
+    while [ "$i" -lt "${#journey_paths[@]}" ]; do
+      rel_path="${journey_paths[$i]}"
+      journey_total=$((journey_total + 1))
+      if [ ! -f "$journeys_pool/$i.rc" ]; then
+        journey_fail=$((journey_fail + 1))
+        journey_harness_error=$((journey_harness_error + 1))
+        echo "  [journey FAIL rc=missing (harness-error)] $rel_path" >&2
+        if [ -s "$journeys_pool/$i.out" ]; then
+          sed 's/^/    /' "$journeys_pool/$i.out" >&2
+        fi
+        i=$((i + 1))
+        continue
+      fi
+      rc="$(cat "$journeys_pool/$i.rc")"
+      case "$rc" in
+        ""|*[!0-9]*)
+          journey_fail=$((journey_fail + 1))
+          journey_harness_error=$((journey_harness_error + 1))
+          echo "  [journey FAIL rc=invalid (harness-error)] $rel_path" >&2
+          if [ -s "$journeys_pool/$i.out" ]; then
+            sed 's/^/    /' "$journeys_pool/$i.out" >&2
+          fi
+          i=$((i + 1))
+          continue
+          ;;
+      esac
+      if [ "$rc" -eq 0 ]; then
+        journey_pass=$((journey_pass + 1))
+        echo "  [journey PASS rc=0] $rel_path"
+      else
+        journey_fail=$((journey_fail + 1))
+        case "$rel_path" in
+          tests/journeys/regression/*)
+            regression_fail=$((regression_fail + 1))
+            echo "  [journey FAIL rc=${rc} (regression-floor)] $rel_path" >&2
+            if [ -s "$journeys_pool/$i.out" ]; then
+              sed 's/^/    /' "$journeys_pool/$i.out" >&2
+            fi
+            ;;
+          *)
+            echo "  [journey FAIL rc=${rc} (report-only)] $rel_path"
+            if [ -s "$journeys_pool/$i.out" ]; then
+              sed 's/^/    /' "$journeys_pool/$i.out"
+            fi
+            ;;
+        esac
+      fi
+      i=$((i + 1))
+    done
+  fi
+  echo "[stage 12/${TOTAL_STAGES}] journeys summary: total=${journey_total} pass=${journey_pass} fail=${journey_fail} regression_fail=${regression_fail}"
 
   local redlist_total=0
   local redlist_still_red=0
   local redlist_unexpected_pass=0
   local redlist_harness_error=0
-  while IFS= read -r rel_path; do
-    [ -n "$rel_path" ] || continue
-    redlist_total=$((redlist_total + 1))
-    set +e
-    out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --expect-fail --only "$rel_path" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-      redlist_still_red=$((redlist_still_red + 1))
-      echo "  [redlist STILL_RED rc=0] $rel_path"
-    elif [ "$rc" -eq 1 ]; then
-      redlist_unexpected_pass=$((redlist_unexpected_pass + 1))
-      echo "  [redlist UNEXPECTED_PASS rc=1] $rel_path" >&2
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out" | sed 's/^/    /' >&2
+  if [ "$stage12_jobs" -eq 1 ]; then
+    for rel_path in ${redlist_paths[@]+"${redlist_paths[@]}"}; do
+      redlist_total=$((redlist_total + 1))
+      set +e
+      out="$(cd "$REPO_ROOT" && "$journey_runner_bin" run --tier fake --server-bin "$desk_server_bin" --expect-fail --only "$rel_path" 2>&1)"
+      rc=$?
+      set -e
+      if [ "$rc" -eq 0 ]; then
+        redlist_still_red=$((redlist_still_red + 1))
+        echo "  [redlist STILL_RED rc=0] $rel_path"
+      elif [ "$rc" -eq 1 ]; then
+        redlist_unexpected_pass=$((redlist_unexpected_pass + 1))
+        echo "  [redlist UNEXPECTED_PASS rc=1] $rel_path" >&2
+        if [ -n "$out" ]; then
+          printf '%s\n' "$out" | sed 's/^/    /' >&2
+        fi
+      else
+        redlist_harness_error=$((redlist_harness_error + 1))
+        echo "  [redlist HARNESS_ERROR rc=${rc}] $rel_path" >&2
+        if [ -n "$out" ]; then
+          printf '%s\n' "$out" | sed 's/^/    /' >&2
+        fi
       fi
-    else
-      redlist_harness_error=$((redlist_harness_error + 1))
-      echo "  [redlist HARNESS_ERROR rc=${rc}] $rel_path" >&2
-      if [ -n "$out" ]; then
-        printf '%s\n' "$out" | sed 's/^/    /' >&2
+    done
+  elif [ "${#redlist_paths[@]}" -gt 0 ]; then
+    local redlist_pool="$STAGE12_TMP_DIR/redlist"
+    stage12_run_batch "$redlist_pool" "$stage12_jobs" "$REPO_ROOT" "$journey_runner_bin" "$desk_server_bin" 1 "${redlist_paths[@]}"
+    i=0
+    while [ "$i" -lt "${#redlist_paths[@]}" ]; do
+      rel_path="${redlist_paths[$i]}"
+      redlist_total=$((redlist_total + 1))
+      if [ ! -f "$redlist_pool/$i.rc" ]; then
+        redlist_harness_error=$((redlist_harness_error + 1))
+        echo "  [redlist HARNESS_ERROR rc=missing] $rel_path" >&2
+        if [ -s "$redlist_pool/$i.out" ]; then
+          sed 's/^/    /' "$redlist_pool/$i.out" >&2
+        fi
+        i=$((i + 1))
+        continue
       fi
-    fi
-  done <<EOF
-$redlist_raw
-EOF
+      rc="$(cat "$redlist_pool/$i.rc")"
+      case "$rc" in
+        ""|*[!0-9]*)
+          redlist_harness_error=$((redlist_harness_error + 1))
+          echo "  [redlist HARNESS_ERROR rc=invalid] $rel_path" >&2
+          if [ -s "$redlist_pool/$i.out" ]; then
+            sed 's/^/    /' "$redlist_pool/$i.out" >&2
+          fi
+          i=$((i + 1))
+          continue
+          ;;
+      esac
+      if [ "$rc" -eq 0 ]; then
+        redlist_still_red=$((redlist_still_red + 1))
+        echo "  [redlist STILL_RED rc=0] $rel_path"
+      elif [ "$rc" -eq 1 ]; then
+        redlist_unexpected_pass=$((redlist_unexpected_pass + 1))
+        echo "  [redlist UNEXPECTED_PASS rc=1] $rel_path" >&2
+        if [ -s "$redlist_pool/$i.out" ]; then
+          sed 's/^/    /' "$redlist_pool/$i.out" >&2
+        fi
+      else
+        redlist_harness_error=$((redlist_harness_error + 1))
+        echo "  [redlist HARNESS_ERROR rc=${rc}] $rel_path" >&2
+        if [ -s "$redlist_pool/$i.out" ]; then
+          sed 's/^/    /' "$redlist_pool/$i.out" >&2
+        fi
+      fi
+      i=$((i + 1))
+    done
+  fi
   echo "[stage 12/${TOTAL_STAGES}] redlist summary: total=${redlist_total} still_red=${redlist_still_red} unexpected_pass=${redlist_unexpected_pass} harness_error=${redlist_harness_error}"
 
+  rm -rf -- "$STAGE12_TMP_DIR"
+  STAGE12_TMP_DIR=""
+
+  if [ "$journey_harness_error" -gt 0 ]; then
+    echo "check-adr-ci.sh: Stage 12 failed (journey harness error count=${journey_harness_error})" >&2
+    exit 2
+  fi
   if [ "$redlist_harness_error" -gt 0 ]; then
     echo "check-adr-ci.sh: Stage 12 failed (red-list harness error count=${redlist_harness_error})" >&2
     exit 2

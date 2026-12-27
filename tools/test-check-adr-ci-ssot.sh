@@ -1927,4 +1927,54 @@ if [ "$FALLBACK_OFF" -ne 2 ]; then
   exit 1
 fi
 
+for bad_jobs in "" "0" "04" "-1" "abc"; do
+  set +e
+  BAD_OUT="$(
+    PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    TMPDIR="$TMP_DIR/tmpdir" \
+    CI=true \
+    MOCK_LOG="$TMP_DIR/stage12-bad.log" \
+    AF_STAGE12_JOBS="$bad_jobs" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+  )"
+  BAD_RC=$?
+  set -e
+  if [ "$BAD_RC" -ne 2 ]; then
+    echo "FAIL: expected exit 2 for AF_STAGE12_JOBS='${bad_jobs}', got ${BAD_RC}" >&2
+    printf '%s\n' "$BAD_OUT" >&2
+    exit 1
+  fi
+  case "$BAD_OUT" in
+    *"AF_STAGE12_JOBS must be a positive integer"*) ;;
+    *)
+      echo "FAIL: missing diagnostic for AF_STAGE12_JOBS='${bad_jobs}'" >&2
+      printf '%s\n' "$BAD_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
+for ok_jobs in "1" "2" "99"; do
+  OK_LOG="$TMP_DIR/stage12-ok-${ok_jobs}.log"
+  : > "$OK_LOG"
+  OK_OUT="$(
+    PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    TMPDIR="$TMP_DIR/tmpdir" \
+    CI=true \
+    MOCK_LOG="$OK_LOG" \
+    AF_STAGE12_JOBS="$ok_jobs" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12
+  )"
+  case "$OK_OUT" in
+    *"[journey PASS rc=0] tests/journeys/regression/x01.journey.json"*"[journey PASS rc=0] tests/journeys/smoke/s01.journey.json"*"journeys summary: total=2 pass=2 fail=0 regression_fail=0"*"[redlist STILL_RED rc=0] tests/journeys-redlist/x01.journey.json"*"redlist summary: total=1 still_red=1 unexpected_pass=0 harness_error=0"*) ;;
+    *)
+      echo "FAIL: unexpected Stage 12 output order/summary for AF_STAGE12_JOBS=${ok_jobs}" >&2
+      printf '%s\n' "$OK_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"

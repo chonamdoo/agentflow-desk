@@ -15,6 +15,13 @@ REQUIRE_SKILLEVALUATOR=0
 ENABLE_TIER2_EMBEDDINGS=0
 REQUIRE_TIER2_EMBEDDINGS=0
 SKIP_CARGO_TESTS=0
+SKIP_BUILD=0
+if [[ "${AF_SKILLS_CI_SKIP_BUILD:-0}" == "1" ]]; then
+  SKIP_BUILD=1
+elif [[ "${AF_SKILLS_CI_SKIP_BUILD:-0}" != "0" ]]; then
+  echo "ERROR: AF_SKILLS_CI_SKIP_BUILD must be 0 or 1, got '${AF_SKILLS_CI_SKIP_BUILD}'" >&2
+  exit 2
+fi
 EXTRA_MCP_CATALOGS=()
 
 usage() {
@@ -35,6 +42,7 @@ Options:
   --enable-tier2-embeddings    Opt in to running embedding-backed skillevaluator Tier 2 checks when available
   --require-tier2-embeddings   Opt in and fail if skillevaluator Tier 2 embeddings extra/provider is unavailable
   --skip-cargo-tests           Skip cargo tests for skill bundles, MCP, and server routing (for fixture smoke tests)
+  --skip-build                 Skip cargo build when all 5 required binaries already exist and are executable
   -h, --help                   Show this help message
 EOF
 }
@@ -97,6 +105,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_CARGO_TESTS=1
       shift
       ;;
+    --skip-build)
+      SKIP_BUILD=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -149,13 +161,15 @@ if [[ "${SKIP_CARGO_TESTS}" -eq 0 ]]; then
     cargo test --locked "${BUNDLE_E2E_ARGS[@]}"
   fi
 fi
-cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
-  -p af-skills-mcp --bin desk-skills \
-  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
-  -p af-skill-bundle --bin af-skills
-cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
-  -p af-desk-server --features test-support \
-  --bin dump-mcp-catalog --test skill_mcp_bridge_e2e
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+  cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+    -p af-skills-mcp --bin desk-skills \
+    -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
+    -p af-skill-bundle --bin af-skills
+  cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+    -p af-desk-server --features test-support \
+    --bin dump-mcp-catalog --test skill_mcp_bridge_e2e
+fi
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"
