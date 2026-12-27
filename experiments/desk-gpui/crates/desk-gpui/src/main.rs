@@ -9681,7 +9681,7 @@ impl DeskApp {
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
-                    .update(cx, |pane, cx| pane.reset_connection(cx));
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 self.qa_pane.update(cx, |pane, cx| {
@@ -9704,7 +9704,7 @@ impl DeskApp {
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
-                    .update(cx, |pane, cx| pane.reset_connection(cx));
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 self.automations_pane
@@ -9741,7 +9741,7 @@ impl DeskApp {
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
-                    .update(cx, |pane, cx| pane.reset_connection(cx));
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 let remote_port =

@@ -1403,6 +1403,13 @@ pub(crate) fn can_start_vision_save(
     !loading && !busy && !vision_saving && !is_composing
 }
 
+fn should_reload_after_stale_vision_save(
+    active_project_id: Option<&str>,
+    saved_project_id: &str,
+) -> bool {
+    active_project_id == Some(saved_project_id)
+}
+
 pub(crate) fn reconcile_vision_save_success(
     current_generation: u64,
     submitted_generation: u64,
@@ -2108,14 +2115,25 @@ impl FactoryIncidentsPane {
         self.scorecard = None;
     }
 
-    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+    fn invalidate_client_state(&mut self) {
         self.client = None;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.read_generation = self.read_generation.wrapping_add(1);
+        self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
         self.loading = false;
         self.event_loading = false;
         self.reload_again = false;
+        self.vision_saving = false;
         self.in_flight_vision_saves.clear();
+    }
+
+    pub fn invalidate_connection(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_client_state();
+        cx.notify();
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_client_state();
         self.incidents_store = None;
         self.selected_incident_id = None;
         self.autonomy_mode = None;
@@ -3479,7 +3497,14 @@ impl FactoryIncidentsPane {
                     }
                     pane.in_flight_vision_saves.remove(&submitted_pid);
                     if pane.vision_save_generation != save_gen {
-                        cx.notify();
+                        if should_reload_after_stale_vision_save(
+                            pane.active_project_id.as_deref(),
+                            &submitted_pid,
+                        ) {
+                            pane.reload_preserving_vision(cx);
+                        } else {
+                            cx.notify();
+                        }
                         return;
                     }
                     pane.vision_saving = false;
@@ -6861,6 +6886,63 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_vision_save_reloads_only_when_back_on_same_project_and_keeps_new_drafts() {
+        use super::{
+            VisionReloadCheck, should_apply_vision_response, should_reload_after_stale_vision_save,
+        };
+        assert!(should_reload_after_stale_vision_save(
+            Some("proj-a"),
+            "proj-a"
+        ));
+        assert!(!should_reload_after_stale_vision_save(
+            Some("proj-b"),
+            "proj-a"
+        ));
+        assert!(!should_reload_after_stale_vision_save(None, "proj-a"));
+
+        assert!(should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 3,
+            current_save_gen: 3,
+            shown: "",
+            saved: "",
+            incoming: "A 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 3,
+            current_save_gen: 3,
+            shown: "복귀 후 새 초안",
+            saved: "",
+            incoming: "A 저장본",
+        }));
+    }
+
+    #[test]
+    fn reconnect_reload_preserves_unsaved_vision_draft_and_reloads_empty_or_clean_state() {
+        use super::takes_server_vision;
+        assert!(!takes_server_vision(
+            true,
+            "미저장 초안",
+            "기존 저장본",
+            "서버 최신본"
+        ));
+        assert!(takes_server_vision(
+            true,
+            "기존 저장본",
+            "기존 저장본",
+            "서버 최신본"
+        ));
+        assert!(takes_server_vision(true, "", "", "서버 최신본"));
+    }
+
     #[test]
     fn an_event_reload_keeps_unsaved_vision_text_and_active_composition() {
         use super::{VisionReloadCheck, should_apply_vision_response, takes_server_vision};
