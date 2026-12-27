@@ -333,7 +333,7 @@ pub use workflow_routine_webhook::{
     ClaimedWorkflowModelHandoff, CompleteWebhookBotWakeInput, FailWebhookBotWakeInput,
     FailWorkflowModelHandoffInput, FinishWorkflowModelHandoffInput,
     FinishWorkflowModelHandoffOutcome, ModelHandoffKind, ModelHandoffReviewVerdict,
-    RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
+    RoutineCursorAdvance, RoutineWakeClaimOutcome, RoutineWakeCursorRecord, RoutineWakeCursorStore,
     WebhookBotWakeEnqueueOutcome, WebhookBotWakeJobRecord, WebhookBotWakeStore,
     WebhookDeliveryWakeInput, WorkflowModelHandoffClaimRecord, WorkflowTriggerClaimOutcome,
     WorkflowTriggerFiringRecord, WorkflowTriggerKind,

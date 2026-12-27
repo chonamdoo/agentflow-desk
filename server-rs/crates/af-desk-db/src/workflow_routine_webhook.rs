@@ -104,11 +104,43 @@ impl RoutineWakeCursorStore for DeskDb {
         )
     }
 
+    fn load_or_resume_active_routine_cursor(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        initial_since_ms: i64,
+        now_ms: i64,
+    ) -> Result<RoutineWakeCursorRecord, DbError> {
+        self.bots().load_or_resume_active_routine_cursor(
+            bot_id,
+            routine_id,
+            schedule_version,
+            initial_since_ms,
+            now_ms,
+        )
+    }
+
     fn claim_routine_wake_slot(
         &self,
         input: &ClaimRoutineWakeSlotInput,
     ) -> Result<RoutineWakeClaimOutcome, DbError> {
         self.bots().claim_routine_wake_slot(input)
+    }
+
+    fn advance_routine_cursor_evaluated_through(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        evaluated_through_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.bots().advance_routine_cursor_evaluated_through(
+            bot_id,
+            routine_id,
+            schedule_version,
+            evaluated_through_ms,
+        )
     }
 }
 

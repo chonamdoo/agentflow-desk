@@ -302,6 +302,13 @@ pub enum RoutineWakeClaimOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutineCursorAdvance {
+    pub schedule_version: i64,
+    pub expected_evaluated_through_ms: i64,
+    pub evaluated_through_ms: i64,
+}
+
 pub trait RoutineWakeCursorStore {
     fn load_or_init_routine_wake_cursor(
         &self,
@@ -312,10 +319,27 @@ pub trait RoutineWakeCursorStore {
         now_ms: i64,
     ) -> Result<RoutineWakeCursorRecord, DbError>;
 
+    fn load_or_resume_active_routine_cursor(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        initial_since_ms: i64,
+        now_ms: i64,
+    ) -> Result<RoutineWakeCursorRecord, DbError>;
+
     fn claim_routine_wake_slot(
         &self,
         input: &ClaimRoutineWakeSlotInput,
     ) -> Result<RoutineWakeClaimOutcome, DbError>;
+
+    fn advance_routine_cursor_evaluated_through(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        evaluated_through_ms: i64,
+    ) -> Result<bool, DbError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1586,74 +1610,32 @@ impl RoutineWakeCursorStore for BotsDb<'_> {
         enabled: bool,
         now_ms: i64,
     ) -> Result<RoutineWakeCursorRecord, DbError> {
-        let bot_id = require_non_empty(bot_id, "invalid_routine_cursor", "bot_id")?;
-        let routine_id = require_non_empty(routine_id, "invalid_routine_cursor", "routine_id")?;
-        if schedule_version < 1 || now_ms < 0 {
-            return Err(invalid_arg(
-                "invalid_routine_cursor",
-                "schedule_version must be >= 1 and now_ms must be >= 0",
-            ));
-        }
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let init_status = if enabled { "idle" } else { "disabled" };
-                tx.execute(
-                    "INSERT OR IGNORE INTO routine_wake_cursors \
-                     (bot_id,routine_id,schedule_version,evaluated_through_ms,\
-                      last_claimed_slot_ms,pending_slot_ms,claimed_run_id,status,updated_at) \
-                     VALUES (?1,?2,?3,?4,NULL,NULL,NULL,?5,?4)",
-                    params![bot_id, routine_id, schedule_version, now_ms, init_status],
-                )?;
-                let existing = load_routine_wake_cursor_on_conn(tx, bot_id, routine_id)?
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "routine_wake_cursor_not_found",
-                        message: format!("Routine cursor {bot_id}:{routine_id} not found"),
-                    })?;
-                if existing.schedule_version != schedule_version {
-                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
-                    tx.execute(
-                        "UPDATE routine_wake_cursors \
-                         SET schedule_version=?3, evaluated_through_ms=?4, \
-                             last_claimed_slot_ms=NULL, pending_slot_ms=NULL, \
-                             claimed_run_id=NULL, status=?5, updated_at=?4 \
-                         WHERE bot_id=?1 AND routine_id=?2",
-                        params![
-                            bot_id,
-                            routine_id,
-                            schedule_version,
-                            reset_eval,
-                            init_status
-                        ],
-                    )?;
-                } else if !enabled && existing.status != "disabled" {
-                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
-                    tx.execute(
-                        "UPDATE routine_wake_cursors \
-                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
-                             pending_slot_ms=NULL, claimed_run_id=NULL, \
-                             status='disabled', updated_at=?3 \
-                         WHERE bot_id=?1 AND routine_id=?2",
-                        params![bot_id, routine_id, reset_eval],
-                    )?;
-                } else if enabled && existing.status == "disabled" {
-                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
-                    tx.execute(
-                        "UPDATE routine_wake_cursors \
-                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
-                             pending_slot_ms=NULL, claimed_run_id=NULL, \
-                             status='idle', updated_at=?3 \
-                         WHERE bot_id=?1 AND routine_id=?2",
-                        params![bot_id, routine_id, reset_eval],
-                    )?;
-                }
-                load_routine_wake_cursor_on_conn(tx, bot_id, routine_id)?.ok_or_else(|| {
-                    DbError::NotFound {
-                        code: "routine_wake_cursor_not_found",
-                        message: format!("Routine cursor {bot_id}:{routine_id} not found"),
-                    }
-                })
-            })
-        })
+        self.load_or_init_routine_wake_cursor_inner(
+            bot_id,
+            routine_id,
+            schedule_version,
+            enabled,
+            now_ms,
+            now_ms,
+        )
+    }
+
+    fn load_or_resume_active_routine_cursor(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        initial_since_ms: i64,
+        now_ms: i64,
+    ) -> Result<RoutineWakeCursorRecord, DbError> {
+        self.load_or_init_routine_wake_cursor_inner(
+            bot_id,
+            routine_id,
+            schedule_version,
+            true,
+            initial_since_ms,
+            now_ms,
+        )
     }
 
     fn claim_routine_wake_slot(
@@ -1857,9 +1839,311 @@ impl RoutineWakeCursorStore for BotsDb<'_> {
             })
         })
     }
+
+    fn advance_routine_cursor_evaluated_through(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        evaluated_through_ms: i64,
+    ) -> Result<bool, DbError> {
+        let bot_id = require_non_empty(bot_id, "invalid_routine_cursor", "bot_id")?;
+        let routine_id = require_non_empty(routine_id, "invalid_routine_cursor", "routine_id")?;
+        if schedule_version < 1 || evaluated_through_ms < 0 {
+            return Err(invalid_arg(
+                "invalid_routine_cursor",
+                "schedule_version must be >= 1 and evaluated_through_ms must be >= 0",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated = advance_routine_cursor_evaluated_through_on_tx(
+                    tx,
+                    bot_id,
+                    routine_id,
+                    schedule_version,
+                    evaluated_through_ms,
+                )?;
+                Ok(updated > 0)
+            })
+        })
+    }
+}
+
+fn is_valid_dow_token(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SUN"
+            | "SUNDAY"
+            | "일"
+            | "MON"
+            | "MONDAY"
+            | "월"
+            | "TUE"
+            | "TUESDAY"
+            | "화"
+            | "WED"
+            | "WEDNESDAY"
+            | "수"
+            | "THU"
+            | "THURSDAY"
+            | "목"
+            | "FRI"
+            | "FRIDAY"
+            | "금"
+            | "SAT"
+            | "SATURDAY"
+            | "토"
+    ) || upper.parse::<u32>().is_ok_and(|n| n <= 7)
+}
+
+fn has_valid_days_of_week(meta: &Value) -> bool {
+    meta.get("daysOfWeek")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                if let Some(s) = item.as_str() {
+                    is_valid_dow_token(s)
+                } else {
+                    item.as_u64().is_some_and(|n| n <= 7)
+                }
+            })
+        })
+}
+
+fn has_interval_minutes(meta: &Value) -> bool {
+    let mins = meta
+        .get("intervalMinutes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hours = meta
+        .get("intervalHours")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    mins.saturating_add(hours.saturating_mul(60)) > 0
+}
+
+fn has_valid_time_of_day(raw: Option<&str>) -> bool {
+    let Some((h_str, m_str)) = raw.and_then(|s| s.trim().split_once(':')) else {
+        return false;
+    };
+    let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>()) else {
+        return false;
+    };
+    h <= 23 && m <= 59
+}
+
+pub fn resolve_routine_schedule_mode(meta: &Value) -> String {
+    if let Some(mode) = meta
+        .get("scheduleMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return mode.to_ascii_lowercase();
+    }
+    if meta
+        .get("cron")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return "custom".to_string();
+    }
+    if has_interval_minutes(meta) {
+        return "interval".to_string();
+    }
+    if meta.get("dayOfMonth").and_then(Value::as_u64).is_some() {
+        return "monthly".to_string();
+    }
+    if has_valid_days_of_week(meta) {
+        return "weekly".to_string();
+    }
+    if has_valid_time_of_day(meta.get("timeOfDay").and_then(Value::as_str)) {
+        return "daily".to_string();
+    }
+    "off".to_string()
+}
+
+pub fn routine_schedule_version(meta: &Value) -> i64 {
+    let key = json!({
+        "mode": resolve_routine_schedule_mode(meta),
+        "cron": meta.get("cron"),
+        "timeOfDay": meta.get("timeOfDay"),
+        "daysOfWeek": meta.get("daysOfWeek"),
+        "dayOfMonth": meta.get("dayOfMonth"),
+        "intervalMinutes": meta.get("intervalMinutes"),
+        "timezone": meta.get("timezone"),
+        "missedPolicy": meta.get("missedPolicy"),
+    });
+    let hex = sha256_lower_hex(serde_json::to_string(&key).unwrap_or_default().as_bytes());
+    let prefix = &hex[..16];
+    let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
+    (raw as i64).max(1)
+}
+
+pub(crate) fn advance_routine_cursor_evaluated_through_cas_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    advance: RoutineCursorAdvance,
+) -> Result<usize, DbError> {
+    let updated = tx.execute(
+        "UPDATE routine_wake_cursors \
+         SET evaluated_through_ms = ?5, \
+             updated_at = MAX(updated_at, ?5) \
+         WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+           AND status = 'idle' AND evaluated_through_ms = ?4 \
+           AND evaluated_through_ms <= ?5",
+        params![
+            bot_id,
+            routine_id,
+            advance.schedule_version,
+            advance.expected_evaluated_through_ms,
+            advance.evaluated_through_ms
+        ],
+    )?;
+    Ok(updated)
+}
+
+pub(crate) fn advance_routine_cursor_evaluated_through_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    schedule_version: i64,
+    evaluated_through_ms: i64,
+) -> Result<usize, DbError> {
+    let updated = tx.execute(
+        "UPDATE routine_wake_cursors \
+         SET evaluated_through_ms = MAX(evaluated_through_ms, ?4), \
+             updated_at = MAX(updated_at, ?4) \
+         WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+           AND status = 'idle'",
+        params![bot_id, routine_id, schedule_version, evaluated_through_ms],
+    )?;
+    Ok(updated)
+}
+
+pub(crate) fn sync_routine_cursor_pause_state_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    schedule_version: i64,
+    disabled: bool,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let status = if disabled { "disabled" } else { "idle" };
+    let now_safe = now_ms.max(0);
+    let version = schedule_version.max(1);
+    let updated = tx.execute(
+        "UPDATE routine_wake_cursors \
+         SET schedule_version = ?5, \
+             evaluated_through_ms = MAX(evaluated_through_ms, ?3), \
+             last_claimed_slot_ms = NULL, pending_slot_ms = NULL, \
+             claimed_run_id = NULL, status = ?4, updated_at = MAX(updated_at, ?3) \
+         WHERE bot_id = ?1 AND routine_id = ?2",
+        params![bot_id, routine_id, now_safe, status, version],
+    )?;
+    if updated == 0 {
+        tx.execute(
+            "INSERT OR IGNORE INTO routine_wake_cursors \
+             (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+              last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?4)",
+            params![bot_id, routine_id, version, now_safe, status],
+        )?;
+    }
+    Ok(())
 }
 
 impl BotsDb<'_> {
+    fn load_or_init_routine_wake_cursor_inner(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        schedule_version: i64,
+        enabled: bool,
+        initial_since_ms: i64,
+        now_ms: i64,
+    ) -> Result<RoutineWakeCursorRecord, DbError> {
+        let bot_id = require_non_empty(bot_id, "invalid_routine_cursor", "bot_id")?;
+        let routine_id = require_non_empty(routine_id, "invalid_routine_cursor", "routine_id")?;
+        if schedule_version < 1 || initial_since_ms < 0 || now_ms < 0 {
+            return Err(invalid_arg(
+                "invalid_routine_cursor",
+                "schedule_version must be >= 1 and timestamps must be >= 0",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let init_status = if enabled { "idle" } else { "disabled" };
+                let insert_eval = if enabled { initial_since_ms } else { now_ms };
+                tx.execute(
+                    "INSERT OR IGNORE INTO routine_wake_cursors \
+                     (bot_id,routine_id,schedule_version,evaluated_through_ms,\
+                      last_claimed_slot_ms,pending_slot_ms,claimed_run_id,status,updated_at) \
+                     VALUES (?1,?2,?3,?4,NULL,NULL,NULL,?5,?6)",
+                    params![
+                        bot_id,
+                        routine_id,
+                        schedule_version,
+                        insert_eval,
+                        init_status,
+                        now_ms
+                    ],
+                )?;
+                let existing = load_routine_wake_cursor_on_conn(tx, bot_id, routine_id)?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "routine_wake_cursor_not_found",
+                        message: format!("Routine cursor {bot_id}:{routine_id} not found"),
+                    })?;
+                if existing.schedule_version != schedule_version {
+                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
+                    tx.execute(
+                        "UPDATE routine_wake_cursors \
+                         SET schedule_version=?3, evaluated_through_ms=?4, \
+                             last_claimed_slot_ms=NULL, pending_slot_ms=NULL, \
+                             claimed_run_id=NULL, status=?5, updated_at=?4 \
+                         WHERE bot_id=?1 AND routine_id=?2",
+                        params![
+                            bot_id,
+                            routine_id,
+                            schedule_version,
+                            reset_eval,
+                            init_status
+                        ],
+                    )?;
+                } else if !enabled && existing.status != "disabled" {
+                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
+                    tx.execute(
+                        "UPDATE routine_wake_cursors \
+                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
+                             pending_slot_ms=NULL, claimed_run_id=NULL, \
+                             status='disabled', updated_at=?3 \
+                         WHERE bot_id=?1 AND routine_id=?2",
+                        params![bot_id, routine_id, reset_eval],
+                    )?;
+                } else if enabled && existing.status == "disabled" {
+                    let reset_eval = now_ms.max(existing.evaluated_through_ms);
+                    tx.execute(
+                        "UPDATE routine_wake_cursors \
+                         SET evaluated_through_ms=?3, last_claimed_slot_ms=NULL, \
+                             pending_slot_ms=NULL, claimed_run_id=NULL, \
+                             status='idle', updated_at=?3 \
+                         WHERE bot_id=?1 AND routine_id=?2",
+                        params![bot_id, routine_id, reset_eval],
+                    )?;
+                }
+                load_routine_wake_cursor_on_conn(tx, bot_id, routine_id)?.ok_or_else(|| {
+                    DbError::NotFound {
+                        code: "routine_wake_cursor_not_found",
+                        message: format!("Routine cursor {bot_id}:{routine_id} not found"),
+                    }
+                })
+            })
+        })
+    }
+
     pub fn record_signed_webhook_delivery_and_enqueue_wake_with(
         &self,
         input: WebhookWakeRequest<'_>,
