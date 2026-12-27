@@ -63,8 +63,6 @@ pub enum AddBotModalMode {
     Picker,
     CreateForm,
     EditInstructions,
-    #[allow(dead_code)]
-    EditSubagents,
     ImportPack,
     CreateRoom,
 }
@@ -2692,62 +2690,6 @@ impl AddBotModal {
         self.state.is_subagent_provider_refreshing(harness)
     }
 
-    #[allow(dead_code)]
-    pub fn open_subagent_editor(&mut self, bot_id: String, config: Option<&BotSubagentConfig>) {
-        self.state.reset();
-        self.state.mode = AddBotModalMode::EditSubagents;
-        self.state.editing_bot_id = Some(bot_id);
-        self.state.hydrate_subagent_config(config);
-        self.state.active_field = if self.state.subagent_slots.is_empty() {
-            AddBotField::Name
-        } else {
-            AddBotField::SubagentRole0
-        };
-        let harnesses: Vec<String> = self
-            .state
-            .subagent_slots
-            .iter()
-            .map(|s| s.harness.clone())
-            .collect();
-        for harness in harnesses {
-            if let Some(pid) = self.state.pending_model_refresh_provider_id(&harness) {
-                self.trigger_subagent_model_refresh_no_cx(&pid, false);
-            }
-        }
-    }
-
-    fn save_subagents(&mut self, cx: &mut Context<Self>) {
-        if self.state.submitting {
-            return;
-        }
-        if self.state.subagent_mode == SubagentModeChoice::Manual
-            && self.state.subagent_slots.is_empty()
-        {
-            self.state.error_message =
-                Some("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
-            cx.notify();
-            return;
-        }
-        let Some(bot_id) = self.state.editing_bot_id.clone() else {
-            return;
-        };
-        let config = self.state.build_subagent_config();
-        self.state.submitting = true;
-        self.state.error_message = None;
-        if let Some(save) = &self.on_save_subagent_config {
-            save(bot_id, config);
-        } else if let Some(patch_save) = &self.on_save_bot_patch {
-            patch_save(
-                bot_id,
-                BotPatchRequest {
-                    subagent_config: Some(config),
-                    ..Default::default()
-                },
-            );
-        }
-        cx.notify();
-    }
-
     pub fn open_instructions_editor(&mut self, bot_id: String, instructions: &str) {
         self.state.reset();
         self.state.mode = AddBotModalMode::EditInstructions;
@@ -3388,24 +3330,6 @@ impl AddBotModal {
                         }
                         cx.stop_propagation();
                     }
-                    AddBotModalMode::EditSubagents => {
-                        let fields: Vec<AddBotField> = (0..self.state.subagent_slots.len())
-                            .filter_map(AddBotField::subagent_role)
-                            .collect();
-                        if !fields.is_empty() {
-                            let current = fields
-                                .iter()
-                                .position(|field| *field == self.state.active_field)
-                                .unwrap_or(0);
-                            let step = if ks.modifiers.shift {
-                                fields.len() - 1
-                            } else {
-                                1
-                            };
-                            self.switch_field(fields[(current + step) % fields.len()], window, cx);
-                            cx.stop_propagation();
-                        }
-                    }
                     AddBotModalMode::CreateRoom => {
                         let next = match self.state.active_field {
                             AddBotField::RoomName => AddBotField::RoomStarter,
@@ -3446,9 +3370,6 @@ impl AddBotModal {
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     }
                     AddBotModalMode::EditInstructions => {}
-                    AddBotModalMode::EditSubagents => {
-                        self.save_subagents(cx);
-                    }
                     AddBotModalMode::CreateForm => {
                         self.submit(cx);
                     }
@@ -7486,102 +7407,6 @@ impl AddBotModal {
         card
     }
 
-    fn render_edit_subagents(
-        &self,
-        caret_visible: bool,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let submitting = self.state.submitting;
-        let (action_bg, action_fg) = primary_action_style(palette, !submitting);
-        let on_close = self.on_close.clone();
-        let scroll = crate::ui_components::render_block_scroll_viewport(
-            "edit-bot-subagents-scroll",
-            &self.form_scroll,
-            self.render_subagent_section(caret_visible, palette, cx),
-        );
-        div()
-            .id("edit-bot-subagents")
-            .key_context("AddBotModal")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_paste))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .w_full()
-            .max_w(px(dim::legacy::D620))
-            .h(px(dim::legacy::D620))
-            .max_h_full()
-            .overflow_hidden()
-            .rounded(px(radius::XXL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
-            .shadow(palette.lift_3())
-            .p(px(space::S5U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(type_scale::BODY))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("서브 에이전트 설정"),
-            )
-            .child(scroll)
-            .when_some(self.state.error_message.clone(), |dialog, error| {
-                dialog.child(
-                    div()
-                        .text_size(px(type_scale::legacy::T12))
-                        .text_color(rgb(palette.failed))
-                        .child(error),
-                )
-            })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .id("cancel-bot-subagents")
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|style| style.bg(rgb(palette.s3)))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .when(!submitting, |button| {
-                                button.cursor_pointer().on_click(move |_, _, _| on_close())
-                            })
-                            .child("취소"),
-                    )
-                    .child(
-                        div()
-                            .id("save-bot-subagents")
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .when(!submitting, |button| button.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| this.save_subagents(cx)))
-                            .child(if submitting {
-                                "저장 중…"
-                            } else {
-                                "저장"
-                            }),
-                    ),
-            )
-    }
-
     fn render_import_pack_view(
         &self,
         is_focused: bool,
@@ -8510,7 +8335,6 @@ impl Render for AddBotModal {
             AddBotModalMode::Picker
             | AddBotModalMode::CreateForm
             | AddBotModalMode::EditInstructions
-            | AddBotModalMode::EditSubagents
             | AddBotModalMode::CreateRoom => self.state.submitting,
         };
         let caret_visible = CursorBlink::sync(
@@ -8532,9 +8356,6 @@ impl Render for AddBotModal {
             ),
             AddBotModalMode::EditInstructions => {
                 self.render_edit_instructions(caret_visible, palette, cx)
-            }
-            AddBotModalMode::EditSubagents => {
-                self.render_edit_subagents(caret_visible, palette, cx)
             }
             AddBotModalMode::ImportPack => {
                 self.render_import_pack_view(is_focused, caret_visible, palette, cx)

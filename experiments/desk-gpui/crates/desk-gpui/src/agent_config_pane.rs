@@ -1098,17 +1098,7 @@ impl AgentConfigPane {
     }
 
     fn current_client(&self) -> Result<DeskClient, String> {
-        let slot = self
-            .client_slot
-            .as_ref()
-            .ok_or_else(|| "서버 연결이 아직 초기화되지 않았습니다.".to_string())?;
-        let guard = slot
-            .lock()
-            .map_err(|_| "클라이언트 잠금 오류".to_string())?;
-        guard
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| "실행 중인 Nara 서버에 연결되어 있지 않습니다.".to_string())
+        crate::backend::lock_client_slot(self.client_slot.as_ref())
     }
 
     fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)

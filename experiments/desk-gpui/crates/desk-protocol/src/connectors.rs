@@ -2,7 +2,7 @@ use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::client::{DeskClient, decode_json_response};
+use crate::client::DeskClient;
 use crate::error::DeskError;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -454,30 +454,8 @@ struct BindingsEnvelope {
 }
 
 impl DeskClient {
-    async fn connector_send_json<B, T>(
-        &self,
-        method: Method,
-        relative_path: &str,
-        body: Option<&B>,
-    ) -> Result<T, DeskError>
-    where
-        B: Serialize + ?Sized,
-        T: serde::de::DeserializeOwned,
-    {
-        let url = self.config().http_url(relative_path)?;
-        let mut req = self.authorized_request(method, url)?;
-        if let Some(payload) = body {
-            req = req.json(payload);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(resp).await
-    }
-
     pub async fn list_unified_connectors(&self) -> Result<UnifiedConnectorsResponse, DeskError> {
-        self.connector_send_json(Method::GET, "api/connectors", Option::<&()>::None)
+        self.send_json_path(Method::GET, "api/connectors", Option::<&()>::None)
             .await
     }
 
@@ -486,7 +464,7 @@ impl DeskClient {
         body: &UpsertConnectorRequest,
     ) -> Result<ExternalConnectorStatus, DeskError> {
         let env: ConnectorEnvelope = self
-            .connector_send_json(Method::POST, "api/connectors", Some(body))
+            .send_json_path(Method::POST, "api/connectors", Some(body))
             .await?;
         Ok(env.connector)
     }
@@ -494,14 +472,14 @@ impl DeskClient {
     pub async fn delete_unified_connector(&self, id: &str) -> Result<(), DeskError> {
         let path = format!("api/connectors/{}", urlencoding(id));
         let _: Value = self
-            .connector_send_json(Method::DELETE, &path, Option::<&()>::None)
+            .send_json_path(Method::DELETE, &path, Option::<&()>::None)
             .await?;
         Ok(())
     }
 
     pub async fn test_unified_connector(&self, id: &str) -> Result<ConnectorTestResult, DeskError> {
         let path = format!("api/connectors/{}/test", urlencoding(id));
-        self.connector_send_json(Method::POST, &path, Option::<&()>::None)
+        self.send_json_path(Method::POST, &path, Option::<&()>::None)
             .await
     }
 
@@ -511,8 +489,7 @@ impl DeskClient {
         body: &OAuthStartRequest,
     ) -> Result<OAuthStartResponse, DeskError> {
         let path = format!("api/connectors/{}/oauth/start", urlencoding(id));
-        self.connector_send_json(Method::POST, &path, Some(body))
-            .await
+        self.send_json_path(Method::POST, &path, Some(body)).await
     }
 
     pub async fn complete_connector_oauth(
@@ -521,15 +498,13 @@ impl DeskClient {
         body: &OAuthCompleteRequest,
     ) -> Result<ExternalConnectorStatus, DeskError> {
         let path = format!("api/connectors/{}/oauth/complete", urlencoding(id));
-        let env: ConnectorEnvelope = self
-            .connector_send_json(Method::POST, &path, Some(body))
-            .await?;
+        let env: ConnectorEnvelope = self.send_json_path(Method::POST, &path, Some(body)).await?;
         Ok(env.connector)
     }
 
     pub async fn sync_connector(&self, id: &str) -> Result<Value, DeskError> {
         let path = format!("api/connectors/{}/sync", urlencoding(id));
-        self.connector_send_json(Method::POST, &path, Option::<&()>::None)
+        self.send_json_path(Method::POST, &path, Option::<&()>::None)
             .await
     }
 
@@ -539,7 +514,7 @@ impl DeskClient {
     ) -> Result<Vec<BotChannelBinding>, DeskError> {
         let path = format!("api/connectors/bots/{}/bindings", urlencoding(bot_id));
         let env: BindingsEnvelope = self
-            .connector_send_json(Method::GET, &path, Option::<&()>::None)
+            .send_json_path(Method::GET, &path, Option::<&()>::None)
             .await?;
         Ok(env.bindings)
     }
@@ -555,9 +530,7 @@ impl DeskClient {
             urlencoding(bot_id),
             urlencoding(connector_id)
         );
-        let env: BindingEnvelope = self
-            .connector_send_json(Method::PUT, &path, Some(body))
-            .await?;
+        let env: BindingEnvelope = self.send_json_path(Method::PUT, &path, Some(body)).await?;
         Ok(env.binding)
     }
 
@@ -572,7 +545,7 @@ impl DeskClient {
             urlencoding(connector_id)
         );
         let _: Value = self
-            .connector_send_json(Method::DELETE, &path, Option::<&()>::None)
+            .send_json_path(Method::DELETE, &path, Option::<&()>::None)
             .await?;
         Ok(())
     }
@@ -588,8 +561,7 @@ impl DeskClient {
             "connectorId": connector_id,
             "config": config,
         });
-        self.connector_send_json(Method::PUT, &path, Some(&body))
-            .await
+        self.send_json_path(Method::PUT, &path, Some(&body)).await
     }
 
     pub async fn set_telegram_auto_receive(
@@ -611,8 +583,7 @@ impl DeskClient {
         body: &OutboundSendRequestBody,
     ) -> Result<OutboundSendRequestResponse, DeskError> {
         let path = format!("api/connectors/{}/send-request", urlencoding(connector_id));
-        self.connector_send_json(Method::POST, &path, Some(body))
-            .await
+        self.send_json_path(Method::POST, &path, Some(body)).await
     }
 
     pub async fn execute_connector_send(
@@ -621,8 +592,7 @@ impl DeskClient {
         body: &SendExecuteRequest,
     ) -> Result<Value, DeskError> {
         let path = format!("api/connectors/{}/send-execute", urlencoding(connector_id));
-        self.connector_send_json(Method::POST, &path, Some(body))
-            .await
+        self.send_json_path(Method::POST, &path, Some(body)).await
     }
 
     pub async fn decide_bot_approval(
@@ -635,10 +605,10 @@ impl DeskClient {
     ) -> Result<Value, DeskError> {
         let issue_body = build_issue_ticket_body(approval_id, action, payload_sha256, policy_epoch);
         let issued: TicketIssueEnvelope = self
-            .connector_send_json(Method::POST, "api/bots/tickets/issue", Some(&issue_body))
+            .send_json_path(Method::POST, "api/bots/tickets/issue", Some(&issue_body))
             .await?;
         let dispatch_body = build_dispatch_ticket_body(issued.ticket, reason);
-        self.connector_send_json(
+        self.send_json_path(
             Method::POST,
             "api/bots/tickets/dispatch",
             Some(&dispatch_body),
@@ -652,7 +622,7 @@ impl DeskClient {
         selected_option: &str,
     ) -> Result<Value, DeskError> {
         let body = build_answer_needs_you_body(card, selected_option);
-        self.connector_send_json(Method::POST, "api/bots/tickets/dispatch", Some(&body))
+        self.send_json_path(Method::POST, "api/bots/tickets/dispatch", Some(&body))
             .await
     }
 
@@ -685,7 +655,7 @@ impl DeskClient {
         if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert("reason".to_string(), Value::String(r.to_string()));
         }
-        self.connector_send_json(Method::POST, &path, Some(&Value::Object(body)))
+        self.send_json_path(Method::POST, &path, Some(&Value::Object(body)))
             .await
     }
 }

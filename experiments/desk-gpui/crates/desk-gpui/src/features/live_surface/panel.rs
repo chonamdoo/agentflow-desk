@@ -282,9 +282,8 @@ impl LiveSurfacePanel {
     }
 
     fn current_client(&self) -> Option<(DeskClient, Arc<Runtime>)> {
-        let slot = self.client_slot.as_ref()?;
+        let client = crate::backend::lock_client_slot(self.client_slot.as_ref()).ok()?;
         let runtime = self.runtime.as_ref()?.clone();
-        let client = slot.lock().ok()?.clone()?;
         Some((client, runtime))
     }
 

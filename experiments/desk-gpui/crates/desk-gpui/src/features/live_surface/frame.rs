@@ -9,9 +9,8 @@ use gpui::{
     AvailableSpace, Bounds, ContentMask, IntoElement, ObjectFit, Pixels, RenderImage, Styled,
     StyledImage, canvas, img, point, px, size,
 };
-use image::{Frame, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{Frame, ImageFormat, ImageReader, Limits};
 
-const ATLAS_SIDE: u32 = 1024;
 const MAX_FRAME_SIDE: u32 = 8192;
 
 #[derive(Debug)]
@@ -45,9 +44,9 @@ impl LiveSurfaceFrame {
             pixel.swap(0, 2);
         }
         let (width, height) = pixels.dimensions();
-        let image = Arc::new(RenderImage::new([Frame::new(isolate_metal_atlas_tile(
-            pixels,
-        ))]));
+        let image = Arc::new(RenderImage::new([Frame::new(
+            crate::features::isolate_metal_atlas_tile(pixels),
+        )]));
         Ok(Self {
             image,
             width,
@@ -105,23 +104,6 @@ impl LiveSurfaceFrame {
         )
         .size_full()
     }
-}
-
-fn isolate_metal_atlas_tile(pixels: RgbaImage) -> RgbaImage {
-    let (width, height) = pixels.dimensions();
-    let padded_width = width.max(ATLAS_SIDE);
-    let padded_height = height.max(ATLAS_SIDE);
-    if (width, height) == (padded_width, padded_height) {
-        return pixels;
-    }
-    let mut padded = RgbaImage::new(padded_width, padded_height);
-    for (src_row, dst_row) in pixels
-        .chunks_exact(width as usize * 4)
-        .zip(padded.chunks_exact_mut(padded_width as usize * 4))
-    {
-        dst_row[..src_row.len()].copy_from_slice(src_row);
-    }
-    padded
 }
 
 #[derive(Clone, Copy, Debug)]

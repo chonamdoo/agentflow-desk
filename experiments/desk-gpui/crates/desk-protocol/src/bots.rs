@@ -2965,15 +2965,7 @@ impl DeskClient {
         B: Serialize + ?Sized,
         T: DeserializeOwned,
     {
-        let mut request = self.authorized_request(method, url)?;
-        if let Some(payload) = body {
-            request = request.json(payload);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        self.send_json(method, url, body).await
     }
 }
 

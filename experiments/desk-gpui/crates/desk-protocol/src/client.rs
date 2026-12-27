@@ -752,13 +752,6 @@ impl DeskClient {
         Ok(envelope.factory.unwrap_or_default())
     }
 
-    pub async fn get_self_improvement_settings(
-        &self,
-    ) -> Result<SelfImprovementSettings, DeskError> {
-        let envelope: SettingsSelfImprovementEnvelope = self.get_json("api/settings").await?;
-        Ok(envelope.self_improvement.unwrap_or_default())
-    }
-
     pub async fn update_self_improvement_settings(
         &self,
         enabled: Option<bool>,
@@ -2306,6 +2299,41 @@ impl DeskClient {
             })?;
         let res = decode_json_response(response).await;
         self.clear_ws_connection_id_on_auth_loss(res, false)
+    }
+
+    pub(crate) async fn send_json<B, T>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&B>,
+    ) -> Result<T, DeskError>
+    where
+        B: Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    {
+        let mut request = self.authorized_request(method, url)?;
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub(crate) async fn send_json_path<B, T>(
+        &self,
+        method: Method,
+        relative_path: &str,
+        body: Option<&B>,
+    ) -> Result<T, DeskError>
+    where
+        B: Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    {
+        let url = self.config.http_url(relative_path)?;
+        self.send_json(method, url, body).await
     }
 
     pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(

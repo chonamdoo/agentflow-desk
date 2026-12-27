@@ -607,6 +607,13 @@ fn verify_personal_pane_stays_closed(
     };
     let above = card("response-style-card[0]")?;
     let below = card("computer-control-card[0]")?;
+    let max_w = crate::theme::settings_layout::CARD_MAX_WIDTH_PX;
+    let below_w = f32::from(below.size.width);
+    if below_w > max_w + 0.5 {
+        return Err(format!(
+            "computer-control-card[0] overflowed CARD_MAX_WIDTH_PX: width={below_w:.1} max={max_w:.1}"
+        ));
+    }
     let gap = f32::from(below.top()) - f32::from(above.bottom());
     if (gap - crate::theme::space::S3U).abs() > 0.5 {
         return Err(format!(

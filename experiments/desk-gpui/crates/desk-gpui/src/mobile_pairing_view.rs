@@ -1801,16 +1801,6 @@ impl MobilePairingView {
         cx.notify();
     }
 
-    /// Applies the result of enabling or disabling Tailscale ingress.
-    #[allow(dead_code)]
-    pub fn apply_tailscale_status(
-        &mut self,
-        res: Result<TailscaleStatus, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_tailscale_status_with_gen(0, false, res, cx);
-    }
-
     /// Applies the result of enabling or disabling Tailscale ingress with generation and busy-lock state.
     pub fn apply_tailscale_status_with_gen(
         &mut self,
@@ -1856,16 +1846,6 @@ impl MobilePairingView {
             }
         }
         cx.notify();
-    }
-
-    /// Applies the result of issuing a Tailscale mobile pairing QR payload.
-    #[allow(dead_code)]
-    pub fn apply_tailscale_pair(
-        &mut self,
-        res: Result<TailscalePairResponse, String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_tailscale_pair_with_gen(0, res, cx);
     }
 
     /// Applies the result of issuing a Tailscale mobile pairing QR payload with generation tracking.
