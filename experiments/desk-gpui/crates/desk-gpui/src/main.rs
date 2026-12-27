@@ -1862,6 +1862,32 @@ fn resolve_account_id_for_provider(
         .map(|item| item.account.id.clone())
 }
 
+const SIDE_CHAT_ACTION_NOTICES: &[&str] = &[
+    "본 대화 입력창에 넣었어요",
+    "Added to the main chat's message box",
+    "본 대화를 확인하지 못해 넣을 수 없어요.",
+    "The main chat could not be checked, so nothing can be added.",
+    "본 대화 상태를 확인하지 못했어요.",
+    "The main chat status could not be checked.",
+    "본 대화를 지워서 넣을 수 없어요.",
+    "The main chat was deleted, so nothing can be added.",
+    "본 대화를 보관해서 넣을 수 없어요.",
+    "The main chat is archived, so nothing can be added.",
+    "프로젝트를 보관해서 넣을 수 없어요.",
+    "The project is archived, so nothing can be added.",
+];
+
+fn clear_side_chat_action_notice(action_notice: &mut Option<(String, bool)>) {
+    action_notice.take_if(|(text, _)| SIDE_CHAT_ACTION_NOTICES.contains(&text.as_str()));
+}
+
+fn reconcile_side_chat_parent_checks(
+    parent_checks: &mut HashMap<String, backend::SideChatParentStatus>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+) {
+    parent_checks.retain(|pid, _| !sessions_meta.contains_key(pid));
+}
+
 pub(crate) fn resolve_side_chat_parent_blocked_reason(
     parent_id: &str,
     sessions_meta: &HashMap<String, SessionModelMeta>,
@@ -8216,7 +8242,7 @@ impl DeskApp {
     ) {
         self.active_session_id = None;
         self.active_loaded_thread_project = None;
-        self.action_notice = None;
+        clear_side_chat_action_notice(&mut self.action_notice);
         *session_slot.lock().expect("sid") = None;
         self.clear_thread_questions();
         self.diff_file_count = 0;
@@ -9780,7 +9806,7 @@ impl DeskApp {
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
-        self.action_notice = None;
+        clear_side_chat_action_notice(&mut self.action_notice);
         self.checkpoint_thread_draft(cx);
         self.pending_startup_restore_session_id = None;
         self.startup_restore_applied = true;
@@ -10561,6 +10587,7 @@ impl DeskApp {
                 .expect("swarm_decision_dispatch")
                 .reset_for_connection(generation);
             self.swarm_batches_state.reset_for_connection();
+            self.side_chat_parent_checks.clear();
             self.swarm_inbox_snapshot.clear();
             self.resolved_inbox.clear();
             self.last_snapshot_inbox.clear();
@@ -12495,6 +12522,7 @@ impl DeskApp {
             BackendMsg::SelectProject(project_id) => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
+                clear_side_chat_action_notice(&mut self.action_notice);
                 self.checkpoint_thread_draft(cx);
                 self.project_overview = None;
                 let pending_task = self
@@ -18265,6 +18293,7 @@ impl DeskApp {
                 );
                 match result {
                     Ok(worktree) => {
+                        self.side_chat_parent_checks.remove(&session_id);
                         for project in &mut self.projects {
                             if project.id == project_id {
                                 project.tasks.retain(|t| {
@@ -20223,7 +20252,7 @@ impl DeskApp {
         }
         self.side_chat_sessions = side_chat_sessions;
         self.side_chat_parents = side_chat_parents;
-        self.side_chat_parent_checks.clear();
+        reconcile_side_chat_parent_checks(&mut self.side_chat_parent_checks, &self.sessions_meta);
         self.session_snapshot_loaded = state.snapshot.is_some();
         self.sync_thread_side_chat_context(cx);
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
@@ -23340,7 +23369,7 @@ impl DeskApp {
         *self.draft_model_slot.lock().expect("draft_model") = None;
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         if changed {
-            self.action_notice = None;
+            clear_side_chat_action_notice(&mut self.action_notice);
         }
         self.active_session_id = Some(sid.clone());
         *self.session_slot.lock().expect("sid") = Some(sid.clone());
@@ -36663,5 +36692,40 @@ mod tests {
                 .as_deref(),
             Some("첫 번째 답변\n\n두 번째 답변")
         );
+
+        let mut cached = HashMap::new();
+        cached.insert(
+            "old-archived-parent".to_string(),
+            backend::SideChatParentStatus::Archived,
+        );
+        cached.insert(
+            "parent-1".to_string(),
+            backend::SideChatParentStatus::Deleted,
+        );
+        reconcile_side_chat_parent_checks(&mut cached, &sessions_meta);
+        assert_eq!(
+            cached.get("old-archived-parent").copied(),
+            Some(backend::SideChatParentStatus::Archived)
+        );
+        assert!(!cached.contains_key("parent-1"));
+
+        let mut pm_notice = Some((
+            "기존 담당 PM 대화를 보관하고 새 대화를 열었습니다.".to_string(),
+            false,
+        ));
+        clear_side_chat_action_notice(&mut pm_notice);
+        assert_eq!(
+            pm_notice,
+            Some((
+                "기존 담당 PM 대화를 보관하고 새 대화를 열었습니다.".to_string(),
+                false,
+            ))
+        );
+        let mut sc_notice = Some(("본 대화 입력창에 넣었어요".to_string(), false));
+        clear_side_chat_action_notice(&mut sc_notice);
+        assert_eq!(sc_notice, None);
+        let mut sc_en_notice = Some(("Added to the main chat's message box".to_string(), false));
+        clear_side_chat_action_notice(&mut sc_en_notice);
+        assert_eq!(sc_en_notice, None);
     }
 }

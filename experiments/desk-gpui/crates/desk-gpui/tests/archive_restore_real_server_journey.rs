@@ -1117,9 +1117,11 @@ async fn a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(
         .map_err(|err| err.to_string())?;
     stage
         .until("side chat active again with blocked parent", |app, cx| {
+            let pane = app.thread_pane.read(cx);
             app.active_session_id.as_deref() == Some(side_id.as_str())
-                && app.thread_pane.read(cx).displayed_session_id.as_deref()
-                    == Some(side_id.as_str())
+                && pane.displayed_session_id.as_deref() == Some(side_id.as_str())
+                && pane.side_chat_parent_blocked_reason
+                    == Some("본 대화를 보관해서 넣을 수 없어요.")
         })
         .await?;
     stage.draw()?;
@@ -1128,6 +1130,14 @@ async fn a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(
             .placed(&stage.thread, "thread-side-chat-blocked-reason")
             .is_some(),
         "archived parent must render blocked reason bar below side chat bar",
+    )?;
+    let blocked_reason =
+        stage.read(|app, cx| app.thread_pane.read(cx).side_chat_parent_blocked_reason)?;
+    check(
+        blocked_reason == Some("본 대화를 보관해서 넣을 수 없어요."),
+        &format!(
+            "archived parent must show exact archived reason, not unknown: {blocked_reason:?}"
+        ),
     )?;
     let blocked_click =
         stage.read(|app, cx| app.thread_pane.read(cx).trigger_side_chat_add_to_parent())?;

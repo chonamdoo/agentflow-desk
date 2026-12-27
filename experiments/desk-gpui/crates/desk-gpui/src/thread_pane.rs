@@ -2649,7 +2649,7 @@ pub struct ThreadPane {
     slash_dismissed_start: Option<usize>,
     is_side_chat_session: bool,
     side_chat_parent_id: Option<String>,
-    side_chat_parent_blocked_reason: Option<&'static str>,
+    pub(crate) side_chat_parent_blocked_reason: Option<&'static str>,
     side_chat_deliveries: HashMap<String, desk_protocol::SideChatDelivery>,
     pub(crate) side_chat_completed_answer: Option<String>,
     on_add_side_chat_to_parent: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
@@ -10343,9 +10343,9 @@ impl Render for ThreadPane {
                             .text_color(rgb(palette.fg2))
                             .child(readonly_label),
                     )
-                    .when_some(side_chat_add, |bar, (parent_id, text, blocked)| {
+                    .when_some(side_chat_add, |bar, (_, _, blocked)| {
                         let enabled = blocked.is_none() && on_add_parent.is_some();
-                        let cb = on_add_parent.clone();
+                        let pane_add = cx.entity().clone();
                         bar.child(
                             div()
                                 .id("thread-side-chat-add-to-parent")
@@ -10359,10 +10359,8 @@ impl Render for ThreadPane {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.action_fg))
                                 .when(enabled, |d| {
-                                    d.cursor_pointer().on_click(move |_, _, _| {
-                                        if let Some(cb) = &cb {
-                                            cb(parent_id.clone(), text.clone());
-                                        }
+                                    d.cursor_pointer().on_click(move |_, _, cx| {
+                                        pane_add.read(cx).trigger_side_chat_add_to_parent();
                                     })
                                 })
                                 .when(!enabled, |d| d.opacity(crate::theme::opacity::DISABLED))

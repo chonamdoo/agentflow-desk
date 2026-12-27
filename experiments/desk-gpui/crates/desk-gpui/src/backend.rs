@@ -4646,7 +4646,10 @@ impl BackendController {
             return;
         };
         self.runtime.spawn(async move {
-            let status = match client.get_session_snapshot(&parent_session_id, None).await {
+            let status = match client
+                .get_session_snapshot(&parent_session_id, Some(1))
+                .await
+            {
                 Ok(snap) => {
                     if snap
                         .session
