@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
 use af_redact::{redact_sensitive_text_untruncated, strip_untrusted_control_and_bidi_chars};
@@ -13,8 +14,7 @@ const MAX_ID_CHARS: usize = 200;
 const MAX_TODO_ID_CHARS: usize = 128;
 const MAX_TODO_TEXT_CHARS: usize = 280;
 const MAX_AGENT_TYPE_CHARS: usize = 96;
-const MAX_DESCRIPTION_CHARS: usize = 200;
-const MAX_SUMMARY_CHARS: usize = 240;
+const MAX_RAW_SUBAGENT_TEXT_CHARS: usize = 4_096;
 const MAX_TODO_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +142,8 @@ pub enum NormalizedProgressEvent {
         status: NormalizedItemStatus,
         child_started: bool,
         agent_type: Option<String>,
-        description: Option<String>,
-        summary: Option<String>,
+        description: Option<Arc<str>>,
+        summary: Option<Arc<str>>,
         stats: Option<NormalizedSubagentStats>,
         claude_stop_task_id: Option<String>,
     },
@@ -168,7 +168,7 @@ enum PendingClaudeTodoOp {
 struct TrackedClaudeSubagent {
     parent_child_id: Option<String>,
     agent_type: Option<String>,
-    description: Option<String>,
+    description: Option<Arc<str>>,
     started: bool,
 }
 
@@ -447,6 +447,7 @@ impl LiveProgressParser {
         let item_val = Value::Object(item.clone());
         let fallback_agent_type = extract_agent_type(&item_val);
         let fallback_description = extract_description(&item_val);
+        let mut fallback_summary: Option<Option<Arc<str>>> = None;
 
         for child_id in child_ids {
             let state_val = agents_states.and_then(|states| states.get(&child_id));
@@ -467,9 +468,11 @@ impl LiveProgressParser {
                 .and_then(extract_description)
                 .or_else(|| fallback_description.clone());
             let summary = if status.is_terminal() {
-                state_val
-                    .and_then(extract_summary)
-                    .or_else(|| extract_summary(&item_val))
+                state_val.and_then(extract_summary).or_else(|| {
+                    fallback_summary
+                        .get_or_insert_with(|| extract_summary(&item_val))
+                        .clone()
+                })
             } else {
                 None
             };
@@ -623,9 +626,8 @@ impl LiveProgressParser {
                             MAX_AGENT_TYPE_CHARS,
                         )
                     });
-                    let description = input.and_then(|i| {
-                        first_display_text(i, &["description", "title"], MAX_DESCRIPTION_CHARS)
-                    });
+                    let description =
+                        input.and_then(|i| first_raw_text(i, &["description", "title"]));
                     let parent_child_id = parent_tool_use_id
                         .as_deref()
                         .and_then(|pid| self.resolve_claude_subagent_key(Some(pid), None));
@@ -777,12 +779,8 @@ impl LiveProgressParser {
                 };
 
                 let summary = tool_use_result
-                    .and_then(|r| first_display_text(r, &["summary", "message"], MAX_SUMMARY_CHARS))
-                    .or_else(|| {
-                        content_text
-                            .as_deref()
-                            .and_then(|t| sanitize_display_text(t, MAX_SUMMARY_CHARS))
-                    });
+                    .and_then(|r| first_raw_text(r, &["summary", "message"]))
+                    .or_else(|| content_text.as_deref().and_then(non_empty_raw_text));
                 let stats = tool_use_result.and_then(extract_subagent_stats);
                 let tracked = self
                     .claude_subagents
@@ -934,8 +932,7 @@ impl LiveProgressParser {
                 } else {
                     None
                 };
-                let description =
-                    first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
+                let description = first_raw_text(val, &["description", "title"]);
                 let agent_type = first_display_text(
                     val,
                     &["agent_type", "agentType", "subagent_type"],
@@ -1006,8 +1003,7 @@ impl LiveProgressParser {
                 else {
                     return;
                 };
-                let description =
-                    first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
+                let description = first_raw_text(val, &["description", "title"]);
                 let tracked = self.claude_subagents.entry(child_id.clone()).or_default();
                 tracked.started = true;
                 if let Some(desc) = description {
@@ -1055,7 +1051,7 @@ impl LiveProgressParser {
                     .get(&child_id)
                     .cloned()
                     .unwrap_or_default();
-                let summary = first_display_text(val, &["summary", "message"], MAX_SUMMARY_CHARS);
+                let summary = first_raw_text(val, &["summary", "message"]);
                 let stats = val.get("usage").and_then(extract_subagent_stats);
                 out.push(NormalizedProgressEvent::Subagent {
                     child_id,
@@ -1205,6 +1201,29 @@ fn first_display_text(val: &Value, keys: &[&str], max_chars: usize) -> Option<St
     })
 }
 
+fn non_empty_raw_text(raw: &str) -> Option<Arc<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RAW_SUBAGENT_TEXT_CHARS * 4 {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_RAW_SUBAGENT_TEXT_CHARS {
+        return None;
+    }
+    let cleaned = strip_untrusted_control_and_bidi_chars(trimmed, false);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    Some(Arc::from(trimmed))
+}
+
+fn first_raw_text(val: &Value, keys: &[&str]) -> Option<Arc<str>> {
+    keys.iter().find_map(|key| {
+        val.get(*key)
+            .and_then(Value::as_str)
+            .and_then(non_empty_raw_text)
+    })
+}
+
 fn normalize_todo_status(raw: &str) -> NormalizedTodoStatus {
     match raw.trim().to_ascii_lowercase().as_str() {
         "completed" | "done" => NormalizedTodoStatus::Completed,
@@ -1351,16 +1370,12 @@ fn extract_agent_type(val: &Value) -> Option<String> {
     )
 }
 
-fn extract_description(val: &Value) -> Option<String> {
-    first_display_text(
-        val,
-        &["description", "title", "nickname", "name"],
-        MAX_DESCRIPTION_CHARS,
-    )
+fn extract_description(val: &Value) -> Option<Arc<str>> {
+    first_raw_text(val, &["description", "title", "nickname", "name"])
 }
 
-fn extract_summary(val: &Value) -> Option<String> {
-    first_display_text(val, &["summary", "message"], MAX_SUMMARY_CHARS)
+fn extract_summary(val: &Value) -> Option<Arc<str>> {
+    first_raw_text(val, &["summary", "message"])
 }
 
 fn extract_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats> {
@@ -2046,5 +2061,106 @@ mod tests {
                 panic!("expected subagent")
             }
         }
+    }
+
+    #[test]
+    fn oversized_subagent_text_is_dropped_and_bounded_text_is_trimmed_and_shared() {
+        let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+        let secret = "amber-harbor-lantern-9472";
+        let big_desc = format!("{} {} {}", "d".repeat(232), secret, "x".repeat(65_536));
+        let big_summary = format!("{} {} {}", "s".repeat(232), secret, "y".repeat(65_536));
+        let dropped = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-big",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "completed",
+                "receiver_thread_ids": ["child-1", "child-2"],
+                "description": big_desc,
+                "summary": big_summary,
+                "agents_states": {
+                    "child-1": { "status": "completed" },
+                    "child-2": { "status": "completed" }
+                }
+            }
+        }));
+        assert_eq!(dropped.len(), 2);
+        for ev in &dropped {
+            match ev {
+                NormalizedProgressEvent::Subagent {
+                    description,
+                    summary,
+                    ..
+                } => {
+                    assert!(description.is_none());
+                    assert!(summary.is_none());
+                }
+                NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                    panic!("expected subagent")
+                }
+            }
+        }
+
+        let just_over_limit = "a".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS + 1);
+        assert!(non_empty_raw_text(&just_over_limit).is_none());
+
+        let padded_secret = format!("{}{secret}", " ".repeat(4_089));
+        let trimmed_secret = non_empty_raw_text(&padded_secret).expect("trimmed secret preserved");
+        assert_eq!(trimmed_secret.as_ref(), secret);
+
+        let shared_desc = format!(
+            "{} {} {}",
+            "d".repeat(232),
+            secret,
+            "x".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS - 232 - 2 - secret.len())
+        );
+        let shared_summary = format!(
+            "{} {} {}",
+            "s".repeat(232),
+            secret,
+            "y".repeat(MAX_RAW_SUBAGENT_TEXT_CHARS - 232 - 2 - secret.len())
+        );
+        assert_eq!(shared_desc.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert_eq!(shared_summary.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        let events = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-bounded",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "completed",
+                "receiver_thread_ids": ["child-3", "child-4"],
+                "description": shared_desc,
+                "summary": shared_summary,
+                "agents_states": {
+                    "child-3": { "status": "completed" },
+                    "child-4": { "status": "completed" }
+                }
+            }
+        }));
+        assert_eq!(events.len(), 2);
+        let (desc_a, sum_a) = match &events[0] {
+            NormalizedProgressEvent::Subagent {
+                description: Some(d),
+                summary: Some(s),
+                ..
+            } => (d, s),
+            _ => panic!("expected subagent with description and summary"),
+        };
+        let (desc_b, sum_b) = match &events[1] {
+            NormalizedProgressEvent::Subagent {
+                description: Some(d),
+                summary: Some(s),
+                ..
+            } => (d, s),
+            _ => panic!("expected subagent with description and summary"),
+        };
+        assert_eq!(desc_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert_eq!(sum_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert!(desc_a.contains(secret));
+        assert!(sum_a.contains(secret));
+        assert!(Arc::ptr_eq(desc_a, desc_b));
+        assert!(Arc::ptr_eq(sum_a, sum_b));
     }
 }
