@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { verifyHistoryEvalSet } from "./history-eval.mjs";
+import {
+  HISTORY_CASES,
+  checkVariantPair,
+  formatHunks,
+  verifyHistoryEvalSet,
+} from "./history-eval.mjs";
 
 const script = fileURLToPath(new URL("./history.mjs", import.meta.url));
 const file = "src/실험 자료.txt";
@@ -192,9 +197,24 @@ test("a linked regression runner fails if no test can start", (t) => {
   assert.match(result.stderr, /cargo ENOENT/);
 });
 
-test("history reproducible eval set verifies offline controls without network or models", () => {
+test("history reproducible eval set verifies variant-bound controls and rejects swapped pairs", () => {
   const report = verifyHistoryEvalSet();
   assert.equal(report.classes, 6);
+  assert.equal(report.cases, 12);
   assert.equal(report.defective, 6);
   assert.equal(report.controls, 6);
+  for (const entry of HISTORY_CASES) {
+    const { defective, clean } = entry.buildVariants();
+    assert.throws(() => checkVariantPair(entry, clean, defective));
+    assert.throws(() => checkVariantPair(entry, clean, clean));
+  }
+  const diff = formatHunks("x.txt", 1, ["a", "b", "c", "d", "e", "f", "g"], ["a", "B", "c", "d", "e", "F", "g"], 1);
+  assert.equal((diff.match(/^@@ /gm) ?? []).length, 2);
+  const cli = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("./history-eval.mjs", import.meta.url)), "--check"],
+    { encoding: "utf8" },
+  );
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).checks.length, 6);
 });

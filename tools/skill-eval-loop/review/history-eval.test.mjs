@@ -5,14 +5,17 @@ import { fileURLToPath } from "node:url";
 import {
   HISTORY_CASES,
   buildHistoryReviewSuite,
+  checkVariantPair,
+  formatHunks,
   listHistoryCases,
+  replaceBlockExact,
   replaceExact,
   verifyHistoryEvalSet,
 } from "./history-eval.mjs";
 
 const script = fileURLToPath(new URL("./history-eval.mjs", import.meta.url));
 
-test("builds a deterministic blind review suite from verified git history commits", () => {
+test("builds a deterministic single-file blind review suite without cue leaks", () => {
   const first = buildHistoryReviewSuite("offline-control", "medium");
   const second = buildHistoryReviewSuite("offline-control", "medium");
   assert.deepEqual(first, second);
@@ -30,8 +33,9 @@ test("builds a deterministic blind review suite from verified git history commit
   );
   for (const item of first.cases) {
     assert.match(item.id, /^[a-zA-Z0-9._-]+$/);
-    assert(item.diff.includes("--- a/"));
-    assert(item.diff.includes("+++ b/"));
+    const patch = item.diff.split("\n\n검토할 변경분\n")[1] ?? "";
+    const fileHeaders = [...patch.matchAll(/^--- a\/(.+)$/gm)].map((m) => m[1]);
+    assert.equal(fileHeaders.length, 1, item.id);
     for (const bug of item.bugs) {
       assert(!item.diff.includes(bug.id));
       assert(!item.diff.includes(bug.description));
@@ -39,16 +43,18 @@ test("builds a deterministic blind review suite from verified git history commit
   }
 });
 
-test("verifies all six recurring failure classes with offline negative and positive controls", () => {
+test("variant-bound verifiers reject every defective patch, pass every clean control, and fail closed when swapped", () => {
   const report = verifyHistoryEvalSet();
   assert.equal(report.classes, 6);
   assert.equal(report.cases, 12);
   assert.equal(report.defective, 6);
   assert.equal(report.controls, 6);
-  assert.equal(report.probes.length, 6);
-  for (const probe of report.probes) {
-    assert.equal(probe.defectDetected, true, probe.id);
-    assert.equal(probe.controlPassed, true, probe.id);
+  assert.equal(report.checks.length, 6);
+  for (const entry of HISTORY_CASES) {
+    const { defective, clean } = entry.buildVariants();
+    assert.throws(() => checkVariantPair(entry, clean, defective));
+    assert.throws(() => checkVariantPair(entry, clean, clean));
+    assert.throws(() => checkVariantPair(entry, defective, defective));
   }
   const classes = new Set(HISTORY_CASES.map((entry) => entry.failureClass));
   assert.deepEqual(
@@ -64,10 +70,27 @@ test("verifies all six recurring failure classes with offline negative and posit
   );
 });
 
-test("replaceExact fails closed on missing or ambiguous anchors", () => {
+test("formatHunks splits non-adjacent edits without marking unchanged interior lines", () => {
+  const before = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+  const after = ["a", "B", "c", "d", "e", "f", "g", "h", "I", "j"];
+  const diff = formatHunks("sample.txt", 10, before, after, 1);
+  assert.equal((diff.match(/^@@ /gm) ?? []).length, 2);
+  assert(!diff.includes("-d"));
+  assert(!diff.includes("+d"));
+  assert(diff.includes("-b\n+B"));
+  assert(diff.includes("-i\n+I"));
+});
+
+test("replaceExact and replaceBlockExact fail closed on missing or ambiguous anchors", () => {
   assert.deepEqual(replaceExact(["a", "b", "c"], "b", "B", "single"), ["a", "B", "c"]);
   assert.throws(() => replaceExact(["a", "b"], "z", "Z", "missing"), /found 0/);
   assert.throws(() => replaceExact(["a", "a"], "a", "A", "ambiguous"), /found 2/);
+  assert.deepEqual(replaceBlockExact(["x", "a", "b", "y"], ["a", "b"], ["A"], "block"), [
+    "x",
+    "A",
+    "y",
+  ]);
+  assert.throws(() => replaceBlockExact(["a", "b", "a", "b"], ["a", "b"], ["A"], "dup"), /found 2/);
 });
 
 test("CLI supports --check, --list, suite export, and rejects invalid arguments", () => {

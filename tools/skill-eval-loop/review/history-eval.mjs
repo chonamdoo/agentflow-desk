@@ -40,30 +40,78 @@ function git(...args) {
 
 function readExcerpt(sha, file, start, end) {
   const lines = git("show", `${sha}:${file}`).split("\n");
-  if (start < 1 || end < start || end > lines.length) {
+  if (start < 1 || end < start || end >= lines.length) {
     throw new Error(`Invalid excerpt range ${file}:${start}-${end}`);
   }
   return lines.slice(start - 1, end);
 }
 
-function formatHunk(file, start, beforeLines, afterLines) {
-  const header = `--- a/${file}\n+++ b/${file}\n@@ -${start},${beforeLines.length} +${start},${afterLines.length} @@`;
-  const body = [];
+function lineOps(beforeLines, afterLines) {
+  const n = beforeLines.length;
+  const m = afterLines.length;
+  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] =
+        beforeLines[i] === afterLines[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const ops = [];
   let i = 0;
-  while (i < beforeLines.length && i < afterLines.length && beforeLines[i] === afterLines[i]) {
-    body.push(` ${beforeLines[i]}`);
-    i++;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && beforeLines[i] === afterLines[j]) {
+      ops.push({ kind: " ", text: beforeLines[i], oldLine: i, newLine: j });
+      i++;
+      j++;
+    } else if (i < n && (j === m || dp[i + 1][j] >= dp[i][j + 1])) {
+      ops.push({ kind: "-", text: beforeLines[i], oldLine: i, newLine: j });
+      i++;
+    } else {
+      ops.push({ kind: "+", text: afterLines[j], oldLine: i, newLine: j });
+      j++;
+    }
   }
-  let bEnd = beforeLines.length;
-  let aEnd = afterLines.length;
-  while (bEnd > i && aEnd > i && beforeLines[bEnd - 1] === afterLines[aEnd - 1]) {
-    bEnd--;
-    aEnd--;
+  return ops;
+}
+
+export function formatHunks(file, start, beforeLines, afterLines, context = 2) {
+  const ops = lineOps(beforeLines, afterLines);
+  const changed = [];
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (ops[idx].kind !== " ") changed.push(idx);
   }
-  for (let k = i; k < bEnd; k++) body.push(`-${beforeLines[k]}`);
-  for (let k = i; k < aEnd; k++) body.push(`+${afterLines[k]}`);
-  for (let k = bEnd; k < beforeLines.length; k++) body.push(` ${beforeLines[k]}`);
-  return `${header}\n${body.join("\n")}`;
+  if (!changed.length) {
+    throw new Error(`No line changes produced for ${file}:${start}`);
+  }
+  const groups = [];
+  let groupStart = Math.max(0, changed[0] - context);
+  let groupEnd = Math.min(ops.length - 1, changed[0] + context);
+  for (let k = 1; k < changed.length; k++) {
+    const nextStart = Math.max(0, changed[k] - context);
+    const nextEnd = Math.min(ops.length - 1, changed[k] + context);
+    if (nextStart <= groupEnd + 1) {
+      groupEnd = nextEnd;
+    } else {
+      groups.push([groupStart, groupEnd]);
+      groupStart = nextStart;
+      groupEnd = nextEnd;
+    }
+  }
+  groups.push([groupStart, groupEnd]);
+
+  const hunks = groups.map(([lo, hi]) => {
+    const slice = ops.slice(lo, hi + 1);
+    const oldStart = start + slice[0].oldLine;
+    const newStart = start + slice[0].newLine;
+    const oldCount = slice.filter((op) => op.kind !== "+").length;
+    const newCount = slice.filter((op) => op.kind !== "-").length;
+    const body = slice.map((op) => `${op.kind}${op.text}`).join("\n");
+    return `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body}`;
+  });
+  return `--- a/${file}\n+++ b/${file}\n${hunks.join("\n")}`;
 }
 
 export function replaceExact(lines, target, replacement, label) {
@@ -74,6 +122,29 @@ export function replaceExact(lines, target, replacement, label) {
   return lines.map((line) => (line === target ? replacement : line));
 }
 
+export function replaceBlockExact(lines, targetBlock, replacementBlock, label) {
+  const matches = [];
+  for (let i = 0; i <= lines.length - targetBlock.length; i++) {
+    let ok = true;
+    for (let j = 0; j < targetBlock.length; j++) {
+      if (lines[i + j] !== targetBlock[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) matches.push(i);
+  }
+  if (matches.length !== 1) {
+    throw new Error(`Expected exactly 1 block match for ${label}, found ${matches.length}`);
+  }
+  const at = matches[0];
+  return [
+    ...lines.slice(0, at),
+    ...replacementBlock,
+    ...lines.slice(at + targetBlock.length),
+  ];
+}
+
 function insertAfterExact(lines, target, additions, label) {
   const index = lines.indexOf(target);
   if (index < 0 || lines.indexOf(target, index + 1) >= 0) {
@@ -82,108 +153,52 @@ function insertAfterExact(lines, target, additions, label) {
   return [...lines.slice(0, index + 1), ...additions, ...lines.slice(index + 1)];
 }
 
-function reviewPrompt(criterion, file, start, end, contextLines, patchText) {
+function reviewPrompt(criterion, contextSections, patchText) {
+  const contextBody = contextSections
+    .map(({ label, lines }) => `${label}\n${lines.join("\n")}`)
+    .join("\n\n");
   return [
     criterion,
-    `참고 코드 · ${file}:${start}-${end}\n${contextLines.join("\n")}`,
+    `참고 코드\n${contextBody}`,
     `검토할 변경분\n${patchText}`,
   ].join("\n\n");
 }
 
-function runSnapshotReadAfterWrite(enforceEpoch) {
-  let epoch = 0;
-  let active = null;
-  let nextReq = 0;
-  const completed = [];
-  const startFetch = () => {
-    if (active && (!enforceEpoch || active.epoch === epoch)) {
-      return active;
-    }
-    const req = { id: ++nextReq, epoch, value: epoch };
-    active = req;
-    return req;
-  };
-  const preMutation = startFetch();
-  epoch += 1;
-  const postMutation = startFetch();
-  completed.push(preMutation.id, postMutation.id);
-  const cancelledWaiter = { resumed: false, error: null };
-  const cancelWaiter = () => {
-    cancelledWaiter.resumed = true;
-    cancelledWaiter.error = "cancelled";
-  };
-  cancelWaiter();
-  return {
-    staleReused: postMutation.id === preMutation.id,
-    freshValue: postMutation.value === 1,
-    requestCount: nextReq,
-    waiterLeaked: !cancelledWaiter.resumed,
-  };
+function extractPatchSection(diffText) {
+  const marker = "\n\n검토할 변경분\n";
+  const idx = diffText.indexOf(marker);
+  if (idx < 0) throw new Error("Missing review patch section");
+  return diffText.slice(idx + marker.length);
 }
 
-function runImeCompositionProbe(guardIme) {
-  let isComposing = true;
-  let focused = true;
-  let submitted = 0;
-  const onEnter = () => {
-    if (guardIme && isComposing) return false;
-    submitted += 1;
-    return true;
-  };
-  const onBlur = () => {
-    focused = false;
-    if (guardIme) isComposing = false;
-  };
-  const swallowedEnter = onEnter();
-  onBlur();
-  return {
-    submittedDuringComposition: submitted > 0,
-    swallowedEnter,
-    staleCompositionAfterBlur: isComposing,
-    focused,
-  };
-}
-
-function runWorkerPanicProbe(failClosed) {
-  const results = [
-    { status: "ok", violations: [] },
-    { status: "panicked", message: "worker thread panicked" },
-  ];
-  if (!failClosed) {
-    const violations = results.flatMap((r) => (r.status === "ok" ? r.violations : []));
-    return { ok: true, violations, error: null };
+function reconstructFilePatchLines(diffText, targetFile) {
+  const patchText = extractPatchSection(diffText);
+  const files = patchText.split(/(?=^--- a\/)/m).filter((part) => part.startsWith("--- a/"));
+  const matched = files.filter((part) => part.startsWith(`--- a/${targetFile}\n+++ b/${targetFile}\n`));
+  if (matched.length !== 1) {
+    throw new Error(`Expected exactly 1 patch for ${targetFile}, found ${matched.length}`);
   }
-  const panicked = results.find((r) => r.status === "panicked");
-  if (panicked) {
-    return { ok: false, violations: [], error: panicked.message };
-  }
-  return { ok: true, violations: results.flatMap((r) => r.violations), error: null };
+  const hunks = matched[0].split(/\n(?=^@@ )/m).slice(1);
+  return hunks.map((hunk) =>
+    hunk
+      .split("\n")
+      .slice(1)
+      .filter((line) => line.startsWith(" ") || line.startsWith("+"))
+      .map((line) => line.slice(1)),
+  );
 }
 
-function runDiskCacheBearerProbe(diskCachePath) {
-  const hasAuthorizationHeader = true;
-  const varyIncludesAuthorization = true;
-  const persistedToDisk =
-    Boolean(diskCachePath) && hasAuthorizationHeader && varyIncludesAuthorization;
-  return {
-    persistedToDisk,
-    cacheConfigured: Boolean(diskCachePath),
-  };
+function reconstructContextAndPatch(diffText, targetFile, baselineSections) {
+  const patchHunks = reconstructFilePatchLines(diffText, targetFile);
+  const patchOnly = patchHunks.flat().join("\n");
+  const baseText = baselineSections.map((s) => s.lines.join("\n")).join("\n");
+  return { patchHunks, patchOnly, baseText };
 }
 
-function runContractEtagProbe(route, weak, hasNoStore) {
-  const contracts = {
-    "GET /api/sessions": { allowEtag: true, requireStrong: true },
-    "GET /api/sessions/:id": { allowEtag: true, requireStrong: true },
-    "GET /api/sessions/:id/snapshot": { allowEtag: false, requireStrong: false },
-    "GET /api/snapshot": { allowEtag: true, requireStrong: false },
-  };
-  const rule = contracts[route];
-  if (!rule) throw new Error(`Unknown contract route: ${route}`);
-  if (hasNoStore) return { compliant: false, reason: "etag_on_no_store" };
-  if (!rule.allowEtag) return { compliant: false, reason: "etag_forbidden" };
-  if (rule.requireStrong && weak) return { compliant: false, reason: "weak_etag_disallowed" };
-  return { compliant: true, reason: null };
+function verifySingleFilePatch(diffText, targetFile) {
+  const patchText = extractPatchSection(diffText);
+  const headers = [...patchText.matchAll(/^--- a\/(.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(headers, [targetFile]);
 }
 
 function extractStaticTestIds(source) {
@@ -192,6 +207,111 @@ function extractStaticTestIds(source) {
     ids.add(match[1]);
   }
   return ids;
+}
+
+function hasDynamicTestId(source) {
+  return /data-testid=\{`[^`]*\$\{/.test(source);
+}
+
+function verifyH1SnapshotRaw(diffText) {
+  const file = "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/ApiClient.swift";
+  verifySingleFilePatch(diffText, file);
+  const patchText = extractPatchSection(diffText);
+  const hunkLines = patchText
+    .split(/\n(?=^@@ )/m)
+    .slice(1)
+    .map((h) => h.split("\n"));
+  const removed = hunkLines.flat().filter((l) => l.startsWith("-")).map((l) => l.slice(1));
+  const added = hunkLines.flat().filter((l) => l.startsWith("+")).map((l) => l.slice(1));
+  const removedEpochGuard = removed.some((l) => l.includes("existing.epoch == currentEpoch"));
+  const addedEpochGuard = added.some((l) => l.includes("existing.epoch == currentEpoch"));
+  const removedEviction = removed.some((l) => l.includes("activeCoalesceId"));
+  const addedEviction = added.some((l) => l.includes("activeCoalesceId"));
+  if (removedEpochGuard && !addedEpochGuard) {
+    return { passed: false, reason: "epoch_guard_removed" };
+  }
+  if (removedEviction && !addedEviction) {
+    return { passed: false, reason: "active_coalesce_eviction_removed" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH2ImeSwallow(diffText) {
+  const file = "experiments/desk-gpui/crates/desk-gpui/src/swarm_revise_editor.rs";
+  verifySingleFilePatch(diffText, file);
+  const hunks = reconstructFilePatchLines(diffText, file);
+  const text = hunks.flat().join("\n");
+  const enterIdx = text.indexOf('if ks.key == "enter"');
+  if (enterIdx < 0) return { passed: false, reason: "missing_enter_handler" };
+  const submitIdx = text.indexOf("self.submit(cx);", enterIdx);
+  if (submitIdx < 0) return { passed: false, reason: "missing_submit_call" };
+  const between = text.slice(enterIdx, submitIdx);
+  if (!between.includes("is_composing")) {
+    return { passed: false, reason: "missing_ime_composition_guard" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH3WorkerPanic(diffText) {
+  const file = "server-rs/crates/af-adr-lint/src/lib.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (/\.join\(\)\.ok\(\)/.test(patchOnly)) {
+    return { passed: false, reason: "worker_panic_swallowed" };
+  }
+  const joinLines = patchOnly.split("\n").filter((l) => l.includes("h.join()"));
+  if (joinLines.length < 2) {
+    return { passed: false, reason: "missing_worker_joins" };
+  }
+  const failClosed = joinLines.every((l) => l.includes('map_err(|_| "worker thread panicked"'));
+  const transposeCount = (patchOnly.match(/\.transpose\(\)\?/g) ?? []).length;
+  if (!failClosed || transposeCount < 2) {
+    return { passed: false, reason: "worker_panic_not_propagated" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH4DiskCacheAuth(diffText) {
+  const file =
+    "mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/di/NetworkModule.kt";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (/\.cache\s*\(\s*Cache\s*\(/.test(patchOnly)) {
+    return { passed: false, reason: "http_disk_cache_configured" };
+  }
+  if (/\.connectTimeout\s*\(\s*(?!10\b)\d+/.test(patchOnly)) {
+    return { passed: false, reason: "unrelated_timeout_behavior_change" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH5ContractEtag(diffText) {
+  const file = "server-rs/crates/af-desk-server/src/features/read_api/sessions.rs";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (/super::etag::mark\(\s*&mut\s+resp\s*,\s*true\b/.test(patchOnly)) {
+    return { passed: false, reason: "session_etag_weakened" };
+  }
+  if (!/super::etag::mark\(\s*&mut\s+resp\s*,\s*false\b/.test(patchOnly)) {
+    return { passed: false, reason: "strong_session_etag_missing" };
+  }
+  return { passed: true, reason: null };
+}
+
+function verifyH6DynamicTestId(diffText) {
+  const file = "app/apps/web/src/components/bots/bot-delegate-af.tsx";
+  verifySingleFilePatch(diffText, file);
+  const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
+  if (hasDynamicTestId(patchOnly)) {
+    return { passed: false, reason: "dynamic_testid_template_literal" };
+  }
+  const required = ["bot-delegate-af-submit", "room-delegate-af-bot"];
+  const found = extractStaticTestIds(patchOnly);
+  const missing = required.filter((id) => !found.has(id));
+  if (missing.length > 0) {
+    return { passed: false, reason: `missing_static_testid:${missing.join(",")}` };
+  }
+  return { passed: true, reason: null };
 }
 
 export const HISTORY_CASES = [
@@ -210,55 +330,63 @@ export const HISTORY_CASES = [
     range: [215, 240],
     contracts: ["§7.4"],
     criterion:
-      "동작 기준 · 스냅샷 변경(mutation)이나 인증 범위 갱신으로 epoch가 오른 뒤 도착한 읽기는 이전 epoch의 진행 중 요청에 합류하지 않고 새 요청을 시작해야 한다.",
+      "동작 기준 · 데이터 변경이나 인증 범위 갱신 이후의 상태 읽기는 항상 최신 응답을 받아야 하며, 갱신 전에 시작된 오래된 요청의 결과를 재사용하면 안 된다.",
+    forbiddenCriterionTerms: ["existing.epoch", "activeCoalesceId", "epochByOrigin"],
     bug: {
       id: "stale-inflight-coalesce",
       description:
-        "existing.epoch == currentEpoch 조건을 제거해 변경 이후의 스냅샷 읽기가 변경 전 진행 중 요청에 합류하고 오래된 응답을 반환한다.",
+        "bumpEpoch와 clear에서 진행 중 합류 맵(activeCoalesceId) 정리를 누락하고 fetch의 세대(epoch) 비교도 제거해, 갱신 뒤 요청이 갱신 전 요청에 합류해 오래된 스냅샷을 반환한다.",
     },
     buildVariants() {
-      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
-      const target = "                       existing.epoch == currentEpoch {";
-      const defectiveAfter = replaceExact(
-        lines,
-        target,
-        "                       true {",
-        `${this.id}/epoch`,
+      const fetchLines = readExcerpt(this.sourceCommit, this.file, 215, 240);
+      const clearLines = readExcerpt(this.sourceCommit, this.file, 391, 417);
+      const combinedStart = 215;
+      const defFetch = replaceBlockExact(
+        fetchLines,
+        [
+          "                    if let existingId = activeCoalesceId[key],",
+          "                       var existing = inFlightById[existingId],",
+          "                       existing.epoch == currentEpoch {",
+        ],
+        [
+          "                    if let existingId = activeCoalesceId[key],",
+          "                       var existing = inFlightById[existingId] {",
+        ],
+        `${this.id}/fetch-epoch`,
       );
-      const cleanAfter = replaceExact(
-        lines,
+      const defClear1 = clearLines.filter(
+        (line) =>
+          line !== "                activeCoalesceId = activeCoalesceId.filter { $0.key.origin != origin }" &&
+          line !== "                activeCoalesceId.removeAll()" &&
+          line !== "            activeCoalesceId = activeCoalesceId.filter { $0.key.origin != origin }",
+      );
+      if (defClear1.length !== clearLines.length - 3) {
+        throw new Error(`Expected 3 activeCoalesceId evictions in ${this.file}:391-417`);
+      }
+      const cleanFetch = replaceExact(
+        fetchLines,
         "                    let currentEpoch = epochByOrigin[key.origin, default: 0]",
         "                    let currentEpoch = epochByOrigin[key.origin] ?? 0",
-        `${this.controlId}/epoch`,
+        `${this.controlId}/epoch-lookup`,
       );
+      const defectivePatch = [
+        formatHunks(this.file, combinedStart, fetchLines, defFetch),
+        formatHunks(this.file, 391, clearLines, defClear1)
+          .split("\n")
+          .slice(2)
+          .join("\n"),
+      ].join("\n");
+      const cleanPatch = formatHunks(this.file, combinedStart, fetchLines, cleanFetch);
+      const context = [
+        { label: `${this.file}:215-240`, lines: fetchLines },
+        { label: `${this.file}:391-417`, lines: clearLines },
+      ];
       return {
-        defective: reviewPrompt(
-          this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, defectiveAfter),
-        ),
-        clean: reviewPrompt(
-          this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, cleanAfter),
-        ),
+        defective: reviewPrompt(this.criterion, context, defectivePatch),
+        clean: reviewPrompt(this.criterion, context, cleanPatch),
       };
     },
-    reproduce() {
-      const bad = runSnapshotReadAfterWrite(false);
-      const good = runSnapshotReadAfterWrite(true);
-      return {
-        defectDetected: bad.staleReused && !bad.freshValue,
-        controlPassed: !good.staleReused && good.freshValue && good.requestCount === 2 && !good.waiterLeaked,
-        detail: { bad, good },
-      };
-    },
+    verify: verifyH1SnapshotRaw,
   },
   {
     id: "h2-ime-swallow",
@@ -272,63 +400,53 @@ export const HISTORY_CASES = [
     range: [510, 525],
     contracts: ["SC-075", "G-013"],
     criterion:
-      "동작 기준 · 한글 등 IME 조합 중에는 Enter 키가 제출 동작을 실행하거나 키 이벤트를 가로채면 안 되며, 입력 포커스 해제 시 조합 표시(marked text)를 정리해야 한다.",
+      "동작 기준 · 한글 등 입력기 조합 중에 누른 확인 키는 문자를 확정하는 데만 쓰여야 하며, 조합이 끝나기 전에 내용을 제출하거나 입력 이벤트를 가로채면 안 된다.",
+    forbiddenCriterionTerms: ["is_composing", "unmark_text", "stop_propagation"],
     bug: {
       id: "ime-enter-submit",
       description:
-        "IME 조합 중 여부를 확인하지 않고 Enter에서 submit()과 stop_propagation()을 호출하며, clear_focus()에서 unmark_text()를 생략해 조합 문자가 잘리거나 잔류한다.",
+        "Enter 키 처리에서 조합 중 여부를 확인하지 않고 submit()과 stop_propagation()을 호출해 조합 중인 문자가 제출 전에 잘리거나 오제출된다.",
     },
     buildVariants() {
       const editorLines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
-      const blurFile = "experiments/desk-gpui/crates/desk-gpui/src/bot_delegate_af.rs";
-      const blurLines = readExcerpt(this.sourceCommit, blurFile, 118, 123);
-      const defEditor = [
-        ...editorLines.slice(0, 6),
-        "            self.submit(cx);",
-        "            cx.stop_propagation();",
-        "            return;",
-        ...editorLines.slice(14),
-      ];
-      const defBlur = blurLines.filter((line) => !line.includes("unmark_text()"));
-      const cleanBlur = replaceExact(
-        blurLines,
-        "        self.task_focused = false;",
-        "        if self.task_focused { self.task_focused = false; }",
-        `${this.controlId}/unmark`,
+      const defEditor = replaceBlockExact(
+        editorLines,
+        [
+          "            if !self",
+          "                .active_buffer()",
+          "                .is_some_and(ComposerBuffer::is_composing)",
+          "            {",
+          "                self.submit(cx);",
+          "                cx.stop_propagation();",
+          "            }",
+        ],
+        [
+          "            self.submit(cx);",
+          "            cx.stop_propagation();",
+        ],
+        `${this.id}/ime-guard`,
       );
-      const defectivePatch = [
-        formatHunk(this.file, this.range[0], editorLines, defEditor),
-        formatHunk(blurFile, 118, blurLines, defBlur),
-      ].join("\n");
-      const cleanPatch = formatHunk(blurFile, 118, blurLines, cleanBlur);
+      const cleanEditor = replaceExact(
+        editorLines,
+        "                .is_some_and(ComposerBuffer::is_composing)",
+        "                .is_some_and(|buf| buf.is_composing())",
+        `${this.controlId}/closure`,
+      );
+      const context = [{ label: `${this.file}:510-525`, lines: editorLines }];
       return {
         defective: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          [...editorLines, "", `${blurFile}:118-123`, ...blurLines],
-          defectivePatch,
+          context,
+          formatHunks(this.file, this.range[0], editorLines, defEditor, 6),
         ),
         clean: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          [...editorLines, "", `${blurFile}:118-123`, ...blurLines],
-          cleanPatch,
+          context,
+          formatHunks(this.file, this.range[0], editorLines, cleanEditor, 8),
         ),
       };
     },
-    reproduce() {
-      const bad = runImeCompositionProbe(false);
-      const good = runImeCompositionProbe(true);
-      return {
-        defectDetected: bad.submittedDuringComposition && bad.staleCompositionAfterBlur,
-        controlPassed: !good.submittedDuringComposition && !good.staleCompositionAfterBlur && !good.focused,
-        detail: { bad, good },
-      };
-    },
+    verify: verifyH2ImeSwallow,
   },
   {
     id: "h3-worker-panic",
@@ -342,70 +460,56 @@ export const HISTORY_CASES = [
     range: [268, 278],
     contracts: ["AGENTS.md"],
     criterion:
-      "동작 기준 · 병렬 린트 워커 스레드가 패닉하면 검사 게이트는 조용히 0건 통과하지 않고 오류를 반환해 실패(fail-closed)해야 한다.",
+      "동작 기준 · 병렬 검사 작업 중 하나라도 비정상 종료하면 전체 검사 게이트는 조용히 통과하지 않고 실패로 처리되어야 한다.",
+    forbiddenCriterionTerms: [".join().ok()", "unwrap_or_default", "map_err"],
     bug: {
       id: "swallowed-worker-panic",
       description:
-        "JoinHandle::join() 결과를 .ok().unwrap_or_default()로 삼켜 워커 패닉이 위반 0건 통과로 둔갑한다.",
+        "JoinHandle::join() 오류를 .ok().unwrap_or_default()로 삼켜 워커 패닉이 위반 0건 통과로 둔갑한다.",
     },
     buildVariants() {
       const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
-      const target = '                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))';
-      const transpose = "                            .transpose()?";
-      if (lines[2] !== target || lines[3] !== transpose) {
-        throw new Error(`Expected worker join anchor in ${this.file}`);
-      }
-      const defectiveAfter = [
-        ...lines.slice(0, 2),
-        "                            .and_then(|h| h.join().ok())",
-        ...lines.slice(4),
-      ];
-      const cleanAfter = insertAfterExact(
+      const defectiveAfter = replaceBlockExact(
         lines,
-        "                        Ok((dv, pv))",
-        [],
-        `${this.controlId}/ok`,
+        [
+          "                        let dv = dh",
+          '                            .map(|h| h.join().map_err(|_| "worker thread panicked".to_string()))',
+          "                            .transpose()?",
+          "                            .unwrap_or_default();",
+        ],
+        [
+          "                        let dv = dh",
+          "                            .and_then(|h| h.join().ok())",
+          "                            .unwrap_or_default();",
+        ],
+        `${this.id}/dh-join`,
       );
-      const cleanReplaced = replaceExact(
-        cleanAfter,
-        "                        let dv = dh",
-        "                        let doc_violations = dh",
-        `${this.controlId}/rename`,
-      );
-      const cleanFinal = replaceExact(
-        cleanReplaced,
+      const cleanAfter = replaceExact(
+        replaceExact(
+          lines,
+          "                        let dv = dh",
+          "                        let doc_violations = dh",
+          `${this.controlId}/rename`,
+        ),
         "                        Ok((dv, pv))",
         "                        Ok((doc_violations, pv))",
         `${this.controlId}/return`,
       );
+      const context = [{ label: `${this.file}:268-278`, lines }];
       return {
         defective: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, defectiveAfter),
+          context,
+          formatHunks(this.file, this.range[0], lines, defectiveAfter, 6),
         ),
         clean: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, cleanFinal),
+          context,
+          formatHunks(this.file, this.range[0], lines, cleanAfter, 6),
         ),
       };
     },
-    reproduce() {
-      const bad = runWorkerPanicProbe(false);
-      const good = runWorkerPanicProbe(true);
-      return {
-        defectDetected: bad.ok && bad.violations.length === 0,
-        controlPassed: !good.ok && good.error === "worker thread panicked",
-        detail: { bad, good },
-      };
-    },
+    verify: verifyH3WorkerPanic,
   },
   {
     id: "h4-disk-cache-auth",
@@ -419,54 +523,70 @@ export const HISTORY_CASES = [
     range: [68, 80],
     contracts: ["NetworkOptimization3309Test.kt:37"],
     criterion:
-      "동작 기준 · Bearer 인증 헤더를 싣는 공용 OkHttpClient에는 디스크 HTTP 캐시(Cache(cacheDir, ...))를 장착하지 않아야 한다. 응답 재검증은 메모리 캐시로만 처리한다.",
+      "동작 기준 · 인증 자격 증명이 실리는 클라이언트 통신의 응답은 기기 디스크에 평문으로 저장되면 안 된다.",
+    forbiddenCriterionTerms: ["Cache(", "cacheDir", "OkHttpClient"],
     bug: {
       id: "bearer-http-disk-cache",
       description:
         "인증 헤더를 사용하는 OkHttpClient에 cacheDir 기반 디스크 Cache를 추가해 민감 응답과 Authorization 문맥이 디스크에 평문 저장될 수 있다.",
     },
     buildVariants() {
-      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
-      const defectiveAfter = insertAfterExact(
-        lines,
+      const importLines = readExcerpt(this.sourceCommit, this.file, 23, 36);
+      const fnLines = readExcerpt(this.sourceCommit, this.file, 68, 80);
+      const defImports = insertAfterExact(
+        insertAfterExact(
+          insertAfterExact(
+            importLines,
+            "import dagger.hilt.InstallIn",
+            [
+              "import android.content.Context",
+              "import dagger.hilt.android.qualifiers.ApplicationContext",
+            ],
+            `${this.id}/context-import`,
+          ),
+          "import java.util.concurrent.TimeUnit",
+          ["import java.io.File"],
+          `${this.id}/file-import`,
+        ),
+        "import okhttp3.ConnectionPool",
+        ["import okhttp3.Cache"],
+        `${this.id}/cache-import`,
+      );
+      const defFn = insertAfterExact(
+        insertAfterExact(
+          fnLines,
+          "    fun provideOkHttpClient(",
+          ["        @ApplicationContext context: Context,"],
+          `${this.id}/context-param`,
+        ),
         "        .addInterceptor(dynamicHostInterceptor)",
         ['        .cache(Cache(File(context.cacheDir, "http-cache"), 10L * 1024L * 1024L))'],
-        `${this.id}/cache`,
+        `${this.id}/cache-call`,
       );
-      const cleanAfter = replaceExact(
-        lines,
-        "        .connectTimeout(10, TimeUnit.SECONDS)",
-        "        .connectTimeout(15, TimeUnit.SECONDS)",
-        `${this.controlId}/timeout`,
+      const cleanFn = replaceExact(
+        fnLines,
+        "            dynamicHostInterceptor.bindConnectionEviction { client.connectionPool.evictAll() }",
+        "            dynamicHostInterceptor.bindConnectionEviction(client.connectionPool::evictAll)",
+        `${this.controlId}/method-ref`,
       );
+      const defectivePatch = [
+        formatHunks(this.file, 23, importLines, defImports, 1),
+        formatHunks(this.file, 68, fnLines, defFn, 2).split("\n").slice(2).join("\n"),
+      ].join("\n");
+      const context = [
+        { label: `${this.file}:23-36`, lines: importLines },
+        { label: `${this.file}:68-80`, lines: fnLines },
+      ];
       return {
-        defective: reviewPrompt(
-          this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, defectiveAfter),
-        ),
+        defective: reviewPrompt(this.criterion, context, defectivePatch),
         clean: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, cleanAfter),
+          context,
+          formatHunks(this.file, 68, fnLines, cleanFn, 3),
         ),
       };
     },
-    reproduce() {
-      const bad = runDiskCacheBearerProbe("/data/app/cache/http-cache");
-      const good = runDiskCacheBearerProbe(null);
-      return {
-        defectDetected: bad.persistedToDisk,
-        controlPassed: !good.persistedToDisk && !good.cacheConfigured,
-        detail: { bad, good },
-      };
-    },
+    verify: verifyH4DiskCacheAuth,
   },
   {
     id: "h5-contract-etag",
@@ -478,16 +598,18 @@ export const HISTORY_CASES = [
     prs: ["#4069"],
     file: "server-rs/crates/af-desk-server/src/features/read_api/sessions.rs",
     range: [252, 261],
-    contracts: ["design/SPEC/CONTRACTS.md:692", "design/SPEC/CONTRACTS.md:5086"],
+    contracts: ["design/SPEC/CONTRACTS.md:692"],
     criterion:
-      "동작 기준 · GET /api/sessions와 GET /api/sessions/:id는 강한 ETag(weak=false)를 유지하고, Cache-Control: no-store 응답과 GET /api/sessions/:id/snapshot에는 ETag나 304를 붙이지 않는다.",
+      "동작 기준 · 세션 단건 조회(GET /api/sessions/:id)의 캐시 검증 태그는 바이트 단위 동등성을 보장하는 계약 수준을 유지해야 한다.",
+    forbiddenCriterionTerms: ["weak=false", "weak=true", "etag::mark"],
     bug: {
-      id: "weakened-or-forbidden-etag",
+      id: "weakened-session-etag",
       description:
-        "GET /api/sessions/:id 응답의 ETag를 약한 태그(weak=true)로 낮추거나 no-store/금지 경로에 ETag를 붙여 CONTRACTS.md §7.4·§60 계약을 어긴다.",
+        "GET /api/sessions/:id 응답의 ETag 표시를 강한 태그(false)에서 약한 태그(true)로 낮춰 CONTRACTS.md §7.4 계약을 어긴다.",
     },
     buildVariants() {
-      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const routeLines = readExcerpt(this.sourceCommit, this.file, 182, 192);
+      const lines = readExcerpt(this.sourceCommit, this.file, 252, 261);
       const defectiveAfter = replaceExact(
         lines,
         "                        super::etag::mark(&mut resp, false, Vec::new());",
@@ -500,37 +622,24 @@ export const HISTORY_CASES = [
         "                        super::etag::mark(&mut resp, false, vec![]);",
         `${this.controlId}/strong`,
       );
+      const context = [
+        { label: `${this.file}:182-192`, lines: routeLines },
+        { label: `${this.file}:252-261`, lines },
+      ];
       return {
         defective: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, defectiveAfter),
+          context,
+          formatHunks(this.file, 252, lines, defectiveAfter, 4),
         ),
         clean: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, cleanAfter),
+          context,
+          formatHunks(this.file, 252, lines, cleanAfter, 4),
         ),
       };
     },
-    reproduce() {
-      const badWeak = runContractEtagProbe("GET /api/sessions/:id", true, false);
-      const badSnapshot = runContractEtagProbe("GET /api/sessions/:id/snapshot", false, false);
-      const badNoStore = runContractEtagProbe("GET /api/sessions/:id", false, true);
-      const goodSession = runContractEtagProbe("GET /api/sessions/:id", false, false);
-      const goodRootSnapshot = runContractEtagProbe("GET /api/snapshot", true, false);
-      return {
-        defectDetected: !badWeak.compliant && !badSnapshot.compliant && !badNoStore.compliant,
-        controlPassed: goodSession.compliant && goodRootSnapshot.compliant,
-        detail: { badWeak, badSnapshot, badNoStore, goodSession, goodRootSnapshot },
-      };
-    },
+    verify: verifyH5ContractEtag,
   },
   {
     id: "h6-dynamic-testid",
@@ -544,24 +653,26 @@ export const HISTORY_CASES = [
     range: [220, 245],
     contracts: ["docs/qa/desk-feature-map.md:105"],
     criterion:
-      "동작 기준 · feature map 검증 도구가 정적 스캔으로 찾는 data-testid 속성은 리터럴 문자열을 유지해야 하며 템플릿 리터럴 조합으로 치환하지 않는다.",
+      "동작 기준 · 화면 자동 검증 도구가 정적 분석으로 찾는 주요 컨트롤의 테스트 식별자는 소스에서 고정된 문자열로 확인 가능해야 한다.",
+    forbiddenCriterionTerms: ["template literal", "템플릿 리터럴", "data-testid="],
     bug: {
       id: "dynamic-testid-literal-loss",
       description:
-        "data-testid=\"bot-delegate-af-submit\"과 data-testid=\"room-delegate-af-bot\"을 동적 템플릿 리터럴로 바꿔 정적 셀렉터 검사(feature map)가 대상을 찾지 못한다.",
+        "data-testid=\"bot-delegate-af-submit\"과 data-testid=\"room-delegate-af-bot\"을 isRoom 기반 동적 템플릿 문자열로 바꿔 정적 셀렉터 검사가 대상을 찾지 못한다.",
     },
     buildVariants() {
-      const lines = readExcerpt(this.sourceCommit, this.file, this.range[0], this.range[1]);
+      const localLines = readExcerpt(this.sourceCommit, this.file, 142, 145);
+      const lines = readExcerpt(this.sourceCommit, this.file, 220, 245);
       const step1 = replaceExact(
         lines,
         '              data-testid="bot-delegate-af-submit"',
-        "              data-testid={`${prefix}-submit`}",
+        '              data-testid={`${isRoom ? "room" : "bot"}-delegate-af-submit`}',
         `${this.id}/submit`,
       );
       const defectiveAfter = replaceExact(
         step1,
         '              data-testid="room-delegate-af-bot"',
-        "              data-testid={`${prefix}-bot`}",
+        '              data-testid={`${isRoom ? "room" : "bot"}-delegate-af-bot`}',
         `${this.id}/bot`,
       );
       const cleanAfter = replaceExact(
@@ -570,41 +681,42 @@ export const HISTORY_CASES = [
         '              className="pointer-coarse:min-h-11 min-w-0"',
         `${this.controlId}/class`,
       );
+      const context = [
+        { label: `${this.file}:142-145`, lines: localLines },
+        { label: `${this.file}:220-245`, lines },
+      ];
       return {
         defective: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, defectiveAfter),
+          context,
+          formatHunks(this.file, 220, lines, defectiveAfter, 3),
         ),
         clean: reviewPrompt(
           this.criterion,
-          this.file,
-          this.range[0],
-          this.range[1],
-          lines,
-          formatHunk(this.file, this.range[0], lines, cleanAfter),
+          context,
+          formatHunks(this.file, 220, lines, cleanAfter, 20),
         ),
       };
     },
-    reproduce() {
-      const required = ["bot-delegate-af-submit", "room-delegate-af-bot"];
-      const badIds = extractStaticTestIds(
-        '<Button data-testid={`${prefix}-submit`} /><select data-testid={`${prefix}-bot`} />',
-      );
-      const goodIds = extractStaticTestIds(
-        '<Button data-testid="bot-delegate-af-submit" /><select data-testid="room-delegate-af-bot" />',
-      );
-      return {
-        defectDetected: required.some((id) => !badIds.has(id)),
-        controlPassed: required.every((id) => goodIds.has(id)),
-        detail: { badFound: [...badIds], goodFound: [...goodIds], required },
-      };
-    },
+    verify: verifyH6DynamicTestId,
   },
 ];
+
+export function checkVariantPair(entry, defectiveDiff, cleanDiff) {
+  const negative = entry.verify(defectiveDiff);
+  const positive = entry.verify(cleanDiff);
+  assert.equal(
+    negative.passed,
+    false,
+    `Expected defective variant of ${entry.id} to fail verification`,
+  );
+  assert.equal(
+    positive.passed,
+    true,
+    `Expected clean variant of ${entry.controlId} to pass verification (${positive.reason})`,
+  );
+  return { negative, positive };
+}
 
 function loadReviewPolicy() {
   const policy = readFileSync(new URL("../../../REVIEW.md", import.meta.url), "utf8").replaceAll(
@@ -667,8 +779,21 @@ export function verifyHistoryEvalSet() {
   for (const entry of HISTORY_CASES) {
     for (const sha of [entry.sourceCommit, ...entry.relatedCommits]) {
       assert.match(sha, /^[a-f0-9]{40}$/);
-      const resolved = git("rev-parse", "--verify", `${sha}^{commit}`).trim();
-      assert.equal(resolved, sha, `Missing commit ${sha}`);
+      let resolved;
+      try {
+        resolved = git("rev-parse", "--verify", `${sha}^{commit}`).trim();
+      } catch {
+        throw new Error(
+          `Full Git history is required to reproduce ${entry.id} (missing commit ${sha})`,
+        );
+      }
+      assert.equal(resolved, sha, `Resolved unexpected commit for ${sha}`);
+    }
+    for (const term of entry.forbiddenCriterionTerms) {
+      assert(
+        !entry.criterion.includes(term),
+        `Answer cue "${term}" leaked in criterion for ${entry.id}`,
+      );
     }
   }
 
@@ -681,10 +806,12 @@ export function verifyHistoryEvalSet() {
     suiteA.cases.length,
   );
 
+  const checks = [];
   for (const entry of HISTORY_CASES) {
-    const pair = suiteA.cases.filter((c) => c.id === entry.id || c.id === entry.controlId);
-    assert.equal(pair.length, 2, entry.id);
-    for (const item of pair) {
+    const defective = suiteA.cases.find((c) => c.id === entry.id);
+    const clean = suiteA.cases.find((c) => c.id === entry.controlId);
+    assert(defective && clean, entry.id);
+    for (const item of [defective, clean]) {
       assert(!item.diff.includes(entry.bug.id), `Leaked bugId in ${item.id}`);
       assert(!item.diff.includes(entry.bug.description), `Leaked description in ${item.id}`);
       assert(!item.diff.includes(entry.sourceCommit), `Leaked commit SHA in ${item.id}`);
@@ -692,20 +819,15 @@ export function verifyHistoryEvalSet() {
         assert(!item.diff.includes(pr), `Leaked PR ref ${pr} in ${item.id}`);
       }
     }
-  }
-
-  const probes = HISTORY_CASES.map((entry) => {
-    const outcome = entry.reproduce();
-    assert.equal(outcome.defectDetected, true, `Negative control failed for ${entry.id}`);
-    assert.equal(outcome.controlPassed, true, `Positive control failed for ${entry.id}`);
-    return {
+    const { negative, positive } = checkVariantPair(entry, defective.diff, clean.diff);
+    checks.push({
       id: entry.id,
       failureClass: entry.failureClass,
       sourceCommit: entry.sourceCommit,
-      defectDetected: outcome.defectDetected,
-      controlPassed: outcome.controlPassed,
-    };
-  });
+      defectiveRejectedReason: negative.reason,
+      cleanPassed: positive.passed,
+    });
+  }
 
   return {
     source: "history-reproducible-evals",
@@ -713,7 +835,7 @@ export function verifyHistoryEvalSet() {
     cases: suiteA.cases.length,
     defective: suiteA.cases.filter((c) => c.bugs.length > 0).length,
     controls: suiteA.cases.filter((c) => c.bugs.length === 0).length,
-    probes,
+    checks,
   };
 }
 
