@@ -2,6 +2,7 @@ import { ChevronRight, CircleX, FileDiff, Loader2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import type { WorkEntry } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
@@ -154,6 +155,7 @@ export function ToolRow(props: ToolRowProps) {
 
 function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
   const { lang } = useI18n();
+  const connectionLost = useLiveConnectionLost();
   const [open, setOpen] = useState(defaultOpen);
   const Icon = entryIcon(entry);
   const { verb, target, meta } = entryLabel(entry);
@@ -186,7 +188,7 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
       >
         <span className="col-start-1 flex size-4 items-center justify-center text-muted-foreground">
           {running ? (
-            <Loader2 className="size-3.5 animate-spin" />
+            <Loader2 className={cn("size-3.5", !connectionLost && "animate-spin")} />
           ) : failed ? (
             <CircleX className="size-3.5 text-status-failed" />
           ) : (
@@ -194,7 +196,10 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
           )}
         </span>
         <span
-          className={cn("col-start-2 ml-2 truncate text-muted-foreground", running && "text-shine")}
+          className={cn(
+            "col-start-2 ml-2 truncate text-muted-foreground",
+            running && !connectionLost && "text-shine",
+          )}
         >
           {verb}
         </span>

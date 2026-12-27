@@ -206,7 +206,11 @@ describe("usage components", () => {
       expect(reached?.dataset.tone).toBe("limited");
       const [openBar, reachedBar] = screen.getAllByRole("progressbar");
       expect(openBar?.getAttribute("style")).toBeNull();
+      expect(openBar?.getAttribute("data-tone")).toBeNull();
+      expect(openBar?.getAttribute("data-empty")).toBeNull();
       expect(reachedBar?.getAttribute("style")).toContain("--failed");
+      expect(reachedBar?.getAttribute("data-tone")).toBe("failed");
+      expect(reachedBar?.getAttribute("data-empty")).toBe("");
     } finally {
       useLocaleStore.getState().setLanguage("en");
       vi.useRealTimers();

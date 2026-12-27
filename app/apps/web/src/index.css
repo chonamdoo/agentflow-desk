@@ -956,6 +956,10 @@
     overflow: hidden;
     box-shadow: inset 0 0 0 1px var(--line);
   }
+  .meter[data-tone="failed"][data-empty] {
+    background: color-mix(in oklch, var(--failed) 20%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--failed) 35%, transparent);
+  }
   .meter > i {
     display: block;
     block-size: 100%;

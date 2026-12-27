@@ -126,6 +126,8 @@ export function Meter({ value, max = 100, tone, className, style, ...props }: Me
       aria-valuenow={value}
       aria-valuemin={0}
       aria-valuemax={max}
+      data-tone={tone}
+      data-empty={pct === 0 ? "" : undefined}
       className={cn("meter", className)}
       style={tone ? ({ "--tone": `var(--${tone})`, ...style } as React.CSSProperties) : style}
       {...props}

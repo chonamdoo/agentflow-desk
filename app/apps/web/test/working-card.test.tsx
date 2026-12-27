@@ -1,13 +1,26 @@
 import type { Snapshot } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
+import { SubagentCard } from "@/components/thread/cards/subagent-card";
+import { SubtasksSheet } from "@/components/thread/subtasks-sheet";
 import { ThreadView } from "@/components/thread/thread-view";
-import { formatWorkingElapsed } from "@/components/thread/working-card";
+import { ToolRow } from "@/components/thread/work/tool-row";
+import { formatWorkingElapsed, WorkingCard } from "@/components/thread/working-card";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
+
+afterEach(() => {
+  vi.useRealTimers();
+  useConnectionStore.getState().resetHostConnection();
+  useLocaleStore.getState().setLanguage("en");
+  useTranscriptsStore.setState({ byId: {}, subagentStopStatus: {} });
+});
 
 describe("WorkingCard", () => {
   it.each([
@@ -186,5 +199,115 @@ describe("WorkingCard", () => {
     expect(stopButtons[0]?.getAttribute("aria-label")).toBe("답변 멈추기");
     fireEvent.click(stopButtons[0] as HTMLElement);
     await waitFor(() => expect(interrupt).toHaveBeenCalledWith(session.id));
+  });
+
+  it("freezes elapsed time, suppresses late warnings, and pauses spinners while disconnected", () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-12-27T00:00:00.000Z");
+    vi.setSystemTime(start + 5_000);
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useConnectionStore.getState().resetHostConnection();
+      useTranscriptsStore.getState().setSubagentStopStatus("sess-dc", "sub-stop", "stopping", "c1");
+    });
+
+    const view = renderWithClient(
+      <>
+        <WorkingCard
+          startedAt={new Date(start).toISOString()}
+          lastActivityAt={new Date(start).toISOString()}
+          lateThresholdMs={10_000}
+          subtaskCount={2}
+          onOpenSubtasks={() => undefined}
+        />
+        <ToolRow
+          sessionId="sess-dc"
+          entry={{
+            id: "tool-1",
+            kind: "tool_call",
+            toolKind: "command",
+            toolName: "Bash",
+            status: "in_progress",
+            command: "echo hi",
+          }}
+        />
+        <SubagentCard
+          sessionId="sess-dc"
+          item={{
+            id: "sub-stop",
+            kind: "subagent",
+            status: "in_progress",
+            childThreadId: "th-stop",
+            description: "Stopping child",
+          }}
+        />
+      </>,
+      createMockClient(),
+    );
+
+    const card = screen.getByTestId("working-card");
+    expect(card.getAttribute("data-status")).toBe("running");
+    expect(card.querySelector(".el")?.textContent).toBe("5초");
+    expect(screen.getByTestId("working-subtasks").className).toContain("min-h-[28px]");
+    expect(view.container.querySelectorAll(".animate-spin").length).toBeGreaterThanOrEqual(3);
+    expect(view.container.querySelectorAll(".text-shine").length).toBeGreaterThanOrEqual(2);
+
+    act(() => useConnectionStore.getState().markDisconnected(Date.now()));
+    act(() => vi.advanceTimersByTime(25_000));
+
+    expect(card.getAttribute("data-status")).toBe("running");
+    expect(card.getAttribute("data-late")).toBeNull();
+    expect(card.getAttribute("data-paused")).toBe("");
+    expect(card.querySelector(".el")?.textContent).toBe("5초");
+    expect(view.container.querySelectorAll(".animate-spin")).toHaveLength(0);
+    expect(view.container.querySelectorAll(".text-shine")).toHaveLength(0);
+  });
+
+  it("shows per-row elapsed time in SubtasksSheet from stats durationMs or start timestamp", () => {
+    vi.useFakeTimers();
+    const start = Date.parse("2026-12-27T00:00:00.000Z");
+    vi.setSystemTime(start + 12_000);
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useConnectionStore.getState().resetHostConnection();
+    });
+
+    renderWithClient(
+      <SubtasksSheet
+        open
+        subtasks={[
+          {
+            id: "sub-running",
+            kind: "subagent",
+            status: "in_progress",
+            childThreadId: "th-1",
+            description: "Running worker",
+          },
+          {
+            id: "sub-done",
+            kind: "subagent",
+            status: "completed",
+            childThreadId: "th-2",
+            description: "Done worker",
+            stats: { durationMs: 76_000 },
+          },
+        ]}
+        startedAtById={{ "sub-running": new Date(start).toISOString() }}
+        onSelect={() => undefined}
+        onClose={() => undefined}
+      />,
+      createMockClient(),
+    );
+
+    const rows = screen.getAllByTestId("subtask-row");
+    expect(rows[0]?.textContent).toContain("12초");
+    expect(rows[1]?.textContent).toContain("1분 16초");
+
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(rows[0]?.textContent).toContain("15초");
+
+    act(() => useConnectionStore.getState().markDisconnected(Date.now()));
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(rows[0]?.textContent).toContain("15초");
   });
 });

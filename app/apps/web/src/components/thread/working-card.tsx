@@ -536,6 +536,7 @@ export function WorkingCard({
   const connectionLost = useLiveConnectionLost();
   const baseStatus: WorkingStatus = explicitStatus ?? (stage === "done" ? "done" : "running");
   const isTicking =
+    !connectionLost &&
     (baseStatus === "running" || baseStatus === "late") &&
     elapsedMs === undefined &&
     startedAt !== undefined &&
@@ -559,6 +560,7 @@ export function WorkingCard({
 
   const silenceMs = activityEpoch !== null ? Math.max(0, now - activityEpoch) : computedElapsedMs;
   const effectiveStatus: WorkingStatus =
+    !connectionLost &&
     explicitStatus === undefined &&
     baseStatus === "running" &&
     lateThresholdMs > 0 &&
@@ -664,7 +666,7 @@ export function WorkingCard({
             data-testid="working-subtasks"
             aria-haspopup="dialog"
             onClick={onOpenSubtasks}
-            className="sub nara-focus-inset max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+            className="sub nara-focus-inset min-h-[28px] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
           >
             {t("thread.subtasks", { count: subtaskCount })}
           </button>
@@ -976,6 +978,7 @@ export interface DerivedWorkingTurn {
   readonly details: WorkingDetails | null;
   readonly lastActivityAt: string;
   readonly subtasks: readonly ItemOf<"subagent">[];
+  readonly subtaskStartedAt?: Readonly<Record<string, string>>;
 }
 
 export function deriveWorkingTurn(
@@ -1005,6 +1008,7 @@ export function deriveWorkingTurn(
   const commands: string[] = [];
   const files: WorkingFileEntry[] = [];
   const subtasks: ItemOf<"subagent">[] = [];
+  const subtaskStartedAt: Record<string, string> = {};
   let lastActivityAt = turn.startedAt;
   let stage: WorkingStage = "thinking";
 
@@ -1105,6 +1109,9 @@ export function deriveWorkingTurn(
       }
     } else if (item.kind === "subagent") {
       subtasks.push(item);
+      if (entry.createdAt) {
+        subtaskStartedAt[item.id] = entry.createdAt;
+      }
     } else if (item.kind === "assistant_message" && item.status === "in_progress") {
       stage = "writing";
     }
@@ -1142,5 +1149,12 @@ export function deriveWorkingTurn(
         }
       : null;
 
-  return { stage, steps: compactSteps.slice(-3), details, lastActivityAt, subtasks };
+  return {
+    stage,
+    steps: compactSteps.slice(-3),
+    details,
+    lastActivityAt,
+    subtasks,
+    subtaskStartedAt,
+  };
 }

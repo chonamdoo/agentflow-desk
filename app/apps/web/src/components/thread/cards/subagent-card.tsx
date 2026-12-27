@@ -160,7 +160,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
           data-stop-phase="stopping"
           className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted px-2.5 py-1 text-2xs font-medium text-muted-foreground"
         >
-          <Loader2 className="size-2.5 animate-spin" />
+          <Loader2 className={cn("size-2.5", !connectionLost && "animate-spin")} />
           <span>멈추는 중…</span>
         </span>
       ) : stopPhase === "requested" ? (

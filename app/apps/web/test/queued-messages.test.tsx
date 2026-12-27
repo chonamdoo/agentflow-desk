@@ -90,6 +90,8 @@ describe("QueuedMessages", () => {
     expect(edit).toHaveBeenCalledWith("s-q", "a", "first, but better");
 
     const latest = screen.getAllByTestId("queued-message")[1] as HTMLElement;
+    expect(within(latest).getByText("second").className).toContain("line-clamp-2");
+    expect(within(latest).getByText("second").className).not.toContain("line-clamp-3");
     fireEvent.click(within(latest).getByTestId("queued-cancel-btn"));
     await waitFor(() => expect(screen.getAllByTestId("queued-message")).toHaveLength(1));
     expect(remove).toHaveBeenCalledWith("s-q", "b");

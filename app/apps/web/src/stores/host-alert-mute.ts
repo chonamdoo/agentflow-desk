@@ -7,7 +7,7 @@ import { resolveHostPressureKind, withoutHostLoadPressure } from "@/lib/host-res
 import { isClientDisconnected } from "@/lib/offline-guard";
 import { useConnectionStore } from "./connection";
 
-export const HOST_ALERT_CLEAR_HOLD_MS = 2 * 60_000;
+const HOST_ALERT_CLEAR_HOLD_MS = 3 * 60_000;
 export const HOST_ALERT_HOUR_MS = 60 * 60_000;
 const EXPIRY_SLACK_MS = 1_000;
 
@@ -34,6 +34,7 @@ function nextHostAlertMute(
   now: number,
 ): HostAlertMute | null {
   if (!mute) return null;
+  if (kind === "disk") return null;
   if (isMutableHostPressure(kind) && kind !== mute.kind) return null;
   if (mute.mode === "hour") {
     return now < mute.until && mute.until - now <= HOST_ALERT_HOUR_MS ? mute : null;

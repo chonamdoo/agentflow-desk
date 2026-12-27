@@ -284,6 +284,11 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
 
       const disconnectBanner = screen.getByTestId("host-disconnect-banner");
       expect(disconnectBanner.textContent).toBe("연결이 끊겼어요마지막 09:41:27다시 연결");
+      expect(disconnectBanner.querySelector(".animate-spin")).toBeNull();
+      const lastStamp = screen.getByTestId("host-disconnect-last");
+      expect(lastStamp.className).not.toContain("max-md:hidden");
+      expect(lastStamp.className).toContain("shrink-0");
+      expect(disconnectBanner.querySelector(".min-w-0.truncate")).not.toBeNull();
       expect(dotMotion()).toBeNull();
       expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
       const workingCard = within(screen.getByTestId("af-card-card:1"));
@@ -324,10 +329,12 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     });
     const banner = screen.getByTestId("host-disconnect-banner");
     expect(banner.textContent).toBe("컴퓨터에 다시 연결하는 중");
+    expect(banner.querySelector(".animate-spin")).not.toBeNull();
     expect(screen.queryByTestId("host-disconnect-retry")).toBeNull();
 
     act(() => useConnectionStore.getState().markDisconnected(Date.now()));
     expect(banner.textContent).toContain("연결이 끊겼어요");
+    expect(banner.querySelector(".animate-spin")).toBeNull();
 
     const retry = screen.getByTestId<HTMLButtonElement>("host-disconnect-retry");
     fireEvent.click(retry);
@@ -335,6 +342,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     expect(getHealth).toHaveBeenCalledTimes(1);
     expect(retry.disabled).toBe(true);
     expect(banner.textContent).toContain("컴퓨터에 다시 연결하는 중");
+    expect(banner.querySelector(".animate-spin")).not.toBeNull();
 
     await act(async () => {
       rejectProbe?.();

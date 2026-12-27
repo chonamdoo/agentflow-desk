@@ -74,6 +74,7 @@ function Working({
       <SubtasksSheet
         open={subtasksOpen}
         subtasks={derived.subtasks}
+        startedAtById={derived.subtaskStartedAt}
         onSelect={openSubtask}
         onClose={() => setSubtasksOpen(false)}
       />

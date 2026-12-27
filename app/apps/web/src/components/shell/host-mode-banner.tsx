@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, PauseCircle, Play, ShieldAlert, WifiOff } from "lucide-react";
+import { AlertTriangle, Loader2, PauseCircle, Play, ShieldAlert, WifiOff } from "lucide-react";
 import { Fragment, useEffect, useState } from "react";
 import { toast } from "sonner";
 import type { HostMode } from "@/generated/contracts";
@@ -69,9 +69,13 @@ export function HostDisconnectBanner() {
       className="rm-mode shrink-0 gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-[var(--fg3)] md:px-[var(--s4u)]"
     >
       <span className="g">
-        <WifiOff className="size-4" aria-hidden="true" />
+        {failed ? (
+          <WifiOff className="size-4" aria-hidden="true" />
+        ) : (
+          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+        )}
       </span>
-      <span className={failed ? "shrink-0" : "min-w-0 truncate"}>
+      <span className="min-w-0 truncate">
         {failed
           ? t("hostConnection.lost")
           : t("hostConnection.reconnecting", { host: hostName || t("hostConnection.computer") })}
@@ -79,10 +83,7 @@ export function HostDisconnectBanner() {
       {lastHealthyAt !== null && (
         <span
           data-testid="host-disconnect-last"
-          className={cn(
-            "text-[var(--fg4)] tabular-nums",
-            failed ? "min-w-0 truncate" : "shrink-0 max-md:hidden",
-          )}
+          className="shrink-0 whitespace-nowrap text-[var(--fg4)] tabular-nums"
         >
           {t("hostConnection.last", { time: formatDisconnectClock(lastHealthyAt) })}
         </span>

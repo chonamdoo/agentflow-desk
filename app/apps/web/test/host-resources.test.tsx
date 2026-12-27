@@ -10,7 +10,6 @@ import { createMockClient } from "@/lib/api/mock";
 import { formatHostPressureAlert, sortAndFilterHostServers } from "@/lib/host-resources";
 import { useConnectionStore } from "@/stores/connection";
 import {
-  HOST_ALERT_CLEAR_HOLD_MS,
   HOST_ALERT_HOUR_MS,
   useHostAlertMuteStore,
 } from "@/stores/host-alert-mute";
@@ -266,16 +265,16 @@ describe("hiding a busy-computer alert on this device", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("stays hidden through short dips and returns only after two calm minutes", () => {
+  it("stays hidden through short dips and returns only after three calm minutes", () => {
     openMuteChoices();
     fireEvent.click(screen.getByTestId("host-alert-mute-clear"));
     expect(shownKind()).toBeNull();
     show({});
-    advance(HOST_ALERT_CLEAR_HOLD_MS - 1);
+    advance(179_999);
     show(cpu);
     expect(shownKind()).toBeNull();
     show({});
-    advance(HOST_ALERT_CLEAR_HOLD_MS);
+    advance(180_000);
     show(cpu);
     expect(shownKind()).toBe("cpu");
   });
@@ -297,12 +296,28 @@ describe("hiding a busy-computer alert on this device", () => {
     expect(shownKind()).toBe("cpu");
   });
 
-  it("never hides low disk space, even under a hidden cpu alert or a tampered record", async () => {
+  it("never hides low disk space and clears prior cpu mutes immediately on disk transition", async () => {
     openMuteChoices();
     fireEvent.click(screen.getByTestId("host-alert-mute-hour"));
+    expect(shownKind()).toBeNull();
     show({ ...cpu, diskLow: true });
     expect(shownKind()).toBe("disk");
     expect(screen.queryByTestId("host-alert-more")).toBeNull();
+
+    show({ pressureKind: "disk", diskLow: true });
+    expect(shownKind()).toBe("disk");
+    expect(useHostAlertMuteStore.getState().mute).toBeNull();
+    show(cpu);
+    expect(shownKind()).toBe("cpu");
+
+    fireEvent.click(screen.getByTestId("host-alert-more"));
+    fireEvent.click(screen.getByTestId("host-alert-mute-clear"));
+    expect(shownKind()).toBeNull();
+    show({ pressureKind: "disk", diskLow: true });
+    expect(shownKind()).toBe("disk");
+    expect(useHostAlertMuteStore.getState().mute).toBeNull();
+    show(cpu);
+    expect(shownKind()).toBe("cpu");
 
     localStorage.setItem(
       "agentflow.host-alert-mute",
