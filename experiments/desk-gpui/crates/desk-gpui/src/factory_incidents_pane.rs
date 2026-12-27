@@ -3594,7 +3594,6 @@ impl FactoryIncidentsPane {
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
-        let expected_rev = self.vision_rev.clone();
         self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
         let conn_epoch = self.connection_epoch;
@@ -5608,6 +5607,7 @@ impl FactoryIncidentsPane {
     }
 
     fn resolve_vision_conflict_keep_draft(&mut self, cx: &mut Context<Self>) {
+        let resolved_latest = self.vision_conflict_latest.clone();
         if resolve_vision_conflict_state(
             &mut self.vision_conflict_latest,
             &mut self.vision_rev,
@@ -5616,6 +5616,7 @@ impl FactoryIncidentsPane {
         )
         .is_some()
         {
+            self.vision_read = resolved_latest;
             self.error_message = None;
             self.status_message = Some(
                 "내 초안으로 덮어쓰기 기준을 맞췄어요. 다시 '비전 저장'을 누르면 원격 내용을 덮어씁니다."
@@ -5626,12 +5627,14 @@ impl FactoryIncidentsPane {
     }
 
     fn resolve_vision_conflict_use_latest(&mut self, cx: &mut Context<Self>) {
+        let resolved_latest = self.vision_conflict_latest.clone();
         if let Some(latest_text) = resolve_vision_conflict_state(
             &mut self.vision_conflict_latest,
             &mut self.vision_rev,
             &mut self.vision_raw,
             true,
         ) {
+            self.vision_read = resolved_latest;
             self.vision_editor.reset(&latest_text);
             self.error_message = None;
             self.status_message = Some("최신 비전 문서로 교체했습니다.".to_string());

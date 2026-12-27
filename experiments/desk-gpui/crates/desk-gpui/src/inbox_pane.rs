@@ -3006,30 +3006,85 @@ fn render_bot_approval_inbox_card(
                                 })
                             })
                         })
-                    })
-                    .when(!stopped_run, |row| {
-                        row.child(
+                        .when(!stopped_run, |row| {
+                            row.child(
+                                div()
+                                    .id(("inbox-bot-approve", ix))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                    .flex_shrink_0()
+                                    .px(px(space::S3U))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .when(can_primary_submit, |s| {
+                                        s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                    })
+                                    .when(!can_primary_submit, |s| s.cursor_default())
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !can_primary_submit
+                                            || (is_skill_script && this.read_only_connection)
+                                            || !this.begin_bot_action()
+                                        {
+                                            return;
+                                        }
+                                        if is_skill_script {
+                                            this.bot_action_error = None;
+                                        }
+                                        cx.notify();
+                                        if let Some(chosen) = selected_option.clone() {
+                                            let on_answer = this.on_answer_bot_question.clone();
+                                            on_answer(answer_card.clone(), chosen);
+                                        } else if !has_question_options {
+                                            let on_decide = this.on_decide_bot_approval.clone();
+                                            on_decide(approve_card.clone(), true);
+                                        }
+                                    }))
+                                    .child(if pane.bot_action_busy {
+                                        "처리 중…"
+                                    } else if is_skill_script {
+                                        SKILL_SCRIPT_APPROVE_LABEL_KO
+                                    } else if has_question_options {
+                                        "답변 보내기"
+                                    } else {
+                                        "승인"
+                                    }),
+                            )
+                        })
+                        .child(
                             div()
-                                .id(("inbox-bot-approve", ix))
+                                .id(("inbox-bot-deny", ix))
                                 .h(px(component_size::INLINE_ACTION_HEIGHT))
                                 .flex_shrink_0()
                                 .px(px(space::S3U))
                                 .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .when(can_primary_submit, |s| {
-                                    s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                .bg(danger_bg)
+                                .hover(|s| {
+                                    if gate_blocked {
+                                        s
+                                    } else {
+                                        s.shadow(palette.lift_2())
+                                    }
                                 })
-                                .when(!can_primary_submit, |s| s.cursor_default())
+                                .border_1()
+                                .border_color(danger_border)
                                 .shadow(palette.lift_1())
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
+                                .text_color(danger_fg)
                                 .whitespace_nowrap()
+                                .when(!gate_blocked, |s| s.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !can_primary_submit
+                                    if gate_blocked
                                         || (is_skill_script && this.read_only_connection)
                                         || !this.begin_bot_action()
                                     {
@@ -3039,95 +3094,39 @@ fn render_bot_approval_inbox_card(
                                         this.bot_action_error = None;
                                     }
                                     cx.notify();
-                                    if let Some(chosen) = selected_option.clone() {
-                                        let on_answer = this.on_answer_bot_question.clone();
-                                        on_answer(answer_card.clone(), chosen);
-                                    } else if !has_question_options {
-                                        let on_decide = this.on_decide_bot_approval.clone();
-                                        on_decide(approve_card.clone(), true);
-                                    }
+                                    let on_deny = this.on_decide_bot_approval.clone();
+                                    on_deny(deny_card.clone(), false);
                                 }))
-                                .child(if pane.bot_action_busy {
-                                    "처리 중…"
-                                } else if is_skill_script {
-                                    SKILL_SCRIPT_APPROVE_LABEL_KO
-                                } else if has_question_options {
-                                    "답변 보내기"
+                                .child(if is_skill_script {
+                                    SKILL_SCRIPT_DENY_LABEL_KO
+                                } else if stopped_run {
+                                    stopped_run_cancel_label(pane.english)
                                 } else {
-                                    "승인"
+                                    "거절"
                                 }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("inbox-bot-deny", ix))
-                            .h(px(component_size::INLINE_ACTION_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(danger_bg)
-                            .hover(|s| {
-                                if gate_blocked {
-                                    s
-                                } else {
-                                    s.shadow(palette.lift_2())
-                                }
-                            })
-                            .border_1()
-                            .border_color(danger_border)
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(type_scale::legacy::T12))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(danger_fg)
-                            .whitespace_nowrap()
-                            .when(!gate_blocked, |s| s.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if gate_blocked
-                                    || (is_skill_script && this.read_only_connection)
-                                    || !this.begin_bot_action()
-                                {
-                                    return;
-                                }
-                                if is_skill_script {
-                                    this.bot_action_error = None;
-                                }
-                                cx.notify();
-                                let on_deny = this.on_decide_bot_approval.clone();
-                                on_deny(deny_card.clone(), false);
-                            }))
-                            .child(if is_skill_script {
-                                SKILL_SCRIPT_DENY_LABEL_KO
-                            } else if stopped_run {
-                                stopped_run_cancel_label(pane.english)
-                            } else {
-                                "거절"
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg4))
-                    .child(if pane.bot_action_busy {
-                        "응답을 전달하고 있습니다…"
-                    } else if pane.connection.bots_need_check() {
-                        NEEDS_CHECK.label
-                    } else if pane.gate_blocked {
-                        "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
-                    } else if missing_question_choice {
-                        "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
-                    } else if is_skill_script {
-                        "파일과 크기를 확인한 뒤 선택하세요."
-                    } else if stopped_run {
-                        ""
-                    } else {
-                        "질문과 맥락을 확인한 뒤 선택하세요."
-                    }),
-            ),
-    )
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(if pane.bot_action_busy {
+                            "응답을 전달하고 있습니다…"
+                        } else if pane.connection.bots_need_check() {
+                            NEEDS_CHECK.label
+                        } else if pane.gate_blocked {
+                            "현재 호스트 상태에서는 결정을 보낼 수 없습니다."
+                        } else if missing_question_choice {
+                            "선택지를 먼저 고른 뒤 답변 보내기를 누르세요."
+                        } else if is_skill_script {
+                            "파일과 크기를 확인한 뒤 선택하세요."
+                        } else if stopped_run {
+                            ""
+                        } else {
+                            "질문과 맥락을 확인한 뒤 선택하세요."
+                        }),
+                ),
+        )
 }
 
 #[cfg(test)]
