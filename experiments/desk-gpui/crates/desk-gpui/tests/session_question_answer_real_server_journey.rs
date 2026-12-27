@@ -1380,6 +1380,9 @@ fn text_keystroke(ch: char) -> Keystroke {
     }
 }
 
+#[path = "support/mcp_install_names.rs"]
+mod mcp_install_names;
+
 async fn run_journey(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -1403,6 +1406,8 @@ async fn run_journey(
             .map_err(|e| e.to_string())
     })
     .await?;
+
+    mcp_install_names::verify(cx, window, app_entity, ui_tx, base_url).await?;
 
     send_session_message(base_url, &sid_keep, "SCENARIO:KEEP 설정 변경 확인")?;
     ui_tx

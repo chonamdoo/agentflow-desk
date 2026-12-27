@@ -2925,6 +2925,7 @@ impl DeskApp {
             identity: None,
         };
         self.surface_state.host_mode.headless_host = false;
+        self.surface_state.forget_host_restart();
         self.action_notice = None;
         self.backend.switch_to_local(candidate_args);
         cx.notify();
@@ -6144,8 +6145,7 @@ impl DeskApp {
             self.server_error = Some(if !self.surface_state.connection.connected {
                 "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
             } else {
-                "재개 대기 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
-                    .to_string()
+                "지금은 새 작업을 시작할 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string()
             });
             cx.notify();
             return false;
@@ -8650,8 +8650,7 @@ impl DeskApp {
                 if !self.surface_state.connection.connected {
                     "연결이 끊겨 새 대화를 시작할 수 없습니다.".to_string()
                 } else {
-                    "재개 대기 또는 격리 모드에서는 새 대화를 시작할 수 없습니다. 먼저 재개해 주세요."
-                        .to_string()
+                    "지금은 새 대화를 시작할 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string()
                 },
                 true,
             ));
@@ -9302,6 +9301,7 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
+            self.surface_state.forget_host_restart();
             self.status_bar_session_usage_cache.clear();
             self.status_bar_last_session_usage_fetch = None;
             self.active_session_usage_sync.clear();
@@ -9549,6 +9549,7 @@ impl DeskApp {
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
                 self.apply_verified_draft_scope(generation, false, cx);
+                self.host_came_back();
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
@@ -9766,6 +9767,7 @@ impl DeskApp {
             BackendMsg::HeartbeatAck => {
                 let was_disconnected = !self.surface_state.connection.connected;
                 if was_disconnected {
+                    self.host_came_back();
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
@@ -9833,6 +9835,9 @@ impl DeskApp {
                             &self.backend,
                         );
                         let was_disconnected = !self.surface_state.connection.connected;
+                        if was_disconnected {
+                            self.host_came_back();
+                        }
                         self.surface_state.on_heartbeat_ok(current_hms());
                         self.sync_factory_stop(cx);
                         self.factory_stop
@@ -9969,11 +9974,11 @@ impl DeskApp {
                             .advance_resync_epoch(generation, host_epoch);
                         self.surface_state.host_mode.resume_in_flight = false;
                         self.surface_state.host_mode.resume_error = None;
-                        self.surface_state.set_host_mode(
-                            resp.mode,
-                            self.surface_state.host_mode.headless_host,
-                            None,
-                        );
+                        self.surface_state.host_restart_accepted(resp.mode);
+                        self.action_notice = Some((
+                            host_resume_notice(self.connection_mode.is_remote()).into(),
+                            false,
+                        ));
                     }
                     Err(err) => {
                         self.surface_state.host_mode.resume_in_flight = false;
@@ -14441,7 +14446,7 @@ impl DeskApp {
                     self.server_error = Some(if !self.surface_state.connection.connected {
                         "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
                     } else {
-                        "재개 대기 또는 격리 모드에서는 새 작업을 시작할 수 없습니다. 먼저 재개해 주세요."
+                        "지금은 새 작업을 시작할 수 없어요. 위쪽 알림을 먼저 확인해 주세요."
                             .to_string()
                     });
                     cx.notify();
@@ -16875,7 +16880,7 @@ impl DeskApp {
             if let Some(mode) = snap.host_mode {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
-                self.surface_state.set_host_mode(mode, headless, None);
+                self.surface_state.set_snapshot_host_mode(mode, headless);
             }
             for id in registry.ids() {
                 provider_ids.push(id.to_string());
@@ -17999,8 +18004,9 @@ impl DeskApp {
             modal.state.sync_workflow_defaults(af_wf_defaults);
             cx.notify();
         });
-        self.mcp_install_modal.update(cx, |modal, _| {
+        self.mcp_install_modal.update(cx, |modal, cx| {
             modal.state.set_registry(snap_registry.clone());
+            cx.notify();
         });
         self.add_account_modal.update(cx, |modal, _| {
             modal.state.set_registry(snap_registry);
@@ -20974,6 +20980,33 @@ impl DeskApp {
                 cx.notify();
             });
         }
+    }
+
+    pub(crate) fn resume_host(&mut self, cx: &mut Context<Self>) {
+        let host = &mut self.surface_state.host_mode;
+        if host.mode != HostMode::BootHold || host.resume_in_flight {
+            return;
+        }
+        host.resume_in_flight = true;
+        host.resume_error = None;
+        self.backend.resume_host();
+        cx.notify();
+    }
+
+    fn host_came_back(&mut self) {
+        if self.surface_state.host_mode.restarting {
+            self.backend.fetch_host_status();
+        }
+        self.action_notice.take_if(|(text, _)| {
+            [true, false]
+                .map(host_resume_notice)
+                .contains(&text.as_str())
+        });
+    }
+
+    pub(crate) fn fold_host_note(&mut self, folded: bool, cx: &mut Context<Self>) {
+        self.surface_state.host_mode.folded = folded;
+        cx.notify();
     }
 
     fn open_project_archive(&mut self, cx: &mut Context<Self>) {
@@ -24606,6 +24639,14 @@ fn resolve_new_task_target_project(
         .or_else(|| projects.first().map(|p| p.id.clone()))
 }
 
+fn host_resume_notice(remote: bool) -> &'static str {
+    if remote {
+        "다시 시작을 요청했어요. 서버가 새로 켜지면 다시 붙기를 눌러 주세요. 멈춘 대화는 이어서 시키면 돼요."
+    } else {
+        "다시 시작을 요청했어요. 서버가 새로 켜지는 동안 연결이 잠깐 끊겨요. 멈춘 대화는 이어서 시키면 돼요."
+    }
+}
+
 const NEW_BRANCH_DRAFT_KEPT_NOTICE: &str = "작성 중인 초안이 있어 새 브랜치 초안을 채우지 않았습니다. 초안을 보내거나 비운 뒤 다시 선택해 주세요.";
 
 fn new_branch_prefill_notice(branch: String) -> String {
@@ -25275,8 +25316,16 @@ impl Render for DeskApp {
             self.surface_state.connection.connected,
             palette,
             {
-                let backend = self.backend.clone();
-                move || backend.resume_host()
+                let app = cx.weak_entity();
+                move |cx| {
+                    let _ = app.update(cx, |this, cx| this.resume_host(cx));
+                }
+            },
+            {
+                let app = cx.weak_entity();
+                move |folded, cx| {
+                    let _ = app.update(cx, |this, cx| this.fold_host_note(folded, cx));
+                }
             },
         ) {
             workspace_col = workspace_col.child(host_banner);
