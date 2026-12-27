@@ -221,6 +221,7 @@ class HomeViewModel internal constructor(
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
     private val onSyncHostDevice: suspend (HostProfile) -> Unit = {},
     private val onReachabilityChanged: (HostProfile?, Boolean) -> Unit = { _, _ -> },
+    private val realtimeRepository: DeskRealtimeRepository? = null,
 ) : ViewModel() {
 
     @Inject
@@ -234,6 +235,7 @@ class HomeViewModel internal constructor(
         pushRegistrar: PushRegistrar,
         deviceRepository: com.agentflow.mobile.domain.repository.DeviceRepository,
         deviceIdentityStore: com.agentflow.mobile.notification.ActiveDeviceIdentityStore,
+        realtimeRepository: DeskRealtimeRepository,
     ) : this(
         loadHomeDashboard = loadHomeDashboard,
         hostRepository = hostRepository,
@@ -281,6 +283,7 @@ class HomeViewModel internal constructor(
                 deviceIdentityStore.clear()
             }
         },
+        realtimeRepository = realtimeRepository,
     )
 
     private val mutableState = MutableStateFlow(HomeUiState())
@@ -290,8 +293,11 @@ class HomeViewModel internal constructor(
     val effects: Flow<HomeUiEffect> = effectChannel.receiveAsFlow()
 
     private val isForeground = MutableStateFlow(true)
+    private val isRealtimeOpen = MutableStateFlow(false)
+    private var hasSeenRealtimeDisconnect = false
     private var wasForeground = isForeground.value
     private var pollJob: Job? = null
+    private var realtimeJob: Job? = null
     private var deviceSyncJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
 
@@ -313,6 +319,10 @@ class HomeViewModel internal constructor(
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
                 pollJob?.cancel()
                 pollJob = null
+                realtimeJob?.cancel()
+                realtimeJob = null
+                isRealtimeOpen.value = false
+                hasSeenRealtimeDisconnect = false
                 if (host == null) {
                     deviceSyncJob?.cancel()
                     deviceSyncJob = null
@@ -348,11 +358,47 @@ class HomeViewModel internal constructor(
                     viewModelScope.launch { onSyncPush() }
                 }
                 if (!foreground) return@collect
+                val rt = realtimeRepository
+                if (rt != null) {
+                    realtimeJob = viewModelScope.launch {
+                        rt.observePersonalEvents().collect { event ->
+                            when (event) {
+                                is DeskRealtimeEvent.Reconnected -> {
+                                    val shouldRefresh = hasSeenRealtimeDisconnect || event.sameConnection || event.reason != "ws_connected"
+                                    hasSeenRealtimeDisconnect = false
+                                    isRealtimeOpen.value = true
+                                    if (shouldRefresh && !sessionExpiry.isExpired(host)) {
+                                        refreshNow()
+                                    }
+                                }
+                                is DeskRealtimeEvent.Disconnected,
+                                is DeskRealtimeEvent.PersonalAccessRevoked,
+                                -> {
+                                    hasSeenRealtimeDisconnect = true
+                                    isRealtimeOpen.value = false
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
                 pollJob = viewModelScope.launch {
+                    refreshNow()
+                    if (sessionExpiry.isExpired(host)) return@launch
                     while (isActive) {
-                        refreshNow()
-                        if (sessionExpiry.isExpired(host)) break
-                        delay(pollIntervalMs)
+                        if (isRealtimeOpen.value) {
+                            isRealtimeOpen.first { !it }
+                            if (!isActive || sessionExpiry.isExpired(host)) break
+                            refreshNow()
+                            if (sessionExpiry.isExpired(host)) break
+                        } else {
+                            delay(pollIntervalMs)
+                            if (!isActive || sessionExpiry.isExpired(host)) break
+                            if (!isRealtimeOpen.value) {
+                                refreshNow()
+                                if (sessionExpiry.isExpired(host)) break
+                            }
+                        }
                     }
                 }
             }

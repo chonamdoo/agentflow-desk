@@ -214,6 +214,7 @@ class AgUiSseClientTest {
                     nowMs
                 },
                 delayFn = { ms -> recordedDelays += ms },
+                jitterRandom = { 0.5 },
             )
 
             val signals = client.streamBot(
@@ -273,6 +274,7 @@ data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"WORKING"}},"timestamp
                 ),
                 clockMs = { timestamps.getOrElse(clockCall++) { 10_050L } },
                 delayFn = { ms -> recordedDelays += ms },
+                jitterRandom = { 0.5 },
             )
 
             val signals = client.streamBot(
@@ -401,6 +403,7 @@ data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"}},"timestamp":1
                 ),
                 clockMs = { baseEpochMs },
                 delayFn = { ms -> recordedDelays += ms },
+                jitterRandom = { 0.5 },
             )
 
             val signals = client.streamBot(
@@ -439,6 +442,7 @@ data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"}},"timestamp":1
                 ),
                 clockMs = { 1_750_000_000_000L },
                 delayFn = { ms -> recordedDelays += ms },
+                jitterRandom = { 0.5 },
             )
 
             val signals = client.streamBot(
@@ -509,6 +513,40 @@ data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"}},"timestamp":1
             assertEquals("evt-1", reconnectReq.getHeader("Last-Event-ID"))
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun appliesBoundedJitterToReconnectBackoff() = runTest {
+        val policy = AgUiReconnectPolicy(initialDelayMs = 1_000L, maxDelayMs = 15_000L, maxRetries = 3)
+        assertEquals(800L, policy.delayForAttempt(0, randomUnit = 0.0))
+        assertEquals(1_000L, policy.delayForAttempt(0, randomUnit = 0.5))
+        assertEquals(1_200L, policy.delayForAttempt(0, randomUnit = 1.0))
+        assertEquals(1_600L, policy.delayForAttempt(1, randomUnit = 0.0))
+        assertEquals(2_400L, policy.delayForAttempt(1, randomUnit = 1.0))
+        assertEquals(12_000L, policy.delayForAttempt(5, randomUnit = 0.0))
+        assertEquals(15_000L, policy.delayForAttempt(5, randomUnit = 1.0))
+
+        MockWebServer().use { server ->
+            repeat(4) {
+                server.enqueue(MockResponse().setResponseCode(500))
+            }
+            val unitSequence = listOf(0.0, 1.0, 0.5).iterator()
+            val recorded = mutableListOf<Long>()
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(initialDelayMs = 1_000L, maxDelayMs = 15_000L, maxRetries = 3),
+                delayFn = { ms -> recorded += ms },
+                jitterRandom = { if (unitSequence.hasNext()) unitSequence.next() else 0.5 },
+            )
+            client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-jitter",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).toList()
+
+            assertEquals(listOf(800L, 2_400L, 4_000L), recorded)
         }
     }
 }

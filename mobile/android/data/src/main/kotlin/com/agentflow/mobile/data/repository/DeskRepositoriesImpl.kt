@@ -58,16 +58,100 @@ import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.SerializationException
+
+internal class SharedSnapshotFetcher<K : Any, V> {
+    private class Flight<K : Any, V>(
+        val key: K,
+        val generation: Long,
+        val deferred: CompletableDeferred<Result<V>> = CompletableDeferred(),
+    )
+
+    private val lock = Any()
+    private var activeFlight: Flight<K, V>? = null
+    private var currentGeneration: Long = 0L
+
+    fun invalidate() {
+        synchronized(lock) {
+            currentGeneration += 1L
+            activeFlight = null
+        }
+    }
+
+    suspend fun fetch(
+        key: K,
+        block: suspend () -> Result<V>,
+    ): Result<V> {
+        while (true) {
+            val existing: Flight<K, V>?
+            val leader: Flight<K, V>?
+            synchronized(lock) {
+                val current = activeFlight
+                if (current != null && current.key == key && current.generation == currentGeneration) {
+                    existing = current
+                    leader = null
+                } else {
+                    if (current != null && current.key != key) {
+                        currentGeneration += 1L
+                        activeFlight = null
+                    }
+                    val created = Flight<K, V>(key = key, generation = currentGeneration)
+                    activeFlight = created
+                    existing = null
+                    leader = created
+                }
+            }
+            if (existing != null) {
+                return try {
+                    existing.deferred.await()
+                } catch (ce: CancellationException) {
+                    if (!currentCoroutineContext().isActive) throw ce
+                    continue
+                }
+            }
+            val created = leader!!
+            return try {
+                val result = block()
+                synchronized(lock) {
+                    if (activeFlight === created) {
+                        activeFlight = null
+                    }
+                }
+                created.deferred.complete(result)
+                result
+            } catch (ce: CancellationException) {
+                synchronized(lock) {
+                    if (activeFlight === created) {
+                        activeFlight = null
+                    }
+                }
+                created.deferred.cancel(ce)
+                throw ce
+            } catch (t: Throwable) {
+                val failure = Result.failure<V>(t)
+                synchronized(lock) {
+                    if (activeFlight === created) {
+                        activeFlight = null
+                    }
+                }
+                created.deferred.complete(failure)
+                failure
+            }
+        }
+    }
+}
 
 @Singleton
 class DeskSnapshotRepositoryImpl @Inject constructor(
@@ -76,6 +160,17 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
     private val approvalFeedStore: ApprovalFeedStateStore,
     private val dispatchLedger: ApprovalDispatchLedger,
 ) : DeskSnapshotRepository {
+
+    private data class SnapshotFlightKey(
+        val sessionKey: HostSessionKey,
+        val scope: String,
+        val bearerToken: String?,
+    ) {
+        override fun toString(): String =
+            "SnapshotFlightKey(sessionKey=$sessionKey, scope=$scope, hasToken=${!bearerToken.isNullOrBlank()})"
+    }
+
+    private val snapshotFetcher = SharedSnapshotFetcher<SnapshotFlightKey, DeskSnapshot>()
 
     constructor(
         hostRepository: HostConnectionRepository,
@@ -113,6 +208,27 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value
             ?: return Result.failure(HostNotConnectedException())
+        val bearerToken = hostRepository.activeBearerToken()
+        val verifiedHost = hostRepository.activeProfile.value
+            ?: return Result.failure(HostNotConnectedException())
+        val effectiveToken = if (verifiedHost == requestHost) {
+            bearerToken
+        } else {
+            hostRepository.activeBearerToken()
+        }
+        val finalHost = hostRepository.activeProfile.value
+            ?: return Result.failure(HostNotConnectedException())
+        val flightKey = SnapshotFlightKey(
+            sessionKey = finalHost.toSessionKey(),
+            scope = finalHost.scope,
+            bearerToken = if (finalHost == verifiedHost) effectiveToken else hostRepository.activeBearerToken(),
+        )
+        return snapshotFetcher.fetch(flightKey) {
+            fetchSnapshotNetwork(finalHost)
+        }
+    }
+
+    private suspend fun fetchSnapshotNetwork(requestHost: HostProfile): Result<DeskSnapshot> {
         val sessionKey = requestHost.toSessionKey()
         val generation = approvalFeedStore.nextGeneration()
         val ledgerGeneration = dispatchLedger.currentGeneration()

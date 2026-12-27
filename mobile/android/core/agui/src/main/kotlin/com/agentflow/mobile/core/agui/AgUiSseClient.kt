@@ -7,6 +7,7 @@ import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -41,12 +42,33 @@ data class AgUiReconnectPolicy(
     val maxDelayMs: Long = 15_000L,
     val maxRetries: Int = 8,
     val quickEofThresholdMs: Long = 5_000L,
+    val jitterFraction: Double = DEFAULT_JITTER_FRACTION,
 ) {
-    fun delayForAttempt(attempt: Int): Long {
-        if (attempt <= 0) return initialDelayMs
+    fun delayForAttempt(attempt: Int, randomUnit: Double = 0.5): Long {
+        if (attempt <= 0) {
+            return applyBackoffJitter(initialDelayMs, maxDelayMs, randomUnit, jitterFraction)
+        }
         val shift = attempt.coerceAtMost(10)
-        val computed = initialDelayMs shl shift
-        return computed.coerceAtMost(maxDelayMs)
+        val computed = (initialDelayMs shl shift).coerceAtMost(maxDelayMs)
+        return applyBackoffJitter(computed, maxDelayMs, randomUnit, jitterFraction)
+    }
+
+    companion object {
+        const val DEFAULT_JITTER_FRACTION: Double = 0.2
+
+        fun applyBackoffJitter(
+            baseDelayMs: Long,
+            maxDelayMs: Long,
+            randomUnit: Double,
+            jitterFraction: Double = DEFAULT_JITTER_FRACTION,
+        ): Long {
+            val cappedBase = baseDelayMs.coerceIn(0L, maxDelayMs.coerceAtLeast(0L))
+            if (cappedBase == 0L) return 0L
+            val safeUnit = randomUnit.coerceIn(0.0, 1.0)
+            val safeFraction = jitterFraction.coerceIn(0.0, 0.5)
+            val multiplier = 1.0 + (safeUnit * 2.0 - 1.0) * safeFraction
+            return (cappedBase * multiplier).toLong().coerceIn(1L, maxDelayMs.coerceAtLeast(1L))
+        }
     }
 }
 
@@ -56,6 +78,7 @@ class AgUiSseClient(
     private val maxFrameBytes: Int = MAX_SSE_FRAME_BYTES,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val jitterRandom: () -> Double = { Random.nextDouble() },
 ) {
     fun streamBot(
         baseUrl: String,
@@ -224,12 +247,12 @@ class AgUiSseClient(
                             send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
                             break
                         }
-                        val delayMs = reconnectPolicy.delayForAttempt(consecutiveQuickEofs)
+                        val delayMs = reconnectPolicy.delayForAttempt(consecutiveQuickEofs, jitterRandom())
                         consecutiveQuickEofs += 1
                         attempt = maxOf(attempt + 1, consecutiveQuickEofs)
                         delayMs
                     } else {
-                        reconnectPolicy.delayForAttempt(0)
+                        reconnectPolicy.delayForAttempt(0, jitterRandom())
                     }
                 }
 
@@ -246,11 +269,11 @@ class AgUiSseClient(
                         break
                     }
                     if (hasRetryAfter) {
-                        val retryAfterBackoff = reconnectPolicy.delayForAttempt(retryAfterAttempts)
+                        val retryAfterBackoff = reconnectPolicy.delayForAttempt(retryAfterAttempts, jitterRandom())
                         retryAfterAttempts += 1
                         maxOf(outcome.retryAfterMs!!, retryAfterBackoff).coerceAtMost(MAX_RETRY_AFTER_MS)
                     } else {
-                        val computedBackoff = reconnectPolicy.delayForAttempt(attempt)
+                        val computedBackoff = reconnectPolicy.delayForAttempt(attempt, jitterRandom())
                         attempt += 1
                         computedBackoff
                     }
