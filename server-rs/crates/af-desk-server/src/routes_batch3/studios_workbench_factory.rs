@@ -6453,8 +6453,8 @@ mod workbench_subpath_tests {
     use super::{
         BlobReadOutcome, CompareReconcileContext, MAX_COMPARE_RECONCILE_FILES,
         MAX_UNTRACKED_DIFF_FILE_BYTES, MAX_UNTRACKED_DIFF_FILES, PinnedGitBoundary, PinnedGitError,
-        git_show_blob_bytes, open_regular_under_root_no_follow, parse_ls_tree_blobs_z,
-        parse_numstat_files_z, reconcile_compare_untracked_files,
+        file_identity_from_metadata, git_show_blob_bytes, open_regular_under_root_no_follow,
+        parse_ls_tree_blobs_z, parse_numstat_files_z, reconcile_compare_untracked_files,
         resolve_diff_repo_prefix_from_output, run_git_status_porcelain_z,
         split_unified_diff_by_file, verify_pinned_dir_identity,
     };
@@ -7902,10 +7902,13 @@ mod workbench_subpath_tests {
         );
 
         let wt_commondir = wt_boundary.git_dir.join("commondir");
+        let wt_commondir_backup = base.join("wt-commondir-backup");
         let wt_commondir_bytes = fs::read(&wt_commondir).expect("read wt commondir");
-        let wt_commondir_copy = base.join("wt-commondir-copy");
-        fs::write(&wt_commondir_copy, &wt_commondir_bytes).expect("write commondir copy");
-        fs::rename(&wt_commondir_copy, &wt_commondir).expect("replace commondir inode");
+        let wt_commondir_orig_id =
+            file_identity_from_metadata(&fs::metadata(&wt_commondir).expect("stat wt commondir"));
+
+        fs::rename(&wt_commondir, &wt_commondir_backup).expect("backup wt commondir");
+        fs::write(&wt_commondir, &wt_commondir_bytes).expect("replace commondir inode");
         assert!(matches!(
             wt_boundary.verify().await,
             Err(PinnedGitError::Changed(_))
@@ -7916,10 +7919,12 @@ mod workbench_subpath_tests {
                 .await,
             Err(PinnedGitError::Changed(_))
         ));
+        fs::rename(&wt_commondir_backup, &wt_commondir).expect("restore wt commondir");
+        assert!(wt_boundary.verify().await.is_ok());
 
         let wt_commondir_target = base.join("wt-commondir-target");
         fs::write(&wt_commondir_target, &wt_commondir_bytes).expect("write commondir target");
-        fs::remove_file(&wt_commondir).expect("remove wt commondir");
+        fs::rename(&wt_commondir, &wt_commondir_backup).expect("backup wt commondir");
         std::os::unix::fs::symlink(&wt_commondir_target, &wt_commondir)
             .expect("symlink wt commondir");
         assert!(matches!(
@@ -7933,30 +7938,72 @@ mod workbench_subpath_tests {
             Err(PinnedGitError::Changed(_))
         ));
         fs::remove_file(&wt_commondir).expect("remove symlink wt commondir");
-        fs::write(&wt_commondir, format!("{}\n", other_common.display()))
-            .expect("tamper wt commondir target");
+        fs::rename(&wt_commondir_backup, &wt_commondir).expect("restore wt commondir");
+        assert!(wt_boundary.verify().await.is_ok());
+
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&wt_commondir)
+                .expect("open wt commondir in-place");
+            f.write_all(format!("{}\n", other_common.display()).as_bytes())
+                .expect("overwrite wt commondir target");
+        }
+        assert_eq!(
+            file_identity_from_metadata(&fs::metadata(&wt_commondir).expect("stat wt commondir")),
+            wt_commondir_orig_id
+        );
         assert!(matches!(
             wt_boundary.verify().await,
             Err(PinnedGitError::Changed(_))
         ));
+        assert!(matches!(
+            wt_boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&wt_commondir)
+                .expect("reopen wt commondir in-place");
+            f.write_all(&wt_commondir_bytes)
+                .expect("restore wt commondir content");
+        }
+        assert_eq!(
+            file_identity_from_metadata(&fs::metadata(&wt_commondir).expect("stat wt commondir")),
+            wt_commondir_orig_id
+        );
+        assert!(wt_boundary.verify().await.is_ok());
 
         let wt_dot_git = wt_boundary.toplevel.join(".git");
+        let wt_gitfile_backup = base.join("wt-gitfile-backup");
         let wt_gitfile_bytes = fs::read(&wt_dot_git).expect("read gitfile");
-        let wt_gitfile_tmp = base.join("wt-gitfile-copy");
-        fs::write(&wt_gitfile_tmp, &wt_gitfile_bytes).expect("write gitfile copy");
-        fs::rename(&wt_gitfile_tmp, &wt_dot_git).expect("replace gitfile inode");
+        fs::rename(&wt_dot_git, &wt_gitfile_backup).expect("backup gitfile");
+        fs::write(&wt_dot_git, &wt_gitfile_bytes).expect("replace gitfile inode");
         assert!(matches!(
             wt_boundary.verify().await,
             Err(PinnedGitError::Changed(_))
         ));
+        fs::rename(&wt_gitfile_backup, &wt_dot_git).expect("restore gitfile");
+        assert!(wt_boundary.verify().await.is_ok());
+
         let wt_gitfile_link = base.join("wt-gitfile-target");
         fs::write(&wt_gitfile_link, &wt_gitfile_bytes).expect("write gitfile target");
-        fs::remove_file(&wt_dot_git).expect("remove gitfile");
+        fs::rename(&wt_dot_git, &wt_gitfile_backup).expect("backup gitfile");
         std::os::unix::fs::symlink(&wt_gitfile_link, &wt_dot_git).expect("symlink gitfile");
         assert!(matches!(
             wt_boundary.verify().await,
             Err(PinnedGitError::Changed(_))
         ));
+        fs::remove_file(&wt_dot_git).expect("remove symlink gitfile");
+        fs::rename(&wt_gitfile_backup, &wt_dot_git).expect("restore gitfile");
+        assert!(wt_boundary.verify().await.is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }
