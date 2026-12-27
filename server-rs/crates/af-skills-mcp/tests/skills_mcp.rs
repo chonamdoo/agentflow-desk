@@ -1324,7 +1324,7 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
 
     let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
     for (id, expected_ver) in [
-        ("a2ui-express", "1.0.0"),
+        ("a2ui-express", "1.0.1"),
         ("app-qa", "1.0.0"),
         ("qa", "1.1.0"),
         ("codebase-gardener", "1.0.0"),

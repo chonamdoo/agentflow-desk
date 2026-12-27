@@ -5420,6 +5420,16 @@ async fn prepare_session_turn_context_with_options(
     } else {
         turn_context
     };
+    let turn_context = match crate::session_genui::maybe_a2ui_express_prompt_section(
+        prompt,
+        options.auto_skills_class_b_off || crate::mcp_schema_compat::is_class_b_disabled(),
+    ) {
+        Some(snippet) => Some(match turn_context {
+            Some(context) => format!("{context}\n\n{snippet}"),
+            None => snippet,
+        }),
+        None => turn_context,
+    };
 
     let sid_compact_check = session.id.clone();
     let persisted_compaction_pending = run_db(db, move |d| {

@@ -2402,7 +2402,34 @@ mod c18_grounding_and_replay {
             ConversationScope::session(Arc::clone(&db), &session_id),
         )
         .await;
-        assert!(built_rejected.entries.is_empty());
+        assert_eq!(built_rejected.entries.len(), 2);
+        assert!(
+            built_rejected
+                .entries
+                .iter()
+                .all(|e| e.get("a2ui").is_none())
+        );
+        assert_eq!(built_rejected.entries[0]["fallback"]["kind"], "refused");
+        assert_eq!(
+            built_rejected.entries[0]["fallback"]["rejectionCode"],
+            "rejected_catalog_component"
+        );
+        assert_eq!(
+            built_rejected.entries[0]["fallback"]["actionsDropped"],
+            true
+        );
+        assert_eq!(
+            built_rejected.entries[1]["fallback"]["kind"],
+            "malformed_plain_text"
+        );
+        assert_eq!(
+            built_rejected.entries[1]["fallback"]["rejectionCode"],
+            "invalid_legacy_record"
+        );
+        assert_eq!(
+            built_rejected.entries[1]["fallback"]["actionsDropped"],
+            true
+        );
 
         let turn2 = db
             .append_session_turn_message(
@@ -2447,7 +2474,13 @@ mod c18_grounding_and_replay {
                     && rec["item"]["kind"].as_str() == Some("assistant_message")
             })
             .expect("turn 2 assistant item");
-        assert!(assistant2["item"].get("genuiBlocks").is_none());
+        let stored_blocks = assistant2["item"]["genuiBlocks"]
+            .as_array()
+            .expect("turn 2 fallback blocks");
+        assert_eq!(stored_blocks.len(), 2);
+        assert!(stored_blocks.iter().all(|b| b.get("a2ui").is_none()));
+        assert_eq!(stored_blocks[0]["fallback"]["kind"], "refused");
+        assert_eq!(stored_blocks[1]["fallback"]["kind"], "malformed_plain_text");
 
         drop(db);
         srv.shutdown().await;

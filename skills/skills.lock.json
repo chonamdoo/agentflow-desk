@@ -4095,6 +4095,36 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/a2ui-express/1.0.1",
+            "baseCommit": "64c2542b7723eef14ea334710bf8fdcef1344d76"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a9bc32850e3cae29530fd65e0fc8f1a4a146649fc626678de31a53e5756e7946",
+              "bytes": 3046
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "0495949cbee22ab75d0c94b9f233fe76934440bb3516f20492753963a3c05706"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "ae6eb9a8aabae6d26e55634a7a6da19484af0d892e452c5bb65aaf3f84f09277",
+            "bytes": 2794
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     }

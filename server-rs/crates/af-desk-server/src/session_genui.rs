@@ -318,43 +318,39 @@ confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("ch
         .first()?
         .create_surface
         .as_ref()?;
-    let mut legacy = serde_json::to_value(initial).ok()?;
-    legacy.as_object_mut()?.remove("surfaceId");
-    Some(legacy)
+    serde_json::to_value(initial).ok()
 }
 
 pub fn form_a2ui_surface(
     block: &Value,
 ) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
-    let Some(mut surface) = compile_form_a2ui_express("session-form", block)? else {
-        return Ok(None);
-    };
-    if let Some(obj) = surface.as_object_mut() {
-        obj.remove("surfaceId");
-    }
-    Ok(Some(surface))
+    compile_form_a2ui_express("session-form", block)
 }
 
 fn non_decision_a2ui_surface(
     kind: DecisionKind,
     block: &Value,
 ) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
-    let compiled = match kind {
+    match kind {
         DecisionKind::ToggleGroup => compile_toggle_group_a2ui_express("session-toggle", block),
         DecisionKind::Table => compile_table_a2ui_express("session-table", block),
         DecisionKind::PreviewCard => compile_preview_card_a2ui_express("session-preview", block),
         DecisionKind::ProgressGroup => {
             compile_progress_group_a2ui_express("session-progress", block)
         }
-        DecisionKind::ChoiceList | DecisionKind::Form => return Ok(None),
-    }?;
-    let Some(mut surface) = compiled else {
-        return Ok(None);
-    };
-    if let Some(obj) = surface.as_object_mut() {
-        obj.remove("surfaceId");
+        DecisionKind::ChoiceList | DecisionKind::Form => Ok(None),
     }
-    Ok(Some(surface))
+}
+
+pub const A2UI_EXPRESS_PROMPT_UNSHIP_TRIGGER: &str = "Remove when all configured provider CLIs emit valid v1.0 A2UI Express natively without host prompt synthesis.";
+
+pub fn maybe_a2ui_express_prompt_section(prompt: &str, class_b_off: bool) -> Option<String> {
+    if class_b_off || !af_skill_bundle::choice_card_request::requests_choice_card(prompt) {
+        return None;
+    }
+    Some(af_protocol::generate_a2ui_express_prompt_snippet(
+        af_protocol::A2UiCatalogProfile::CoreV1,
+    ))
 }
 
 fn cap_unverified_text(text: String) -> String {
@@ -2364,37 +2360,44 @@ mod tests {
 
     #[test]
     fn express_authoring_skill_examples_compile_and_replay_without_dispatch() {
-        let skill = af_skill_bundle::registry::reviewed_releases()
-            .expect("reviewed skills")
-            .iter()
-            .find(|s| s.id == "a2ui-express" && s.release.version == "1.0.0")
-            .expect("authoring skill");
-        let instructions = &skill.parsed.instructions_md;
-        assert!(build(instructions).is_empty());
-        let examples: Vec<_> = instructions
-            .split("```text\n")
-            .skip(1)
-            .map(|body| body.split_once("\n```").expect("complete example").0)
-            .collect();
-        assert_eq!(examples.len(), 2);
-        for (source, expected) in examples.into_iter().zip(["ChoicePicker", "TextField"]) {
-            let entries = build(source);
-            assert_eq!(entries.len(), 1);
-            let wire = &entries[0]["a2ui"];
-            assert!(
-                wire["components"]
-                    .as_array()
-                    .expect("compiled components")
-                    .iter()
-                    .any(|node| node["component"] == expected)
-            );
-            let replay = validate_stored_record(
-                wire,
-                &A2UiCompileOptions::for_untrusted_model("skill-replay"),
-            )
-            .expect("valid stored record");
-            assert_eq!(replay.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
-            assert!(!replay.auto_dispatch_actions);
+        assert!(!A2UI_EXPRESS_PROMPT_UNSHIP_TRIGGER.is_empty());
+        let releases = af_skill_bundle::registry::reviewed_releases().expect("reviewed skills");
+        for version in ["1.0.0", "1.0.1"] {
+            let skill = releases
+                .iter()
+                .find(|s| s.id == "a2ui-express" && s.release.version == version)
+                .unwrap_or_else(|| panic!("authoring skill {version}"));
+            let instructions = &skill.parsed.instructions_md;
+            if version == "1.0.1" {
+                assert!(!instructions.contains("`regex`"));
+            }
+            assert!(build(instructions).is_empty());
+            let examples: Vec<_> = instructions
+                .split("```text\n")
+                .skip(1)
+                .map(|body| body.split_once("\n```").expect("complete example").0)
+                .collect();
+            assert_eq!(examples.len(), 2, "version={version}");
+            for (source, expected) in examples.into_iter().zip(["ChoicePicker", "TextField"]) {
+                let entries = build(source);
+                assert_eq!(entries.len(), 1, "version={version}");
+                let wire = &entries[0]["a2ui"];
+                assert!(
+                    wire["components"]
+                        .as_array()
+                        .expect("compiled components")
+                        .iter()
+                        .any(|node| node["component"] == expected),
+                    "version={version} expected={expected}"
+                );
+                let replay = validate_stored_record(
+                    wire,
+                    &A2UiCompileOptions::for_untrusted_model("skill-replay"),
+                )
+                .expect("valid stored record");
+                assert_eq!(replay.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
+                assert!(!replay.auto_dispatch_actions);
+            }
         }
     }
 
@@ -3016,7 +3019,15 @@ root = Card(Column([
         let cb_blocks = build(checkbox_only_form);
         assert_eq!(cb_blocks.len(), 1);
         assert_eq!(cb_blocks[0]["block"]["kind"], "form");
-        assert!(cb_blocks[0].get("a2ui").is_none());
+        assert_eq!(cb_blocks[0]["a2ui"]["surfaceId"], "session-form");
+        assert_eq!(cb_blocks[0]["a2ui"]["catalogId"], A2UI_CATALOG_ID);
+        assert!(
+            cb_blocks[0]["a2ui"]["components"]
+                .as_array()
+                .expect("components")
+                .iter()
+                .any(|c| c["component"] == "CheckBox")
+        );
 
         let non_decision_doc = concat!(
             "```a2ui\n",

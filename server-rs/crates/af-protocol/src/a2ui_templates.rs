@@ -517,7 +517,7 @@ fn build_form_field_express(
     field: &Map<String, Value>,
     field_id: &str,
     max_literal_bytes: &mut usize,
-) -> (String, String, bool) {
+) -> (String, String) {
     let label = non_empty_str(field, "label").unwrap_or(field_id);
     *max_literal_bytes = (*max_literal_bytes).max(label.len()).max(field_id.len());
     let comp_var = format!("af_field_{index}");
@@ -531,7 +531,6 @@ fn build_form_field_express(
                 express_string(label),
                 express_string(field_id)
             ),
-            false,
         )
     } else {
         let default_val = field_default_string(field);
@@ -565,7 +564,6 @@ fn build_form_field_express(
                 express_string(label),
                 extra_args.join(", ")
             ),
-            true,
         )
     }
 }
@@ -592,7 +590,6 @@ pub fn compile_form_a2ui_express(
     let mut col_children = Vec::new();
     let mut declarations = Vec::new();
     let mut event_entries = Vec::new();
-    let mut text_field_count = 0usize;
     let mut max_literal_bytes = title.len().max(submit_label.len());
     let mut all_wire_safe_ids = true;
 
@@ -638,11 +635,8 @@ pub fn compile_form_a2ui_express(
         aliases.insert(comp_var.clone(), field_id.to_string());
         col_children.push(comp_var);
         event_entries.push(format!("{}: $/fields/{data_key}", express_string(field_id)));
-        let (data_line, decl_line, is_text_field) =
+        let (data_line, decl_line) =
             build_form_field_express(index, field, field_id, &mut max_literal_bytes);
-        if is_text_field {
-            text_field_count += 1;
-        }
         data_lines.push(data_line);
         declarations.push(decl_line);
     }
@@ -673,7 +667,7 @@ pub fn compile_form_a2ui_express(
         max_literal_bytes,
     };
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
-    let emit_surface = text_field_count > 0 && !has_id_collision && all_wire_safe_ids;
+    let emit_surface = !has_id_collision && all_wire_safe_ids;
     compile_or_validate_full_surface(&generated, &options, &aliases, emit_surface)
 }
 
@@ -1557,8 +1551,28 @@ mod tests {
                 "fields": [{ "id": "agree", "label": "동의", "type": "checkbox" }]
             }),
         )
-        .expect("checkbox-only form validates");
-        assert!(checkbox_only_form.is_none());
+        .expect("checkbox-only form compiles")
+        .expect("checkbox-only form surface");
+        assert_eq!(checkbox_only_form["surfaceId"], "form-cb-only");
+        assert_eq!(checkbox_only_form["catalogId"], A2UI_CATALOG_ID);
+        let cb_node = checkbox_only_form["components"]
+            .as_array()
+            .expect("components")
+            .iter()
+            .find(|c| c["component"] == "CheckBox")
+            .expect("CheckBox component");
+        assert_eq!(cb_node["id"], "agree");
+        assert_eq!(cb_node["value"], json!({ "@path": "/fields/field0" }));
+        let cb_replayed = validate_stored_record(
+            &checkbox_only_form,
+            &A2UiCompileOptions::for_untrusted_model("form-cb-only"),
+        )
+        .expect("checkbox-only form replays");
+        assert_eq!(
+            cb_replayed.surface.replay_mode,
+            A2UiReplayMode::ReadOnlyReplay
+        );
+        assert!(!cb_replayed.auto_dispatch_actions);
 
         let large_benign_form = compile_form_a2ui_express(
             "form-130",
