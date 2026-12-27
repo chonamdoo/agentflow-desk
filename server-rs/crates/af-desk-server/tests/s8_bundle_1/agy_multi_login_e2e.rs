@@ -1914,3 +1914,67 @@ async fn real_server_same_identity_relogin_resumes_unvisited_sessions() {
     assert_eq!(fixture_retry.take_session_calls(), ["resume conv-1"]);
     server.shutdown();
 }
+
+#[tokio::test]
+async fn real_server_restart_auth_failure_before_any_visit_resumes_on_same_identity_relogin() {
+    let fixture = LoginFixture::new("restart-case-a");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let session = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_logged_in(false);
+    fixture.take_session_calls();
+    let failed = send_chat(port, &session, "logged out right after restart", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let resumed = send_chat(port, &session, "same account after relogin", 3).await;
+    assert_eq!(resumed["turns"][2]["status"], "completed", "{resumed}");
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn real_server_cross_account_unvisited_session_never_resumes_under_other_identity() {
+    let fixture = LoginFixture::new("cross-acct-unvisited");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let chat_a = fixture.open_chat(port, &project).await;
+
+    fixture.set_identity(Some("acct-beta"));
+    let chat_b = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    send_chat(port, &chat_a, "warm alpha only", 2).await;
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+
+    fixture.set_logged_in(false);
+    let failed = send_chat(port, &chat_a, "alpha auth failed", 3).await;
+    assert_eq!(failed["turns"][2]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let retried_a = send_chat(port, &chat_a, "alpha relogin", 4).await;
+    assert_eq!(retried_a["turns"][3]["status"], "completed", "{retried_a}");
+    assert_eq!(fixture.take_session_calls(), ["new conv-3", "handoff"]);
+
+    let visited_b = send_chat(port, &chat_b, "unvisited beta under alpha", 2).await;
+    assert_eq!(visited_b["turns"][1]["status"], "completed", "{visited_b}");
+    let calls_b = fixture.take_session_calls();
+    assert!(
+        !calls_b.iter().any(|call| call == "resume conv-2"),
+        "beta session must never resume under alpha: {calls_b:?}"
+    );
+    assert_eq!(calls_b.first().map(String::as_str), Some("new conv-4"));
+    server.shutdown();
+}

@@ -79,11 +79,6 @@ pub(crate) fn process_agy_auth_records() -> &'static AgyProvenanceUsageCache {
     GLOBAL_AGY_QUOTA_CACHE.provenance()
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn global_agy_acp_session_tracker() -> &'static crate::agy_account::AgyAcpSessionTracker {
-    process_agy_auth_records().acp_sessions()
-}
-
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpPermission {

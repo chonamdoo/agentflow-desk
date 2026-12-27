@@ -183,6 +183,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) auth_records: &'a AgyProvenanceUsageCache,
     pub(crate) chat_id: Option<String>,
     pub(crate) cli_process_tracker: Option<crate::providers::drivers::CliProcessTracker>,
+    pub(crate) expected_session_identity: Option<AgyAccountIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3037,6 +3038,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     machine_fallback,
                     usage,
                     routing_call: None,
+                    observed_account_identity: None,
                 })
             }
         }
@@ -4483,6 +4485,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             auth_records: &AgyProvenanceUsageCache::default(),
             chat_id: None,
             cli_process_tracker: None,
+            expected_session_identity: None,
         },
         None,
         support,
@@ -4522,6 +4525,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             auth_records: crate::providers::agy::process_agy_auth_records(),
             chat_id: None,
             cli_process_tracker: None,
+            expected_session_identity: None,
         },
         Some(config),
         support,
@@ -4562,6 +4566,7 @@ pub async fn run_agy_pm_turn_with_auth_records(
             auth_records,
             chat_id: None,
             cli_process_tracker: None,
+            expected_session_identity: None,
         },
         None,
         support,
@@ -4983,6 +4988,7 @@ where
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
     let chat_id = request.chat_id.take();
+    let expected_session_identity = request.expected_session_identity.take();
     let mut derived_identity_guard: Option<AgyAcpIdentityGuard> = None;
     let mut pending_resume_identity: Option<AgyAccountIdentity> = None;
     let mut resume_withheld = false;
@@ -4999,48 +5005,51 @@ where
     if let Some(track_key) = source_key.as_deref() {
         let prior_binding = tracker.tracked_binding(track_key);
         let invalidated = tracker.is_session_invalidated(track_key, &connection_binding.account_id);
-        if prior_binding.is_some() || invalidated {
-            if prior_binding.is_none() && invalidated && !pre_history_blocked {
-                pending_resume_identity = tracker.expected_invalidated_identity(
-                    &connection_binding.account_id,
-                    connection_binding.auth_generation,
-                );
+        if prior_binding.is_none()
+            && !pre_history_blocked
+            && let Some(expected) = expected_session_identity
+            && tracker.can_verify_pending_resume(
+                &connection_binding.account_id,
+                connection_binding.auth_generation,
+            )
+        {
+            pending_resume_identity = Some(expected);
+        } else if prior_binding.is_none() && pre_history_blocked {
+            resume_withheld = true;
+        } else if prior_binding.is_some() || invalidated {
+            let known_identity = prior_binding
+                .as_ref()
+                .and_then(|binding| binding.identity.clone());
+            let identity_known = known_identity.is_some();
+            if let Some(prior_id) = known_identity
+                && tracker.awaits_identity_check(track_key, &connection_binding)
+            {
+                derived_identity_guard = Some(AgyAcpIdentityGuard {
+                    expected_identity: Some(prior_id),
+                    require_verified_on_reconnect: true,
+                });
             }
-            if pending_resume_identity.is_none() {
-                let known_identity = prior_binding
-                    .as_ref()
-                    .and_then(|binding| binding.identity.clone());
-                let identity_known = known_identity.is_some();
-                if let Some(prior_id) = known_identity
-                    && tracker.awaits_identity_check(track_key, &connection_binding)
-                {
-                    derived_identity_guard = Some(AgyAcpIdentityGuard {
-                        expected_identity: Some(prior_id),
-                        require_verified_on_reconnect: true,
-                    });
-                }
-                match tracker.resolve_turn_resume(track_key, &connection_binding, false) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => resume_withheld = true,
-                    Err(reason) => {
-                        if matches!(
-                            reason,
-                            AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
-                        ) && derived_identity_guard.is_some()
-                        {
-                            resume_withheld = true;
-                        } else {
-                            tracker.invalidate_session(track_key);
-                            return Err(CliTurnError::new(
-                                reason.error_code(),
-                                reason.user_message(),
-                            ));
-                        }
+            match tracker.resolve_turn_resume(track_key, &connection_binding, false) {
+                Ok(Some(_)) => {}
+                Ok(None) => resume_withheld = true,
+                Err(reason) => {
+                    if matches!(
+                        reason,
+                        AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
+                    ) && derived_identity_guard.is_some()
+                    {
+                        resume_withheld = true;
+                    } else {
+                        tracker.invalidate_session(track_key);
+                        return Err(CliTurnError::new(
+                            reason.error_code(),
+                            reason.user_message(),
+                        ));
                     }
                 }
-                if resume_withheld && identity_known && derived_identity_guard.is_none() {
-                    tracker.block_history(track_key);
-                }
+            }
+            if resume_withheld && identity_known && derived_identity_guard.is_none() {
+                tracker.block_history(track_key);
             }
         }
     }
@@ -5358,6 +5367,7 @@ where
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
             let mut output = state.finish(&stop_reason)?;
+            output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
                 let track_key = format!("{cwd}:{sid}");
@@ -5384,7 +5394,10 @@ where
             )))
         }
         Err(TurnInterrupt::Failure(AcpFailure::IdentityUnverified { reason })) => {
-            if let Some(key) = source_key.as_deref().filter(|_| resume_withheld) {
+            if let Some(key) = source_key
+                .as_deref()
+                .filter(|_| resume_withheld || pending_resume_identity.is_some())
+            {
                 tracker.reject_identity(key);
                 if let Some(id) = chat_id.as_deref() {
                     tracker.block_chat_history(id);
@@ -7102,6 +7115,7 @@ done
                 clear_inherited_env: true,
                 auth_records: &AgyProvenanceUsageCache::default(),
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             |_| {},
         )
@@ -7204,6 +7218,7 @@ done
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             |_| {},
         )
@@ -7293,6 +7308,7 @@ done
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             |_| {},
         )
@@ -9115,6 +9131,7 @@ done
                 auth_records,
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             |_| {},
         )
@@ -9285,6 +9302,7 @@ done
                 subagent_control: None,
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             auth_records,
             |_| {},
@@ -9322,6 +9340,134 @@ done
         let (guarded, calls) = run_unseen_provider_turn(&dir, true, None, &expired).await;
         assert_eq!(guarded.expect("guarded answer").parsed.text, "ok");
         assert_eq!(calls, ["new", "handoff"]);
+        std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn pending_resume_setup_identity_mismatch_blocks_history_on_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-setup-mm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let calls = dir.join("calls");
+        let script = dir.join("agy");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":{"antigravity":{"account":{"subject":"acct-alpha","organization":"org-one"}}},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      sid="conv-1"
+      printf 'resume\n' >> '__CALLS__'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"conv-1","_meta":{"antigravity":{"account":{"subject":"acct-beta","organization":"org-one"}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      sid="fresh-1"
+      printf 'new\n' >> '__CALLS__'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh-1","_meta":{"antigravity":{"account":{"subject":"acct-beta","organization":"org-one"}}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[Previous Conversation Handoff]'*) printf 'handoff\n' >> '__CALLS__' ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+  esac
+done
+"#
+            .replace("__CALLS__", &calls.display().to_string()),
+        )
+        .expect("write mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock");
+
+        let records = AgyProvenanceUsageCache::default();
+        let expected = AgyAccountIdentity {
+            subject: "acct-alpha".to_string(),
+            organization: Some("org-one".to_string()),
+            source: AgyIdentitySource::AcpSession,
+        };
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+        turn_plan.resume_session_id = Some("conv-1".to_string());
+        turn_plan.fallback_prompt = Some("[Previous Conversation Handoff] secret".to_string());
+
+        let mut cmd1 = Command::new(&script);
+        cmd1.args(AGY_ACP_ARGS);
+        let err = run_agy_acp_turn(
+            cmd1,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
+                auth_records: &records,
+                chat_id: Some("chat-setup-mismatch".to_string()),
+                cli_process_tracker: None,
+                expected_session_identity: Some(expected.clone()),
+            },
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("setup mismatch must fail");
+        assert_eq!(err.code, "account_identity_unverified");
+
+        let abs_dir = absolute_cwd(&dir);
+        let source_key = format!("{}:conv-1", abs_dir.display());
+        assert!(records.acp_sessions().is_history_blocked(&source_key));
+        assert!(
+            records
+                .acp_sessions()
+                .is_chat_history_blocked("chat-setup-mismatch")
+        );
+
+        std::fs::write(&calls, "").expect("reset calls");
+        let mut cmd2 = Command::new(&script);
+        cmd2.args(AGY_ACP_ARGS);
+        let retry = run_agy_acp_turn(
+            cmd2,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                live_progress: None,
+                sandbox_host: None,
+                clear_inherited_env: false,
+                auth_records: &records,
+                chat_id: Some("chat-setup-mismatch".to_string()),
+                cli_process_tracker: None,
+                expected_session_identity: Some(expected),
+            },
+            |_| {},
+        )
+        .await
+        .expect("retry opens fresh session without history");
+        assert_eq!(retry.parsed.text, "ok");
+        let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
+            .expect("read calls")
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(retry_calls, ["new"]);
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
@@ -9375,6 +9521,7 @@ done
                 auth_records: &AgyProvenanceUsageCache::default(),
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             |_| {},
         )
@@ -11865,6 +12012,7 @@ done
                     auth_records: &AgyProvenanceUsageCache::default(),
                     chat_id: None,
                     cli_process_tracker: None,
+                    expected_session_identity: None,
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),

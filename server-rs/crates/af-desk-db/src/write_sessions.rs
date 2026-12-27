@@ -5807,6 +5807,106 @@ impl DeskDb {
         })
     }
 
+    pub fn set_agy_session_identity(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        subject: &str,
+        organization: Option<&str>,
+        source: &str,
+    ) -> Result<(), DbError> {
+        let token = resume_token.trim();
+        let subject = subject.trim();
+        let source = source.trim();
+        if token.is_empty() || subject.is_empty() || source.is_empty() {
+            return Ok(());
+        }
+        let key = format!("agy_session_identity:{session_id}");
+        let org = organization
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let payload = json!({
+            "resumeToken": token,
+            "subject": subject,
+            "organization": org,
+            "source": source,
+        })
+        .to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, payload, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn clear_agy_session_identity(&self, session_id: &str) -> Result<(), DbError> {
+        let key = format!("agy_session_identity:{session_id}");
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn get_agy_session_identity(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+    ) -> Result<Option<(String, Option<String>, String)>, DbError> {
+        let token = resume_token.trim();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let key = format!("agy_session_identity:{session_id}");
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(val) = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v.get("resumeToken").and_then(Value::as_str) == Some(token))
+            else {
+                return Ok(None);
+            };
+            let Some(subject) = val
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                return Ok(None);
+            };
+            let organization = val
+                .get("organization")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let source = val
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("acp_session")
+                .to_string();
+            Ok(Some((subject, organization, source)))
+        })
+    }
+
     /// Returns the account binding recorded for `session_id`'s current `resume_token` (`Some(account_id_opt)` when known, `None` when unknown).
     pub fn get_session_resume_account_id(
         &self,

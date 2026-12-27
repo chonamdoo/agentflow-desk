@@ -7496,6 +7496,32 @@ async fn run_gated_session_turn_attempt(
         tool_calls,
         live_subagent_control,
     );
+    let expected_session_identity = match transport {
+        TurnTransport::AcpSession { plan, .. } => {
+            if let Some(resume_tok) = plan.resume_session_id.as_deref() {
+                let sid = ctx.session_id.to_string();
+                let tok = resume_tok.to_string();
+                run_db(ctx.db, move |d| d.get_agy_session_identity(&sid, &tok))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(
+                        |(subject, organization, source)| crate::agy_account::AgyAccountIdentity {
+                            subject,
+                            organization,
+                            source: match source.as_str() {
+                                "cli_status" => crate::agy_account::AgyIdentitySource::CliStatus,
+                                "none" => crate::agy_account::AgyIdentitySource::None,
+                                _ => crate::agy_account::AgyIdentitySource::AcpSession,
+                            },
+                        },
+                    )
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -7515,6 +7541,7 @@ async fn run_gated_session_turn_attempt(
                     ctx.session_id.to_string(),
                     ctx.turn_id.to_string(),
                 )),
+                expected_session_identity,
             },
             |signal| {
                 if let Some(recorder) = ctx.first_output {
@@ -11413,6 +11440,7 @@ pub fn spawn_session_turn_with_provenance(
                         let exp_provider = session.provider.clone();
                         let exp_account = session.account_id.clone();
                         let resolved_acct = resolved_account_id.clone();
+                        let observed_agy_id = output.observed_account_identity.clone();
                         let focus_delivery = observed_compact_focus_gen.map_or(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
@@ -11433,6 +11461,24 @@ pub fn spawn_session_turn_with_provenance(
                                     &tok_owned,
                                     resolved_acct.as_deref(),
                                 )?;
+                                if let Some(ref identity) = observed_agy_id {
+                                    let source = match identity.source {
+                                        crate::agy_account::AgyIdentitySource::None => "none",
+                                        crate::agy_account::AgyIdentitySource::AcpSession => {
+                                            "acp_session"
+                                        }
+                                        crate::agy_account::AgyIdentitySource::CliStatus => {
+                                            "cli_status"
+                                        }
+                                    };
+                                    d.set_agy_session_identity(
+                                        &sid_tok,
+                                        &tok_owned,
+                                        &identity.subject,
+                                        identity.organization.as_deref(),
+                                        source,
+                                    )?;
+                                }
                             }
                             Ok(())
                         })
@@ -11478,6 +11524,7 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 } else {
+                    let observed_agy_id = output.observed_account_identity.clone();
                     let persisted_resume_token = if has_one_shot_quotes {
                         None
                     } else {
@@ -11613,6 +11660,7 @@ pub fn spawn_session_turn_with_provenance(
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
                                 if clear_stale_resume {
                                     let _ = d.clear_session_resume_token(&sid)?;
+                                    d.clear_agy_session_identity(&sid)?;
                                 }
                                 if !downgraded {
                                     clear_account_rate_limit(
@@ -11698,6 +11746,26 @@ pub fn spawn_session_turn_with_provenance(
                                             &tok,
                                             resolved_acct.as_deref(),
                                         )?;
+                                        if let Some(ref identity) = observed_agy_id {
+                                            let source = match identity.source {
+                                                crate::agy_account::AgyIdentitySource::None => {
+                                                    "none"
+                                                }
+                                                crate::agy_account::AgyIdentitySource::AcpSession => {
+                                                    "acp_session"
+                                                }
+                                                crate::agy_account::AgyIdentitySource::CliStatus => {
+                                                    "cli_status"
+                                                }
+                                            };
+                                            d.set_agy_session_identity(
+                                                &sid_anchor,
+                                                &tok,
+                                                &identity.subject,
+                                                identity.organization.as_deref(),
+                                                source,
+                                            )?;
+                                        }
                                     }
                                     Ok(())
                                 })
@@ -13568,6 +13636,7 @@ done
                 subagent_control: None,
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             move |signal| signal_sink.lock().expect("signals").push(signal),
@@ -13706,6 +13775,7 @@ done
                 subagent_control: None,
                 chat_id: None,
                 cli_process_tracker: None,
+                expected_session_identity: None,
             },
             &crate::providers::agy_usage_probe::AgyProvenanceUsageCache::default(),
             |_| {},
