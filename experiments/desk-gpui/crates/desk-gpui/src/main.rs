@@ -23,7 +23,7 @@ pub(crate) mod bot_subagent_save;
 pub(crate) mod bots_pane;
 pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
-pub(crate) mod cloud_targets;
+pub mod cloud_targets;
 pub(crate) mod completion_check;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
@@ -76,7 +76,7 @@ pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
 #[cfg(test)]
 mod realtime_sync_regressions;
-pub(crate) mod remote_attach;
+pub mod remote_attach;
 pub(crate) mod reports_pane;
 mod review_outcomes;
 pub(crate) mod room_name_edit;
@@ -3564,6 +3564,7 @@ impl DeskApp {
                             label: "클라우드 호스트".to_string(),
                             destination: unreg_dest.clone(),
                             ssh_key: key_clone.clone(),
+                            ssh_port: None,
                             attach_port: port_val,
                             provider: None,
                             region: None,
