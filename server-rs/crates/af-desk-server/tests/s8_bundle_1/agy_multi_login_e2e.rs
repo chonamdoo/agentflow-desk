@@ -20,13 +20,11 @@ use af_desk_server::agy_account::{
 };
 use af_desk_server::agy_acp::{
     AGY_ACP_ARGS, AcpTurnPlan, AgyAcpErrorCategory, classify_acp_error_category,
-    classify_acp_error_code, extract_acp_non_secret_identity,
+    classify_acp_error_code, extract_acp_non_secret_identity, run_agy_pm_turn_with_auth_records,
     run_agy_pm_turn_with_default_sandbox_and_host,
 };
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::providers::agy::{
-    AgyUsageProvenanceRequest, global_agy_acp_session_tracker, probe_agy_usage_with_provenance,
-};
+use af_desk_server::providers::agy::{AgyUsageProvenanceRequest, probe_agy_usage_with_provenance};
 use af_desk_server::providers::agy_sandbox_profile::{
     AgyPmSandboxHostContext, AgyPmSandboxSupport,
 };
@@ -958,6 +956,7 @@ for line in sys.stdin:
         ),
     );
 
+    let records = AgyProvenanceUsageCache::default();
     let first_plan = minimal_acp_plan(
         "first account turn",
         TurnPermissionPolicy::WorkspaceAutoEdit,
@@ -967,13 +966,14 @@ for line in sys.stdin:
     cmd_first
         .args(AGY_ACP_ARGS)
         .env("AGY_HOME", root.0.join("home-a"));
-    let first_out = run_agy_pm_turn_with_default_sandbox_and_host(
+    let first_out = run_agy_pm_turn_with_auth_records(
         cmd_first,
         &first_plan,
         &ws_dir,
         None,
         false,
         AgyPmSandboxSupport::Supported,
+        &records,
     )
     .await
     .expect("first turn succeeds");
@@ -989,13 +989,14 @@ for line in sys.stdin:
     cmd_switched
         .args(AGY_ACP_ARGS)
         .env("AGY_HOME", root.0.join("home-b"));
-    let switched_out = run_agy_pm_turn_with_default_sandbox_and_host(
+    let switched_out = run_agy_pm_turn_with_auth_records(
         cmd_switched,
         &switched_plan,
         &ws_dir,
         None,
         false,
         AgyPmSandboxSupport::Supported,
+        &records,
     )
     .await
     .expect("switched profile turn opens fresh session");
@@ -1007,7 +1008,9 @@ for line in sys.stdin:
         .collect();
     assert_eq!(methods, vec!["NEW".to_string(), "NEW".to_string()]);
 
-    global_agy_acp_session_tracker().invalidate_account(AGY_HOST_SHARED_CACHE_KEY);
+    records
+        .acp_sessions()
+        .invalidate_account(AGY_HOST_SHARED_CACHE_KEY);
     let mut post_logout_plan = minimal_acp_plan(
         "post disconnect unverified turn",
         TurnPermissionPolicy::WorkspaceAutoEdit,
@@ -1018,13 +1021,14 @@ for line in sys.stdin:
     cmd_post_logout
         .args(AGY_ACP_ARGS)
         .env("AGY_HOME", root.0.join("home-b"));
-    let post_logout_err = run_agy_pm_turn_with_default_sandbox_and_host(
+    let post_logout_err = run_agy_pm_turn_with_auth_records(
         cmd_post_logout,
         &post_logout_plan,
         &ws_dir,
         None,
         false,
         AgyPmSandboxSupport::Supported,
+        &records,
     )
     .await
     .expect_err("unverified reconnect after disconnect must fail closed before spawning CLI");
@@ -1079,6 +1083,7 @@ for line in sys.stdin:
             opened = opened.display(),
         ),
     );
+    let records = AgyProvenanceUsageCache::default();
     let turn = async |provider: SupportedProvider, resume: Option<&str>| {
         let mut plan = minimal_acp_plan(
             "hello",
@@ -1091,13 +1096,14 @@ for line in sys.stdin:
         command
             .args(AGY_ACP_ARGS)
             .env("AGY_HOME", root.0.join("home"));
-        run_agy_pm_turn_with_default_sandbox_and_host(
+        run_agy_pm_turn_with_auth_records(
             command,
             &plan,
             &ws_dir,
             None,
             false,
             AgyPmSandboxSupport::Supported,
+            &records,
         )
         .await
         .map(|output| output.text)
@@ -1490,10 +1496,12 @@ async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_iden
 
         for (chat, turns, fresh) in [(&failing, 3, "conv-4"), (&waiting, 2, "conv-5")] {
             send_chat(port, chat, "after login", turns).await;
-            assert_eq!(
-                fixture.take_session_calls(),
-                [format!("new {fresh}"), "handoff".to_string()]
-            );
+            let expected_calls = if before.is_some() {
+                vec![format!("new {fresh}")]
+            } else {
+                vec![format!("new {fresh}"), "handoff".to_string()]
+            };
+            assert_eq!(fixture.take_session_calls(), expected_calls);
             send_chat(port, chat, "next question", turns + 1).await;
             assert_eq!(fixture.take_session_calls(), [format!("resume {fresh}")]);
         }
@@ -1833,4 +1841,163 @@ exit 1\n",
                 .is_session_invalidated(chat, AGY_HOST_SHARED_CACHE_KEY)
         );
     }
+}
+
+#[tokio::test]
+async fn real_server_same_identity_relogin_resumes_unvisited_sessions() {
+    let fixture = LoginFixture::new("relogin-same");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let unvisited_a = fixture.open_chat(port, &project).await;
+    let unvisited_b = fixture.open_chat(port, &project).await;
+    let failing = fixture.open_chat(port, &project).await;
+    let control = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.take_session_calls();
+    send_chat(port, &control, "warm alpha identity", 2).await;
+    assert_eq!(fixture.take_session_calls(), ["resume conv-4"]);
+
+    fixture.set_logged_in(false);
+    let failed = send_chat(port, &failing, "logged out", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture.set_login_state("broken");
+    fixture.take_session_calls();
+    let broken = send_chat(port, &unvisited_a, "still broken", 2).await;
+    assert_eq!(broken["turns"][1]["status"], "failed");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-beta"));
+    fixture.take_session_calls();
+    let wrong_failing = send_chat(port, &failing, "wrong account retry", 3).await;
+    assert_eq!(wrong_failing["turns"][2]["status"], "completed");
+    assert_eq!(fixture.take_session_calls(), ["new conv-5"]);
+    let wrong_unvisited = send_chat(port, &unvisited_a, "wrong account unvisited", 3).await;
+    assert_eq!(wrong_unvisited["turns"][2]["status"], "completed");
+    assert_eq!(fixture.take_session_calls(), ["new conv-6"]);
+
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let same_unvisited = send_chat(port, &unvisited_b, "same account unvisited", 2).await;
+    assert_eq!(same_unvisited["turns"][1]["status"], "completed");
+    assert_eq!(fixture.take_session_calls(), ["resume conv-2"]);
+    server.shutdown();
+
+    let fixture_retry = LoginFixture::new("relogin-after-retry");
+    fixture_retry.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture_retry.start();
+    let project = fixture_retry.create_project(port).await;
+    let unvisited = fixture_retry.open_chat(port, &project).await;
+    let failing = fixture_retry.open_chat(port, &project).await;
+    let control = fixture_retry.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture_retry.start();
+    fixture_retry.take_session_calls();
+    send_chat(port, &control, "warm alpha identity", 2).await;
+    assert_eq!(fixture_retry.take_session_calls(), ["resume conv-3"]);
+
+    fixture_retry.set_logged_in(false);
+    let failed = send_chat(port, &failing, "logged out", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture_retry.set_logged_in(true);
+    fixture_retry.set_identity(Some("acct-alpha"));
+    fixture_retry.take_session_calls();
+    let retried = send_chat(port, &failing, "same account retry", 3).await;
+    assert_eq!(retried["turns"][2]["status"], "completed");
+    assert_eq!(fixture_retry.take_session_calls(), ["resume conv-2"]);
+
+    let resumed = send_chat(port, &unvisited, "same account unvisited", 2).await;
+    assert_eq!(resumed["turns"][1]["status"], "completed");
+    assert_eq!(fixture_retry.take_session_calls(), ["resume conv-1"]);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn real_server_restart_auth_failure_before_any_visit_resumes_on_same_identity_relogin() {
+    let fixture = LoginFixture::new("restart-case-a");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let session = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_logged_in(false);
+    fixture.take_session_calls();
+    let failed = send_chat(port, &session, "logged out right after restart", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let resumed = send_chat(port, &session, "same account after relogin", 3).await;
+    assert_eq!(resumed["turns"][2]["status"], "completed", "{resumed}");
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn real_server_restart_logged_out_init_without_identity_resumes_on_same_identity_relogin() {
+    let fixture = LoginFixture::new("restart-missing-id");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let session = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_logged_in(false);
+    fixture.set_identity(None);
+    fixture.take_session_calls();
+    let failed = send_chat(port, &session, "logged out with no init identity", 2).await;
+    assert_eq!(failed["turns"][1]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let resumed = send_chat(port, &session, "same account after relogin", 3).await;
+    assert_eq!(resumed["turns"][2]["status"], "completed", "{resumed}");
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn real_server_cross_account_unvisited_session_never_resumes_under_other_identity() {
+    let fixture = LoginFixture::new("cross-acct-unvisited");
+    fixture.set_identity(Some("acct-alpha"));
+    let (port, mut server) = fixture.start();
+    let project = fixture.create_project(port).await;
+    let chat_a = fixture.open_chat(port, &project).await;
+
+    fixture.set_identity(Some("acct-beta"));
+    let chat_b = fixture.open_chat(port, &project).await;
+    server.shutdown();
+
+    let (port, mut server) = fixture.start();
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    send_chat(port, &chat_a, "warm alpha only", 2).await;
+    assert_eq!(fixture.take_session_calls(), ["resume conv-1"]);
+
+    fixture.set_logged_in(false);
+    let failed = send_chat(port, &chat_a, "alpha auth failed", 3).await;
+    assert_eq!(failed["turns"][2]["error"]["code"], "auth_required");
+
+    fixture.set_logged_in(true);
+    fixture.set_identity(Some("acct-alpha"));
+    fixture.take_session_calls();
+    let retried_a = send_chat(port, &chat_a, "alpha relogin", 4).await;
+    assert_eq!(retried_a["turns"][3]["status"], "completed", "{retried_a}");
+    assert_eq!(fixture.take_session_calls(), ["new conv-3", "handoff"]);
+
+    let visited_b = send_chat(port, &chat_b, "unvisited beta under alpha", 2).await;
+    assert_eq!(visited_b["turns"][1]["status"], "completed", "{visited_b}");
+    let calls_b = fixture.take_session_calls();
+    assert_eq!(calls_b, ["new conv-4"]);
+    server.shutdown();
 }

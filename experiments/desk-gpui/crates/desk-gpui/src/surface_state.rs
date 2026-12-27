@@ -190,6 +190,11 @@ impl Default for Model12Mutants {
     }
 }
 
+use desk_ui_kit::nara::{
+    HostAlertSnoozeStore, HostPressureKind, HostResourceNotice, HostResourcesSnapshot,
+    host_resource_notice_copy_for_device,
+};
+
 /// Pure Model 12 screen state machine and host-mode gatekeeper (zero GPUI dependencies).
 #[derive(Debug, Clone)]
 pub struct SurfaceState {
@@ -198,6 +203,9 @@ pub struct SurfaceState {
     pub abort_entries: HashMap<String, PinnedAbortEntry>,
     pub connection: ConnectionHealth,
     pub host_mode: HostModeState,
+    pub host_resources: Option<HostResourcesSnapshot>,
+    pub host_alert_snooze: HostAlertSnoozeStore,
+    pub host_alert_menu_open: bool,
     pub deadline_ms: u64,
     #[cfg(test)]
     mutants: Model12Mutants,
@@ -211,6 +219,9 @@ impl Default for SurfaceState {
             abort_entries: HashMap::new(),
             connection: ConnectionHealth::default(),
             host_mode: HostModeState::default(),
+            host_resources: None,
+            host_alert_snooze: HostAlertSnoozeStore::default(),
+            host_alert_menu_open: false,
             deadline_ms: DEFAULT_ABORT_REQUEST_DEADLINE_MS,
             #[cfg(test)]
             mutants: Model12Mutants::default(),
@@ -218,7 +229,121 @@ impl Default for SurfaceState {
     }
 }
 
+pub fn convert_protocol_host_resources(
+    snapshot: desk_protocol::HostResourcesSnapshot,
+) -> HostResourcesSnapshot {
+    let pressure_kind = snapshot.pressure_kind.map(|kind| match kind {
+        desk_protocol::HostPressureKind::Cpu => HostPressureKind::Cpu,
+        desk_protocol::HostPressureKind::Memory => HostPressureKind::Memory,
+        desk_protocol::HostPressureKind::Disk => HostPressureKind::Disk,
+    });
+    HostResourcesSnapshot {
+        host_name: snapshot.host_name,
+        cpu_busy_ratio: snapshot.cpu_busy_ratio.map(|ratio| ratio as f32),
+        overloaded: snapshot.overloaded,
+        pressure_kind,
+        memory_total_bytes: snapshot.memory_total_bytes,
+        memory_used_bytes: snapshot.memory_used_bytes,
+        disk_free_bytes: snapshot.disk_free_bytes,
+        disk_low: snapshot.disk_low,
+        waiting_tasks_count: Some(u64::from(snapshot.waiting_tasks_count)),
+    }
+}
+
 impl SurfaceState {
+    pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
+        if !self.connection.connected {
+            return;
+        }
+        let Some(snap) = self.host_resources.as_ref() else {
+            return;
+        };
+        let kind = snap.pressure_kind.or(if snap.disk_low {
+            Some(HostPressureKind::Disk)
+        } else if snap.overloaded {
+            Some(HostPressureKind::Cpu)
+        } else {
+            None
+        });
+        self.host_alert_snooze
+            .observe(device_id, kind, snap.disk_low, now_ms);
+    }
+
+    pub fn set_host_resources(
+        &mut self,
+        device_id: &str,
+        snapshot: Option<HostResourcesSnapshot>,
+        now_ms: i64,
+    ) {
+        self.host_resources = snapshot;
+        if self.host_resources.is_none() {
+            self.host_alert_menu_open = false;
+        }
+        self.observe_host_resources(device_id, now_ms);
+    }
+
+    pub fn host_alert_expiry_delay_ms(&self, device_id: &str, now_ms: i64) -> Option<u64> {
+        self.host_alert_snooze
+            .one_hour_expiry_delay_ms(device_id, now_ms)
+    }
+
+    pub fn snooze_host_alert_until_clear(&mut self, device_id: &str) -> bool {
+        let Some(snap) = self.host_resources.as_ref() else {
+            return false;
+        };
+        if snap.disk_low {
+            return false;
+        }
+        let Some(kind) = snap
+            .pressure_kind
+            .or_else(|| snap.overloaded.then_some(HostPressureKind::Cpu))
+        else {
+            return false;
+        };
+        let hidden = self.host_alert_snooze.snooze_until_clear(device_id, kind);
+        if hidden {
+            self.host_alert_menu_open = false;
+        }
+        hidden
+    }
+
+    pub fn snooze_host_alert_for_hour(&mut self, device_id: &str, now_ms: i64) -> bool {
+        let Some(snap) = self.host_resources.as_ref() else {
+            return false;
+        };
+        if snap.disk_low {
+            return false;
+        }
+        let Some(kind) = snap
+            .pressure_kind
+            .or_else(|| snap.overloaded.then_some(HostPressureKind::Cpu))
+        else {
+            return false;
+        };
+        let hidden = self
+            .host_alert_snooze
+            .snooze_for_hour(device_id, kind, now_ms);
+        if hidden {
+            self.host_alert_menu_open = false;
+        }
+        hidden
+    }
+
+    pub fn visible_host_resource_notice(
+        &self,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Option<HostResourceNotice> {
+        let snap = self.host_resources.as_ref()?;
+        host_resource_notice_copy_for_device(
+            snap,
+            self.connection.connected,
+            device_id,
+            &self.host_alert_snooze,
+            now_ms,
+        )
+    }
+
     #[cfg(test)]
     pub fn with_mutants(mutants: Model12Mutants) -> Self {
         Self {
@@ -480,6 +605,9 @@ impl SurfaceState {
         if self.connection.consecutive_missed_heartbeats >= DISCONNECT_MISSED_HEARTBEATS_THRESHOLD {
             self.connection.connected = false;
             self.connection.disconnect_reason = Some("heartbeat timeout".to_string());
+            self.host_resources = None;
+            self.host_alert_menu_open = false;
+            self.host_alert_snooze.reset_calm_window();
             self.demote_pending_durability_on_disconnect();
         }
     }
@@ -489,6 +617,9 @@ impl SurfaceState {
         self.connection.connected = false;
         self.connection.disconnect_reason = Some(reason.into());
         self.host_mode.resume_in_flight = false;
+        self.host_resources = None;
+        self.host_alert_menu_open = false;
+        self.host_alert_snooze.reset_calm_window();
         self.demote_pending_durability_on_disconnect();
     }
 
@@ -1158,6 +1289,112 @@ mod tests {
         assert_eq!(
             s.connection.disconnect_banner_text().as_deref(),
             Some("연결 끊김 — 09:41:12 기준")
+        );
+    }
+
+    #[test]
+    fn surface_state_host_pressure_snooze_forbids_disk_low_and_reshows_on_kind_change() {
+        let mut s = SurfaceState::default();
+        let cpu = HostResourcesSnapshot {
+            host_name: Some("작업실".into()),
+            cpu_busy_ratio: Some(0.95),
+            overloaded: true,
+            pressure_kind: Some(HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: Some(2),
+        };
+        s.set_host_resources("dev-a", Some(cpu.clone()), 1_000);
+        assert!(s.visible_host_resource_notice("dev-a", 1_000).is_some());
+        assert!(s.snooze_host_alert_for_hour("dev-a", 1_000));
+        assert!(s.visible_host_resource_notice("dev-a", 2_000).is_none());
+        assert!(s.visible_host_resource_notice("dev-b", 2_000).is_some());
+
+        let mem = HostResourcesSnapshot {
+            pressure_kind: Some(HostPressureKind::Memory),
+            memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+            memory_used_bytes: Some(30 * 1024_u64.pow(3)),
+            ..cpu.clone()
+        };
+        s.set_host_resources("dev-a", Some(mem), 3_000);
+        assert!(s.visible_host_resource_notice("dev-a", 3_000).is_some());
+
+        let disk = HostResourcesSnapshot {
+            pressure_kind: Some(HostPressureKind::Disk),
+            disk_low: true,
+            disk_free_bytes: Some(2_000_000_000),
+            ..cpu.clone()
+        };
+        s.set_host_resources("dev-a", Some(disk), 4_000);
+        assert!(!s.snooze_host_alert_until_clear("dev-a"));
+        assert!(!s.snooze_host_alert_for_hour("dev-a", 4_000));
+        assert!(s.visible_host_resource_notice("dev-a", 4_000).is_some());
+
+        let proto = desk_protocol::HostResourcesSnapshot {
+            host_name: Some("작업실".into()),
+            cpu_cores: 8,
+            load_avg_1m: Some(12.0),
+            cpu_busy_ratio: Some(0.95),
+            overloaded: true,
+            pressure_kind: Some(desk_protocol::HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: 3,
+            sampled_at: "2026-12-27T08:00:00Z".into(),
+        };
+        let converted = convert_protocol_host_resources(proto);
+        s.set_host_resources("dev-proto", Some(converted), 10_000);
+        let notice = s
+            .visible_host_resource_notice("dev-proto", 10_000)
+            .expect("converted notice");
+        assert_eq!(notice.kind, HostPressureKind::Cpu);
+        assert!(notice.metrics.contains("CPU 95%"));
+        assert!(s.snooze_host_alert_for_hour("dev-proto", 10_000));
+        assert_eq!(
+            s.host_alert_expiry_delay_ms("dev-proto", 10_000),
+            Some(desk_ui_kit::nara::HOST_ALERT_HOUR_MS as u64)
+        );
+        assert!(
+            s.visible_host_resource_notice("dev-proto", 10_500)
+                .is_none()
+        );
+        let expired_at = 10_000 + desk_ui_kit::nara::HOST_ALERT_HOUR_MS;
+        assert!(
+            s.visible_host_resource_notice("dev-proto", expired_at)
+                .is_some()
+        );
+        s.on_transport_closed("offline");
+        assert!(s.host_resources.is_none());
+        assert!(!s.host_alert_menu_open);
+        assert!(
+            s.visible_host_resource_notice("dev-proto", expired_at)
+                .is_none()
+        );
+
+        let mut offline_snooze = SurfaceState::default();
+        offline_snooze.set_host_resources("dev-off", Some(cpu.clone()), 1_000);
+        assert!(offline_snooze.snooze_host_alert_until_clear("dev-off"));
+        offline_snooze.set_host_resources("dev-off", None, 2_000);
+        offline_snooze
+            .host_alert_snooze
+            .observe("dev-off", None, false, 2_000);
+        offline_snooze.on_heartbeat_missed();
+        offline_snooze.on_heartbeat_missed();
+        assert!(!offline_snooze.connection.connected);
+        assert!(offline_snooze.host_resources.is_none());
+        let after_five_mins = 2_000 + desk_ui_kit::nara::HOST_ALERT_CLEAR_HOLD_MS + 120_000;
+        offline_snooze.observe_host_resources("dev-off", after_five_mins);
+        offline_snooze.on_heartbeat_ok("12:05:00");
+        offline_snooze.set_host_resources("dev-off", Some(cpu), after_five_mins);
+        assert!(
+            offline_snooze
+                .visible_host_resource_notice("dev-off", after_five_mins)
+                .is_none()
         );
     }
 }

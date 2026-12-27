@@ -146,6 +146,7 @@ impl ProviderAdapter for SyntheticAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::BackgroundStale,
             reasoning_effort: false,
+            strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::Unsupported,
         },
         quota_refresh: QuotaRefreshPolicy::NotTracked,

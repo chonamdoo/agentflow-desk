@@ -1,6 +1,6 @@
 # 인라인 시각 보고서 공용 fixture (`v1`)
 
-`CONTRACTS.md` §37 제5~6항과 `ADR-0040`의 B안 계약(`render_report` · `report.v1`)을 서버(S1–S4)와 4개 앱(Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)이 같은 기준으로 검증하는 공용 데이터다.
+`CONTRACTS.md` §37 제9~10항과 `ADR-0040`의 B안 계약(`render_report` · `report.v1`)을 서버(S1–S4)와 4개 앱(Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)이 같은 기준으로 검증하는 공용 데이터다.
 
 ## 파일 목록
 

@@ -1123,11 +1123,14 @@ function targetFile(dir, project, task, head) {
 
 function phase(message) { process.stderr.write(message + '\n') }
 
-function tool(args, folder, env) {
+function tool(args, folder, env, input = undefined) {
   try {
-    return JSON.parse(run(join(binDir, 'af-desk-tools'), ['verify-change', ...args], {
-      env: { ...process.env, ...env, AFDESK_FACTORY_EVIDENCE_DIR: folder }, timeout: 3600000
-    }))
+    const opts = {
+      env: { ...process.env, ...env, AFDESK_FACTORY_EVIDENCE_DIR: folder },
+      timeout: 3600000,
+      ...(input !== undefined ? { input, stdio: ['pipe', 'pipe', 'pipe'] } : {})
+    }
+    return JSON.parse(run(join(binDir, 'af-desk-tools'), ['verify-change', ...args], opts))
   } catch (error) {
     const reason = String(error.stderr ?? '').match(/^verify-change: ([a-z_]+|journey:[\w./-]+)(?: failed|\s*$)/)
     throw new Error(reason?.[1] ?? 'verification_tool_failed')
@@ -1927,8 +1930,29 @@ async function execute(cfg, { action, provider, number, task }, shadowing) {
       return path
     })
 
+    const managedInput = JSON.stringify({
+      schema: 'af-local-review-execution/1',
+      number,
+      project: cfg.project,
+      run: task,
+      round: item.round,
+      head,
+      mergeBase,
+      manifest: item.manifest,
+      generation: item.generation,
+      historyRevision: record.revision,
+      historyDigest: digest(readFileSync(stateFile)),
+      historyPath: stateFile,
+      reviewers: approvedList.map((approval, slot) => ({
+        slot,
+        attempt: item.legacyApproved === true ? 1 : currentResponseForSlot(item, slot).attempt,
+        session: approval.reviewer.session,
+        submissionDigest: digest(readFileSync(files[slot]))
+      }))
+    })
+
     phase('Building and checking regression journeys')
-    const execution = await measure('regression', () => tool(['--round', String(item.round), base, cfg.project, task, ...files], folder, isolation.env))
+    const execution = await measure('regression', () => tool(['--round', String(item.round), '--managed', base, cfg.project, task, ...files], folder, isolation.env, managedInput))
     check(execution.head_sha === head && execution.base_sha === mergeBase && execution.regressions > 0, 'wrong_execution')
     const receipt = readFileSync(targetFile(folder, cfg.project, task, head), 'utf8')
     const { target, regressions, report: reportDigest } = JSON.parse(receipt)

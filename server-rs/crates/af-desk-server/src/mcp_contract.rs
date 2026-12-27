@@ -92,13 +92,14 @@ impl ToolAnnotations {
     }
 }
 
-/// Returns the strict nullable error object schema `{code, message} | null` for unified envelopes.
+/// Returns the strict nullable error object schema `{code, message, missing?} | null` for unified envelopes.
 pub fn envelope_error_schema() -> Value {
     json!({
         "type": ["object", "null"],
         "properties": {
             "code": { "type": "string", "minLength": 1 },
             "message": { "type": "string", "minLength": 1 },
+            "missing": { "type": "string", "minLength": 1 },
         },
         "required": ["code", "message"],
         "additionalProperties": false,
@@ -131,17 +132,31 @@ pub fn ok_envelope(schema_id: &str, data: Value) -> Value {
     })
 }
 
-/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message}, data: null}`.
-pub fn err_envelope(schema_id: &str, code: &str, message: &str) -> Value {
+/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message, missing?}, data: null}`.
+pub fn err_envelope_with_missing(
+    schema_id: &str,
+    code: &str,
+    message: &str,
+    missing: Option<&str>,
+) -> Value {
+    let mut error = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(missing) = missing {
+        error["missing"] = json!(missing);
+    }
     json!({
         "schema": schema_id,
         "ok": false,
-        "error": {
-            "code": code,
-            "message": message,
-        },
+        "error": error,
         "data": Value::Null,
     })
+}
+
+/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message}, data: null}`.
+pub fn err_envelope(schema_id: &str, code: &str, message: &str) -> Value {
+    err_envelope_with_missing(schema_id, code, message, None)
 }
 
 /// Builds a dual-payload MCP `CallToolResult` carrying both `structuredContent` and identical JSON in `content[0].text`.
@@ -159,9 +174,22 @@ pub fn ok_tool_call_result(schema_id: &str, data: Value) -> Value {
     dual_payload_tool_result(ok_envelope(schema_id, data), false)
 }
 
+/// Builds a dual-payload MCP `CallToolResult` (`isError: true`) wrapping a unified error envelope with optional `missing`.
+pub fn err_tool_call_result_with_missing(
+    schema_id: &str,
+    code: &str,
+    message: &str,
+    missing: Option<&str>,
+) -> Value {
+    dual_payload_tool_result(
+        err_envelope_with_missing(schema_id, code, message, missing),
+        true,
+    )
+}
+
 /// Builds a dual-payload MCP `CallToolResult` (`isError: true`) wrapping a unified error envelope.
 pub fn err_tool_call_result(schema_id: &str, code: &str, message: &str) -> Value {
-    dual_payload_tool_result(err_envelope(schema_id, code, message), true)
+    err_tool_call_result_with_missing(schema_id, code, message, None)
 }
 
 /// Validates that a `tools/list` descriptor declares honest 4-hint boolean `annotations`.
@@ -225,7 +253,7 @@ pub fn validate_codemode_tool_descriptor(descriptor: &Value, path: &str) -> Resu
 /// Enforces strict Code Mode meta-schema rules on an `outputSchema`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn validate_codemode_output_schema(schema: &Value, path: &str) -> Result<(), String> {
-    validate_codemode_output_node(schema, path, true)
+    validate_codemode_output_node(schema, path, true, false)
 }
 
 /// Validates a JSON runtime instance against a JSON Schema subset used by MCP tools.
@@ -547,7 +575,23 @@ fn reject_unsupported_schema_keywords(obj: &Map<String, Value>, path: &str) -> R
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
+fn is_optional_envelope_error_missing(
+    is_top_level_error: bool,
+    prop_key: &str,
+    prop_schema: &Value,
+) -> bool {
+    is_top_level_error
+        && prop_key == "missing"
+        && *prop_schema == json!({ "type": "string", "minLength": 1 })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn validate_codemode_output_node(
+    schema: &Value,
+    path: &str,
+    is_root: bool,
+    is_top_level_error: bool,
+) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: schema node must be an object"));
     };
@@ -593,8 +637,10 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
                 ));
             }
         }
-        for prop_key in props.keys() {
-            if !required_set.contains(prop_key.as_str()) {
+        for (prop_key, prop_schema) in props {
+            if !required_set.contains(prop_key.as_str())
+                && !is_optional_envelope_error_missing(is_top_level_error, prop_key, prop_schema)
+            {
                 return Err(format!(
                     "{path}: property '{prop_key}' is missing from required"
                 ));
@@ -605,6 +651,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
                 prop_schema,
                 &format!("{path}.properties.{prop_key}"),
                 false,
+                is_root && prop_key == "error",
             )?;
         }
     }
@@ -613,7 +660,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
         let Some(items_schema) = obj.get("items") else {
             return Err(format!("{path}: array schema must declare items"));
         };
-        validate_codemode_output_node(items_schema, &format!("{path}.items"), false)?;
+        validate_codemode_output_node(items_schema, &format!("{path}.items"), false, false)?;
     }
 
     Ok(())
@@ -689,6 +736,12 @@ pub const INLINE_REPORT_TOKEN_ENV_VAR: &str = "AFDESK_REPORT_TOKEN";
 pub const INLINE_REPORT_MCP_FILE_PREFIX: &str = "afdesk-report-mcp";
 pub const MCP_TOOL_RENDER_REPORT: &str = "render_report";
 pub const INLINE_REPORT_MCP_TOOLS: [&str; 1] = [MCP_TOOL_RENDER_REPORT];
+pub const SIDE_CHAT_DELIVER_MCP_SERVER_NAME: &str = "afdesk_side_chat";
+pub const SIDE_CHAT_DELIVER_TOKEN_ENV_VAR: &str = "AFDESK_SIDE_CHAT_TOKEN";
+pub const SIDE_CHAT_DELIVER_MCP_FILE_PREFIX: &str = "afdesk-side-chat-mcp";
+pub const MCP_TOOL_DELIVER_TO_PARENT: &str = "deliver_to_parent";
+pub const SIDE_CHAT_DELIVER_MCP_TOOLS: [&str; 1] = [MCP_TOOL_DELIVER_TO_PARENT];
+pub const SIDE_CHAT_DELIVER_SCHEMA_ID: &str = "afdesk.side-chat-deliver/1";
 
 #[cfg(test)]
 mod tests {
@@ -738,8 +791,36 @@ mod tests {
             .expect("ok envelope must validate");
 
         let err_res = err_tool_call_result("afdesk.sample/1", "not_found", "item not found");
+        assert!(
+            err_res["structuredContent"]["error"]
+                .as_object()
+                .is_some_and(|err| !err.contains_key("missing")),
+            "{err_res}"
+        );
         validate_tool_call_result_envelope(&err_res, &schema, "err_result")
             .expect("error envelope must validate");
+
+        let err_with_missing = err_tool_call_result_with_missing(
+            "afdesk.sample/1",
+            "unsupported_af_coding_provider",
+            "unsupported",
+            Some("attached"),
+        );
+        assert_eq!(
+            err_with_missing["structuredContent"]["error"]["missing"],
+            "attached"
+        );
+        validate_tool_call_result_envelope(&err_with_missing, &schema, "err_with_missing")
+            .expect("error envelope with missing must validate");
+
+        let mut null_missing = err_res.clone();
+        null_missing["structuredContent"]["error"]["missing"] = Value::Null;
+        null_missing["content"][0]["text"] =
+            Value::String(null_missing["structuredContent"].to_string());
+        assert!(
+            validate_tool_call_result_envelope(&null_missing, &schema, "null_missing").is_err(),
+            "missing: null must be rejected"
+        );
     }
 
     #[test]
@@ -778,6 +859,30 @@ mod tests {
             "additionalProperties": false,
         });
         assert!(validate_codemode_output_schema(&open_nested, "open_nested").is_err());
+
+        let nested_error_missing = envelope_output_schema(
+            "afdesk.nested/1",
+            json!({
+                "type": "object",
+                "properties": {
+                    "error": {
+                        "type": "object",
+                        "properties": {
+                            "code": { "type": "string", "minLength": 1 },
+                            "missing": { "type": "string", "minLength": 1 },
+                        },
+                        "required": ["code"],
+                        "additionalProperties": false,
+                    }
+                },
+                "required": ["error"],
+                "additionalProperties": false,
+            }),
+        );
+        assert!(
+            validate_codemode_output_schema(&nested_error_missing, "nested_error").is_err(),
+            "nested data.error.missing must not be allowed as optional"
+        );
     }
 
     #[test]

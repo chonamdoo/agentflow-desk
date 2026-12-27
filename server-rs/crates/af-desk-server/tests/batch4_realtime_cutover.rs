@@ -575,34 +575,37 @@ async fn recv_pty_handshake_expect_attached(
     (ready, pty_id, pid)
 }
 
-async fn collect_pty_output_until(
+async fn collect_pty_output_until_match(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     stage: &str,
-    needle: &str,
+    target_desc: &str,
     timeout: Duration,
+    mut matched: impl FnMut(&str) -> bool,
 ) -> String {
     let mut acc = String::new();
     let deadline = tokio::time::Instant::now() + timeout;
-    while !acc.contains(needle) {
+    while !matched(&acc) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "stage={stage}: timed out after {timeout:?} waiting for {needle:?} in PTY output: {acc:?}"
+            "stage={stage}: timed out after {timeout:?} waiting for {target_desc} in PTY output: {acc:?}"
         );
         let Some(message) = tokio::time::timeout(remaining, ws.next())
             .await
             .unwrap_or_else(|err| {
                 panic!(
-                    "stage={stage}: pty frame timeout after {timeout:?} waiting for {needle:?}: {err}; output={acc:?}"
+                    "stage={stage}: pty frame timeout after {timeout:?} waiting for {target_desc}: {err}; output={acc:?}"
                 )
             })
         else {
             panic!(
-                    "stage={stage}: pty frame stream ended waiting for {needle:?}; output={acc:?}"
+                "stage={stage}: pty frame stream ended waiting for {target_desc}; output={acc:?}"
             );
         };
         let frame = message.unwrap_or_else(|err| {
-            panic!("stage={stage}: pty frame error waiting for {needle:?}: {err}; output={acc:?}")
+            panic!(
+                "stage={stage}: pty frame error waiting for {target_desc}: {err}; output={acc:?}"
+            )
         });
         let txt = frame.to_text().expect("pty output text");
         assert!(
@@ -616,6 +619,18 @@ async fn collect_pty_output_until(
         acc.push_str(txt);
     }
     acc
+}
+
+async fn collect_pty_output_until(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    stage: &str,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    collect_pty_output_until_match(ws, stage, &format!("{needle:?}"), timeout, |acc| {
+        acc.contains(needle)
+    })
+    .await
 }
 
 async fn wait_for_pty_exited(
@@ -706,6 +721,7 @@ async fn g4_real_interactive_pty_ws_session() {
     let mut cmd =
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear()
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("PATH", path_env)
         .env("HOME", &home_dir)
         .env("SHELL", "/bin/sh")
@@ -790,11 +806,15 @@ async fn g4_real_interactive_pty_ws_session() {
         ))
         .await
         .expect("send stty 1");
-    let size1 = collect_pty_output_until(
+    let size1 = collect_pty_output_until_match(
         &mut pty_ws,
         "initial-stty-size",
-        "24 80",
+        "\"24 80\" followed by shell prompt",
         Duration::from_secs(5),
+        |acc| {
+            acc.split_once("24 80")
+                .is_some_and(|(_, rest)| rest.contains("$ ") || rest.contains("# "))
+        },
     )
     .await;
     assert!(size1.contains("24 80"));

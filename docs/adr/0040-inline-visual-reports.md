@@ -3,7 +3,7 @@
 - **상태**: 채택 (Accepted). D17 S0 계약·ADR·공용 fixture 확정.
 - **날짜**: 2026-12-26
 - **기준 커밋**: `dfe76c5ad3` (`origin/main` 대조)
-- **적용 범위**: `design/SPEC/CONTRACTS.md`(§7.4·§7.6·§26.1·§26.8·§28·§37 제5~6항), `docs/design/nara/PARTS.md`, `design/fixtures/inline-reports/v1/`, 후속 병렬 구현(서버 S1–S4, Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)
+- **적용 범위**: `design/SPEC/CONTRACTS.md`(§7.4·§7.6·§26.1·§26.8·§28·§37 제9~10항; `#3226`으로 구 제5~6항에서 번호 이동), `docs/design/nara/PARTS.md`, `design/fixtures/inline-reports/v1/`, 후속 병렬 구현(서버 S1–S4, Mac M1–M2, Web W1–W3, Android A1–A2, iOS I1–I2)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0013`](0013-provider-adapter-interface-and-registry.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0029`](0029-end-to-end-wiring-gates.md)
 
 **결정 한 줄:** 대화 안의 KPI·비교 막대·진행률·표 보고서는 B안(`render_report` MCP → Rust 검증·비율 계산 → 고정 A2UI Express 템플릿 → `assistant_message.genuiBlocks` `presentation: "report.v1"`)으로 구현한다. 자유 HTML(A안)과 하이브리드(C안)는 채택하지 않는다.
@@ -51,7 +51,7 @@
 6. **기능 표지.** `sessions.inline_reports`를 등록하되(`capabilities.schema == 1`), 같은 실제 서버로 4앱 통합 검증을 통과하기 전까지 기본값은 `disabled`로 둔다.
 7. **검사 구분.** `authority_mimicry`는 제목·권한 표시·동작 모방과 일반 데이터 셀 문구를 구분해 `"확인"` 같은 평범한 데이터 단어로 정상 보고서를 막지 않는다.
 
-상세 스키마·상한·오류 코드 12종·검증 우선순위·보안 불변식은 [`design/SPEC/CONTRACTS.md`](../../design/SPEC/CONTRACTS.md) §37 제5~6항이 정본이다. 화면 규칙은 [`docs/design/nara/PARTS.md`](../design/nara/PARTS.md), 공용 검증 데이터는 [`design/fixtures/inline-reports/v1/README.md`](../../design/fixtures/inline-reports/v1/README.md)에 둔다.
+상세 스키마·상한·오류 코드 12종·검증 우선순위·보안 불변식은 [`design/SPEC/CONTRACTS.md`](../../design/SPEC/CONTRACTS.md) §37 제9~10항이 정본이다. 화면 규칙은 [`docs/design/nara/PARTS.md`](../design/nara/PARTS.md), 공용 검증 데이터는 [`design/fixtures/inline-reports/v1/README.md`](../../design/fixtures/inline-reports/v1/README.md)에 둔다.
 
 ## 4. Class A / Class B 경계와 Unship 조건
 

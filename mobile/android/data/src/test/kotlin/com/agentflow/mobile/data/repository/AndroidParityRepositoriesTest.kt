@@ -325,6 +325,14 @@ class AndroidParityRepositoriesTest {
             assertEquals(42L, receipt.seq)
             assertNull(receipt.turnId)
             assertEquals("idle", receipt.status)
+            assertEquals("{}", server.takeRequest().body.readUtf8())
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"ok":true,"seq":43,"sessionId":"s1","threadId":"t1","turnId":null,"itemId":null,"status":"idle"}""",
+                ),
+            )
+            assertTrue(h.sessionRepo.compactSession(h.host, "s1", "결정 사항만").isSuccess)
+            assertEquals("""{"focus":"결정 사항만"}""", server.takeRequest().body.readUtf8())
         } finally {
             server.shutdown()
         }

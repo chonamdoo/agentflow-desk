@@ -44,9 +44,9 @@ use crate::config::{Config, HostMode};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::AfInvokerPort;
 use crate::factory::github_gh::GhCli;
-use crate::factory::loop_task::{
-    DbInboxPort, FactoryLoopConfig, FactoryPorts, FactorySupervisor, NoopInboxPort,
-};
+#[cfg(any(test, feature = "test-support"))]
+use crate::factory::loop_task::NoopInboxPort;
+use crate::factory::loop_task::{DbInboxPort, FactoryLoopConfig, FactoryPorts, FactorySupervisor};
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
@@ -220,6 +220,7 @@ pub fn parse_test_bot_fixture_ports(raw: &str) -> Result<Vec<u16>, String> {
 }
 
 impl ServerState {
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         if let Some(manager) = &self.qa_browser {
             manager.set_test_binary(bin).await;
@@ -254,6 +255,7 @@ impl ServerState {
         ))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
         if let Some(manager) = &self.live_browser {
             manager.set_test_binary(bin).await;
@@ -334,30 +336,8 @@ impl ServerState {
             .spawn(self.shutdown_tx.subscribe());
     }
 
-    #[cfg(feature = "skills-sync")]
-    pub async fn from_config_with_trust_anchors(
-        config: Config,
-        bound_port: u16,
-        resume_handler: Option<ResumeHandler>,
-        trust_anchors: af_skills_sync::TrustAnchors,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut state = Self::from_config_inner(
-            config,
-            BoundListenAddr {
-                ip: None,
-                port: bound_port,
-            },
-            resume_handler,
-            trust_anchors,
-            FromConfigOptions::default(),
-        )
-        .await?;
-        state.init_af_attach(Some(AfAttachConfig::default()));
-        state.init_factory_supervisor(None);
-        Ok(state)
-    }
-
     /// Initializes `ServerState` with explicit publish credential options (for isolated tests or custom data volume roots).
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn from_config_with_publish_credential(
         config: Config,
         bound_port: u16,
@@ -598,6 +578,7 @@ impl ServerState {
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
                     crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::inline_report_mcp::cleanup_stale_inline_report_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
@@ -806,6 +787,7 @@ impl ServerState {
         let report_mcp_host = local_mcp_active.then(|| {
             Arc::new(crate::report_mcp::ReportMcpHost {
                 realtime: Arc::clone(&batch4_state),
+                data_dir: data_dir.clone(),
                 install_token: auth.token.clone(),
                 version: config.version.clone(),
                 batch3: Default::default(),
@@ -1592,10 +1574,12 @@ impl RunningServer {
         self.state.ui_launch_url()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn ssh_attach_port(&self) -> Option<u16> {
         self.state.ssh_attach.bound_port()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn tailscale_ingress_port(&self) -> Option<u16> {
         self.state.tailscale_serve.active_ingress_port()
     }
@@ -1616,10 +1600,12 @@ impl RunningServer {
         &self.state.executed_startup_steps
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_qa_browser(&self) -> bool {
         self.state.qa_browser.is_some()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn af_attach(&self) -> Option<Arc<AfAttachSupervisor>> {
         self.state.af_attach.clone()
     }
@@ -1864,6 +1850,7 @@ impl RunningServer {
     }
 
     /// Configures an in-process provider CLI binary override for isolated test runs.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_provider_bin(&self, bin: Option<PathBuf>) {
         if let Ok(mut guard) = self.state.batch3_state.env.test_provider_bin.lock() {
             *guard = bin;
@@ -1876,6 +1863,7 @@ impl RunningServer {
     }
 
     /// Configures an in-process tool approval timeout override for isolated test runs.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
         self.state
             .batch3_state
@@ -2029,6 +2017,7 @@ impl RunningServer {
     }
 
     /// Configures the periodic progress heartbeat interval for isolated test runs.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_progress_heartbeat_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self
             .state
@@ -2042,6 +2031,7 @@ impl RunningServer {
     }
 
     /// Overrides reported free disk bytes on the server `DiskGuard` for isolated storage tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_disk_free_bytes(&self, bytes: Option<u64>) {
         self.state
             .batch3_state
@@ -2133,10 +2123,12 @@ impl RunningServer {
         self.state.batch4_state.publish_computed_af_inbox(items);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         self.state.set_test_qa_browser_bin(bin).await;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
         if let Some(manager) = &self.state.live_browser {
             manager.set_test_binary(bin).await;
@@ -2158,10 +2150,12 @@ impl RunningServer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_tailscale_bin(&self, bin: Option<PathBuf>) {
         self.state.tailscale_serve.set_test_binary(bin);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_attach_session_ttl(&self, ttl: Duration) {
         self.state.ssh_attach.set_session_ttl(ttl);
     }
@@ -2171,6 +2165,7 @@ impl RunningServer {
     }
 
     /// Configures isolated setup CLI probe paths and cache TTL for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_setup_probe_env(
         &self,
         env: Option<crate::setup_status::SetupProbeEnv>,
@@ -2260,6 +2255,7 @@ impl RunningServer {
     }
 
     /// Subscribes to realtime events broadcast by the server.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn subscribe_realtime_events(
         &self,
     ) -> tokio::sync::broadcast::Receiver<crate::event_hub::RealtimeEvent> {
@@ -2310,6 +2306,7 @@ pub async fn bind_listener(host: &str, port: u16) -> std::io::Result<TcpListener
     TcpListener::bind((host, port)).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2326,7 +2323,7 @@ pub async fn spawn_server(
     .await
 }
 
-#[cfg(feature = "skills-sync")]
+#[cfg(all(feature = "skills-sync", any(test, feature = "test-support")))]
 pub async fn spawn_server_with_trust_anchors(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2344,6 +2341,7 @@ pub async fn spawn_server_with_trust_anchors(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_attach_config(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2361,6 +2359,7 @@ pub async fn spawn_server_with_attach_config(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_factory_ports(
     config: Config,
     ports: FactoryPorts,
@@ -2379,6 +2378,7 @@ pub async fn spawn_server_with_factory_ports(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_factory_ports_and_db_inbox(
     config: Config,
     github: Arc<dyn crate::factory::ports::GithubPort>,
@@ -2405,6 +2405,7 @@ pub async fn spawn_server_with_factory_ports_and_db_inbox(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_tailscale_bin(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2424,6 +2425,7 @@ pub async fn spawn_server_with_tailscale_bin(
 }
 
 /// Spawns a server with explicit publish credential options.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_publish_credential(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2443,6 +2445,7 @@ pub async fn spawn_server_with_publish_credential(
 }
 
 /// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_with_isolated_discovery(
     config: Config,
     home: PathBuf,
@@ -2484,6 +2487,7 @@ pub async fn spawn_isolated_server_with_attach_config(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn spawn_server_without_af_projector(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2608,6 +2612,7 @@ struct FromConfigOptions {
     test_hooks: FromConfigTestHooks,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct SpawnServerExtras {
     isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
@@ -2619,6 +2624,7 @@ struct SpawnServerExtras {
     test_hooks: FromConfigTestHooks,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn spawn_server_inner(
     config: Config,
     resume_handler: Option<ResumeHandler>,
@@ -2716,14 +2722,6 @@ impl ShutdownSignals {
             let _ = tokio::signal::ctrl_c().await;
         }
     }
-}
-
-pub async fn serve_until_ctrl_c(
-    listener: TcpListener,
-    state: Arc<ServerState>,
-) -> Result<(), std::io::Error> {
-    let signals = ShutdownSignals::register()?;
-    serve_with_signals(listener, state, signals).await
 }
 
 pub async fn serve_with_signals(
@@ -5247,6 +5245,7 @@ async fn dispatch_in_request_scope(
                 realtime: &state.batch4_state,
                 computer_use: &state.computer_use,
                 batch3: &state.batch3_state,
+                data_dir: Some(data_dir.as_path()),
                 install_token: &state.auth.token,
                 version: &state.config.version,
                 csp_host: csp_host_ref,

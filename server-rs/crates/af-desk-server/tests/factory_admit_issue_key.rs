@@ -278,7 +278,7 @@ async fn manual_admit_persists_item_state_and_executes_via_factory_supervisor() 
             AfCallRecord::Start {
                 project_id,
                 request,
-            } if project_id == pid => Some(request),
+            } if project_id == pid => Some(*request),
             _ => None,
         })
         .expect("af.start must be invoked for manually admitted item");
@@ -1113,7 +1113,7 @@ fn start_requests(af: &FakeAf, pid: &str) -> Vec<af_desk_server::factory::ports:
             AfCallRecord::Start {
                 project_id,
                 request,
-            } if project_id == pid => Some(request),
+            } if project_id == pid => Some(*request),
             _ => None,
         })
         .collect()

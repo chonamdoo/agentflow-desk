@@ -5,8 +5,9 @@ use crate::provider_accounts_view::{
 };
 use crate::theme::{ThemePalette, border, component_size, dim, radius, space, type_scale};
 use crate::ui_components::{
-    build_room_hint_tooltip, format_provider_display_name, quota_period_name, render_quota_meter,
-    render_row_between, render_secondary_button, render_wrap_row_between_fit, usage_ring,
+    build_room_hint_tooltip, format_provider_display_name, quota_is_exhausted,
+    quota_meter_color_hex, quota_period_name, render_quota_meter, render_row_between,
+    render_secondary_button, render_wrap_row_between_fit, usage_ring,
 };
 use desk_protocol::ProviderAccountAuthMode;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
@@ -205,7 +206,23 @@ pub(super) fn compact_meter(
     let note = meter
         .primary_window
         .as_ref()
-        .map(|w| format!("{} {amount}", w.window_label_ko))
+        .map(|w| {
+            let period = w.window_label_ko.trim_end_matches(" 남음");
+            let mut parts = vec![if w.remaining_percent.is_some() {
+                format!("{period} {amount} 남음")
+            } else {
+                format!("{period} {amount}")
+            }];
+            if let Some(reset) = w.resets_countdown_ko.as_deref() {
+                parts.push(reset.to_string());
+            } else if let Some(reset) = w.resets_at_short.as_deref() {
+                parts.push(format!("{reset} 초기화"));
+            }
+            if let Some(measured) = w.measured_at_ko.as_deref() {
+                parts.push(measured.to_string());
+            }
+            parts.join(" · ")
+        })
         .or_else(|| meter.status_label_ko.clone())
         .unwrap_or_default();
     div()
@@ -215,11 +232,13 @@ pub(super) fn compact_meter(
         .flex_shrink_0()
         .gap(px(space::S1U))
         .text_size(px(type_scale::XS2))
-        .text_color(rgb(if meter.is_limited {
-            palette.failed
-        } else {
-            palette.fg
-        }))
+        .text_color(rgb(
+            if quota_is_exhausted(meter.remaining_percent, meter.is_limited) {
+                palette.failed
+            } else {
+                palette.fg
+            },
+        ))
         .child(provider_mark(&meter.provider_kind, component_size::ICON_MD))
         .child(amount)
         .tooltip(build_room_hint_tooltip(
@@ -295,13 +314,13 @@ fn account_view(
             .remaining_percent
             .map(|v| format!("{v}% 남음"))
             .unwrap_or_else(|| "미제공".into());
-        let color = if window.is_limited {
-            palette.failed
-        } else if window.is_warning {
-            palette.needs
-        } else {
-            palette.ring
-        };
+        let color = quota_meter_color_hex(window.remaining_percent, window.is_limited, palette);
+        let reset_text = window.resets_countdown_ko.clone().or_else(|| {
+            window
+                .resets_at_short
+                .as_ref()
+                .map(|r| format!("{r} 초기화"))
+        });
         limits = limits.child(
             div()
                 .flex_1()
@@ -321,12 +340,11 @@ fn account_view(
                 .when_some(window.severity_label_ko.clone(), |d, note| {
                     d.child(div().text_color(rgb(color)).child(note))
                 })
-                .when_some(window.resets_at_short.clone(), |d, reset| {
-                    d.child(
-                        div()
-                            .text_color(rgb(palette.fg3))
-                            .child(format!("{reset} 초기화")),
-                    )
+                .when_some(reset_text, |d, reset| {
+                    d.child(div().text_color(rgb(palette.fg3)).child(reset))
+                })
+                .when_some(window.measured_at_ko.clone(), |d, measured| {
+                    d.child(div().text_color(rgb(palette.fg4)).child(measured))
                 }),
         );
     }
@@ -367,18 +385,10 @@ impl Service {
     }
 
     fn ring_color(&self, current: Option<&StatusBarQuotaWindow>, palette: &ThemePalette) -> u32 {
-        let percent = current.and_then(|w| w.remaining_percent);
-        if current.is_some_and(|w| w.is_limited) || percent == Some(0) {
+        if current.is_some_and(|w| quota_is_exhausted(w.remaining_percent, w.is_limited)) {
             palette.failed
-        } else if self
-            .accounts
-            .iter()
-            .flat_map(|a| &a.windows)
-            .any(|w| w.is_warning || w.is_limited)
-        {
-            palette.needs
         } else {
-            palette.ring
+            palette.fg3
         }
     }
 }

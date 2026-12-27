@@ -587,6 +587,78 @@ async fn interrupting_or_archiving_cancels_the_resume_for_every_provider() {
 }
 
 #[tokio::test]
+async fn archiving_a_project_cancels_its_chat_resumes_across_restart() {
+    let desk = Desk::start("limit-proj-archive").await;
+    let project_path = desk.root.join("repo").display().to_string();
+    let created = desk
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "id": "proj-limit", "name": "proj-limit", "path": project_path })),
+        )
+        .await;
+    let project_id = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let reset = in_one_hour();
+    desk.limit_until(Some(reset));
+    let mut chats = Vec::new();
+    for provider in SupportedProvider::ALL {
+        let id = provider.id();
+        let created = desk
+            .call(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": project_id,
+                    "role": "worker",
+                    "provider": id,
+                    "text": "long task",
+                    "cwd": project_path
+                })),
+            )
+            .await;
+        let sid = created["sessionId"].as_str().expect("sid").to_string();
+        let detail = desk.limited(&sid).await;
+        assert_eq!(
+            time(&detail["turns"][0]["error"]["resetsAt"]),
+            reset,
+            "{id}"
+        );
+        assert_eq!(
+            detail["session"]["limitResume"]["state"], "scheduled",
+            "{id}"
+        );
+        chats.push((id, sid));
+    }
+
+    desk.call(Method::DELETE, &format!("/api/projects/{project_id}"), None)
+        .await;
+
+    let desk = desk.restart(HostMode::Normal).await;
+    desk.db()
+        .restore_registered_project(&project_id)
+        .expect("restore project");
+    assert!(
+        desk.db()
+            .get_project(&project_id)
+            .expect("project")
+            .archived_at
+            .is_none()
+    );
+    desk.install_cli();
+    desk.lift_limit();
+    desk.make_all_due();
+    let checks: Vec<(&str, &str, &str)> = chats
+        .iter()
+        .map(|(id, sid)| (sid.as_str(), "stopped", *id))
+        .collect();
+    desk.assert_none_resume(&checks).await;
+    desk.stop().await;
+}
+
+#[tokio::test]
 async fn a_message_from_a_person_replaces_the_resume_for_every_provider() {
     futures_util::future::join_all(
         SupportedProvider::ALL

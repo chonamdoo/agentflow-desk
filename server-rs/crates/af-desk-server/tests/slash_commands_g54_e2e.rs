@@ -445,6 +445,32 @@ async fn home_commands_skill_pinning_and_side_chat_work_end_to_end() {
         full_log.contains("g54 fake claude reply"),
         "side chat context must include parent assistant reply: {full_log}"
     );
+    assert!(
+        full_log.contains("mcp__afdesk_side_chat__deliver_to_parent"),
+        "side chat turn must attach deliver_to_parent MCP tool: {full_log}"
+    );
+
+    let (mcp_deny_st, mcp_deny_json) = harness
+        .request(
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "host token must be denied" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(mcp_deny_st, StatusCode::OK, "POST /mcp: {mcp_deny_json}");
+    assert_eq!(
+        mcp_deny_json["result"]["structuredContent"]["error"]["code"],
+        "mcp_tool_not_allowed_for_scope",
+        "install token must not invoke deliver_to_parent: {mcp_deny_json}"
+    );
 
     let (cmd_sess_st, cmd_sess_json) = harness
         .request(

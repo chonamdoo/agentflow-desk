@@ -100,6 +100,7 @@ import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
 import com.agentflow.mobile.ui.components.HostConnectionLine
 import com.agentflow.mobile.ui.components.HostResourcesFormatter
 import com.agentflow.mobile.ui.components.HostResourcesUiState
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.SideChatSheet
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.hidesScrollToEnd
@@ -316,6 +317,8 @@ fun ProjectSessionScreen(
     val showsApprovalsAtEnd = parityState.toolApprovals.isNotEmpty() ||
         (hasApprovalNotice && parityState.noticeQuestionId == state.lastQuestionId)
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
+    val sessionProvider = LocalProviderDirectory.current.entry(state.session?.provider)
+    val streamNote = liveStreamNoteKo(sessionProvider)
     var todoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
@@ -391,6 +394,7 @@ fun ProjectSessionScreen(
                         session?.provider?.let { MonoTag(it) }
                         session?.model?.let { MonoTag(it) }
                     }
+                    SessionMetaHeader(session?.autonomyLineKo, streamNote)
                     if (state.sessionId.isNotBlank()) {
                         SecondaryActionButton(
                             label = "이전 지시 찾기",
@@ -598,6 +602,18 @@ fun ProjectSessionScreen(
                 )
             } else {
                 reportedTodoItem(state.reportedTodo, onOpenList = { todoSheetOpen = true })
+            }
+            val activeTurnTiming = state.turnTiming.takeIf { isTurnActive }
+            val hasLiveNotes = state.limitState != null || activeTurnTiming != null || state.worktreeConflicts.isNotEmpty()
+            if (hasLiveNotes && !state.isDeleted) {
+                item(key = "session-live-notes") {
+                    SessionLiveNotes(
+                        limit = state.limitState,
+                        limitCheckedAtEpochMs = state.limitCheckedAtEpochMs,
+                        turnTiming = activeTurnTiming,
+                        conflicts = state.worktreeConflicts,
+                    )
+                }
             }
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd && !state.isDeleted) {
                 item(key = "session-tool-approvals-waiting") {
@@ -807,6 +823,7 @@ fun ProjectSessionScreen(
                     text = it.text,
                     holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
                     busy = it.messageId in state.busyQueuedMessageIds,
+                    held = it.held,
                 )
             },
             offline = effectiveOffline,
@@ -907,6 +924,16 @@ fun ProjectSessionScreen(
                             body = state.starter.sendBlockNotice,
                             tone = NoticeTone.WARN,
                             modifier = Modifier.testTag("starter_send_block_notice"),
+                        )
+                    }
+                }
+                state.composerNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "문맥 압축",
+                            body = state.composerNotice,
+                            tone = NoticeTone.INFO,
+                            modifier = Modifier.testTag("compact_notice"),
                         )
                     }
                 }
@@ -1109,6 +1136,7 @@ fun ProjectSessionScreen(
                 isArchived = session?.isArchived == true,
                 actions = workItemsActions,
                 onDismiss = { todoSheetOpen = false },
+                streamNote = liveTodoNoteKo(sessionProvider),
             )
         }
         if (subagentSheetOpen && state.subagents.items.isNotEmpty()) {

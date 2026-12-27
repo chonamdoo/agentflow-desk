@@ -97,7 +97,19 @@ internal data class NaraQueuedMessageItem(
     val text: String,
     val holdForTurnEnd: Boolean = false,
     val busy: Boolean = false,
+    val held: Boolean = false,
 )
+
+internal object NaraHeldQueueCopy {
+    const val LABEL: String = "멈춘 말"
+    const val HELD_GUIDE: String = "휴대폰 권한이 바뀌어 멈춘 말이에요. 컴퓨터에서 보내거나 지워 주세요."
+    const val BEHIND_GUIDE: String = "앞에 멈춘 말이 있어 지금 보낼 수 없어요. 취소는 할 수 있어요."
+}
+
+private fun isBehindHeld(items: List<NaraQueuedMessageItem>, index: Int): Boolean {
+    val firstHeld = items.indexOfFirst { it.held }
+    return firstHeld in 0 until index
+}
 
 @Immutable
 internal data class NaraDeckEntry(
@@ -181,7 +193,9 @@ internal fun NaraPendingQueueBubble(
         if (items.isEmpty()) return@Column
         val latest = items.last()
         val earlierCount = (items.size - 1).coerceAtLeast(0)
-        val buttonsEnabled = !offline && controlsEnabled && !latest.busy
+        val buttonsEnabled = !offline && controlsEnabled && !latest.busy && !latest.held
+        val behindHeld = isBehindHeld(items, items.lastIndex)
+        val sendEnabled = buttonsEnabled && !behindHeld
         if (earlierCount > 0) {
             PendingQueueOpenRow(earlierCount) { sheetOpen = true }
         }
@@ -209,6 +223,7 @@ internal fun NaraPendingQueueBubble(
                 Text(
                     text = when {
                         latest.busy -> "처리 중…"
+                        latest.held -> NaraHeldQueueCopy.LABEL
                         latest.holdForTurnEnd -> "답이 끝나면 보내요"
                         else -> "대기 중"
                     },
@@ -218,14 +233,14 @@ internal fun NaraPendingQueueBubble(
                 )
                 QueueInlineButton(
                     label = "지금 보내기",
-                    enabled = buttonsEnabled,
+                    enabled = sendEnabled,
                     emphasized = true,
                     onClick = { onSendNow(latest.messageId) },
                     testTag = "nara-queue-send-now",
                 )
                 QueueInlineButton(
                     label = "끝난 뒤",
-                    enabled = buttonsEnabled,
+                    enabled = sendEnabled,
                     emphasized = false,
                     onClick = { onKeepAfterTurn(latest.messageId) },
                     testTag = "nara-queue-after-turn",
@@ -239,9 +254,14 @@ internal fun NaraPendingQueueBubble(
                 )
             }
             Text(
-                text = queueGuideText(offline, controlsEnabled),
+                text = when {
+                    latest.held -> NaraHeldQueueCopy.HELD_GUIDE
+                    behindHeld -> NaraHeldQueueCopy.BEHIND_GUIDE
+                    else -> queueGuideText(offline, controlsEnabled)
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg3,
+                modifier = Modifier.testTag("nara-queue-guide"),
             )
         }
     }
@@ -318,7 +338,8 @@ private fun NaraPendingQueueSheet(
         LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
             itemsIndexed(items, key = { _, item -> item.messageId }) { index, item ->
                 if (index > 0) HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
-                val enabled = !offline && controlsEnabled && !item.busy
+                val enabled = !offline && controlsEnabled && !item.busy && !item.held
+                val behindHeld = isBehindHeld(items, index)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -333,6 +354,18 @@ private fun NaraPendingQueueSheet(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (item.held || behindHeld) {
+                        Text(
+                            text = if (item.held) {
+                                "${NaraHeldQueueCopy.LABEL} · ${NaraHeldQueueCopy.HELD_GUIDE}"
+                            } else {
+                                NaraHeldQueueCopy.BEHIND_GUIDE
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.fg2,
+                            modifier = Modifier.testTag("nara-queue-sheet-held-${item.messageId}"),
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
@@ -348,7 +381,7 @@ private fun NaraPendingQueueSheet(
                         }
                         QueueInlineButton(
                             label = "지금 보내기",
-                            enabled = enabled,
+                            enabled = enabled && !behindHeld,
                             emphasized = true,
                             onClick = { onSendNow(item.messageId) },
                             testTag = "nara-queue-sheet-send-now-${item.messageId}",

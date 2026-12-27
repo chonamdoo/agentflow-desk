@@ -908,6 +908,821 @@ fn verify_connection_release(
     });
 }
 
+fn write_fake_queue_claude_cli(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).expect("mkdir bin_dir");
+    let cli_path = dir.join("claude");
+    let script = r#"#!/bin/sh
+set -eu
+calls="${0%/*}/calls.log"
+hold1_started="${0%/*}/hold1.started"
+hold1_release="${0%/*}/hold1.release"
+stop_started="${0%/*}/stop.started"
+stop_release="${0%/*}/stop.release"
+trap 'exit 143' TERM INT
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","accountId":"acct-queue-e2e","orgId":"org-queue-e2e"}'
+  exit 0
+fi
+case "$*" in
+  *--version*)
+    printf 'claude 2.1.100 (Claude Code)\n'
+    exit 0
+    ;;
+  *--output-format*)
+    stdin_body=""
+    if [ ! -t 0 ]; then
+      stdin_body="$(cat 2>/dev/null || true)"
+    fi
+    payload="$*
+$stdin_body"
+    case "$payload" in
+      *"[HOLD:1]"*)
+        printf 'hold1\n' >> "$calls"
+        printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
+        printf 'started\n' > "$hold1_started"
+        count=0
+        while [ -d "${0%/*}" ] && [ ! -f "$hold1_release" ] && [ "$count" -lt 600 ]; do
+          sleep 0.05
+          count=$((count + 1))
+        done
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"hold1 done"}'
+        ;;
+      *"[QUEUED:2]"*)
+        printf 'queued2\n' >> "$calls"
+        printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"queued2 done"}'
+        ;;
+      *"[HOLD:stop]"*)
+        printf 'holdstop\n' >> "$calls"
+        printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
+        printf 'started\n' > "$stop_started"
+        count=0
+        while [ -d "${0%/*}" ] && [ ! -f "$stop_release" ] && [ "$count" -lt 600 ]; do
+          sleep 0.05
+          count=$((count + 1))
+        done
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"holdstop done"}'
+        ;;
+      *)
+        printf 'other\n' >> "$calls"
+        printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"other done"}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{"models":[{"value":"claude-sonnet-4-6","displayName":"Sonnet 4.6"}]}\n'
+    ;;
+esac
+"#;
+    std::fs::write(&cli_path, script).expect("write fake queue claude");
+    std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake queue claude");
+    cli_path
+}
+
+fn init_queue_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir queue repo");
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Queue Test"],
+        &["config", "user.email", "queue@example.com"],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git init queue repo");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    std::fs::write(dir.join("README.md"), "# queue repo\n").expect("write README");
+    for args in [&["add", "README.md"][..], &["commit", "-m", "init"]] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git commit queue repo");
+        assert!(st.success(), "git {args:?} failed");
+    }
+}
+
+fn start_queue_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    lock_home: &Path,
+    bin_dir: &Path,
+    claude_bin: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = resolve_server_bin_path();
+    std::fs::create_dir_all(lock_home).expect("mkdir lock_home");
+    let state_root = root.join("af-state-root");
+    std::fs::create_dir_all(&state_root).expect("mkdir state_root");
+    let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../server-rs/crates/af-desk-db/migrations");
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let mut child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_home.to_str().expect("lock_home utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", data_dir)
+        .env("AF_DESK_HOME", data_dir)
+        .env("HOME", lock_home)
+        .env_remove("AF_BIN")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", claude_bin)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
+        .env("AGENT_FLOW_STATE_ROOT", &state_root)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env_remove("AGY_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn queue af-desk-server");
+    let stdout = child.stdout.take().expect("queue server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read queue ready line");
+    assert!(n > 0, "queue af-desk-server exited before ready JSON");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse queue ready JSON");
+    assert_eq!(ready["ready"], true, "unexpected queue ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("queue ready url missing")
+        .to_string();
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+            sink.clear();
+        }
+    });
+    (url, ChildGuard(Some(child)))
+}
+
+fn verify_thread_running_turn_queue(cx: &mut App, failures: &mut Vec<String>) {
+    use crate::backend::{BackendController, BackendMsg};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = TempDirGuard(
+        std::env::temp_dir().join(format!("af-queue-gpui-{}-{nanos}", std::process::id())),
+    );
+    let root = &tmp.0;
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
+    let bin_dir = root.join("bin");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(&data_dir).expect("mkdir queue data_dir");
+    init_queue_git_repo(&repo_dir);
+    let claude_bin = write_fake_queue_claude_cli(&bin_dir);
+    let settings = serde_json::json!({
+        "setupCompleted": true,
+        "setup": { "completed": true },
+        "providers": {
+            "claude": { "path": claude_bin.display().to_string() },
+            "allowlist": [
+                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+            ]
+        }
+    });
+    std::fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings).expect("encode queue settings"),
+    )
+    .expect("write queue settings");
+
+    let token = "queue-real-server-journey-token-0123456789";
+    let (base_url, mut server_guard) =
+        start_queue_desk_server(root, &data_dir, &lock_home, &bin_dir, &claude_bin, token);
+    let calls_log = bin_dir.join("calls.log");
+    let hold1_started = bin_dir.join("hold1.started");
+    let hold1_release = bin_dir.join("hold1.release");
+    let stop_started = bin_dir.join("stop.started");
+    let stop_release = bin_dir.join("stop.release");
+
+    let proj = http_post_json(
+        &base_url,
+        token,
+        "/api/projects",
+        &serde_json::json!({
+            "name": "queue-demo-repo",
+            "path": repo_dir.display().to_string(),
+        }),
+    );
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("queue project_id")
+        .to_string();
+    let sess = http_post_json(
+        &base_url,
+        token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "role": "worker",
+            "title": "Running Turn Queue Session",
+            "cwd": repo_dir.display().to_string(),
+        }),
+    );
+    let sid = sess["sessionId"]
+        .as_str()
+        .or_else(|| sess["session"]["id"].as_str())
+        .expect("queue session_id")
+        .to_string();
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("queue runtime"),
+    );
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
+    let client = DeskClient::new(DeskConfig::new(&base_url, token).expect("queue DeskConfig"))
+        .expect("queue DeskClient");
+    backend.connect_client(client.clone());
+    let generation = backend.connection_generation();
+    let server_tag = backend
+        .draft_connection_scope(generation)
+        .unwrap_or_else(|| Arc::from(base_url.as_str()));
+    let queue_seq = Arc::new(AtomicU64::new(0));
+
+    let backend_send = Arc::clone(&backend);
+    let backend_interrupt = Arc::clone(&backend);
+    let backend_stop = Arc::clone(&backend);
+    let sid_interrupt = sid.clone();
+    let sid_stop = sid.clone();
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(move |intent| {
+                backend_send.send_chat(intent);
+            }),
+            Arc::new(move || {
+                backend_interrupt.interrupt_session(sid_interrupt.clone());
+            }),
+            Arc::new(move || {
+                backend_stop.stop_session(sid_stop.clone());
+            }),
+        );
+        pane.begin_session_load(&sid);
+        pane.displayed_session_id = Some(sid.clone());
+        pane.session_status = "idle".to_string();
+        pane.set_send_connection(generation, Arc::clone(&server_tag));
+        pane.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session(sid.clone()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        pane
+    });
+
+    let pump_until = |cx: &mut App,
+                      pane: &Entity<ThreadPane>,
+                      timeout: Duration,
+                      mut done: Box<dyn FnMut(&mut App) -> bool>|
+     -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            while let Ok(raw_msg) = ui_rx.try_recv() {
+                let Some(msg) = raw_msg.for_connection(backend.connection_generation()) else {
+                    continue;
+                };
+                match msg {
+                    BackendMsg::ChatSendFinished { request, result } => {
+                        let status = result.map(|_| ());
+                        pane.update(cx, |p, cx| {
+                            p.finish_send(request, status, cx);
+                        });
+                        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        backend.load_session_queue(sid.clone(), next_seq);
+                    }
+                    BackendMsg::SessionQueueLoaded {
+                        request,
+                        session_id,
+                        result: Ok(msgs),
+                        ..
+                    } if session_id == sid => {
+                        pane.update(cx, |p, cx| {
+                            p.apply_queue_loaded_with_seq(&session_id, msgs, request);
+                            cx.notify();
+                        });
+                    }
+                    BackendMsg::SessionQueueChanged { session_id, .. } if session_id == sid => {
+                        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        backend.load_session_queue(sid.clone(), next_seq);
+                    }
+                    _ => {}
+                }
+            }
+            if done(cx) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    };
+
+    let mut check = || -> Result<(), String> {
+        pane.update(cx, |p, cx| {
+            p.composer.replace_text_in_range(None, "[HOLD:1]");
+            p.trigger_send(cx);
+        });
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(15),
+            Box::new(|cx| hold1_started.is_file() && !pane.read(cx).sending()),
+        ) {
+            let calls = std::fs::read_to_string(&calls_log).unwrap_or_default();
+            let p = pane.read(cx);
+            let snap = runtime.block_on(client.get_session_snapshot(&sid, None));
+            return Err(format!(
+                "running_queue: turn 1 did not start in fake cli; sending={} can_send={} err={:?} calls={calls:?} snap={snap:?}",
+                p.sending(),
+                p.can_send(),
+                p.error_message,
+            ));
+        }
+
+        let running_status = {
+            let started = Instant::now();
+            loop {
+                let snap = runtime
+                    .block_on(client.get_session_snapshot(&sid, None))
+                    .map_err(|e| format!("running_queue: snapshot error: {e}"))?;
+                let st = format!("{:?}", snap.session.status).to_ascii_lowercase();
+                if crate::thread_pane::can_interrupt_session(&st) {
+                    break st;
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err(format!(
+                        "running_queue: session did not report active status, last={st}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+
+        pane.update(cx, |p, cx| {
+            p.session_status = running_status.clone();
+            p.apply_turn_progress(
+                &sid,
+                "turn-hold-1",
+                "파일 읽는 중…".to_string(),
+                Some("tool".to_string()),
+                false,
+                cx,
+            );
+            p.composer.replace_text_in_range(None, "[QUEUED:2]");
+            p.trigger_send(cx);
+            p.composer.replace_text_in_range(None, "중복 전송");
+            p.trigger_send(cx);
+            if p.composer.text() != "중복 전송" {
+                return Err("running_queue: duplicate in-flight submit altered draft".to_string());
+            }
+            p.composer.clear();
+            Ok(())
+        })?;
+
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(15),
+            Box::new(|cx| {
+                let p = pane.read(cx);
+                !p.sending() && p.queued_messages.len() == 1
+            }),
+        ) {
+            let p = pane.read(cx);
+            let sq = runtime.block_on(client.list_session_queue(&sid));
+            let calls = std::fs::read_to_string(&calls_log).unwrap_or_default();
+            let snap = runtime.block_on(client.get_session_snapshot(&sid, None));
+            return Err(format!(
+                "running_queue: queued message did not appear in queue tray; sending={} tray={} err={:?} server_queue={sq:?} calls={calls:?} status={:?}",
+                p.sending(),
+                p.queued_messages.len(),
+                p.error_message,
+                snap.map(|s| s.session.status),
+            ));
+        }
+
+        let server_queue = runtime
+            .block_on(client.list_session_queue(&sid))
+            .map_err(|e| format!("running_queue: list_session_queue failed: {e}"))?;
+        if server_queue.len() != 1 || server_queue[0].text().trim() != "[QUEUED:2]" {
+            return Err(format!(
+                "running_queue: unexpected server queue after send: {server_queue:?}"
+            ));
+        }
+
+        let during_phase = pane
+            .read(cx)
+            .build_working_card_data(Instant::now())
+            .and_then(|c| c.phase_label);
+        if during_phase.as_deref() != Some("파일 읽는 중…") {
+            return Err(format!(
+                "running_queue: active turn progress was reset: {during_phase:?}"
+            ));
+        }
+
+        std::fs::write(&hold1_release, "release\n").map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        loop {
+            let calls = std::fs::read_to_string(&calls_log).unwrap_or_default();
+            let lines: Vec<&str> = calls.lines().collect();
+            let queue = runtime
+                .block_on(client.list_session_queue(&sid))
+                .map_err(|e| format!("running_queue: queue poll failed: {e}"))?;
+            let snap = runtime
+                .block_on(client.get_session_snapshot(&sid, None))
+                .map_err(|e| format!("running_queue: snap poll failed: {e}"))?;
+            if lines == ["hold1", "queued2"]
+                && queue.is_empty()
+                && snap.session.status == desk_protocol::SessionStatus::Idle
+            {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err(format!(
+                    "running_queue: queued turn did not finish once in order; calls={lines:?} queue_len={} status={:?}",
+                    queue.len(),
+                    snap.session.status
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        backend.load_session_queue(sid.clone(), next_seq);
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(10),
+            Box::new(|cx| pane.read(cx).queued_messages.is_empty()),
+        ) {
+            return Err("running_queue: queue tray did not drain after completion".to_string());
+        }
+
+        pane.update(cx, |p, cx| {
+            p.session_status = "idle".to_string();
+            p.composer.replace_text_in_range(None, "[HOLD:stop]");
+            p.trigger_send(cx);
+        });
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(15),
+            Box::new(|cx| stop_started.is_file() && !pane.read(cx).sending()),
+        ) {
+            return Err("running_queue: stop turn did not start in fake cli".to_string());
+        }
+        pane.update(cx, |p, cx| {
+            p.session_status = running_status.clone();
+            p.composer
+                .replace_text_in_range(None, "[QUEUED:after-stop]");
+            p.trigger_send(cx);
+        });
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(15),
+            Box::new(|cx| {
+                let p = pane.read(cx);
+                !p.sending() && p.queued_messages.len() == 1
+            }),
+        ) {
+            return Err("running_queue: post-stop queued message was not saved".to_string());
+        }
+
+        pane.update(cx, |p, cx| {
+            p.composer.replace_text_in_range(None, "읽기 전용 초안");
+            p.draft_scope_locked = true;
+            p.trigger_send(cx);
+            if p.composer.text() != "읽기 전용 초안" || p.error_message.is_none() {
+                failures.push(
+                    "running_queue: read-only did not preserve draft with reason".to_string(),
+                );
+            }
+            p.draft_scope_locked = false;
+
+            p.error_message = None;
+            p.composer.clear();
+            p.composer.replace_text_in_range(None, "보관 초안");
+            p.session_archived = true;
+            p.trigger_send(cx);
+            if p.composer.text() != "보관 초안" || p.error_message.is_none() {
+                failures
+                    .push("running_queue: archived did not preserve draft with reason".to_string());
+            }
+            p.session_archived = false;
+
+            p.error_message = None;
+            p.composer.clear();
+            p.composer.replace_text_in_range(None, "재연결 초안");
+            p.suspend_send();
+            p.displayed_session_id = Some(sid.clone());
+            p.trigger_send(cx);
+            if p.composer.text() != "재연결 초안" || p.error_message.is_none() {
+                failures
+                    .push("running_queue: offline did not preserve draft with reason".to_string());
+            }
+            p.error_message = None;
+            p.queued_messages.clear();
+        });
+
+        let reconnected_client =
+            DeskClient::new(DeskConfig::new(&base_url, token).expect("reconnect DeskConfig"))
+                .expect("reconnect DeskClient");
+        backend.connect_client(reconnected_client);
+        let reconnected_gen = backend.connection_generation();
+        if reconnected_gen <= generation {
+            return Err(format!(
+                "running_queue: expected new connection generation > {generation}, got {reconnected_gen}"
+            ));
+        }
+        let reconnected_tag = backend
+            .draft_connection_scope(reconnected_gen)
+            .unwrap_or_else(|| Arc::from(base_url.as_str()));
+        pane.update(cx, |p, _| {
+            p.set_send_connection(reconnected_gen, reconnected_tag);
+        });
+
+        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        backend.load_session_queue(sid.clone(), next_seq);
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(10),
+            Box::new(|cx| pane.read(cx).queued_messages.len() == 1),
+        ) {
+            return Err("running_queue: queue did not reload after reconnect".to_string());
+        }
+        if pane.read(cx).composer.text() != "재연결 초안" {
+            return Err("running_queue: reconnect reload clobbered user draft".to_string());
+        }
+
+        let server_queue_after = runtime
+            .block_on(client.list_session_queue(&sid))
+            .map_err(|e| format!("running_queue: queue check after guards failed: {e}"))?;
+        if server_queue_after.len() != 1
+            || server_queue_after[0].text().trim() != "[QUEUED:after-stop]"
+        {
+            return Err(format!(
+                "running_queue: guarded sends mutated server queue: {server_queue_after:?}"
+            ));
+        }
+
+        pane.update(cx, |p, cx| {
+            p.stop_active_working_turn(cx);
+        });
+        let started = Instant::now();
+        loop {
+            let queue = runtime
+                .block_on(client.list_session_queue(&sid))
+                .map_err(|e| format!("running_queue: queue poll after stop failed: {e}"))?;
+            let snap = runtime
+                .block_on(client.get_session_snapshot(&sid, None))
+                .map_err(|e| format!("running_queue: snap poll after stop failed: {e}"))?;
+            if queue.is_empty()
+                && !crate::thread_pane::can_interrupt_session(
+                    &format!("{:?}", snap.session.status).to_ascii_lowercase(),
+                )
+            {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                return Err(format!(
+                    "running_queue: stop did not clear server queue/running status; queue_len={} status={:?}",
+                    queue.len(),
+                    snap.session.status
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        backend.load_session_queue(sid.clone(), next_seq);
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(10),
+            Box::new(|cx| pane.read(cx).queued_messages.is_empty()),
+        ) {
+            return Err("running_queue: queue tray did not clear after stop".to_string());
+        }
+        let calls_after_stop = std::fs::read_to_string(&calls_log).unwrap_or_default();
+        let stop_lines: Vec<&str> = calls_after_stop.lines().collect();
+        if stop_lines != ["hold1", "queued2", "holdstop"] {
+            return Err(format!(
+                "running_queue: cancelled queued message executed after stop; calls={stop_lines:?}"
+            ));
+        }
+        let pane_after_stop = pane.read(cx);
+        let preserved_texts = pane_after_stop.preserved_recovery_texts();
+        if pane_after_stop.composer.text() != "재연결 초안"
+            || !preserved_texts.iter().any(|t| t == "[QUEUED:after-stop]")
+        {
+            return Err(format!(
+                "running_queue: stop lost draft or queued message; composer={:?} preserved={preserved_texts:?}",
+                pane_after_stop.composer.text()
+            ));
+        }
+        let _ = std::fs::write(&stop_release, "release\n");
+        println!(
+            "RUNNING_QUEUE_REAL_SERVER_JOURNEY|session={sid}|calls=hold1,queued2,holdstop|reconnect_gen={generation}->{reconnected_gen}|preserved=1"
+        );
+        Ok(())
+    };
+
+    if let Err(err) = check() {
+        failures.push(err);
+    }
+    let _ = std::fs::write(&hold1_release, "release\n");
+    let _ = std::fs::write(&stop_release, "release\n");
+    server_guard.shutdown();
+}
+
+fn verify_pending_stop_finish_send_guard(cx: &mut App, failures: &mut Vec<String>) {
+    use crate::thread_pane::chat_send::{SendFailure, SendIntent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sent: Arc<Mutex<Vec<Arc<SendIntent>>>> = Arc::new(Mutex::new(Vec::new()));
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let sent_cb = Arc::clone(&sent);
+    let interrupts_cb = Arc::clone(&interrupts);
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(move |intent| sent_cb.lock().expect("sent").push(intent)),
+            Arc::new(move || {
+                interrupts_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(|| {}),
+        );
+        pane.begin_session_load("sess-a");
+        pane.displayed_session_id = Some("sess-a".to_string());
+        pane.session_status = "running".to_string();
+        pane.set_send_connection(1, Arc::from("local-guard"));
+        pane.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session("sess-a".to_string()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        pane
+    });
+
+    pane.update(cx, |p, cx| {
+        p.composer.replace_text_in_range(None, "첫 대기 실패");
+        p.trigger_send(cx);
+        let id_a = sent.lock().expect("sent")[0].id;
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(id_a, Err(SendFailure::Rejected("rejected".to_string())), cx);
+        if p.pending_stop_after_send() {
+            failures
+                .push("pending_stop_guard: active queued failure did not clear flag".to_string());
+        }
+
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "다음 대기 성공");
+        p.trigger_send(cx);
+        let id_a2 = sent.lock().expect("sent")[1].id;
+        p.finish_send(id_a2, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 0 {
+            failures
+                .push("pending_stop_guard: stale flag interrupted next queued send".to_string());
+        }
+
+        p.composer.replace_text_in_range(None, "타 세션 지연 실패");
+        p.trigger_send(cx);
+        let id_stale = sent.lock().expect("sent")[2].id;
+        p.begin_session_load("sess-b");
+        p.displayed_session_id = Some("sess-b".to_string());
+        p.session_status = "idle".to_string();
+        p.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session("sess-b".to_string()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(
+            id_stale,
+            Err(SendFailure::Rejected("stale".to_string())),
+            cx,
+        );
+        if !p.pending_stop_after_send() {
+            failures
+                .push("pending_stop_guard: stale session failure cleared active flag".to_string());
+        }
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "세션 B 전송");
+        p.trigger_send(cx);
+        let id_b = sent.lock().expect("sent")[3].id;
+        p.set_pending_stop_after_send_for_test(true);
+        p.finish_send(id_b, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 1 || p.pending_stop_after_send() {
+            failures.push("pending_stop_guard: active session stop did not fire once".to_string());
+        }
+
+        p.session_status = "running".to_string();
+        p.composer.clear();
+        p.composer.replace_text_in_range(None, "즉시 중단 대기");
+        p.trigger_send(cx);
+        let id_immediate = sent.lock().expect("sent")[4].id;
+        p.stop_active_working_turn(cx);
+        if !p.pending_stop_after_send() {
+            failures.push(
+                "pending_stop_guard: stop while running queued send did not set pending flag"
+                    .to_string(),
+            );
+        }
+        p.finish_send(id_immediate, Ok(()), cx);
+        if interrupts.load(Ordering::Relaxed) != 3
+            || p.pending_stop_after_send()
+            || !p
+                .preserved_recovery_texts()
+                .iter()
+                .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: immediate stop after queued accept lost recovery card"
+                    .to_string(),
+            );
+        }
+
+        let q_stale = desk_protocol::QueuedMessageRecord {
+            id: "q-stale-5".to_string(),
+            session_id: "sess-b".to_string(),
+            input: serde_json::json!({ "text": "즉시 중단 대기" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+            state: None,
+        };
+        p.apply_queue_loaded_with_seq("sess-b", Vec::new(), 4);
+        p.sync_queue_issued_seq(5);
+        p.stop_active_working_turn(cx);
+        p.session_status = "idle".to_string();
+        p.apply_queue_loaded_with_seq("sess-b", vec![q_stale.clone()], 5);
+        if !p
+            .preserved_recovery_texts()
+            .iter()
+            .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: stale seq 5 response wiped recovery card after issued seq 5"
+                    .to_string(),
+            );
+        }
+        p.apply_queue_loaded_with_seq("sess-b", vec![q_stale], 6);
+        if p.preserved_recovery_texts()
+            .iter()
+            .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: post-stop seq 6 response did not reconcile live server item"
+                    .to_string(),
+            );
+        }
+        p.stop_active_working_turn(cx);
+        if !p.clear_queue_stop_pending_on_error() || p.clear_queue_stop_pending_on_error() {
+            failures.push(
+                "pending_stop_guard: clear_queue_stop_pending_on_error returned unexpected state"
+                    .to_string(),
+            );
+        }
+    });
+}
+
 fn verify_thread_draft_helpers(
     pane: &Entity<ThreadPane>,
     cx: &mut App,
@@ -2246,6 +3061,8 @@ pub fn run() {
 
             verify_connection_release(&bots_pane, &bot_id, cx, &mut failures);
             verify_thread_draft_helpers(&thread_pane, cx, &mut failures);
+            verify_pending_stop_finish_send_guard(cx, &mut failures);
+            verify_thread_running_turn_queue(cx, &mut failures);
 
             let _ = root_handle.update(cx, |root, _, cx| {
                 root.active = ActivePane::Thread(thread_pane.clone());

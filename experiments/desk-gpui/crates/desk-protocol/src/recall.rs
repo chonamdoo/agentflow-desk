@@ -136,6 +136,9 @@ impl std::fmt::Debug for RecallSelection {
 }
 
 impl RecallSelection {
+    pub fn client_message_id(&self) -> &str {
+        &self.client_message_id
+    }
     pub fn quotes(&self) -> &[QuoteRef] {
         &self.quote_refs
     }

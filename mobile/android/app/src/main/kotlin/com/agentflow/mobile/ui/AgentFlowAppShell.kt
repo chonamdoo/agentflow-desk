@@ -64,6 +64,7 @@ import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -109,6 +110,7 @@ import com.agentflow.mobile.ui.screens.visibleApprovals
 import com.agentflow.mobile.ui.screens.visibleBoardCards
 import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
+import com.agentflow.mobile.viewmodel.AccountManagementViewModel
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
@@ -135,6 +137,8 @@ import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
+import com.agentflow.mobile.ui.screens.resolveProjectSessionComposerLockReason
+import com.agentflow.mobile.ui.screens.projectSessionLockNoticeText
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -218,6 +222,7 @@ fun AgentFlowAppShell(
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
+    val accountManagementViewModel: AccountManagementViewModel = hiltViewModel()
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
@@ -848,7 +853,20 @@ fun AgentFlowAppShell(
                             },
                             onSend = { sid ->
                                 engageHome()
-                                briefingViewModel.send(sid, activeProjects)
+                                briefingViewModel.send(
+                                    sid,
+                                    activeProjects,
+                                    homeState.activeHost,
+                                    snapshot?.providers ?: ProviderDirectory(),
+                                    compactLockNotice = resolveProjectSessionComposerLockReason(
+                                        scope = MobileScope.MOBILE_STANDARD.wire,
+                                        estopActive = snapshot?.estop?.active == true,
+                                        hostMode = effectiveHostStatus?.mode
+                                            ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                                        authExpired = homeState.authExpired,
+                                        isOffline = homeState.isHostOffline,
+                                    )?.let(::projectSessionLockNoticeText),
+                                )
                             },
                             onRetry = {
                                 homeViewModel.reconnect()
@@ -1286,7 +1304,7 @@ fun AgentFlowAppShell(
                             onAddAttachment = projectSessionViewModel::addAttachment,
                             onRemoveAttachment = projectSessionViewModel::removeAttachment,
                             onAttachmentError = projectSessionViewModel::reportAttachmentError,
-                            onSendMessage = projectSessionViewModel::sendMessage,
+                            onSendMessage = { projectSessionViewModel.sendMessage(snapshot?.providers ?: ProviderDirectory()) },
                             onChoiceSelected = projectSessionViewModel::submitChoice,
                             onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                             onLoadModels = projectSessionViewModel::loadModels,
@@ -2083,6 +2101,17 @@ fun AgentFlowAppShell(
                     }
                     val reachable = (snapshot != null && homeState.errorMessage == null) ||
                         connectionState.isHostReachable(activeHostUrl)
+                    val accountManagementState by accountManagementViewModel.state.collectAsStateWithLifecycle()
+                    LaunchedEffect(
+                        homeState.activeHost,
+                        accountFailoverState.allowAccountManagement,
+                        accountFailoverState.isLoading,
+                    ) {
+                        accountManagementViewModel.setAccess(
+                            homeState.activeHost,
+                            accountFailoverState.allowAccountManagement,
+                        )
+                    }
                     val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
                         ?: connectionState.probedServerVersion(activeHostUrl)
                     SettingsScreen(
@@ -2132,6 +2161,11 @@ fun AgentFlowAppShell(
                         projects = snapshot?.projects.orEmpty(),
                         afParityViewModel = afParityViewModel,
                         realtimeEvents = settingsViewModel.realtimeEvents,
+                        accountManagement = AccountManagementBinding(
+                            state = accountManagementState,
+                            actions = accountManagementViewModel,
+                            onDenied = settingsViewModel::revokeAccountManagement,
+                        ),
                     )
                 }
                 entry<AppDestination.Reference> { key ->

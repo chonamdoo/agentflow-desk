@@ -1,5 +1,7 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.SessionLimitParser
+import com.agentflow.mobile.core.model.TurnTimingHarness
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.ActionDescriptor
 import com.agentflow.mobile.core.model.ApprovalAmount
@@ -1035,6 +1037,8 @@ object DeskMappers {
             parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
             forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
             archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
+            autonomy = dto.autonomy?.takeIf { it.isNotBlank() },
+            effectiveAutonomy = dto.effectiveAutonomy?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -1111,6 +1115,7 @@ object DeskMappers {
             sender = dto.sender?.trim()?.takeIf { it.isNotEmpty() },
             createdAt = dto.createdAt,
             editable = dto.editable,
+            held = dto.state == "held",
         )
     }
 
@@ -1128,6 +1133,7 @@ object DeskMappers {
                     sender = mapped?.sender ?: q.sender?.trim()?.takeIf { it.isNotEmpty() },
                     createdAt = mapped?.createdAt ?: q.createdAt,
                     editable = (mapped?.editable ?: q.editable) == true,
+                    held = q.state == "held",
                 )
             }
             .toImmutableList()
@@ -1212,8 +1218,9 @@ object DeskMappers {
             ?.let { turnId -> dto.turns.firstOrNull { it.id == turnId }?.status }
             ?.let { status -> com.agentflow.mobile.core.model.resolveOuterTurnState(status) }
         val followups = extractActiveFollowups(sortedItems, threadsById, session.sessionId)
-        val activeTurnStartedAt = dto.turns
-            .filter { it.sessionId.isBlank() || it.sessionId == session.sessionId }
+        val ownTurns = dto.turns.filter { it.sessionId.isBlank() || it.sessionId == session.sessionId }
+        val turnTiming = TurnTimingHarness.parse(dto.turnTiming)
+        val activeTurnStartedAt = ownTurns
             .lastOrNull { it.status.trim().lowercase() in STARTED_TURN_STATUSES }
             ?.startedAt
         return ProjectSessionDetail(
@@ -1227,7 +1234,10 @@ object DeskMappers {
             completionChecks = CompletionCheckMapper.map(sortedItems, messageIdsByIndex, session.sessionId),
             automaticReturns = CompletionCheckMapper.automaticReturns(sortedItems, messageIdsByIndex, automaticTurnIds, session.sessionId),
             followups = followups,
-            activeTurnStartedAtEpochMs = parseInstantMs(activeTurnStartedAt),
+            activeTurnStartedAtEpochMs = TurnTimingHarness.executionStartEpochMs(turnTiming)
+                ?: parseInstantMs(activeTurnStartedAt),
+            limitState = SessionLimitParser.parse(sessionDto.limitResume, ownTurns.lastOrNull()?.error),
+            turnTiming = turnTiming,
         )
     }
 
@@ -1246,6 +1256,7 @@ object DeskMappers {
                 threads = dto.focused?.threads.orEmpty() + dto.threads,
                 turns = dto.focused?.turns.orEmpty() + dto.turns,
                 queuedMessages = queuedMessages,
+                turnTiming = dto.turnTiming,
             ),
             fallbackSessionId,
         )

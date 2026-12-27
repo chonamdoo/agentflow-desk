@@ -335,6 +335,7 @@ data class EvidenceDetail(
     val diffUnavailableReason: String?,
     val visual: List<VisualEvidence>,
     val runDone: RunDoneFacts?,
+    val riskBriefing: DiffRiskBriefing? = null,
 )
 
 /** Counts read from the snapshot, written as plain sentences. This is an app-side tally, not an agent report. */

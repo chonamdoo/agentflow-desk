@@ -9147,6 +9147,7 @@ impl BotsPane {
             })),
             on_relogin: None,
             on_dismiss: None,
+            on_open_subtasks: None,
         }
     }
 
@@ -12458,6 +12459,7 @@ impl BotsPane {
                     details: WorkingDetails::default(),
                     details_expanded: false,
                     waiting_in_room,
+                    subtask_count: 0,
                 },
                 callbacks: WorkingCardCallbacks {
                     on_stop: None,
@@ -22684,6 +22686,7 @@ fn build_bot_working_card_data(
         },
         details_expanded: turn.is_some_and(|t| t.details_expanded),
         waiting_in_room: false,
+        subtask_count: 0,
     })
 }
 

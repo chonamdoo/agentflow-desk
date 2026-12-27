@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::{gallery_entries, sv};
 use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::features::qa::state::QaNodeStatus;
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
 const SOURCES: &[&str] = &["features/qa/pane.rs"];
@@ -142,7 +143,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
 
 fn empty(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p, cx| {
-        p.node_online = false;
+        p.node_status = QaNodeStatus::Offline;
         p.set_context(Some("proj-1".into()), None, None, cx);
     })
 }
@@ -168,7 +169,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
     build_pane(fx, |p, cx| {
         p.set_context(Some("proj-1".into()), Some("run-42".into()), None, cx);
-        p.node_online = false;
+        p.node_status = QaNodeStatus::Offline;
         p.remote_pr_expanded = true;
         p.error_message = Some("원격 QA 노드가 연결되지 않아 실행할 수 없습니다.".into());
     })

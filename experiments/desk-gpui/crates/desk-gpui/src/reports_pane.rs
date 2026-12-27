@@ -37,7 +37,8 @@ use crate::ui_components::nara::{
     nara_num_with_body,
 };
 use crate::ui_components::{
-    format_provider_display_name, quota_period_name, quota_reading, quota_reset_label,
+    format_provider_display_name, quota_measured_at_label_ko, quota_meter_color_hex,
+    quota_period_name, quota_reading, quota_reset_countdown_ko, quota_reset_label,
     quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
 };
 
@@ -2604,11 +2605,21 @@ pub(crate) fn render_quota_grid_for_lang(
                 None if tone == StatusTone::Needs => "주의 · 남은 양 미확인".to_string(),
                 None => label.to_string(),
             };
-            let resets_at = w
-                .resets_at
+            let reset_line = w.resets_at.as_deref().and_then(|raw| {
+                quota_reset_countdown_ko(raw, now)
+                    .or_else(|| quota_reset_label(raw, None).map(|r| format!("{r} 초기화")))
+            });
+            let measured_line = w
+                .used_percent_at
                 .as_deref()
-                .and_then(|raw| quota_reset_label(raw, None));
-            let bar_hex = palette.tone_hex(tone);
+                .or(Some(w.observed_at.as_str()))
+                .and_then(|raw| quota_measured_at_label_ko(raw, None));
+            let bar_hex = quota_meter_color_hex(remaining, tone == StatusTone::Failed, palette);
+            let pill_tone = if bar_hex == palette.failed {
+                StatusTone::Failed
+            } else {
+                StatusTone::Idle
+            };
             body = body.child(
                 div()
                     .w_full()
@@ -2624,20 +2635,29 @@ pub(crate) fn render_quota_grid_for_lang(
                                     .text_color(rgb(palette.fg2))
                                     .child(period.to_string()),
                             )
-                            .child(status_pill(palette, "•", pill_text, tone)),
+                            .child(status_pill(palette, "•", pill_text, pill_tone)),
                     )
                     .when_some(remaining, |row, pct| {
                         row.child(
                             render_quota_meter(pct, bar_hex, palette).h(px(space::legacy::PX5)),
                         )
                     })
-                    .when_some(resets_at, |row, reset| {
+                    .when_some(reset_line, |row, reset| {
                         row.child(
                             div()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg4))
-                                .child(format!("{reset} 초기화")),
+                                .child(reset),
+                        )
+                    })
+                    .when_some(measured_line, |row, measured| {
+                        row.child(
+                            div()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg4))
+                                .child(measured),
                         )
                     }),
             );

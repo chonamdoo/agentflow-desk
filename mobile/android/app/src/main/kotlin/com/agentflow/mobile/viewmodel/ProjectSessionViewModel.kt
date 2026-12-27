@@ -9,6 +9,7 @@ import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ConversationRecallApiException
 import com.agentflow.mobile.core.model.ConversationRecallBlockReason
@@ -22,6 +23,10 @@ import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.SessionLimitState
+import com.agentflow.mobile.core.model.TurnTiming
+import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.core.model.QuoteRef
 import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.ReportedTodoList
@@ -45,6 +50,7 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.starter.StarterDraftComposerState
@@ -58,6 +64,7 @@ import com.agentflow.mobile.domain.subagent.SubagentStopBeginResult
 import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.ProjectSessionStarterCopy
+import com.agentflow.mobile.ui.screens.NaraHeldQueueCopy
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.IOException
 import java.security.MessageDigest
@@ -223,6 +230,11 @@ data class ProjectSessionUiState(
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val reloadCount: Int = 0,
+    val composerNotice: String? = null,
+    val limitState: SessionLimitState? = null,
+    val limitCheckedAtEpochMs: Long? = null,
+    val turnTiming: TurnTiming? = null,
+    val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -252,6 +264,7 @@ class ProjectSessionViewModel internal constructor(
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val compactRepository: SessionParityRepository? = null,
 ) : ViewModel() {
 
     @Inject
@@ -263,6 +276,7 @@ class ProjectSessionViewModel internal constructor(
         sessionExpiry: SessionExpiry,
         starterIssuesRepository: StarterIssuesRepository,
         recallRepository: ConversationRecallRepository,
+        compactRepository: SessionParityRepository,
     ) : this(
         repository = repository,
         realtimeRepository = realtimeRepository,
@@ -275,7 +289,13 @@ class ProjectSessionViewModel internal constructor(
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
         clockMs = System::currentTimeMillis,
+        compactRepository = compactRepository,
     )
+
+    private var requestedWorktreeConflictsKey: String? = null
+    private var loadedWorktreeConflictsKey: String? = null
+    private var worktreeConflictsLoadedAtMs = 0L
+    private var worktreeConflictsJob: Job? = null
 
     private enum class LoadOutcome {
         APPLIED,
@@ -439,6 +459,7 @@ class ProjectSessionViewModel internal constructor(
     )
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
+    private val compactingSessionIds = mutableSetOf<String>()
     private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
     private var freshEpoch = 0
@@ -812,6 +833,7 @@ class ProjectSessionViewModel internal constructor(
         } else {
             saveCurrentSessionDraft()
             activeSendId = null
+            cancelWorktreeConflicts()
             loadGeneration += 1L
             sideChatScopeGeneration += 1L
             sideChatRequestGeneration += 1L
@@ -898,6 +920,7 @@ class ProjectSessionViewModel internal constructor(
         if (sessionId != null && visibleSessionId != sessionId && mutableState.value.sessionId != sessionId) return
         visibleSessionId = null
         screenSessionId = null
+        cancelWorktreeConflicts()
         if (mutableState.value.followSessionId != null || mutableState.value.isReconnecting) {
             mutableState.value = mutableState.value.copy(followSessionId = null, isReconnecting = false)
         }
@@ -1195,6 +1218,17 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
                         if (event.sessionId == sessionId && !mutableState.value.isDeleted) {
+                            if (event.autonomy != null || event.effectiveAutonomy != null) {
+                                val current = mutableState.value
+                                mutableState.value = current.copy(
+                                    session = current.session?.let {
+                                        it.copy(
+                                            autonomy = event.autonomy ?: it.autonomy,
+                                            effectiveAutonomy = event.effectiveAutonomy ?: it.effectiveAutonomy,
+                                        )
+                                    },
+                                )
+                            }
                             if (event.isTerminal && lastProgressTurnId == null) {
                                 expectActivePollsRemaining = 0
                                 mutableState.value = mutableState.value.copy(
@@ -1304,6 +1338,7 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             inputText = text,
             errorMessage = null,
+            composerNotice = null,
             starter = nextStarter,
         )
         if (pendingRecallSends[current.sessionId]?.let { it.fingerprint.text != text.trim() } == true) {
@@ -1979,7 +2014,21 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
+    private fun refusesHeldQueueAction(messageId: String, waitsBehindHeld: Boolean): Boolean {
+        val current = mutableState.value
+        val index = current.queuedMessages.indexOfFirst { it.messageId == messageId }
+        if (index < 0) return false
+        val notice = when {
+            current.queuedMessages[index].held -> NaraHeldQueueCopy.HELD_GUIDE
+            waitsBehindHeld && current.queuedMessages.take(index).any { it.held } -> NaraHeldQueueCopy.BEHIND_GUIDE
+            else -> return false
+        }
+        mutableState.value = current.copy(queueNoticeMessage = notice)
+        return true
+    }
+
     fun sendQueuedNow(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = true)) return
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank() || messageId in current.busyQueuedMessageIds) return
@@ -2016,6 +2065,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun toggleKeepQueuedAfterTurn(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = true)) return
         val current = mutableState.value
         val nextHeld = if (messageId in current.heldQueuedMessageIds) {
             current.heldQueuedMessageIds - messageId
@@ -2029,6 +2079,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun cancelQueuedMessage(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = false)) return
         val current = mutableState.value
         val sid = current.sessionId
         val target = current.queuedMessages.firstOrNull { it.messageId == messageId } ?: return
@@ -2149,7 +2200,7 @@ class ProjectSessionViewModel internal constructor(
         sendMessage()
     }
 
-    fun sendMessage() {
+    fun sendMessage(providers: ProviderDirectory = ProviderDirectory()) {
         val current = mutableState.value
         val sentText = current.inputText.trim()
         val sentAttachments = current.attachments
@@ -2163,12 +2214,75 @@ class ProjectSessionViewModel internal constructor(
         ) {
             return
         }
-        val selectedRef = current.starter.selectedIssueRef
-        if (selectedRef == null) {
-            verifyRecallAndSend(current, sentText, sentAttachments)
+        val compactFocus = CompactCommand.focusOf(sentText)
+        if (compactFocus != null) {
+            requestCompact(current, sentText, compactFocus, providers)
             return
         }
-        revalidateSelectedIssueAndSend(current, selectedRef)
+        if (current.composerNotice != null) mutableState.value = current.copy(composerNotice = null)
+        val pending = mutableState.value
+        val selectedRef = pending.starter.selectedIssueRef
+        if (selectedRef == null) {
+            verifyRecallAndSend(pending, sentText, sentAttachments)
+            return
+        }
+        revalidateSelectedIssueAndSend(pending, selectedRef)
+    }
+
+    private fun requestCompact(
+        current: ProjectSessionUiState,
+        sentText: String,
+        focus: String,
+        providers: ProviderDirectory,
+    ) {
+        val sessionId = current.sessionId
+        val host = hostRepository?.activeProfile?.value
+        val refusal = CompactCommand.refusal(
+            focus = focus,
+            writable = host != null && MobileScope.isMobileOwner(host.scope),
+            hasAttachments = current.attachments.isNotEmpty(),
+            hasLinkedTarget = current.starter.selectedIssueRef != null || current.recall.attachedQuotes.isNotEmpty(),
+            provider = current.session?.provider,
+            providers = providers,
+        )
+        val repository = compactRepository
+        if (refusal != null || host == null || repository == null) {
+            mutableState.value = current.copy(composerNotice = refusal ?: CompactCommand.FAILED_NOTICE)
+            return
+        }
+        if (!compactingSessionIds.add(sessionId)) return
+        val hostSessionKey = currentHostSessionKey(sessionId)
+        mutableState.value = current.copy(composerNotice = CompactCommand.PENDING_NOTICE, errorMessage = null)
+        viewModelScope.launch {
+            val result = try {
+                repository.compactSession(host, sessionId, focus.takeIf { it.isNotEmpty() })
+            } finally {
+                compactingSessionIds.remove(sessionId)
+            }
+            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            if (currentHostSessionKey(sessionId) != hostSessionKey) return@launch
+            val latest = mutableState.value
+            if (latest.sessionId != sessionId) {
+                val saved = draftsBySessionId[sessionId]
+                if (result.isSuccess && saved != null && saved.composer.text.trim() == sentText) {
+                    val cleared = saved.copy(composer = saved.composer.copy(text = ""))
+                    if (cleared.hasContent) draftsBySessionId[sessionId] = cleared else draftsBySessionId.remove(sessionId)
+                }
+                return@launch
+            }
+            mutableState.value = latest.copy(
+                inputText = if (result.isSuccess && latest.inputText.trim() == sentText) "" else latest.inputText,
+                composerNotice = if (result.isSuccess) {
+                    CompactCommand.REQUESTED_NOTICE
+                } else {
+                    result.exceptionOrNull()?.message ?: CompactCommand.FAILED_NOTICE
+                },
+            )
+            saveCurrentSessionDraft()
+            if (result.isSuccess && visibleSessionId == sessionId) {
+                loadInternal(sessionId = sessionId, forcePoll = true, suppressFailureUi = true)
+            }
+        }
     }
 
     private fun revalidateSelectedIssueAndSend(
@@ -3738,6 +3852,37 @@ class ProjectSessionViewModel internal constructor(
         return outcome
     }
 
+    private fun refreshWorktreeConflicts(sessionId: String, session: ProjectSessionSummary) {
+        val projectId = session.projectId.trim()
+        if (projectId.isEmpty() || session.isArchived) {
+            cancelWorktreeConflicts()
+            mutableState.value = mutableState.value.copy(worktreeConflicts = persistentListOf())
+            return
+        }
+        val key = "$sessionId|$projectId|${session.status}|$freshEpoch|${mutableState.value.reloadCount}"
+        if (key == requestedWorktreeConflictsKey && worktreeConflictsJob?.isActive == true) return
+        val age = clockMs() - worktreeConflictsLoadedAtMs
+        if (key == loadedWorktreeConflictsKey && age in 0 until WORKTREE_CONFLICTS_TTL_MS) return
+        requestedWorktreeConflictsKey = key
+        worktreeConflictsJob?.cancel()
+        worktreeConflictsJob = viewModelScope.launch {
+            repository.loadWorktreeConflicts(projectId, sessionId).onSuccess { conflicts ->
+                if (mutableState.value.sessionId == sessionId) {
+                    loadedWorktreeConflictsKey = key
+                    worktreeConflictsLoadedAtMs = clockMs()
+                    mutableState.value = mutableState.value.copy(worktreeConflicts = conflicts.toImmutableList())
+                }
+            }
+        }
+    }
+
+    private fun cancelWorktreeConflicts() {
+        worktreeConflictsJob?.cancel()
+        worktreeConflictsJob = null
+        requestedWorktreeConflictsKey = null
+        loadedWorktreeConflictsKey = null
+    }
+
     private fun resolveTurnStartMs(
         serverStartedAtEpochMs: Long?,
         currentStartedAtEpochMs: Long?,
@@ -3879,6 +4024,9 @@ class ProjectSessionViewModel internal constructor(
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
             activeTodoPlan = detail.activeTodoPlan,
             activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
+            limitState = detail.limitState,
+            limitCheckedAtEpochMs = detail.limitState?.let { clockMs() },
+            turnTiming = detail.turnTiming,
             queuedMessages = detail.queuedMessages,
             heldQueuedMessageIds = current.heldQueuedMessageIds.intersect(detail.queuedMessages.map { it.messageId }.toSet()).toImmutableSet(),
             followups = when {
@@ -3906,6 +4054,7 @@ class ProjectSessionViewModel internal constructor(
                 loadNextSessionMemoriesInternal(activeSessionId, projectId)
             }
         }
+        refreshWorktreeConflicts(targetSessionId, mergedSession)
     }
 
     private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {
@@ -4075,6 +4224,7 @@ class ProjectSessionViewModel internal constructor(
     private companion object {
         const val ACTIVE_POLL_INTERVAL_MS = 2_000L
         const val IDLE_POLL_INTERVAL_MS = 5_000L
+        const val WORKTREE_CONFLICTS_TTL_MS = 20_000L
         const val MAX_POLL_BACKOFF_MS = 15_000L
         const val MAX_ACTIVE_POLLS = 310
         const val POST_SEND_EXPECT_ACTIVE_POLLS = 4

@@ -512,6 +512,7 @@ where
             machine_fallback,
             usage,
             routing_call: None,
+            observed_account_identity: None,
         });
     }
     let error_output = match out.stream_terminal.error_record() {

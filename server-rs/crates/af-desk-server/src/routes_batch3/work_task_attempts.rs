@@ -13,10 +13,16 @@ fn attempt_json(
     runs: &HashMap<String, RunFacts>,
     task: PmWorkTask,
     session_visible: bool,
+    session_provider: Option<String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Value> {
     let task_id = task.slice.slice_id.clone();
-    let attempt_snapshot = snapshot.for_past_attempt(task, runs.clone());
+    let mut attempt_snapshot = snapshot.for_past_attempt(task, runs.clone());
+    if let Some(provider) = session_provider {
+        attempt_snapshot
+            .session_providers
+            .insert(task_id.clone(), provider);
+    }
     let view = attempt_snapshot.one_task_json(&task_id, now)?;
     let session_id = if session_visible {
         view["sessionId"].clone()
@@ -40,11 +46,24 @@ pub(super) async fn load_attempts_json(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Value, DbError> {
     let task_id = task.slice.slice_id.clone();
-    let prior = run_db(ctx.db, move |db| db.list_prior_pm_work_attempts(&task_id)).await?;
+    let prior = run_db(ctx.db, move |db| {
+        let attempts = db.list_prior_pm_work_attempts(&task_id)?;
+        let mut out = Vec::with_capacity(attempts.len());
+        for (prior_task, session_visible) in attempts {
+            let session_provider = if prior_task.session_id.is_some() {
+                db.pm_work_session_provider(&prior_task.slice.slice_id)?
+            } else {
+                None
+            };
+            out.push((prior_task, session_visible, session_provider));
+        }
+        Ok(out)
+    })
+    .await?;
     if prior.is_empty() {
         return Ok(json!([]));
     }
-    let needs_board = prior.iter().any(|(prior_task, _)| {
+    let needs_board = prior.iter().any(|(prior_task, _, _)| {
         !prior_task.runs_in_session()
             && !snapshot.runs.contains_key(&prior_task.slice.slice_id)
             && matches!(
@@ -66,8 +85,15 @@ pub(super) async fn load_attempts_json(
     };
     let items: Vec<Value> = prior
         .into_iter()
-        .filter_map(|(prior_task, session_visible)| {
-            attempt_json(snapshot, &runs, prior_task, session_visible, now)
+        .filter_map(|(prior_task, session_visible, session_provider)| {
+            attempt_json(
+                snapshot,
+                &runs,
+                prior_task,
+                session_visible,
+                session_provider,
+                now,
+            )
         })
         .collect();
     Ok(Value::Array(items))
