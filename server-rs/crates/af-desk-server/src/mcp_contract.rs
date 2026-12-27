@@ -253,7 +253,7 @@ pub fn validate_codemode_tool_descriptor(descriptor: &Value, path: &str) -> Resu
 /// Enforces strict Code Mode meta-schema rules on an `outputSchema`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn validate_codemode_output_schema(schema: &Value, path: &str) -> Result<(), String> {
-    validate_codemode_output_node(schema, path, true)
+    validate_codemode_output_node(schema, path, true, false)
 }
 
 /// Validates a JSON runtime instance against a JSON Schema subset used by MCP tools.
@@ -575,14 +575,23 @@ fn reject_unsupported_schema_keywords(obj: &Map<String, Value>, path: &str) -> R
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn is_optional_envelope_error_missing(path: &str, prop_key: &str, prop_schema: &Value) -> bool {
-    path.ends_with(".properties.error")
+fn is_optional_envelope_error_missing(
+    is_top_level_error: bool,
+    prop_key: &str,
+    prop_schema: &Value,
+) -> bool {
+    is_top_level_error
         && prop_key == "missing"
         && *prop_schema == json!({ "type": "string", "minLength": 1 })
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> Result<(), String> {
+fn validate_codemode_output_node(
+    schema: &Value,
+    path: &str,
+    is_root: bool,
+    is_top_level_error: bool,
+) -> Result<(), String> {
     let Some(obj) = schema.as_object() else {
         return Err(format!("{path}: schema node must be an object"));
     };
@@ -630,7 +639,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
         }
         for (prop_key, prop_schema) in props {
             if !required_set.contains(prop_key.as_str())
-                && !is_optional_envelope_error_missing(path, prop_key, prop_schema)
+                && !is_optional_envelope_error_missing(is_top_level_error, prop_key, prop_schema)
             {
                 return Err(format!(
                     "{path}: property '{prop_key}' is missing from required"
@@ -642,6 +651,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
                 prop_schema,
                 &format!("{path}.properties.{prop_key}"),
                 false,
+                is_root && prop_key == "error",
             )?;
         }
     }
@@ -650,7 +660,7 @@ fn validate_codemode_output_node(schema: &Value, path: &str, is_root: bool) -> R
         let Some(items_schema) = obj.get("items") else {
             return Err(format!("{path}: array schema must declare items"));
         };
-        validate_codemode_output_node(items_schema, &format!("{path}.items"), false)?;
+        validate_codemode_output_node(items_schema, &format!("{path}.items"), false, false)?;
     }
 
     Ok(())
@@ -843,6 +853,30 @@ mod tests {
             "additionalProperties": false,
         });
         assert!(validate_codemode_output_schema(&open_nested, "open_nested").is_err());
+
+        let nested_error_missing = envelope_output_schema(
+            "afdesk.nested/1",
+            json!({
+                "type": "object",
+                "properties": {
+                    "error": {
+                        "type": "object",
+                        "properties": {
+                            "code": { "type": "string", "minLength": 1 },
+                            "missing": { "type": "string", "minLength": 1 },
+                        },
+                        "required": ["code"],
+                        "additionalProperties": false,
+                    }
+                },
+                "required": ["error"],
+                "additionalProperties": false,
+            }),
+        );
+        assert!(
+            validate_codemode_output_schema(&nested_error_missing, "nested_error").is_err(),
+            "nested data.error.missing must not be allowed as optional"
+        );
     }
 
     #[test]

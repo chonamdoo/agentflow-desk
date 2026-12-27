@@ -315,6 +315,9 @@ impl WorkSnapshot {
     fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
         !self.provider_refusals.contains_key(&task.slice.slice_id)
             && !self.is_mcp_unsupported(task)
+            && self
+                .run(task)
+                .is_none_or(|run| run.status != RunStatus::Blocked)
             && self.is_unfinished(task)
             && !self.estop
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)

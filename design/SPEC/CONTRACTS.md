@@ -4831,7 +4831,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.7 멈춤, 재시작, 보관
 
-- `pause`는 작업 하나에만 걸린다. 도는 턴을 취소하고 다음 턴을 보내지 않는다. `checks` 작업은 `af pause`와 `af resume`을 사람의 조작으로 부른다. `resume`은 정지 중이면 `409 estop_active`다. 끝난 작업이면 둘 다 `409 task_already_done`이고 `af`를 부르지 않는다. `pause`, `resume`, 보관은 저장해 둔 보드가 아니라 새로 읽은 보드로 판정한다.
+- `pause`는 작업 하나에만 걸린다. 도는 턴을 취소하고 다음 턴을 보내지 않는다. `checks` 작업은 `af pause`와 `af resume`을 사람의 조작으로 부른다. `resume`은 정지 중이면 `409 estop_active`다. `canResume`이 `false`인 작업(예: `run_blocked`, `provider_mcp_unsupported`, 프로바이더 거절)은 `409`로 거절하며, 그 외 재개 불가 상태는 `409 work_task_not_resumable`이다. 끝난 작업이면 둘 다 `409 task_already_done`이고 `af`를 부르지 않는다. `pause`, `resume`, 보관은 저장해 둔 보드가 아니라 새로 읽은 보드로 판정한다.
 - 사용자가 작업 세션에 직접 말하면 멈춤이 풀린다. PM의 다음 턴 문맥에 그 말과 작업 상태가 들어간다.
 - 서버를 다시 켜면 `approved`인 작업은 남아서 계속 기다린다. 끊긴 턴은 `server_restarted`로 멈추고 자동으로 다시 돌리지 않는다. 시작한 작업에 세션을 하나 더 만들지 않는다. 표지가 꺼져 있으면 `approved`는 지금처럼 `withdrawn`이 된다.
 - 자리는 `af` run과 함께 센다(§16.7, 전체 8, 프로바이더 6). 턴이 도는 작업 세션만 자리를 차지한다. 사람을 기다리는 동안은 비운다.

@@ -396,6 +396,20 @@ fn runs_follow_the_board_and_unknown_counts_stay_null() {
         t.slice.state = SliceState::Unknown;
     });
     assert_eq!(standing_of(lost).1.as_deref(), Some("start_unknown"));
+
+    let blocked_paused = with(task("app", WorkCompletion::Checks), |t| {
+        t.stopped_at = Some(AT.to_string());
+        t.stop_reason = Some("user".to_string());
+    });
+    let mut blocked_snap = snapshot(vec![blocked_paused]);
+    blocked_snap
+        .runs
+        .insert("slice-app".to_string(), run(RunStatus::Blocked));
+    let view = first(&blocked_snap);
+    assert_eq!(view["status"], "paused");
+    assert_eq!(view["reason"], "user");
+    assert_eq!(view["canResume"], false);
+    assert!(!blocked_snap.can_resume_task(&blocked_snap.tasks[0]));
 }
 
 #[test]
