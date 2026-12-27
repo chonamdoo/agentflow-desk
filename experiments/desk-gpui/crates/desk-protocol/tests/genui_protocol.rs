@@ -337,14 +337,7 @@ fn policy_gate_rejects_all_five_forbidden_kinds_and_authority_mimicry() {
         assert!(!GenUiKind::from_wire(rejected).is_allowed());
     }
 
-    for word in [
-        "approve",
-        "Allow",
-        "CONFIRM",
-        "승인",
-        "허용하기",
-        "최종 확인",
-    ] {
+    for word in ["approve", "Allow", "CONFIRM", "승인", "허용하기", "확인"] {
         assert!(is_forbidden_submit_label(word));
         assert_eq!(safe_submit_label(Some(word)), "보내기");
     }
@@ -1702,7 +1695,7 @@ const OFFICIAL_EXPRESS_SAMPLE: &str = r#"
       ),
       Button(
         Text("Board now"),
-        action=Event("check_in", {
+        action=Event("form.submit", {
           flight: $/flight/number,
           seat: $/selected,
           legs: [["ICN", "NRT"], ["NRT", "SFO"]],

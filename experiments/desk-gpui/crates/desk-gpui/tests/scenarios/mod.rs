@@ -54,6 +54,9 @@ pub mod factory_live_real_server_journey;
 #[path = "../factory_worker_status.rs"]
 pub mod factory_worker_status;
 #[cfg(unix)]
+#[path = "../genui_a2ui_cards_real_server.rs"]
+pub mod genui_a2ui_cards_real_server;
+#[cfg(unix)]
 #[path = "../genui_thread_g57_real_server.rs"]
 pub mod genui_thread_g57_real_server;
 #[cfg(unix)]

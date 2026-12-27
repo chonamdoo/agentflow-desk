@@ -7,6 +7,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::a2ui::{A2UiActionPayload, A2UiTextItem, validate_and_classify_a2ui_surface};
+use crate::a2ui_card::{A2UI_REFUSED_CODES, A2UiCardView};
 use crate::client::{DeskClient, decode_json_response};
 use crate::decision_evidence::{
     CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
@@ -42,35 +43,9 @@ pub const GENUI_FORBIDDEN_KINDS: [&str; 5] = [
     "authority_chrome",
 ];
 
-const FORBIDDEN_LABEL_WORDS: [&str; 6] = ["approve", "allow", "confirm", "승인", "허용", "확인"];
+const DECISION_TITLE_WORDS: [&str; 6] = ["approve", "allow", "confirm", "승인", "허용", "확인"];
 pub(crate) const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
     ["nara 검증 요약", "agentflow 검증 요약", "actiondescriptor"];
-const SECRET_FIELD_KEYWORDS: [&str; 22] = [
-    "password",
-    "passcode",
-    "passwd",
-    "비밀번호",
-    "비밀 번호",
-    "암호",
-    "패스워드",
-    "card number",
-    "card no",
-    "카드번호",
-    "카드 번호",
-    "cvv",
-    "cvc",
-    "secret",
-    "api key",
-    "api_key",
-    "api-key",
-    "token",
-    "private key",
-    "private_key",
-    "seed phrase",
-    "주민등록",
-];
-const SECRET_FIELD_KO_CODES: [&str; 4] = ["인증번호", "인증 번호", "보안코드", "보안 코드"];
-const SECRET_FIELD_SHORT_TOKENS: [&str; 3] = ["otp", "pin", "ssn"];
 const DEFAULT_SUBMIT_LABEL: &str = "보내기";
 const DEFAULT_FALLBACK_NOTICE: &str = "지원하지 않거나 제한된 GenUI 블록";
 
@@ -157,38 +132,29 @@ pub fn is_privacy_rejected_genui_kind(kind: &str) -> bool {
 
 /// Returns true when a submit or field label mimics an approval button.
 pub fn is_forbidden_submit_label(label: &str) -> bool {
-    let normalized = label.trim().to_lowercase();
-    FORBIDDEN_LABEL_WORDS
+    af_protocol::is_forbidden_approval_copy(label)
+}
+
+pub(crate) fn is_forbidden_action_name(action: &str) -> bool {
+    is_forbidden_submit_label(action)
+        || af_protocol::a2ui_express::is_privileged_action_name(action)
+}
+
+fn is_decision_title(title: &str) -> bool {
+    let normalized = title.trim().to_lowercase();
+    DECISION_TITLE_WORDS
         .iter()
         .any(|word| normalized.contains(word))
 }
 
 /// Returns true when a block title imitates AgentFlow's app-owned verification summary.
 pub fn is_forbidden_title(title: &str) -> bool {
-    let normalized = title.trim().to_lowercase();
-    FORBIDDEN_TITLE_PHRASES
-        .iter()
-        .any(|phrase| normalized.contains(phrase))
+    af_protocol::a2ui_express::is_forbidden_title(title)
 }
 
 /// Returns true when a form field id, label, or placeholder asks for a credential or secret.
 pub fn is_secret_field_hint(text: &str) -> bool {
-    let normalized = text.trim().to_lowercase();
-    if normalized.is_empty() {
-        return false;
-    }
-    if SECRET_FIELD_KEYWORDS
-        .iter()
-        .any(|keyword| normalized.contains(keyword))
-        || SECRET_FIELD_KO_CODES
-            .iter()
-            .any(|keyword| normalized.contains(keyword))
-    {
-        return true;
-    }
-    normalized
-        .split(|ch: char| !ch.is_alphanumeric())
-        .any(|token| SECRET_FIELD_SHORT_TOKENS.contains(&token))
+    af_protocol::a2ui_express::is_secret_field_hint(text)
 }
 
 /// Tool call entry within an assistant step used to guard premature GenUI rendering.
@@ -931,6 +897,8 @@ pub struct GenUiBlock {
     pub updated_at: Option<i64>,
     pub approval_id: Option<String>,
     pub submitted_values: Option<Value>,
+    #[serde(skip)]
+    pub card: Option<A2UiCardView>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1088,6 +1056,44 @@ impl From<GenUiBlockWire> for GenUiBlock {
             || payload.get("columns").is_some()
             || payload.get("tableHeaders").is_some();
 
+        let card_applies = raw_kind.trim().is_empty() || !has_explicit_legacy_body;
+        let card = if raw_kind.trim().eq_ignore_ascii_case("fallback") {
+            content_ref
+                .or(Some(&payload))
+                .and_then(A2UiCardView::from_server_fallback)
+        } else {
+            a2ui_candidate
+                .filter(|_| card_applies)
+                .and_then(A2UiCardView::resolve)
+                .filter(|view| !(is_streaming_status(&status) && view.is_text_only()))
+        };
+        if let Some(card) = card {
+            let title = Some(title)
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| card.title())
+                .unwrap_or_default();
+            return Self {
+                block_id,
+                bot_id: wire.bot_id,
+                run_id: wire.run_id,
+                message_id: wire.message_id,
+                activity_type: wire.activity_type,
+                kind: GenUiKind::Unsupported(card.kind_str().to_string()),
+                title,
+                subtitle: None,
+                submit_label: None,
+                status,
+                fallback: Some(card.plain_text()),
+                payload,
+                content: wire.content,
+                created_at: wire.created_at,
+                updated_at: wire.updated_at,
+                approval_id: wire.approval_id,
+                submitted_values,
+                card: Some(card),
+            };
+        }
+
         if let Some(a2ui_raw) = a2ui_candidate {
             match validate_and_classify_a2ui_surface(a2ui_raw) {
                 Err(err) => {
@@ -1109,6 +1115,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         updated_at: wire.updated_at,
                         approval_id: wire.approval_id,
                         submitted_values,
+                        card: None,
                     };
                 }
                 Ok((surface, validated))
@@ -1142,6 +1149,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         updated_at: wire.updated_at,
                         approval_id: wire.approval_id,
                         submitted_values,
+                        card: None,
                     };
                 }
                 Ok(_) => {}
@@ -1166,17 +1174,22 @@ impl From<GenUiBlockWire> for GenUiBlock {
             updated_at: wire.updated_at,
             approval_id: wire.approval_id,
             submitted_values,
+            card: None,
         }
     }
+}
+
+fn is_streaming_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "streaming" | "in_progress" | "partial"
+    )
 }
 
 impl GenUiBlock {
     /// Returns true when the block is actively streaming partial arguments.
     pub fn is_streaming(&self) -> bool {
-        matches!(
-            self.status.trim().to_ascii_lowercase().as_str(),
-            "streaming" | "in_progress" | "partial"
-        )
+        is_streaming_status(&self.status)
     }
 
     /// Returns a copy with unsettled trailing streaming args removed when `complete` is false.
@@ -1205,51 +1218,47 @@ impl GenUiBlock {
             .or_else(|| str_field(Some(&self.payload), "blockResult"))
     }
 
-    /// Returns true when the block passes client-side GenUI policy checks and may be rendered natively.
-    pub fn is_policy_allowed(&self) -> bool {
-        if !self.kind.is_allowed()
-            || is_forbidden_genui_kind(self.kind.as_str())
-            || is_privacy_rejected_genui_kind(self.kind.as_str())
-        {
-            return false;
+    pub fn is_refused(&self) -> bool {
+        if let Some(card) = &self.card {
+            return matches!(card, A2UiCardView::Refused);
         }
-        if is_forbidden_title(&self.title)
+        let kind = self.kind.as_str();
+        if is_forbidden_genui_kind(kind)
+            || is_privacy_rejected_genui_kind(kind)
+            || A2UI_REFUSED_CODES.iter().any(|code| code.as_str() == kind)
+            || is_forbidden_title(&self.title)
             || self.subtitle.as_deref().is_some_and(is_forbidden_title)
         {
-            return false;
+            return true;
         }
-        if self.kind == GenUiKind::ChoiceList {
-            if is_forbidden_submit_label(&self.title) {
-                return false;
-            }
-            let options = self.options();
-            if options.is_empty() {
-                return false;
-            }
-            for opt in &options {
-                if is_forbidden_submit_label(&opt.id)
+        match self.kind {
+            GenUiKind::ChoiceList => self.options().iter().any(|opt| {
+                is_forbidden_submit_label(&opt.id)
                     || is_forbidden_submit_label(&opt.title)
                     || is_forbidden_title(&opt.title)
-                {
-                    return false;
-                }
-            }
-        }
-        if self.kind == GenUiKind::Form {
-            let fields = self.fields();
-            if fields.is_empty() {
-                return false;
-            }
-            for field in &fields {
-                if is_secret_field_hint(&field.id)
+            }),
+            GenUiKind::Form => self.fields().iter().any(|field| {
+                is_secret_field_hint(&field.id)
                     || is_secret_field_hint(&field.label)
                     || is_secret_field_hint(&field.placeholder)
-                {
-                    return false;
-                }
-            }
+            }),
+            _ => false,
         }
-        true
+    }
+
+    /// Returns true when the block passes client-side GenUI policy checks and may be rendered natively.
+    pub fn is_policy_allowed(&self) -> bool {
+        if let Some(card) = &self.card {
+            return matches!(card, A2UiCardView::Composed(_));
+        }
+        if !self.kind.is_allowed() || self.is_refused() {
+            return false;
+        }
+        match self.kind {
+            GenUiKind::ChoiceList => !is_decision_title(&self.title) && !self.options().is_empty(),
+            GenUiKind::Form => !self.fields().is_empty(),
+            _ => true,
+        }
     }
 
     /// Returns a policy-safe submit button label for `form` blocks.
@@ -1867,7 +1876,7 @@ impl DeskClient {
                 "A2UI action requires name or event.name".to_string(),
             ));
         };
-        if is_forbidden_submit_label(action_name) {
+        if is_forbidden_action_name(action_name) {
             return Err(DeskError::InvalidConfig(
                 "A2UI action name must not mimic an approval decision".to_string(),
             ));

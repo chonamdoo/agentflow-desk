@@ -11,6 +11,7 @@
 //! - [`diff`] parses unified patches into structured hunks and virtualized UI rows.
 
 pub mod a2ui;
+pub mod a2ui_card;
 pub mod af_ops;
 pub mod agent_config;
 pub mod approval_outcomes;
@@ -87,6 +88,10 @@ pub use a2ui::{
     is_a2ui_call_expression, is_a2ui_path_binding, reduce_a2ui_messages, reevaluate_a2ui_surface,
     resolve_bound_value, resolve_json_pointer, sanitize_a2ui_live_text, set_json_pointer,
     validate_and_classify_a2ui_surface,
+};
+pub use a2ui_card::{
+    A2UI_REFUSAL_LINE, A2UiButtonState, A2UiCardReply, A2UiCardState, A2UiCardView,
+    A2UiComposedCard, A2UiFold, A2UiMediaKind, is_refused_a2ui_source,
 };
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfAttachRetryCleared, AfAttachRetryRequest, AfAttachRetryResponse,

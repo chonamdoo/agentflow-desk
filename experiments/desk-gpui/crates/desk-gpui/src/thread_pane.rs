@@ -38,7 +38,7 @@ use desk_protocol::{
     SessionToolApprovalRecord, SessionTranscriptExport, SessionWorkItem,
     SessionWorkItemHistoryEntry, SlashCommand, StartSessionRequest, SubagentControlCoordinator,
     SubagentParentProjection, SubagentStopContext, SubagentStopDenial, UpdateSessionRequest,
-    is_fence_close, is_target_fence_info, parse_fence_open,
+    is_fence_close, is_refused_a2ui_source, is_target_fence_info, parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -54,6 +54,7 @@ use session_tool_approvals::{
     is_tool_approval_item,
 };
 
+use crate::a2ui_card_view::render_refusal_card;
 use crate::completion_check;
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
@@ -6413,7 +6414,7 @@ impl ThreadPane {
                     scope,
                     block_id,
                     sent_text: label.clone(),
-                    done_label: format!("선택 완료 · {label}"),
+                    done_label: format!("선택 완료 · {}", label.replace('\n', " · ")),
                 });
                 cx.notify();
                 self.submit_a2ui_reply(label, cx);
@@ -13421,6 +13422,10 @@ fn render_assistant_message(
                         content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
+                if is_refused_a2ui_source(raw) {
+                    content = content.child(render_refusal_card(palette));
+                    continue;
+                }
                 let (styled, links) = render_inline_markdown_with_links(
                     raw,
                     palette,
@@ -17616,7 +17621,7 @@ mod tests {
         .expect("parses wire then degrades");
         assert!(matches!(
             resolve_genui_view(&spoofed_choice),
-            GenUiResolvedView::Fallback { .. }
+            GenUiResolvedView::Refused
         ));
 
         let spoofed = parse_inline_a2ui_block(
@@ -17626,7 +17631,7 @@ mod tests {
         .expect("parses wire then degrades");
         assert!(matches!(
             resolve_genui_view(&spoofed),
-            GenUiResolvedView::Fallback { .. }
+            GenUiResolvedView::Refused
         ));
 
         assert!(parse_inline_a2ui_block("msg-4:a2ui:0", r#"{"hello":"world"}"#).is_none());

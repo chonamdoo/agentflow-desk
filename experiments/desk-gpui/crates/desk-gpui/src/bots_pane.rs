@@ -56,6 +56,7 @@ mod bot_pages_view;
 mod bot_workflows_view;
 #[path = "room_execution_hold.rs"]
 pub(crate) mod room_execution_hold;
+use crate::a2ui_card_view::render_refusal_card;
 use crate::bot_avatars::{
     ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar,
     resolve_bot_avatar,
@@ -20311,6 +20312,11 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
+            MessageBlock::A2UiSentinel { raw, .. }
+                if desk_protocol::is_refused_a2ui_source(&raw) =>
+            {
+                container = container.child(render_refusal_card(palette));
+            }
             MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
@@ -20480,6 +20486,11 @@ fn render_assistant_markdown_blocks_with_params(
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
+            MessageBlock::A2UiSentinel { raw, .. }
+                if desk_protocol::is_refused_a2ui_source(&raw) =>
+            {
+                container = container.child(render_refusal_card(palette));
+            }
             MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
@@ -29667,6 +29678,7 @@ mod bot_tone_picker_tests {
             updated_at: Some(0),
             approval_id: None,
             submitted_values: None,
+            card: None,
         };
         let picked_a = genui_choice_submit_values(&block, "opt-a");
         assert_eq!(picked_a["selected"], "opt-a");

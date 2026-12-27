@@ -9,8 +9,8 @@ pub use expressions::*;
 
 use crate::genui::{
     GenUiBreakdown, GenUiBreakdownItem, GenUiField, GenUiKind, GenUiOption, GenUiPreview,
-    GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_submit_label, is_forbidden_title,
-    is_secret_field_hint,
+    GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_action_name,
+    is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
 };
 
 /// Finalized A2UI specification version locked by `ds-genui.html`.
@@ -171,7 +171,7 @@ pub struct A2UiComponentNode {
 }
 
 impl A2UiComponentNode {
-    fn child_ids(&self) -> Vec<&str> {
+    pub(crate) fn child_ids(&self) -> Vec<&str> {
         if !self.children.is_empty() {
             self.children.iter().map(String::as_str).collect()
         } else if let Some(child) = self.child.as_deref() {
@@ -658,7 +658,7 @@ pub fn reduce_a2ui_messages(messages: &[Value]) -> HashMap<String, A2UiSurface> 
         let idx_map = order_index.entry(surface_id).or_default();
 
         match kind {
-            "createSurface" => {
+            "createSurface" | "updateComponents" => {
                 if let Some(root) = payload
                     .get("root")
                     .or_else(|| payload.get("rootId"))
@@ -674,8 +674,9 @@ pub fn reduce_a2ui_messages(messages: &[Value]) -> HashMap<String, A2UiSurface> 
                 if let Some(hint) = payload.get("kind").and_then(Value::as_str) {
                     entry.kind_hint = Some(hint.to_string());
                 }
-            }
-            "updateComponents" => {
+                if let Some(model) = payload.get("dataModel").filter(|v| v.is_object()) {
+                    entry.data_model = model.clone();
+                }
                 if let Some(list) = payload.get("components").and_then(Value::as_array) {
                     for raw_node in list {
                         if let Some(node) = normalize_component_node(raw_node) {
@@ -970,7 +971,7 @@ fn try_classify_express_choice_picker(
                     submit_label = Some(lbl);
                 }
                 if let Some(act) = button_action_name(child) {
-                    if is_forbidden_submit_label(&act) {
+                    if is_forbidden_action_name(&act) {
                         mimicry_message.get_or_insert(
                             "A2UI choice action name must not mimic an approval decision",
                         );
@@ -1452,7 +1453,7 @@ fn try_classify_form(
                     submit_label = Some(lbl);
                 }
                 if let Some(act) = button_action_name(child) {
-                    if is_forbidden_submit_label(&act) {
+                    if is_forbidden_action_name(&act) {
                         return Some(Err(A2UiValidationError {
                             code: A2UiRejectionCode::AuthorityMimicry,
                             message: "A2UI action name must not mimic an approval decision"
@@ -1778,7 +1779,7 @@ fn try_classify_toggle_group(
                     .get_or_insert("A2UI toggle Button label must not mimic an approval button");
             } else if button_action_name(child)
                 .as_deref()
-                .is_some_and(is_forbidden_submit_label)
+                .is_some_and(is_forbidden_action_name)
             {
                 mimicry_message
                     .get_or_insert("A2UI toggle action name must not mimic an approval decision");
@@ -2162,7 +2163,7 @@ fn classify_breakdown_node(
             submit_label = Some(lbl);
         }
         if let Some(act) = button_action_name(btn) {
-            if is_forbidden_submit_label(&act) {
+            if is_forbidden_action_name(&act) {
                 return Some(Err(A2UiValidationError {
                     code: A2UiRejectionCode::AuthorityMimicry,
                     message: "A2UI action name must not mimic an approval decision".to_string(),

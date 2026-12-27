@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub(crate) mod a2ui_card_view;
 pub(crate) mod add_account_modal;
 pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
