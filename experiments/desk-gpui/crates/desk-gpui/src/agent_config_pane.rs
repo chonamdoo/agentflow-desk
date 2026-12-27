@@ -938,6 +938,7 @@ impl AgentConfigPane {
     }
 
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.close_file();
         self.connection_generation = self.connection_generation.wrapping_add(1);
         self.request_generation = self.request_generation.wrapping_add(1);
         self.loading = false;
@@ -951,7 +952,6 @@ impl AgentConfigPane {
         self.loaded_file = None;
         self.loaded_file_server = None;
         self.file_draft.clear();
-        self.unsaved_files = Default::default();
         self.file_diff = None;
         self.new_file_open = false;
         self.confirm_delete_file = false;
@@ -1060,6 +1060,7 @@ impl AgentConfigPane {
             {
                 self.close_file();
             }
+            self.close_mcp_form();
             self.selected_project_id = None;
             needs_reload = true;
         }

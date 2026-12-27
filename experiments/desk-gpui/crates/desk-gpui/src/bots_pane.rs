@@ -7055,6 +7055,8 @@ impl BotsPane {
         self.read_only_send = false;
         self.inline_a2ui_submissions.release();
         self.busy = false;
+        self.upgrading_template_bot_ids.clear();
+        self.updating_execution_modes.clear();
         self.room_members_saving_requests.clear();
         self.memory_panel.pending_realtime_refresh = false;
         self.browser_state_by_bot.clear();

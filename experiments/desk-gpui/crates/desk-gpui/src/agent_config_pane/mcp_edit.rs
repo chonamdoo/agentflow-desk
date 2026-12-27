@@ -778,20 +778,27 @@ mod tests {
     }
 
     #[test]
-    fn renaming_an_mcp_server_preserves_original_raw_fields() {
+    fn renaming_an_mcp_server_preserves_latest_server_raw_fields() {
         let orig_raw = json!({
             "type": "http",
             "url": "https://secret.example",
-            "headers": {"Authorization": "Bearer super-secret"},
-            "env": {"API_KEY": "do-not-leak"},
+            "headers": {"Authorization": "Bearer old-secret"},
+            "env": {"API_KEY": "old-key"},
             "futureField": 7
         });
-        let shown = McpForm::of(&item(orig_raw.clone()));
+        let latest_raw = json!({
+            "type": "http",
+            "url": "https://secret.example",
+            "headers": {"Authorization": "Bearer latest-secret", "X-Trace": "new"},
+            "env": {"API_KEY": "latest-key", "EXTRA": "kept"},
+            "futureField": 99
+        });
+        let shown = McpForm::of(&item(orig_raw));
         let renamed = McpForm {
             name: "files-renamed".to_string(),
             ..shown.clone()
         };
-        let spec = renamed.spec(&shown, &orig_raw);
-        assert_eq!(spec, orig_raw);
+        let spec = renamed.spec(&shown, &latest_raw);
+        assert_eq!(spec, latest_raw);
     }
 }

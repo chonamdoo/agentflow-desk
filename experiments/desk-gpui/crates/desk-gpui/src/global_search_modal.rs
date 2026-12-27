@@ -1511,9 +1511,10 @@ impl GlobalSearchModal {
                                 continue;
                             };
                             let refusal = directory.refusal(&entry.id);
-                            let actions = directory.restore.as_ref().map(|restore| {
-                                this.render_restore_actions(ix, &entry.id, restore, palette, cx)
-                            });
+                            let actions = directory
+                                .restore
+                                .as_ref()
+                                .map(|_| this.render_restore_actions(ix, &entry.id, palette, cx));
                             let id = entry.id.clone();
                             let selected = ix == this.selected_index;
                             rows.push(

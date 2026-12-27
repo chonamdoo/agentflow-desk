@@ -2677,7 +2677,7 @@ impl FactoryIncidentsPane {
             let saved = std::mem::take(&mut self.vision_raw);
             self.show_vision(&saved);
         }
-        self.reload(cx);
+        self.load(ReloadKind::Full, cx);
     }
 
     #[cfg(feature = "test-support")]
@@ -2714,7 +2714,7 @@ impl FactoryIncidentsPane {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.load(ReloadKind::Full, cx);
+        self.load(ReloadKind::PreserveVision, cx);
     }
 
     pub fn reload_preserving_vision(&mut self, cx: &mut Context<Self>) {

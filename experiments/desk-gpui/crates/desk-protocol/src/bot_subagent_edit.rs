@@ -67,7 +67,7 @@ impl BotSubagentEdit {
         shown: &BotSubagentConfig,
         edited: BotSubagentConfig,
     ) -> Result<Self, Vec<BotSubagentSpec>> {
-        let seen = seen.cloned().unwrap_or_default().normalized();
+        let seen = seen.cloned().unwrap_or_default();
         let sub_agents = if edited.sub_agents == shown.sub_agents {
             None
         } else {
@@ -126,19 +126,45 @@ impl BotSubagentEdit {
             obj.insert("failoverOnLimit".to_string(), json!(failover_on_limit));
         }
         if let Some(sub_agents) = &self.sub_agents {
-            let latest_slots: Option<Vec<BotSubagentSpec>> = obj
-                .get("subAgents")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            if let Some(latest_slots) = latest_slots
-                && latest_slots != self.seen.sub_agents
-                && latest_slots != *sub_agents
-            {
+            let raw_slots = match obj.get("subAgents") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items.clone(),
+                Some(_) => return Err("서브 에이전트 슬롯"),
+            };
+            let mut latest_slots = Vec::with_capacity(raw_slots.len());
+            for item in &raw_slots {
+                let parsed: BotSubagentSpec =
+                    serde_json::from_value(item.clone()).map_err(|_| "서브 에이전트 슬롯")?;
+                latest_slots.push(parsed);
+            }
+            if latest_slots != self.seen.sub_agents && latest_slots != *sub_agents {
                 return Err("서브 에이전트 슬롯");
             }
-            obj.insert(
-                "subAgents".to_string(),
-                serde_json::to_value(sub_agents).unwrap_or_else(|_| json!([])),
-            );
+            let mut remaining: Vec<(BotSubagentSpec, Value)> =
+                latest_slots.into_iter().zip(raw_slots).collect();
+            let patched_slots: Vec<Value> = sub_agents
+                .iter()
+                .map(|slot| {
+                    if let Some(pos) = remaining.iter().position(|(prev, _)| prev == slot) {
+                        remaining.remove(pos).1
+                    } else if let Some(pos) = remaining
+                        .iter()
+                        .position(|(prev, _)| prev.harness == slot.harness)
+                    {
+                        let (prev, mut raw_slot) = remaining.remove(pos);
+                        if let Some(map) = raw_slot.as_object_mut() {
+                            patch_opt_field(map, "model", &prev.model, &slot.model);
+                            patch_opt_field(map, "effort", &prev.effort, &slot.effort);
+                            patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
+                            patch_opt_field(map, "role", &prev.role, &slot.role);
+                        }
+                        raw_slot
+                    } else {
+                        serde_json::to_value(slot).unwrap_or_else(|_| json!({}))
+                    }
+                })
+                .collect();
+            obj.insert("subAgents".to_string(), Value::Array(patched_slots));
         }
         Ok(Value::Object(obj))
     }
@@ -156,6 +182,39 @@ impl BotSubagentEdit {
     }
 }
 
+fn patch_opt_field(
+    map: &mut serde_json::Map<String, Value>,
+    key: &str,
+    prev: &Option<String>,
+    next: &Option<String>,
+) {
+    if prev == next {
+        return;
+    }
+    match next {
+        Some(value) => {
+            map.insert(key.to_string(), json!(value));
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+}
+
+fn raw_subagent_config(detail: &Value, seen: &BotSubagentConfig) -> Value {
+    detail
+        .get("subagentConfig")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            detail
+                .get("bot")
+                .and_then(|bot| bot.get("subagentConfig"))
+                .filter(|v| !v.is_null())
+        })
+        .cloned()
+        .unwrap_or_else(|| serde_json::to_value(seen).unwrap_or_else(|_| json!({})))
+}
+
 impl DeskClient {
     pub async fn edit_bot_subagents(
         &self,
@@ -166,17 +225,7 @@ impl DeskClient {
         let detail: Value = self
             .bots_send_json(Method::GET, url.clone(), Option::<&()>::None)
             .await?;
-        let raw = detail
-            .get("subagentConfig")
-            .filter(|v| !v.is_null())
-            .or_else(|| {
-                detail
-                    .get("bot")
-                    .and_then(|bot| bot.get("subagentConfig"))
-                    .filter(|v| !v.is_null())
-            })
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let raw = raw_subagent_config(&detail, &edit.seen);
         let patched = match edit.apply_to_raw(&raw) {
             Ok(patched) => patched,
             Err(what) => {
@@ -331,5 +380,70 @@ mod tests {
         assert_eq!(patched["failoverOnLimit"], true);
         assert_eq!(patched["futureField"], 42);
         assert_eq!(patched["subAgents"], raw["subAgents"]);
+    }
+
+    #[test]
+    fn missing_server_config_starts_from_seen_defaults() {
+        let seen = BotSubagentConfig::default();
+        let edited = BotSubagentConfig {
+            max_concurrency: 3,
+            ..seen.clone()
+        };
+        let edit = BotSubagentEdit::new(None, &seen, edited).expect("room for slots");
+        let raw = raw_subagent_config(&json!({}), &edit.seen);
+        let patched = edit.apply_to_raw(&raw).expect("no conflict");
+        assert_eq!(patched["mode"], "auto");
+        assert_eq!(patched["failoverOnLimit"], true);
+        assert_eq!(patched["maxConcurrency"], 3);
+    }
+
+    #[test]
+    fn slot_edit_preserves_unknown_inner_fields_and_rejects_unparseable_slots() {
+        let seen = config(vec![slot("codex", Some("low"))]);
+        let mut edited = seen.clone();
+        edited.sub_agents[0].effort = Some("high".to_string());
+        let edit = BotSubagentEdit::new(Some(&seen), &seen, edited).expect("room for slots");
+        let raw = json!({
+            "mode": "auto",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "subAgents": [
+                { "harness": "codex", "effort": "low", "vendorMeta": { "kept": true } }
+            ]
+        });
+        let patched = edit.apply_to_raw(&raw).expect("no conflict");
+        assert_eq!(patched["subAgents"][0]["effort"], "high");
+        assert_eq!(patched["subAgents"][0]["vendorMeta"], json!({"kept": true}));
+
+        let bad_raw = json!({
+            "subAgents": [{ "not_a_valid_slot": 123 }]
+        });
+        assert_eq!(edit.apply_to_raw(&bad_raw), Err("서브 에이전트 슬롯"));
+        let non_array_raw = json!({
+            "subAgents": "unexpected"
+        });
+        assert_eq!(edit.apply_to_raw(&non_array_raw), Err("서브 에이전트 슬롯"));
+    }
+
+    #[test]
+    fn switching_unsupported_mode_to_off_has_no_false_conflict() {
+        let seen = BotSubagentConfig {
+            mode: "experimental_mode".to_string(),
+            ..Default::default()
+        };
+        let shown = seen.normalized();
+        let edited = BotSubagentConfig {
+            mode: "off".to_string(),
+            ..shown.clone()
+        };
+        let edit = BotSubagentEdit::new(Some(&seen), &shown, edited).expect("room for slots");
+        let raw = json!({
+            "mode": "experimental_mode",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "subAgents": []
+        });
+        let patched = edit.apply_to_raw(&raw).expect("no false conflict");
+        assert_eq!(patched["mode"], "off");
     }
 }

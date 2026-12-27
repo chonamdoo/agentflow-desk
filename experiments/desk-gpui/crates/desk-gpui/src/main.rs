@@ -9247,6 +9247,7 @@ impl DeskApp {
             });
             self.agent_config_pane
                 .update(cx, |pane, cx| pane.reset_connection(cx));
+            self.backend.clear_all_bot_patch_state();
             self.thread_pending_questions.clear();
             self.thread_transcript_user_questions.clear();
             self.thread_question_drafts =

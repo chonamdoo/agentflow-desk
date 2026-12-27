@@ -411,6 +411,17 @@ pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
+fn classify_settings_result(
+    settings_save_gen: u64,
+    settings_load_gen: u64,
+    request_gen: u64,
+    saved: bool,
+) -> (bool, bool) {
+    let is_save = should_apply_report_response(settings_save_gen, request_gen);
+    let is_load = !saved && should_apply_report_response(settings_load_gen, request_gen);
+    (is_save, is_load)
+}
+
 /// Checks if an async session-detail response matches the active selected session, date scope, and generation.
 #[allow(clippy::too_many_arguments)]
 pub fn should_apply_session_response(
@@ -507,7 +518,6 @@ pub struct ReportsPane {
     settings_seq: u64,
     settings_load_gen: u64,
     settings_save_gen: u64,
-    rate_warn_dirty: bool,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
@@ -578,7 +588,6 @@ impl ReportsPane {
             settings_seq: 0,
             settings_load_gen: 0,
             settings_save_gen: 0,
-            rate_warn_dirty: false,
             selected_session_id: None,
             session_gen: 0,
             session_usage: None,
@@ -952,7 +961,6 @@ impl ReportsPane {
         self.budgets_error = None;
         self.settings_resp = None;
         self.rate_warn_input.clear();
-        self.rate_warn_dirty = false;
         self.saving_settings = false;
         self.selected_session_id = None;
         self.session_usage = None;
@@ -1036,8 +1044,12 @@ impl ReportsPane {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
-        let is_save = should_apply_report_response(self.settings_save_gen, request_gen);
-        let is_load = !saved && should_apply_report_response(self.settings_load_gen, request_gen);
+        let (is_save, is_load) = classify_settings_result(
+            self.settings_save_gen,
+            self.settings_load_gen,
+            request_gen,
+            saved,
+        );
         if !is_save && !is_load {
             return;
         }
@@ -1059,10 +1071,11 @@ impl ReportsPane {
                     self.rate_warn_input.clear();
                     self.rate_warn_input
                         .replace_text_in_range(None, &rate_warn.to_string());
-                    self.rate_warn_dirty = false;
                 }
                 self.settings_resp = Some(resp);
                 if saved {
+                    self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
+                    self.settings_load_gen = self.settings_seq;
                     self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
@@ -1290,12 +1303,6 @@ impl ReportsPane {
     }
 
     fn unsaved_rate_warn(&self) -> Option<i64> {
-        if self.settings_resp.is_none()
-            && !self.rate_warn_dirty
-            && self.rate_warn_input.text().trim().is_empty()
-        {
-            return None;
-        }
         let shown = self.shown_rate_warn().unwrap_or(DEFAULT_RATE_WARN);
         self.typed_rate_warn().filter(|typed| *typed != shown)
     }
@@ -1327,9 +1334,6 @@ impl ReportsPane {
                 .filter(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             self.active_buffer_mut().replace_text_in_range(None, &clean);
-            if self.active_input == BudgetInputField::RateLimitWarnPercent {
-                self.rate_warn_dirty = true;
-            }
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -1459,9 +1463,6 @@ impl EntityInputHandler for ReportsPane {
             .collect();
         self.active_buffer_mut()
             .replace_text_in_range(range_utf16, &clean);
-        if self.active_input == BudgetInputField::RateLimitWarnPercent {
-            self.rate_warn_dirty = true;
-        }
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -4703,6 +4704,32 @@ mod tests {
         assert_eq!(
             kpi_tile_content(PartState::Idle, "0".into(), "7일 기준 집계".into()),
             (Some("0".into()), Some("7일 기준 집계".into()))
+        );
+    }
+
+    #[test]
+    fn stale_settings_load_is_ignored_after_save_succeeds() {
+        let mut settings_seq = 1_u64;
+        let mut settings_load_gen = settings_seq;
+        settings_seq += 1;
+        let settings_save_gen = settings_seq;
+        assert_eq!(
+            classify_settings_result(settings_save_gen, settings_load_gen, 1, false),
+            (false, true)
+        );
+        assert_eq!(
+            classify_settings_result(settings_save_gen, settings_load_gen, 2, true),
+            (true, false)
+        );
+        settings_seq += 1;
+        settings_load_gen = settings_seq;
+        assert_eq!(
+            classify_settings_result(settings_save_gen, settings_load_gen, 1, false),
+            (false, false)
+        );
+        assert_eq!(
+            classify_settings_result(settings_save_gen, settings_load_gen, 3, false),
+            (false, true)
         );
     }
 }

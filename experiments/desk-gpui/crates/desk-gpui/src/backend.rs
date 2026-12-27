@@ -3036,6 +3036,7 @@ impl BackendController {
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         self.host_status_epoch.fetch_add(1, Ordering::AcqRel);
         self.trigger_manual_reconnect_reset();
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
@@ -7327,8 +7328,12 @@ impl BackendController {
     }
 
     pub fn mark_bot_patch_handled(&self, bot_id: &str, patch_gen: u64) -> bool {
+        let current_conn = self.connection_generation();
         let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
-        let Some(entry) = queues.get_mut(bot_id) else {
+        let Some(entry) = queues
+            .get_mut(bot_id)
+            .filter(|entry| entry.connection == current_conn)
+        else {
             return true;
         };
         entry.latest_handled_gen = entry.latest_handled_gen.max(patch_gen);
@@ -7346,12 +7351,16 @@ impl BackendController {
     }
 
     pub fn has_in_flight_bot_metadata_patch(&self, bot_id: &str) -> bool {
+        let current_conn = self.connection_generation();
         let queue_in_flight = self
             .bot_patch_queues
             .lock()
             .expect("bot patch queues")
             .get(bot_id)
-            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen);
+            .is_some_and(|entry| {
+                entry.connection == current_conn
+                    && entry.latest_issued_gen > entry.latest_handled_gen
+            });
         let direct_in_flight = self
             .active_bot_patches
             .lock()
@@ -7438,7 +7447,7 @@ impl BackendController {
             .remove(bot_id);
     }
 
-    fn clear_all_bot_patch_state(&self) {
+    pub(crate) fn clear_all_bot_patch_state(&self) {
         self.bot_patch_queues
             .lock()
             .expect("bot patch queues")
@@ -7486,19 +7495,22 @@ impl BackendController {
                     let worker_tx = tx.clone();
                     let queues_ref = self.bot_patch_queues.clone();
                     let completed_ref = self.last_bot_patch_completed_at.clone();
+                    let rt_gen_ref = self.realtime_gen.clone();
                     self.runtime.spawn(async move {
                         while let Some((queued_gen, client, queued_patch)) = q_rx.recv().await {
                             let PatchedBot { result, subagents } =
                                 queued_patch.send(&client, &bot_id_worker).await;
                             let completed_at = Instant::now();
-                            if let Ok(mut queues) = queues_ref.lock()
+                            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+                            if same_connection
+                                && let Ok(mut queues) = queues_ref.lock()
                                 && let Some(entry) = queues.get_mut(&bot_id_worker)
                                 && entry.connection == connection
                             {
                                 entry.last_completed_gen = entry.last_completed_gen.max(queued_gen);
-                            }
-                            if let Ok(mut completed) = completed_ref.lock() {
-                                completed.insert(bot_id_worker.clone(), completed_at);
+                                if let Ok(mut completed) = completed_ref.lock() {
+                                    completed.insert(bot_id_worker.clone(), completed_at);
+                                }
                             }
                             let _ = worker_tx
                                 .send(BackendMsg::BotSettingsPatched {

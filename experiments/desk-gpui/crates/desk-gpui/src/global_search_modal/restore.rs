@@ -134,7 +134,6 @@ impl GlobalSearchModal {
         &self,
         ix: usize,
         id: &str,
-        _restore: &DirectoryRestore,
         palette: &'static ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
