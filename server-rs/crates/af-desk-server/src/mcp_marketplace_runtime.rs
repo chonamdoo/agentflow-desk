@@ -33,6 +33,7 @@ const MCP_STDIO_MAX_SKIP_LINES: usize = 64;
 const MCP_STDERR_TAIL_BYTES: usize = 4096;
 const MCP_MAX_TOOL_PAGES: usize = 5;
 const MCP_MAX_TOOLS: usize = 256;
+pub const UNSHIP_TRIGGER: &str = "Remove Class B mcp_schema_compat pass-through in mcp_marketplace_runtime.rs once all upstream MCP servers emit provider-compatible schemas natively (ADR-0002 §2.3). Keep Class A remote HTTP MCP OAuth Vault storage and atomic refresh permanently. Behavior after Class B removal must equal AFDESK_B_OFF=1.";
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_OAUTH_VAULT_REF_KEY: &str = "oauthToken";
 const MCP_OAUTH_TARGET: &str = "oauth";
