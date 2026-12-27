@@ -2767,7 +2767,10 @@ impl FactorySupervisor {
             }
         }
         for item in items.iter_mut() {
-            if item.state.is_spec_blocking_build() && !ctx.limits.spec_approval {
+            let queued_changes = matches!(item.state.data, StageData::Queued { .. })
+                && item.state.has_spec_changes_requested();
+            if !ctx.limits.spec_approval && (item.state.is_spec_blocking_build() || queued_changes)
+            {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok(StartCallResult::Stopped(report));
                 }
@@ -2799,7 +2802,11 @@ impl FactorySupervisor {
                         .spec_approval
                         .as_ref()
                         .and_then(|s| s.requested_at.as_deref());
-                    let requested_at = next_spec_requested_at(ctx.now_rfc3339, prev_requested_at);
+                    let requested_at = next_spec_requested_at(
+                        ctx.now_rfc3339,
+                        prev_requested_at,
+                        Some(&item.updated_at),
+                    );
                     if self
                         .apply_row_event(ctx, item, ItemEvent::SpecRequested { requested_at })
                         .await?
@@ -4300,7 +4307,11 @@ impl FactorySupervisor {
                     .spec_approval
                     .as_ref()
                     .and_then(|s| s.requested_at.as_deref());
-                let requested_at = next_spec_requested_at(ctx.now_rfc3339, prev_requested_at);
+                let requested_at = next_spec_requested_at(
+                    ctx.now_rfc3339,
+                    prev_requested_at,
+                    Some(&row.updated_at),
+                );
                 if self
                     .apply_row_event(ctx, row, ItemEvent::SpecRequested { requested_at })
                     .await?
@@ -4402,7 +4413,8 @@ impl FactorySupervisor {
                 .spec_approval
                 .as_ref()
                 .and_then(|s| s.requested_at.as_deref());
-            let requested_at = next_spec_requested_at(ctx.now_rfc3339, prev_requested_at);
+            let requested_at =
+                next_spec_requested_at(ctx.now_rfc3339, prev_requested_at, Some(&row.updated_at));
             if self
                 .apply_row_event(ctx, row, ItemEvent::SpecRequested { requested_at })
                 .await?
@@ -4538,16 +4550,23 @@ impl FactorySupervisor {
         let spec_feedback = {
             let pid = ctx.project_id.to_string();
             let iid = row.id.clone();
-            let history = run_db(&self.db, move |db| {
+            let history = match run_db(&self.db, move |db| {
                 db.list_factory_item_spec_feedback(&pid, &iid)
             })
             .await
-            .unwrap_or_default();
+            {
+                Ok(list) => list,
+                Err(err) => {
+                    record_error(ctx.last_error, format!("factory_spec_feedback: {err}"));
+                    Vec::new()
+                }
+            };
             combine_spec_feedback(&history).or_else(|| {
                 row.state
                     .spec_approval
                     .as_ref()
-                    .and_then(|s| s.feedback.clone())
+                    .and_then(|s| s.feedback.as_deref())
+                    .and_then(|fb| combine_spec_feedback(&[fb.to_string()]))
             })
         };
         let req = StartRequest {
@@ -4826,7 +4845,11 @@ impl FactorySupervisor {
                         .spec_approval
                         .as_ref()
                         .and_then(|s| s.requested_at.as_deref());
-                    let requested_at = next_spec_requested_at(ctx.now_rfc3339, prev_requested_at);
+                    let requested_at = next_spec_requested_at(
+                        ctx.now_rfc3339,
+                        prev_requested_at,
+                        Some(&items[idx].updated_at),
+                    );
                     if self
                         .apply_row_event(
                             ctx,
@@ -5656,7 +5679,8 @@ fn spec_revision_marker(spec: &af_factory_core::SpecApprovalRecord) -> String {
     match spec
         .feedback
         .as_deref()
-        .map(str::trim)
+        .map(af_redact::redact_sensitive_text_untruncated)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
         Some(fb) => format!("수정 요청 {}차 반영 대기: {fb}", spec.rounds),
@@ -5673,16 +5697,17 @@ fn spec_inbox_needs_refresh(
 }
 
 fn combine_spec_feedback(entries: &[String]) -> Option<String> {
-    let mut cleaned: Vec<&str> = Vec::new();
+    let mut cleaned: Vec<String> = Vec::new();
     for entry in entries {
-        let trimmed = entry.trim();
-        if !trimmed.is_empty() && cleaned.last().copied() != Some(trimmed) {
-            cleaned.push(trimmed);
+        let redacted = af_redact::redact_sensitive_text_untruncated(entry.trim());
+        let trimmed = redacted.trim();
+        if !trimmed.is_empty() {
+            cleaned.push(trimmed.to_string());
         }
     }
     match cleaned.as_slice() {
         [] => None,
-        [single] => Some((*single).to_string()),
+        [single] => Some(single.clone()),
         many => Some(
             many.iter()
                 .enumerate()
@@ -5693,12 +5718,19 @@ fn combine_spec_feedback(entries: &[String]) -> Option<String> {
     }
 }
 
-fn next_spec_requested_at(now_rfc3339: &str, prev_requested_at: Option<&str>) -> String {
-    let Some(prev_dt) = prev_requested_at
+fn next_spec_requested_at(
+    now_rfc3339: &str,
+    prev_requested_at: Option<&str>,
+    prev_updated_at: Option<&str>,
+) -> String {
+    let floor_dt = [prev_requested_at, prev_updated_at]
+        .into_iter()
+        .flatten()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-    else {
+        .filter_map(|s| DateTime::parse_from_rfc3339(s).ok())
+        .max();
+    let Some(prev_dt) = floor_dt else {
         return now_rfc3339.to_string();
     };
     let Some(now_dt) = DateTime::parse_from_rfc3339(now_rfc3339.trim()).ok() else {
@@ -13999,5 +14031,35 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(&h.root);
+    }
+
+    #[test]
+    fn spec_feedback_helpers_preserve_rounds_redact_and_advance_past_updated_at() {
+        let entries = vec![
+            "round A".to_string(),
+            "round A".to_string(),
+            "round B sk-1234567890abcdef1234567890".to_string(),
+        ];
+        let combined = combine_spec_feedback(&entries).expect("combined feedback");
+        assert!(combined.starts_with("1. round A\n2. round A\n3. round B [REDACTED"));
+        assert!(!combined.contains("sk-1234567890abcdef1234567890"));
+
+        let spec = af_factory_core::SpecApprovalRecord {
+            state: af_factory_core::SpecApprovalState::Pending,
+            requested_at: None,
+            decided_at: None,
+            by: None,
+            feedback: Some("raw sk-1234567890abcdef1234567890".to_string()),
+            rounds: 2,
+            sent_at: None,
+        };
+        let marker = spec_revision_marker(&spec);
+        assert!(marker.contains("[REDACTED"));
+        assert!(!marker.contains("sk-1234567890abcdef1234567890"));
+
+        assert_eq!(
+            next_spec_requested_at("2026-12-27T12:00:00Z", None, Some("2026-12-27T12:00:00Z")),
+            "2026-12-27T12:00:01Z"
+        );
     }
 }

@@ -2877,6 +2877,37 @@ fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requ
     .expect("retry from changes_requested");
     assert_eq!(retried.stage(), ItemStage::Queued);
     assert_eq!(
+        next(&retried, ItemEvent::StartInitiated),
+        Err(Rejected::SpecApprovalRequired)
+    );
+    assert_eq!(
+        next(
+            &retried,
+            ItemEvent::StartAccepted {
+                run: "run-queued-rev".to_string(),
+            }
+        ),
+        Err(Rejected::SpecApprovalRequired)
+    );
+    let queued_auto = next(
+        &retried,
+        ItemEvent::SpecDecided {
+            decision: af_factory_core::SpecDecision::Approve,
+            by: "auto".to_string(),
+            feedback: None,
+            decided_at: "2026-12-07T10:09:00Z".to_string(),
+        },
+    )
+    .expect("auto-approve queued changes_requested");
+    assert!(queued_auto.is_spec_approved());
+    assert_eq!(
+        queued_auto
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.feedback.as_deref()),
+        Some("split PR into smaller commits")
+    );
+    assert_eq!(
         plan(&retried, &lp, &limits, &Observations::default()),
         vec![Effect::RequestSpec {
             item_id: "item-spec-1".to_string(),
@@ -2891,6 +2922,13 @@ fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requ
     )
     .expect("second spec request");
     assert_eq!(pending_r2.spec_approval.as_ref().map(|s| s.rounds), Some(1));
+    assert_eq!(
+        pending_r2
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.sent_at.as_deref()),
+        Some("2026-12-07T10:10:00Z")
+    );
 
     let approved = next(
         &pending_r2,

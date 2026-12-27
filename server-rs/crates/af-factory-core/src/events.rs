@@ -636,7 +636,7 @@ fn handle_start_initiated(state: &ItemState) -> Result<ItemState, Rejected> {
     if *resume_required {
         return Err(Rejected::ResumeRequired);
     }
-    if state.is_spec_blocking_build() {
+    if state.is_spec_blocking_build() || state.has_spec_changes_requested() {
         return Err(Rejected::SpecApprovalRequired);
     }
     let mut next_state = state.clone();
@@ -656,6 +656,9 @@ fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Reje
         } => {
             if *resume_required {
                 return Err(Rejected::ResumeRequired);
+            }
+            if state.is_spec_blocking_build() || state.has_spec_changes_requested() {
+                return Err(Rejected::SpecApprovalRequired);
             }
             let mut next_state = state.clone();
             next_state.data = StageData::Building {
@@ -1679,7 +1682,7 @@ fn handle_spec_requested(state: &ItemState, requested_at: &str) -> Result<ItemSt
         .spec_approval
         .as_ref()
         .and_then(|s| s.feedback.clone());
-    let sent_at = state.is_spec_changes_requested().then(|| at.clone());
+    let sent_at = state.has_spec_changes_requested().then(|| at.clone());
     let mut next_state = state.clone();
     next_state.spec_approval = Some(SpecApprovalRecord {
         state: SpecApprovalState::Pending,
@@ -1705,7 +1708,11 @@ fn handle_spec_decided(
     decided_at: &str,
 ) -> Result<ItemState, Rejected> {
     let auto_approve = decision == SpecDecision::Approve && by.trim() == "auto";
-    if !state.is_spec_pending() && !(auto_approve && state.is_spec_changes_requested()) {
+    let auto_approvable_changes = matches!(
+        state.data,
+        StageData::Queued { .. } | StageData::Building { run: None, .. }
+    ) && state.has_spec_changes_requested();
+    if !state.is_spec_pending() && !(auto_approve && auto_approvable_changes) {
         return Err(Rejected::SpecNotPending);
     }
     let actor = require_non_empty(by, "by")?;

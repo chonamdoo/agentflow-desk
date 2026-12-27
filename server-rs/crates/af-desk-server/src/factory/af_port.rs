@@ -186,8 +186,31 @@ fn sanitize_multiline_feedback(raw: &str, max_chars: usize) -> String {
     let redacted = af_redact::redact_sensitive_text_untruncated(raw);
     let normalized = redacted.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
-    let truncated: String = trimmed.chars().take(max_chars).collect();
-    escape_angle_brackets(&truncated)
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let bounded = if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut kept: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for line in trimmed.lines().rev() {
+            let line_len = line.chars().count();
+            let sep = usize::from(!kept.is_empty());
+            if used + sep + line_len <= max_chars {
+                kept.push(line);
+                used += sep + line_len;
+            } else if kept.is_empty() {
+                let first: String = line.chars().take(max_chars).collect();
+                return escape_angle_brackets(&first);
+            } else {
+                break;
+            }
+        }
+        kept.reverse();
+        kept.join("\n")
+    };
+    escape_angle_brackets(&bounded)
 }
 
 pub fn format_start_task_with_spec_feedback(base: String, spec_feedback: Option<&str>) -> String {

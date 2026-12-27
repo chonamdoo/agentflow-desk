@@ -1868,7 +1868,16 @@ async fn handle_factory_item_action(
             };
             let raw_feedback = match body.get("feedback") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.trim()),
+                Some(Value::String(s)) => {
+                    if s.chars().count() > 4_000 {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "feedback must be at most 4000 characters",
+                        ));
+                    }
+                    Some(s.trim())
+                }
                 Some(_) => {
                     return Some(ctx.err(
                         StatusCode::BAD_REQUEST,
@@ -1877,15 +1886,6 @@ async fn handle_factory_item_action(
                     ));
                 }
             };
-            if let Some(text) = raw_feedback
-                && text.chars().count() > 4_000
-            {
-                return Some(ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "feedback must be at most 4000 characters",
-                ));
-            }
             let feedback = raw_feedback
                 .filter(|s| !s.is_empty())
                 .map(af_redact::redact_sensitive_text_untruncated);

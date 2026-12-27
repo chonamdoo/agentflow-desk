@@ -448,12 +448,16 @@ impl ItemState {
             )
     }
 
+    pub fn has_spec_changes_requested(&self) -> bool {
+        matches!(
+            self.spec_approval.as_ref().map(|s| s.state),
+            Some(SpecApprovalState::ChangesRequested)
+        )
+    }
+
     pub fn is_spec_changes_requested(&self) -> bool {
         matches!(self.data, StageData::Building { run: None, .. })
-            && matches!(
-                self.spec_approval.as_ref().map(|s| s.state),
-                Some(SpecApprovalState::ChangesRequested)
-            )
+            && self.has_spec_changes_requested()
     }
 
     pub fn is_spec_blocking_build(&self) -> bool {

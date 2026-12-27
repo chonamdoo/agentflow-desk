@@ -5634,7 +5634,7 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
         Some(json!({
             "decision": "request_changes",
-            "feedback": "x".repeat(4_001),
+            "feedback": format!("{} ", "x".repeat(4_000)),
             "version": v1_requested_at
         })),
     )
@@ -5941,6 +5941,45 @@ async fn spec_approval_edge_guards_legacy_updated_at_board_down_and_auto_approve
     let legacy_json = json!({
         "title": "Legacy spec item",
         "stage": "building",
+        "trust": "trusted",
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": legacy_v1,
+            "feedback": "prior raw sk-1234567890abcdef1234567890",
+            "rounds": 0
+        }
+    })
+    .to_string();
+    let unsafe_no_trust_id = "legacy-no-trust".to_string();
+    let unsafe_no_trust_json = json!({
+        "title": "Legacy without trust",
+        "stage": "building",
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": legacy_v1,
+            "rounds": 0
+        }
+    })
+    .to_string();
+    let unsafe_data_run_id = "legacy-data-run".to_string();
+    let unsafe_data_run_json = json!({
+        "title": "Legacy with data.run",
+        "stage": "building",
+        "trust": "trusted",
+        "run": null,
+        "data": { "run": "run-982" },
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": legacy_v1,
+            "rounds": 0
+        }
+    })
+    .to_string();
+    let unsafe_bad_key_id = "legacy-bad-key".to_string();
+    let unsafe_bad_key_json = json!({
+        "title": "Legacy bad work key",
+        "stage": "building",
+        "trust": "trusted",
         "specApproval": {
             "state": "pending",
             "requestedAt": legacy_v1,
@@ -5955,9 +5994,55 @@ async fn spec_approval_edge_guards_legacy_updated_at_board_down_and_auto_approve
                  VALUES (?1, ?2, 'building', 'issue:acme/demo#980', ?3, 1, '2026-12-20T09:59:00Z', ?4)",
                 [&legacy_id, &env.pid, &legacy_json, &legacy_v1],
             )?;
+            conn.execute(
+                "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                 VALUES (?1, ?2, 'building', 'issue:acme/demo#982', ?3, 1, '2026-12-20T09:59:00Z', ?4)",
+                [&unsafe_no_trust_id, &env.pid, &unsafe_no_trust_json, &legacy_v1],
+            )?;
+            conn.execute(
+                "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                 VALUES (?1, ?2, 'building', 'issue:acme/demo#983', ?3, 1, '2026-12-20T09:59:00Z', ?4)",
+                [&unsafe_data_run_id, &env.pid, &unsafe_data_run_json, &legacy_v1],
+            )?;
+            conn.execute(
+                "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                 VALUES (?1, ?2, 'building', 'custom:abc', ?3, 1, '2026-12-20T09:59:00Z', ?4)",
+                [&unsafe_bad_key_id, &env.pid, &unsafe_bad_key_json, &legacy_v1],
+            )?;
             Ok(())
         })
-        .expect("seed legacy row");
+        .expect("seed legacy rows");
+
+    for (unsafe_id, check_data_run) in [
+        (&unsafe_no_trust_id, false),
+        (&unsafe_data_run_id, true),
+        (&unsafe_bad_key_id, false),
+    ] {
+        let (st, resp) = http_req(
+            env.srv.port(),
+            &env.token,
+            Method::POST,
+            &format!("/api/projects/{}/factory/items/{unsafe_id}/spec", env.pid),
+            Some(json!({
+                "decision": "request_changes",
+                "feedback": "keep non-converted",
+                "version": legacy_v1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{unsafe_id}: {resp}");
+        assert_eq!(resp["rev"], 2, "{unsafe_id}: {resp}");
+        assert!(
+            env.db()
+                .get_factory_item_state(&env.pid, unsafe_id)
+                .expect("read state")
+                .is_none(),
+            "{unsafe_id} must stay non-converted"
+        );
+        if check_data_run {
+            assert_eq!(resp["item"]["data"]["run"], "run-982", "{resp}");
+        }
+    }
 
     let (st, stale_legacy) = http_req(
         env.srv.port(),
@@ -6109,6 +6194,10 @@ async fn spec_approval_edge_guards_legacy_updated_at_board_down_and_auto_approve
         typed_changes["item"]["specApproval"]["state"],
         "changes_requested"
     );
+    assert_eq!(
+        typed_changes["item"]["specApproval"]["requestedAt"],
+        typed_updated_at
+    );
 
     let (st, legacy_c2) = http_req(
         env.srv.port(),
@@ -6242,6 +6331,15 @@ async fn spec_approval_edge_guards_legacy_updated_at_board_down_and_auto_approve
         typed_start.spec_feedback.as_deref(),
         Some("1. keep telemetry\n2. keep telemetry v2")
     );
+    let legacy_fb_history = env
+        .db()
+        .list_factory_item_spec_feedback(&env.pid, &legacy_id)
+        .expect("legacy feedback history");
+    assert_eq!(legacy_fb_history.len(), 3, "{legacy_fb_history:?}");
+    assert!(legacy_fb_history[0].contains("[REDACTED"));
+    assert!(!legacy_fb_history[0].contains("sk-1234567890abcdef1234567890"));
+    assert_eq!(legacy_fb_history[1], "legacy feedback");
+    assert_eq!(legacy_fb_history[2], "reask during board outage");
 
     env.finish().await;
 }

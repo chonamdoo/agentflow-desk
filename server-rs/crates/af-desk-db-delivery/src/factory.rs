@@ -931,27 +931,28 @@ fn spec_version_matches(current_requested_at: Option<&str>, expected_ms: i64) ->
         .is_some_and(|dt| dt.timestamp_millis() == expected_ms)
 }
 
-fn parse_legacy_issue_ref(work_key: &str, raw: &Value, created_at: &str) -> IssueRef {
+fn parse_legacy_issue_ref(work_key: &str, raw: &Value, created_at: &str) -> Option<IssueRef> {
     if let Some(issue_obj) = raw.get("issue")
         && let Ok(parsed) = serde_json::from_value::<IssueRef>(issue_obj.clone())
+        && parsed.number > 0
+        && !parsed.repo.trim().is_empty()
     {
-        return parsed;
+        return Some(parsed);
     }
-    let (repo, number) = if let Some(rest) = work_key.strip_prefix("issue:") {
-        if let Some((repo_part, num_part)) = rest.split_once('#') {
-            (
-                if repo_part.trim().is_empty() {
-                    "local".to_string()
-                } else {
-                    repo_part.trim().to_string()
-                },
-                num_part.trim().parse::<u64>().unwrap_or(1),
-            )
-        } else {
-            ("local".to_string(), rest.trim().parse::<u64>().unwrap_or(1))
+    let rest = work_key.strip_prefix("issue:")?;
+    let (repo, number) = if let Some((repo_part, num_part)) = rest.split_once('#') {
+        let repo_clean = repo_part.trim();
+        let num = num_part.trim().parse::<u64>().ok()?;
+        if repo_clean.is_empty() || num == 0 {
+            return None;
         }
+        (repo_clean.to_string(), num)
     } else {
-        ("local".to_string(), 1)
+        let num = rest.trim().parse::<u64>().ok()?;
+        if num == 0 {
+            return None;
+        }
+        ("local".to_string(), num)
     };
     let title = raw
         .get("title")
@@ -970,14 +971,14 @@ fn parse_legacy_issue_ref(work_key: &str, raw: &Value, created_at: &str) -> Issu
     let created_ts = DateTime::parse_from_rfc3339(created_at.trim())
         .map(|dt| dt.timestamp())
         .unwrap_or(0);
-    IssueRef {
+    Some(IssueRef {
         repo,
         number,
         title,
         author,
         labels: Vec::new(),
         created_at: created_ts,
-    }
+    })
 }
 
 fn build_item_state_from_legacy_spec(
@@ -988,7 +989,11 @@ fn build_item_state_from_legacy_spec(
     requested_at: Option<String>,
     feedback: Option<String>,
     rounds: u32,
-) -> ItemState {
+) -> Option<ItemState> {
+    let issue = parse_legacy_issue_ref(work_key, raw, created_at)?;
+    let trust = raw
+        .get("trust")
+        .and_then(|v| serde_json::from_value::<TrustKind>(v.clone()).ok())?;
     let request_id = raw
         .get("requestId")
         .or_else(|| raw.get("request_id"))
@@ -1001,19 +1006,15 @@ fn build_item_state_from_legacy_spec(
         .get("workType")
         .or_else(|| raw.get("work_type"))
         .and_then(|v| serde_json::from_value::<WorkType>(v.clone()).ok());
-    let trust = raw
-        .get("trust")
-        .and_then(|v| serde_json::from_value::<TrustKind>(v.clone()).ok())
-        .unwrap_or(TrustKind::Trusted);
     let provider = raw
         .get("provider")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    ItemState {
+    Some(ItemState {
         id: item_id.to_string(),
-        issue: parse_legacy_issue_ref(work_key, raw, created_at),
+        issue,
         work_type,
         trust: Some(trust),
         last_request_id: Some(request_id.clone()),
@@ -1038,7 +1039,7 @@ fn build_item_state_from_legacy_spec(
             request_id,
             run: None,
         },
-    }
+    })
 }
 
 pub(crate) fn apply_item_event_on_conn(
@@ -1048,6 +1049,26 @@ pub(crate) fn apply_item_event_on_conn(
     expected_rev: i64,
     event: &ItemEvent,
     at: &str,
+) -> Result<FactoryItemStateRow, DbError> {
+    apply_item_event_with_spec_fallback_on_conn(
+        tx,
+        project_id,
+        item_id,
+        expected_rev,
+        event,
+        at,
+        None,
+    )
+}
+
+fn apply_item_event_with_spec_fallback_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    expected_rev: i64,
+    event: &ItemEvent,
+    at: &str,
+    fallback_requested_at: Option<&str>,
 ) -> Result<FactoryItemStateRow, DbError> {
     let existing: Option<(String, String, i64, String)> = tx
         .query_row(
@@ -1087,6 +1108,12 @@ pub(crate) fn apply_item_event_on_conn(
         && spec.sent_at.is_none()
     {
         spec.sent_at = Some(at.to_string());
+    }
+    if let Some(fallback_ts) = fallback_requested_at
+        && let Some(spec) = next_state.spec_approval.as_mut()
+        && spec.requested_at.is_none()
+    {
+        spec.requested_at = Some(fallback_ts.to_string());
     }
     let next_stage = next_state.stage().as_str().to_string();
     let next_rev = current_rev.saturating_add(1);
@@ -2115,8 +2142,19 @@ impl crate::DeliveryDb<'_> {
                         });
                     }
                 }
-                let updated =
-                    apply_item_event_on_conn(tx, project_id, item_id, current_rev, event, at)?;
+                let fallback_requested_at = current_state
+                    .spec_approval
+                    .as_ref()
+                    .and_then(|s| s.requested_at.is_none().then_some(updated_at.as_str()));
+                let updated = apply_item_event_with_spec_fallback_on_conn(
+                    tx,
+                    project_id,
+                    item_id,
+                    current_rev,
+                    event,
+                    at,
+                    fallback_requested_at,
+                )?;
                 return updated.to_api_json_with_max_fix_attempts(max_fix);
             }
             let existing_spec = raw.get("specApproval");
@@ -2154,12 +2192,12 @@ impl crate::DeliveryDb<'_> {
                     message: "expected spec_decided event".to_string(),
                 });
             };
-            let legacy_run = raw
-                .get("run")
-                .or_else(|| raw.get("runId"))
-                .and_then(Value::as_str)
+            let legacy_run = [raw.get("run"), raw.get("runId"), raw.pointer("/data/run")]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .find(|s| !s.is_empty())
                 .map(ToString::to_string);
             let prev_rounds = existing_spec
                 .and_then(|s| s.get("rounds"))
@@ -2171,18 +2209,23 @@ impl crate::DeliveryDb<'_> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(af_redact::redact_sensitive_text_untruncated);
+            let effective_requested_at = requested_at.or_else(|| Some(updated_at.clone()));
             let next_rev = current_rev.saturating_add(1);
-            if legacy_run.is_none() {
-                let legacy_state = build_item_state_from_legacy_spec(
+            let legacy_state = if legacy_run.is_none() {
+                build_item_state_from_legacy_spec(
                     item_id,
                     &work_key,
                     &raw,
                     &created_at,
-                    requested_at,
-                    prev_feedback,
+                    effective_requested_at.clone(),
+                    prev_feedback.clone(),
                     prev_rounds,
-                );
+                )
+            } else {
+                None
+            };
+            if let Some(legacy_state) = legacy_state {
                 let next_state = next_factory_item_state(&legacy_state, event.clone()).map_err(
                     |rejected| DbError::Conflict {
                         code: "spec_not_pending",
@@ -2212,6 +2255,29 @@ impl crate::DeliveryDb<'_> {
                         code: "factory_item_rev_mismatch",
                         message: format!("Factory item {item_id} changed concurrently"),
                     });
+                }
+                if let Some(prior_fb) = prev_feedback.clone() {
+                    let has_spec_decided: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM factory_item_events \
+                         WHERE project_id = ?1 AND item_id = ?2 AND json_extract(event, '$.type') = 'spec_decided'",
+                        params![project_id, item_id],
+                        |r| r.get(0),
+                    )?;
+                    if has_spec_decided == 0 {
+                        let prior_event = ItemEvent::SpecDecided {
+                            decision: SpecDecision::ChangesRequested,
+                            by: "user".to_string(),
+                            feedback: Some(prior_fb),
+                            decided_at: updated_at.clone(),
+                        };
+                        append_factory_item_event_on_conn(
+                            tx,
+                            project_id,
+                            item_id,
+                            &prior_event,
+                            &updated_at,
+                        )?;
+                    }
                 }
                 append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
                 append_event_on_conn(
@@ -2246,14 +2312,14 @@ impl crate::DeliveryDb<'_> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or(prev_feedback);
+                .map(af_redact::redact_sensitive_text_untruncated)
+                .or(prev_feedback.clone());
             if let Some(sample) = previous_sample {
                 raw["spotCheck"] = sample;
             }
             raw["specApproval"] = json!({
                 "state": next_spec_state,
-                "requestedAt": requested_at,
+                "requestedAt": effective_requested_at,
                 "decidedAt": decided_at,
                 "by": by,
                 "feedback": next_feedback,
@@ -2271,6 +2337,29 @@ impl crate::DeliveryDb<'_> {
                     code: "factory_item_rev_mismatch",
                     message: format!("Factory item {item_id} changed concurrently"),
                 });
+            }
+            if let Some(prior_fb) = prev_feedback {
+                let has_spec_decided: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM factory_item_events \
+                     WHERE project_id = ?1 AND item_id = ?2 AND json_extract(event, '$.type') = 'spec_decided'",
+                    params![project_id, item_id],
+                    |r| r.get(0),
+                )?;
+                if has_spec_decided == 0 {
+                    let prior_event = ItemEvent::SpecDecided {
+                        decision: SpecDecision::ChangesRequested,
+                        by: "user".to_string(),
+                        feedback: Some(prior_fb),
+                        decided_at: updated_at.clone(),
+                    };
+                    append_factory_item_event_on_conn(
+                        tx,
+                        project_id,
+                        item_id,
+                        &prior_event,
+                        &updated_at,
+                    )?;
+                }
             }
             append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
             append_event_on_conn(
@@ -2314,7 +2403,8 @@ impl crate::DeliveryDb<'_> {
                     feedback: Some(fb), ..
                 }) = serde_json::from_str::<ItemEvent>(&raw)
                 {
-                    let trimmed = fb.trim();
+                    let redacted = af_redact::redact_sensitive_text_untruncated(fb.trim());
+                    let trimmed = redacted.trim();
                     if !trimmed.is_empty() {
                         out.push(trimmed.to_string());
                     }

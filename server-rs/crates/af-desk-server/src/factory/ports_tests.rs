@@ -1838,6 +1838,13 @@ fn start_task_carries_protected_paths_as_trusted_policy_outside_untrusted_input(
     );
     assert!(boundary_fb.contains(&format!("{}&lt;\n</spec_feedback>", "a".repeat(3_999))));
     assert!(!boundary_fb.contains("after"));
+    let multi_round_overflow = format!("1. {}\n2. latest round feedback", "a".repeat(4_000));
+    let kept_latest = crate::factory::af_port::format_start_task_with_spec_feedback(
+        untrusted_only.clone(),
+        Some(&multi_round_overflow),
+    );
+    assert!(kept_latest.contains("<spec_feedback>\n2. latest round feedback\n</spec_feedback>"));
+    assert!(!kept_latest.contains(&"a".repeat(50)));
     assert_eq!(
         crate::factory::af_port::format_start_task_with_spec_feedback(
             untrusted_only.clone(),
