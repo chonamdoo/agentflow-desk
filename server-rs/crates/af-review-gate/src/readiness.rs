@@ -415,6 +415,13 @@ mod tests {
             "review_requires_action"
         );
 
+        let mut reviewer_accepted_a = review(&m, "alpha");
+        reviewer_accepted_a["responses"] = json!([{
+            "finding_id": fid,
+            "accepted": true,
+            "outcome": "intentional",
+            "reason_sha256": "deadbeef"
+        }]);
         let mut self_close = review(&m, "beta");
         self_close["responses"] = json!([{
             "finding_id": fid,
@@ -422,9 +429,19 @@ mod tests {
             "outcome": "reviewer_wrong",
             "reason_sha256": "deadbeef"
         }]);
+        let self_close_sub = parse_submission_json(&self_close.to_string()).unwrap();
+        let self_close_report = judge(&m, &self_close_sub, &i9_open_state, &GateGuards::default());
         assert_eq!(
-            review_pair_with_round_state(&m, [&a, &self_close.to_string()], &i9_open_state)
-                .unwrap_err(),
+            self_close_report.author_self_close_blocked,
+            vec![fid.clone()]
+        );
+        assert_eq!(
+            review_pair_with_round_state(
+                &m,
+                [&reviewer_accepted_a.to_string(), &self_close.to_string()],
+                &i9_open_state
+            )
+            .unwrap_err(),
             "review_requires_action"
         );
 
@@ -436,13 +453,6 @@ mod tests {
             "review_requires_action"
         );
 
-        let mut reviewer_accepted_a = review(&m, "alpha");
-        reviewer_accepted_a["responses"] = json!([{
-            "finding_id": fid,
-            "accepted": true,
-            "outcome": "intentional",
-            "reason_sha256": "deadbeef"
-        }]);
         let mut reviewer_accepted_b = review(&m, "beta");
         reviewer_accepted_b["responses"] = json!([{
             "finding_id": fid,
