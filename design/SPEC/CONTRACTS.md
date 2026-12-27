@@ -2424,7 +2424,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - **REST · WebSocket 경로.**
   - `GET /api/sessions/:sid/live-surfaces`: 세션의 실행 화면 목록과 모바일 단일 화면 강제 여부(`mobileSingleSurfaceEnforced`).
-  - `POST /api/sessions/:sid/live-surfaces`: 실행 화면 생성(`CreateLiveSurfaceRequest`: `kind`, 선택 `targetId`·`viewerMode`·`maxFps`(1–30)·`url`(Chrome 전용)).
+  - `POST /api/sessions/:sid/live-surfaces`: 실행 화면 생성(`CreateLiveSurfaceRequest`: `kind`, 선택 `targetId`·`viewerMode`·`maxFps`(1–30)·`url`(Chrome 전용)). 동일 `(kind, normalized targetId)`를 이미 다른 surface가 점유 중이면 타 세션·프로젝트 식별자를 노출하지 않는 `409 in_use`로 거절한다. 세션 또는 프로젝트가 보관 상태면 각각 `409 session_archived`·`409 project_archived`로 거절한다(제한된 모바일 스코프는 스코프 밖 대상을 먼저 `404`로 가린다).
   - `GET /api/live-surfaces/:id`: 단건 상태 조회(`LiveSurfaceSummary`).
   - `DELETE /api/live-surfaces/:id`: 실행 화면 종료·정리.
   - `POST /api/live-surfaces/:id/ticket`: 전용 단기 티켓 발급(`LiveSurfaceTicketResponse`: `ticket`, `wsPath`, `expiresAt`, `ttlSecs: 30`, `ticketScope: "live_surface"`, `canControl`). `mobile:readonly`는 허용 프로젝트 활성 세션에 한해 `canControl: false` 관측 전용 티켓만 발급한다.
@@ -2443,7 +2443,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **백프레셔와 제어권 펜싱.**
   - 대상 기기·브라우저당 캡처 파이프라인은 하나만 둔다.
   - 뷰어별 `frame.ack` 기반 최신 1장(`maxInFlightFrames: 1`)만 유지하고 중간 프레임은 버린다. 오래된 `generation` 또는 일치하지 않는 `frameSeq`에 대한 `ack`는 현재 대기 프레임을 해제하지 않는다.
-  - 백그라운드·접힘 시 자동 일시정지하며, 활성 뷰어가 `0`이면 `2000ms` 안에 캡처를 중단한다.
+  - 백그라운드·접힘 시 자동 일시정지하며, 활성 뷰어가 `0`이면 `2000ms` 안에 캡처를 중단한다. 생성 뒤 뷰어가 한 번도 붙지 않으면 티켓 유효기간(`30`초) 유예 후 자동 해제해 기기 점유가 고착되지 않게 한다.
+  - 세션 보관·삭제, 프로젝트 보관, `start-fresh` 역할 세션 교체 시 해당 세션에 묶인 실행 화면과 워크벤치 브라우저를 자동 정리한다. 기기 점유 해제는 티켓 철회·리스 해제·종료 브로드캐스트 완료 뒤에 수행한다.
   - 제어권은 단일 배타 임대(`controlEpoch`)로 관리한다. `input`의 `controlEpoch`가 없거나(`None`) 현재 임대 세대와 다르면 fail-closed로 거절(`stale_control_epoch`)한다.
 - **모바일·로컬 서버 화면 정책 (소유자 결정).**
   - 모바일에서는 한 번에 활성 실행 화면 1개(`One device open`, `mobile_single`)만 연다. 기기 전환은 기존 스트림을 교체하거나 일시정지하며 시트·덮는 화면을 겹쳐 쌓지 않는다. 입력창 위 칩 문구(`docs/design/nara/mirror.js`)는 세션에 열린 화면 수를 함께 보여 줄 수 있다.

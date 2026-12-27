@@ -1486,6 +1486,7 @@ impl<'a> Batch2RequestContext<'a> {
             af_projector: None,
             af_cli_probe: None,
             pty_sessions: None,
+            session_cleanup: None,
             publish_credential: None,
             composition_locks: Arc::clone(&self.state.composition_locks),
             csp_host: self.csp_host,

@@ -5293,6 +5293,13 @@ pub async fn handle(
                 if archive {
                     cancel_active_turn(&ctx.state.session, &sid);
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
+                    super::live_surface::cleanup_session_detached(
+                        ctx.state,
+                        &sid,
+                        "session_archived",
+                        "Session archived; live surface closed.",
+                    )
+                    .await;
                     crate::held_queue::remove_queued_turn_wakes(
                         &ctx.state.session,
                         &sid,
