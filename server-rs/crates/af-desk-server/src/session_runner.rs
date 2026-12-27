@@ -60,6 +60,9 @@ use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block_with_executor, render_handoff_summary_block_with_focus,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::providers::ProviderError;
+#[cfg(any(test, feature = "test-support"))]
 pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
     self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
@@ -70,9 +73,9 @@ use crate::providers::live_progress::{
     parse_persisted_todo_entries,
 };
 use crate::providers::{
-    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
-    ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
-    TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ResolvedPermission,
+    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::runtime_state::ActiveTurnHandle;
 use crate::session_extensions::PendingLimitResume;
@@ -179,6 +182,7 @@ pub fn resolve_turn_permission_policy_with_effective(
 }
 
 /// Resolves the effective per-turn permission policy from session role, unattended status, and stored session autonomy.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_turn_permission_policy(
     session: &SessionRecord,
     tool_profile: ToolProfile,
@@ -221,6 +225,7 @@ pub fn effective_session_tool_profile_with_autonomy(
 }
 
 /// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
+#[cfg(test)]
 pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     effective_session_tool_profile_with_autonomy(session, &session.autonomy)
 }
@@ -1691,6 +1696,7 @@ fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_cli_invocation(
     provider: &str,
     prompt: &str,
@@ -1714,6 +1720,7 @@ pub fn build_cli_invocation(
 }
 
 /// Builds the CLI argument vector and environment overrides for a single official provider turn, failing fast on unsupported providers.
+#[cfg(any(test, feature = "test-support"))]
 pub fn try_build_cli_turn_invocation(
     input: &CliTurnInvocationInput<'_>,
 ) -> Result<CliInvocation, ProviderError> {
@@ -1772,6 +1779,7 @@ pub fn try_build_cli_turn_invocation(
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     try_build_cli_turn_invocation(input).unwrap_or_else(|err| panic!("{err}"))
 }
@@ -1927,6 +1935,7 @@ pub fn resolve_workflow_models(
 }
 
 /// Resolves a single workflow step's provider/model/effort (`workflowDefault.steps[stepId] > workflowDefault > fallbackProvider`) and builds its CLI invocation.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_workflow_step_invocation(
     settings: &Value,
     flow_key: &str,
@@ -1971,6 +1980,7 @@ pub fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
 }
 
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => {
@@ -1985,6 +1995,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
@@ -1994,6 +2005,7 @@ pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsa
 }
 
 /// Extracts a concise error code and sanitized human-readable message from provider CLI output.
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_cli_error(
     provider: &str,
     stdout: &str,
@@ -4806,6 +4818,7 @@ pub struct PreparedSessionTurnContext {
 }
 
 impl PreparedSessionTurnContext {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
         if let Some(ts_delivery) = self.token_saver_delivery {
             ts_delivery.commit_delivered(delivered_resume_token);
@@ -4820,6 +4833,7 @@ impl PreparedSessionTurnContext {
 }
 
 /// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns (with compact reminder when unchanged), and mid-task `/compact` across Claude, Codex, and Agy.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_session_turn_context(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4926,6 +4940,7 @@ pub struct SkillMcpSessionOptions {
 }
 
 /// Deterministic test seam for session turn preparation with explicit `af` binary path and Class B kill-switch states.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_session_turn_context_with_skill_mcp_options(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4963,6 +4978,7 @@ struct TurnContextResolveOptions {
     home_dir: Option<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn prepare_session_turn_context_inner(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -5681,6 +5697,7 @@ async fn prepare_session_turn_context_with_options(
 }
 
 /// Resolves per-turn instructions (role prompt and shared `INSTRUCTIONS.md`, plus Turn 1 auto-skills for non-Claude providers; Claude receives auto-skills in the user turn prompt layer via `prepare_session_turn_context`) alongside host-pinned `slug@sha256` skill receipts without mutating the DB.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn resolve_session_turn_instructions_with_receipts(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -9696,6 +9713,7 @@ fn spawn_live_progress_consumer(
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn_session_turn(params: SpawnTurnParams) {
     let provenance = crate::policy_shadow::TurnProvenance {
         grant: crate::policy_shadow::session_stored_elevation_grant_on_db(

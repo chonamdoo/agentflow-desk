@@ -254,6 +254,7 @@ impl crate::event_hub::ProviderLoginStatusCache for SetupStatusCache {
 }
 
 impl SetupStatusCache {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn configure_for_test(&self, env: Option<SetupProbeEnv>, ttl: Option<Duration>) {
         let mut guard = self
             .inner
