@@ -1,8 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Request, test } from "@playwright/test";
 import { processesMentioning } from "./support/process-sweep";
 import { startE2eServer } from "./support/server";
+import { setDocumentHidden } from "./support/tab-visibility";
 
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -223,6 +224,24 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
             .filter((a) => a.effect?.getComputedTiming().iterations === Infinity).length,
       );
     expect(await movingMarks()).toBeGreaterThan(0);
+
+    const isHealth = (request: Request) => new URL(request.url()).pathname === "/api/health";
+    const parentElapsed = page
+      .locator('[data-testid^="working-turn-"]')
+      .filter({ has: page.getByTestId("working-subtasks") })
+      .locator(".el");
+    await page.waitForRequest(isHealth, { timeout: 7_000 });
+    const ticking = (await parentElapsed.textContent()) ?? "";
+    await expect(parentElapsed).not.toHaveText(ticking, { timeout: 3_000 });
+    await setDocumentHidden(page, true);
+    const frozen = (await parentElapsed.textContent()) ?? "";
+    await expect(page.waitForRequest(isHealth, { timeout: 6_000 })).rejects.toThrow();
+    await expect(parentElapsed).toHaveText(frozen);
+    const resumedHealth = page.waitForRequest(isHealth, { timeout: 3_000 });
+    await setDocumentHidden(page, false);
+    await resumedHealth;
+    await expect(parentElapsed).not.toHaveText(frozen, { timeout: 3_000 });
+
     await page.context().setOffline(true);
     await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(1);
     await expect.poll(movingMarks).toBe(0);

@@ -98,6 +98,7 @@ export function startHostHeartbeat(
       } else {
         pendingReconnectProbe = false;
       }
+      if (!stopped) reschedule();
     }
   };
 
@@ -141,7 +142,7 @@ export function startHostHeartbeat(
   const onVisibility = () => {
     if (stopped) return;
     const relaxed = delay !== intervalMs;
-    if (relaxed && !document.hidden) {
+    if (!document.hidden && (relaxed || useConnectionStore.getState().disconnected)) {
       void tick();
       schedule();
     } else {

@@ -272,32 +272,35 @@ describe("WorkingCard", () => {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     const startedAt = new Date(start).toISOString();
 
-    const view = renderWithClient(
-      <>
-        <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
-        <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
-        <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
-      </>,
-      createMockClient(),
-    );
-    const labels = () =>
-      screen.getAllByTestId("working-card").map((card) => card.querySelector(".el")?.textContent);
+    try {
+      const view = renderWithClient(
+        <>
+          <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
+          <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
+          <WorkingCard startedAt={startedAt} lateThresholdMs={0} />
+        </>,
+        createMockClient(),
+      );
+      const labels = () =>
+        screen.getAllByTestId("working-card").map((card) => card.querySelector(".el")?.textContent);
 
-    expect(intervals.mock.calls.filter(([, ms]) => ms === 1000)).toHaveLength(1);
-    act(() => vi.advanceTimersByTime(1_000));
-    expect(labels()).toEqual(["6초", "6초", "6초"]);
+      expect(intervals.mock.calls.filter(([, ms]) => ms === 1000)).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(labels()).toEqual(["6초", "6초", "6초"]);
 
-    hidden.mockReturnValue(true);
-    act(() => document.dispatchEvent(new Event("visibilitychange")));
-    act(() => vi.advanceTimersByTime(3_000));
-    expect(labels()).toEqual(["6초", "6초", "6초"]);
+      hidden.mockReturnValue(true);
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(labels()).toEqual(["6초", "6초", "6초"]);
 
-    hidden.mockReturnValue(false);
-    act(() => document.dispatchEvent(new Event("visibilitychange")));
-    expect(labels()).toEqual(["9초", "9초", "9초"]);
-    view.unmount();
-    intervals.mockRestore();
-    hidden.mockRestore();
+      hidden.mockReturnValue(false);
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      expect(labels()).toEqual(["9초", "9초", "9초"]);
+      view.unmount();
+    } finally {
+      intervals.mockRestore();
+      hidden.mockRestore();
+    }
   });
 
   it("shows per-row elapsed time in SubtasksSheet from stats durationMs or start timestamp", () => {
