@@ -53,10 +53,6 @@ fn default_read_aloud_content() -> String {
     "summary".to_string()
 }
 
-fn default_provider_id() -> String {
-    "claude".to_string()
-}
-
 fn default_response_style_preset() -> String {
     "default".to_string()
 }
@@ -482,7 +478,7 @@ pub struct ProvidersSettings {
     pub proposer: RoleDefaults,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roles: BTreeMap<String, RoleDefaults>,
-    #[serde(default = "default_provider_id")]
+    #[serde(default = "default_auto")]
     pub default: String,
     #[serde(default)]
     pub auto_switch_on_limit: bool,
@@ -509,7 +505,7 @@ impl Default for ProvidersSettings {
             reviewer: RoleDefaults::default(),
             proposer: RoleDefaults::default(),
             roles: BTreeMap::new(),
-            default: default_provider_id(),
+            default: default_auto(),
             auto_switch_on_limit: false,
             return_on_reset: false,
             disabled: Vec::new(),
@@ -2692,5 +2688,17 @@ mod tests {
                 serde_json::from_value(wire).expect("decode update status");
             assert_eq!(status.check_configured, expected);
         }
+    }
+
+    #[test]
+    fn providers_settings_defaults_to_auto_and_accepts_unknown_provider() {
+        let defaults = ProvidersSettings::default();
+        assert_eq!(defaults.default, "auto");
+        let parsed: ProvidersSettings =
+            serde_json::from_value(json!({})).expect("default providers settings");
+        assert_eq!(parsed.default, "auto");
+        let custom: ProvidersSettings = serde_json::from_value(json!({ "default": "acme-ai" }))
+            .expect("custom provider default");
+        assert_eq!(custom.default, "acme-ai");
     }
 }

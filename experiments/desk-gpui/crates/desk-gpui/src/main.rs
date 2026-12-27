@@ -2057,7 +2057,7 @@ fn resolve_send_message_model_selection(
     message_text: &str,
 ) -> Option<desk_protocol::SendMessageModelSelection> {
     let provider = normalize_session_provider_id(registry, &selection.provider);
-    if !matches!(provider.as_str(), "claude" | "codex" | "agy") {
+    if provider.is_empty() || (!registry.is_empty() && registry.resolve(&provider).is_none()) {
         return None;
     }
     let picker_provider = picker_providers
@@ -25374,6 +25374,12 @@ impl DeskApp {
             (page == SettingsPage::Native(SettingsTab::Models)).then(|| {
                 let backend = self.backend.clone();
                 let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+                let reinstall_provider_ids: Vec<String> = self
+                    .provider_registry
+                    .ids()
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect();
                 let ui_tx = self.backend.ui_tx.clone();
                 let search_tx = self.backend.ui_tx.clone();
                 let card = render_provider_accounts_settings_observed_with_search(
@@ -25480,7 +25486,12 @@ impl DeskApp {
                             backend.trigger_provider_cli_update(view_generation, id);
                         }
                         ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
-                            backend.reinstall_af_root(view_generation, provider_id, root);
+                            backend.reinstall_af_root(
+                                view_generation,
+                                provider_id,
+                                root,
+                                reinstall_provider_ids.clone(),
+                            );
                         }
                         ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
                             backend.reload_provider_cli_update(view_generation, id);
@@ -31884,6 +31895,7 @@ mod tests {
                     cli_sync_supported: false,
                     cli_sync_path: None,
                     config_root: None,
+                    ..Default::default()
                 }
             };
             desk_protocol::ProviderRegistry::new(vec![
@@ -32013,6 +32025,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             };
         let registry = desk_protocol::ProviderRegistry::new(vec![
             make_desc("claude", "Claude", &["claude-code"]),
@@ -32113,6 +32126,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             };
         let registry = desk_protocol::ProviderRegistry::new(vec![
             make_desc("claude", "Claude", &["claude-code"]),
@@ -33484,6 +33498,66 @@ mod tests {
         .unwrap();
         assert_eq!(switched_provider.account_id, "sub-claude-1");
         assert_eq!(switched_provider.model, "claude-opus-5-5");
+
+        let acme_registry =
+            desk_protocol::ProviderRegistry::new(vec![desk_protocol::ProviderDescriptorDto {
+                id: "acme-ai".to_string(),
+                display_name: "Acme AI".to_string(),
+                enabled: true,
+                ..Default::default()
+            }]);
+        let acme_providers = vec![PickerProvider {
+            id: "acme-ai".to_string(),
+            display_name: "Acme AI".to_string(),
+            supports_effort: false,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![PickerModelOption {
+                id: "acme-v1".to_string(),
+                label: "Acme V1".to_string(),
+                resolved_id: Some("acme-v1-live".to_string()),
+                description: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: true,
+            }],
+        }];
+        let acme_sel = ModelSelection {
+            provider: "acme-ai".to_string(),
+            model: Some("acme-v1".to_string()),
+            effort: None,
+        };
+        let resolved_acme = resolve_send_message_model_selection(
+            &acme_registry,
+            &[],
+            &acme_providers,
+            &acme_sel,
+            None,
+            true,
+            "hello",
+        )
+        .expect("synthetic registered provider resolves");
+        assert_eq!(resolved_acme.provider.as_deref(), Some("acme-ai"));
+        assert_eq!(resolved_acme.model, "acme-v1-live");
+        assert_eq!(resolved_acme.account_id, "host:acme-ai");
+
+        let unknown_sel = ModelSelection {
+            provider: "unregistered-cli".to_string(),
+            model: Some("acme-v1".to_string()),
+            effort: None,
+        };
+        assert!(
+            resolve_send_message_model_selection(
+                &acme_registry,
+                &[],
+                &acme_providers,
+                &unknown_sel,
+                None,
+                true,
+                "hello",
+            )
+            .is_none()
+        );
     }
 
     #[test]

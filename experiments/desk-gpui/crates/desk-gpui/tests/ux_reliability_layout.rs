@@ -1245,6 +1245,7 @@ fn audit_provider_accounts_registry(count: usize) -> desk_protocol::ProviderRegi
         cli_sync_supported: false,
         cli_sync_path: None,
         config_root: None,
+        ..Default::default()
     };
     let mut items = Vec::new();
     if count >= 3 {

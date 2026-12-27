@@ -4579,6 +4579,7 @@ mod tests {
                     auto_fallback: true,
                     af_coding_delegation: true,
                     read_only: true,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -4594,6 +4595,7 @@ mod tests {
                     auto_fallback: false,
                     af_coding_delegation: false,
                     read_only: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             },

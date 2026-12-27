@@ -25389,10 +25389,12 @@ mod tests {
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
                     read_only: true,
+                    ..Default::default()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             }
         };
         ProviderRegistry::new(vec![
@@ -25815,10 +25817,12 @@ mod tests {
                 auto_fallback: false,
                 af_coding_delegation: false,
                 read_only: false,
+                ..Default::default()
             },
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         };
         let claude_desc = desk_protocol::ProviderDescriptorDto {
             id: "claude".to_string(),
@@ -25837,10 +25841,12 @@ mod tests {
                 auto_fallback: true,
                 af_coding_delegation: true,
                 read_only: true,
+                ..Default::default()
             },
             cli_sync_supported: false,
             cli_sync_path: None,
             config_root: None,
+            ..Default::default()
         };
         let registry = ProviderRegistry::new(vec![claude_desc, agy_desc]);
         let raw_cfg = BotSubagentConfig {

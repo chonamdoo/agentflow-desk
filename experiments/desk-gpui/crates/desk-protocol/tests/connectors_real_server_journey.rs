@@ -418,11 +418,8 @@ async fn real_server_custom_mcp_install_oauth_and_cleanup() {
     let mut secrets = std::collections::BTreeMap::new();
     secrets.insert("API_KEY".to_string(), "sk-e2e-custom-secret".to_string());
 
-    let default_targets: Vec<McpMarketplaceProviderTarget> = McpMarketplaceProviderTarget::ALL
-        .iter()
-        .copied()
-        .take(1)
-        .collect();
+    let default_targets: Vec<McpMarketplaceProviderTarget> =
+        vec![McpMarketplaceProviderTarget::new("claude")];
 
     let unconfirmed = McpCustomInstallRequest {
         catalog_id: "custom".to_string(),

@@ -260,7 +260,7 @@ fn install(
             enabled: None,
         },
         vault_refs: BTreeMap::new(),
-        target_providers: vec![McpMarketplaceProviderTarget::Claude],
+        target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
         target_bot_ids: Vec::new(),
         tool_manifest_sha256: None,
         last_test_ok: Some(true),

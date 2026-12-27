@@ -44,6 +44,11 @@ pub(super) fn sample_registry() -> ProviderRegistry {
             af_coding_delegation: true,
             ..Default::default()
         },
+        usage_mode: if id == "codex" {
+            "cumulative_thread".to_string()
+        } else {
+            String::new()
+        },
         ..Default::default()
     };
     ProviderRegistry::new(vec![make("claude", "Claude"), make("codex", "Codex")])

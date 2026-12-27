@@ -214,6 +214,7 @@ pub struct McpInstallModalState {
     pub oauth_client_secret: ComposerBuffer,
     pub oauth_expires_in: ComposerBuffer,
     pub target_providers: Vec<McpMarketplaceProviderTarget>,
+    pub target_providers_touched: bool,
     pub target_bot_ids: Vec<String>,
     pub sync_native_files: bool,
     pub confirmed_by_owner: bool,
@@ -279,11 +280,31 @@ impl std::fmt::Debug for McpInstallModalState {
 impl McpInstallModalState {
     pub fn set_registry(&mut self, registry: ProviderRegistry) {
         self.registry = registry;
+        if matches!(
+            self.mode,
+            McpInstallModalMode::Catalog | McpInstallModalMode::Custom
+        ) && self.existing_install.is_none()
+            && self.target_providers.is_empty()
+            && !self.target_providers_touched
+        {
+            self.target_providers = McpMarketplaceProviderTarget::from_registry(&self.registry)
+                .into_iter()
+                .take(1)
+                .collect();
+        }
     }
 
     pub fn native_sync_label(&self) -> String {
-        let names = McpMarketplaceProviderTarget::ALL.map(|target| target.label(&self.registry));
-        format!("네이티브 설정 파일 동기화 ({})", names.join(" / "))
+        let targets = McpMarketplaceProviderTarget::from_registry(&self.registry);
+        if targets.is_empty() {
+            "네이티브 설정 파일 동기화".to_string()
+        } else {
+            let names: Vec<String> = targets
+                .iter()
+                .map(|target| target.label(&self.registry))
+                .collect();
+            format!("네이티브 설정 파일 동기화 ({})", names.join(" / "))
+        }
     }
 
     pub fn open(
@@ -314,7 +335,10 @@ impl McpInstallModalState {
             self.target_providers = inst.target_providers.clone();
             self.target_bot_ids = inst.target_bot_ids.clone();
         } else {
-            self.target_providers = vec![McpMarketplaceProviderTarget::Claude];
+            self.target_providers = McpMarketplaceProviderTarget::from_registry(&self.registry)
+                .into_iter()
+                .take(1)
+                .collect();
         }
         self.sync_native_files = true;
         self.mode = McpInstallModalMode::Catalog;
@@ -332,9 +356,8 @@ impl McpInstallModalState {
         self.existing_install_ids = existing_install_ids;
         self.bot_options = bot_options;
         self.custom_transport = Some(McpMarketplaceTransport::Stdio);
-        self.target_providers = McpMarketplaceProviderTarget::ALL
-            .iter()
-            .copied()
+        self.target_providers = McpMarketplaceProviderTarget::from_registry(&self.registry)
+            .into_iter()
             .take(1)
             .collect();
         self.active_field = Some(ModalInputKey::CustomName);
@@ -635,6 +658,7 @@ impl McpInstallModalState {
         self.oauth_client_id = ComposerBuffer::new();
         self.oauth_expires_in = ComposerBuffer::new();
         self.target_providers.clear();
+        self.target_providers_touched = false;
         self.target_bot_ids.clear();
         self.sync_native_files = true;
         self.confirmed_by_owner = false;
@@ -1001,6 +1025,9 @@ impl McpInstallModalState {
                     return Some(format!("필수 자격 증명을 입력해 주세요: {}", sec.label_ko));
                 }
             }
+        }
+        if self.target_providers.is_empty() {
+            return Some("연결할 코딩 에이전트를 하나 이상 선택해 주세요.".to_string());
         }
         for key in &self.cleared_catalog_secret_keys {
             let val = self
@@ -1669,9 +1696,12 @@ impl McpInstallModal {
         body = body.child(secrets_col);
 
         let mut providers_row = render_fixed_wrap_row_tight();
-        for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
-            let active = self.state.target_providers.contains(target);
-            let chosen = *target;
+        for (idx, target) in McpMarketplaceProviderTarget::from_registry(&self.state.registry)
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.state.target_providers.contains(&target);
+            let chosen = target.clone();
             providers_row = providers_row.child(
                 div()
                     .id(("mcp-custom-provider", idx))
@@ -1709,8 +1739,9 @@ impl McpInstallModal {
                         {
                             this.state.target_providers.remove(pos);
                         } else {
-                            this.state.target_providers.push(chosen);
+                            this.state.target_providers.push(chosen.clone());
                         }
+                        this.state.target_providers_touched = true;
                         this.state.mark_form_edited();
                         cx.notify();
                     }))
@@ -3152,9 +3183,13 @@ impl Render for McpInstallModal {
                 }
 
                 let mut providers_row = render_fixed_wrap_row_tight();
-                for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
-                    let active = self.state.target_providers.contains(target);
-                    let chosen = *target;
+                for (idx, target) in
+                    McpMarketplaceProviderTarget::from_registry(&self.state.registry)
+                        .into_iter()
+                        .enumerate()
+                {
+                    let active = self.state.target_providers.contains(&target);
+                    let chosen = target.clone();
                     providers_row = providers_row.child(
                         div()
                             .id(("mcp-target-provider", idx))
@@ -3194,8 +3229,9 @@ impl Render for McpInstallModal {
                                 {
                                     this.state.target_providers.remove(pos);
                                 } else {
-                                    this.state.target_providers.push(chosen);
+                                    this.state.target_providers.push(chosen.clone());
                                 }
+                                this.state.target_providers_touched = true;
                                 this.state.mark_form_edited();
                                 cx.notify();
                             }))
@@ -3869,7 +3905,7 @@ mod tests {
                 enabled: None,
             },
             required_secrets: Vec::new(),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             policy_epoch: 1,
         }
@@ -3900,12 +3936,43 @@ mod tests {
             ]));
             assert_eq!(state.native_sync_label(), wanted);
         }
-        assert_eq!(McpMarketplaceProviderTarget::Agy.id(), "agy");
+        assert_eq!(
+            McpMarketplaceProviderTarget::from_registry(&state.registry)
+                .into_iter()
+                .map(|target| target.id().to_string())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex", "agy"]
+        );
+
+        state.set_registry(ProviderRegistry::new(vec![
+            provider("acme-ai", "Acme AI"),
+            provider("beta-cli", "Beta CLI"),
+        ]));
+        assert_eq!(
+            state.native_sync_label(),
+            "네이티브 설정 파일 동기화 (Acme AI / Beta CLI)"
+        );
+        state.open(sample_entry_with_secret(), None, Vec::new());
+        assert_eq!(
+            state.target_providers,
+            vec![McpMarketplaceProviderTarget::new("acme-ai")]
+        );
+        state.open_custom(Vec::new(), Vec::new());
+        assert_eq!(
+            state.target_providers,
+            vec![McpMarketplaceProviderTarget::new("acme-ai")]
+        );
     }
 
     #[test]
     fn can_confirm_install_requires_preview_and_owner_checkbox() {
         let mut state = McpInstallModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "acme-ai".to_string(),
+            display_name: "Acme AI".to_string(),
+            enabled: true,
+            ..Default::default()
+        }]));
         state.open(sample_entry_with_secret(), None, Vec::new());
         if let Some(buf) = state.secret_composers.get_mut("GITHUB_TOKEN") {
             buf.replace_text_in_range(None, "ghp_secret12345");
@@ -3923,6 +3990,84 @@ mod tests {
 
         state.installing = true;
         assert!(!state.can_confirm_install());
+    }
+
+    #[test]
+    fn late_registry_backfills_default_target_and_catalog_blocks_empty_targets() {
+        let mut state = McpInstallModalState::default();
+        state.open(sample_entry_with_secret(), None, Vec::new());
+        if let Some(buf) = state.secret_composers.get_mut("GITHUB_TOKEN") {
+            buf.replace_text_in_range(None, "ghp_secret12345");
+        }
+        assert!(state.target_providers.is_empty());
+        assert!(state.missing_required_inputs().is_some());
+        state.preview = Some(sample_preview(true));
+        state.step = McpInstallStep::Confirm;
+        state.confirmed_by_owner = true;
+        assert!(!state.can_confirm_install());
+
+        state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "acme-ai".to_string(),
+            display_name: "Acme AI".to_string(),
+            enabled: true,
+            ..Default::default()
+        }]));
+        assert_eq!(
+            state.target_providers,
+            vec![McpMarketplaceProviderTarget::new("acme-ai")]
+        );
+        assert!(state.can_confirm_install());
+
+        state.target_providers.clear();
+        state.target_providers_touched = true;
+        state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "beta-cli".to_string(),
+            display_name: "Beta CLI".to_string(),
+            enabled: true,
+            ..Default::default()
+        }]));
+        assert!(state.target_providers.is_empty());
+        assert!(!state.can_confirm_install());
+
+        let existing = McpMarketplaceInstallView {
+            install_id: "existing-empty".to_string(),
+            catalog_id: "github".to_string(),
+            name: "GitHub".to_string(),
+            title_ko: "GitHub".to_string(),
+            publisher: "GitHub".to_string(),
+            trust_tier: McpMarketplaceTrustTier::VerifiedOfficial,
+            category: McpMarketplaceCategory::DevCode,
+            transport: McpMarketplaceTransport::StreamableHttp,
+            risk_tier: McpMarketplaceRiskTier::MutatingRequiresApproval,
+            pinned_version: "1.0.0".to_string(),
+            enabled: true,
+            spec_without_secrets: McpServerSpec::Http {
+                url: "https://mcp.example.com/mcp".to_string(),
+                headers: None,
+                enabled: None,
+            },
+            vault_refs: BTreeMap::new(),
+            target_providers: Vec::new(),
+            target_bot_ids: Vec::new(),
+            tool_manifest_sha256: None,
+            last_test_ok: None,
+            last_test_error: None,
+            last_tool_count: None,
+            discovered_tools: Vec::new(),
+            installed_at: 1,
+            updated_at: 2,
+            owner_confirmed: true,
+            oauth: None,
+        };
+        let mut edit_state = McpInstallModalState::default();
+        edit_state.open(sample_entry_with_secret(), Some(existing), Vec::new());
+        edit_state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "acme-ai".to_string(),
+            display_name: "Acme AI".to_string(),
+            enabled: true,
+            ..Default::default()
+        }]));
+        assert!(edit_state.target_providers.is_empty());
     }
 
     #[test]
@@ -3960,6 +4105,12 @@ mod tests {
     #[test]
     fn custom_mcp_validation_and_secret_clearing() {
         let mut state = McpInstallModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![ProviderDescriptorDto {
+            id: "acme-ai".to_string(),
+            display_name: "Acme AI".to_string(),
+            enabled: true,
+            ..Default::default()
+        }]));
         state.open_custom(vec!["taken-id".to_string()], Vec::new());
 
         assert!(state.custom_missing_required_inputs().is_some());
@@ -4077,7 +4228,7 @@ mod tests {
                 enabled: None,
             },
             vault_refs: BTreeMap::new(),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             tool_manifest_sha256: None,
             last_test_ok: None,
@@ -4219,7 +4370,7 @@ mod tests {
                 enabled: None,
             },
             vault_refs: BTreeMap::new(),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             tool_manifest_sha256: None,
             last_test_ok: None,
@@ -4290,7 +4441,7 @@ mod tests {
                 enabled: None,
             },
             vault_refs: BTreeMap::new(),
-            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_providers: vec![McpMarketplaceProviderTarget::new("claude")],
             target_bot_ids: Vec::new(),
             tool_manifest_sha256: None,
             last_test_ok: None,

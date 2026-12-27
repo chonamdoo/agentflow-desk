@@ -9036,10 +9036,12 @@ mod tests {
                     auto_fallback: true,
                     af_coding_delegation: true,
                     read_only: true,
+                    ..Default::default()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             };
         let preset_registry = ProviderRegistry::new(vec![
             make_preset_desc("claude", "Claude"),
@@ -9755,10 +9757,12 @@ mod tests {
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
                     read_only: true,
+                    ..Default::default()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             }
         };
         state.set_registry(ProviderRegistry::new(vec![
@@ -9880,10 +9884,12 @@ mod tests {
                     af_coding_delegation: auto_fallback,
                     read_only: !id.eq_ignore_ascii_case("agy")
                         && !id.eq_ignore_ascii_case("antigravity"),
+                    ..Default::default()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             }
         };
         state.set_registry(ProviderRegistry::new(vec![
@@ -10605,10 +10611,12 @@ mod tests {
                     auto_fallback,
                     af_coding_delegation: auto_fallback,
                     read_only: true,
+                    ..Default::default()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             }
         };
         state.set_registry(ProviderRegistry::new(vec![

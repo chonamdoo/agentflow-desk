@@ -56,6 +56,10 @@ pub enum AfStartProviderChoice {
     Provider(String),
 }
 
+fn start_model_hidden_notice(provider_id: &str) -> String {
+    format!("{provider_id} 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다.")
+}
+
 fn supports_af_coding_delegation(registry: &ProviderRegistry, raw: &str) -> bool {
     registry
         .resolve(raw)
@@ -689,7 +693,8 @@ impl AfStartModalState {
     }
 
     fn models_hidden_for(&self, provider: &str) -> bool {
-        provider == "codex" && !self.unverified_start_models_available()
+        !self.unverified_start_models_available()
+            && self.registry.hides_unverified_start_models(provider)
     }
 
     fn listed_model_id(&self, id: &str) -> Option<String> {
@@ -720,10 +725,10 @@ impl AfStartModalState {
             &self.registry,
             saved.provider.as_deref().unwrap_or(&self.default_provider),
         );
-        saved.model = saved
-            .model
-            .as_deref()
-            .and_then(|id| self.listed_model_for(provider.as_deref().unwrap_or("claude"), id));
+        saved.model = saved.model.as_deref().and_then(|id| {
+            let provider_id = provider.as_deref()?;
+            self.listed_model_for(provider_id, id)
+        });
         saved.badge_label_with_providers_ko(&self.registry, &self.picker_providers)
     }
 
@@ -2627,7 +2632,7 @@ impl Render for AfStartTaskModal {
                     .id("af-start-codex-model-hidden")
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
-                    .child("codex 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다."),
+                    .child(start_model_hidden_notice(&active_provider_id)),
             );
         } else {
             body_col = body_col.child(
@@ -3157,6 +3162,12 @@ mod tests {
                     auto_fallback: delegation,
                     af_coding_delegation: delegation,
                     read_only: delegation,
+                    ..Default::default()
+                },
+                usage_mode: if id == "codex" {
+                    "cumulative_thread".to_string()
+                } else {
+                    String::new()
                 },
                 cli_sync_supported: false,
                 cli_sync_path: None,
@@ -3824,6 +3835,7 @@ mod tests {
                     af_coding_delegation: true,
                     ..Default::default()
                 },
+                usage_mode: String::new(),
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
@@ -4375,5 +4387,51 @@ mod tests {
         assert!(state.builtins.is_empty());
         assert!(state.customs.is_empty());
         assert_eq!(state.team_pin_block_reason_ko(), None);
+    }
+
+    #[test]
+    fn models_hidden_for_uses_descriptor_for_synthetic_provider_and_workflow_badge_no_fallback() {
+        let mut state = AfStartModalState::default();
+        state.set_registry(desk_protocol::ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "acme-ai".to_string(),
+                display_name: "Acme AI".to_string(),
+                enabled: true,
+                usage_mode: "cumulative_thread".to_string(),
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    af_coding_delegation: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "acme-open".to_string(),
+                display_name: "Acme Open".to_string(),
+                enabled: true,
+                usage_mode: "cumulative_thread".to_string(),
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    af_coding_delegation: true,
+                    managed_cost_unobserved: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]));
+        assert!(state.models_hidden_for("acme-ai"));
+        assert!(!state.models_hidden_for("acme-open"));
+        assert_eq!(
+            start_model_hidden_notice("acme-ai"),
+            "acme-ai 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다."
+        );
+
+        state.sync_workflow_defaults(HashMap::from([(
+            "bugfix".into(),
+            AfWorkflowModelDefault {
+                provider: None,
+                model: Some("orphan-model".into()),
+                ..Default::default()
+            },
+        )]));
+        assert_eq!(state.workflow_badge("bugfix"), None);
     }
 }
