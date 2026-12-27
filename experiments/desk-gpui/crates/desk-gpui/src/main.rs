@@ -86,6 +86,7 @@ pub(crate) mod routine_modal;
 #[path = "../tests/scenarios/mod.rs"]
 pub mod scenarios;
 pub(crate) mod schedule_pane;
+pub(crate) mod secret_request_card;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
 pub(crate) mod session_question_card;
@@ -243,7 +244,10 @@ use crate::reports_pane::{
 };
 use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
-use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsPanePaste, SettingsTab};
+use crate::secret_request_card::{SecretRequestGate, SecretRequestLoad};
+use crate::settings_pane::{
+    SecretRequestSettingAccess, SettingsPane, SettingsPaneCallbacks, SettingsPanePaste, SettingsTab,
+};
 use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
     render_setup_body, should_auto_enter_setup,
@@ -4465,6 +4469,7 @@ impl DeskApp {
                 Arc::new(|_| {}),
             );
             let backend_for_tool_decide = backend_for_side_chat.clone();
+            let backend_for_secret_answer = backend_for_side_chat.clone();
             let backend_for_queue_send_now = backend_for_side_chat.clone();
             let backend_for_queue_edit = backend_for_side_chat.clone();
             let backend_for_queue_delete = backend_for_side_chat.clone();
@@ -4482,6 +4487,11 @@ impl DeskApp {
             pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
                 backend_for_tool_decide.decide_session_tool_approval(approval, approve);
             }));
+            pane.secret_requests.update(cx, |card, _| {
+                card.set_on_answer(Arc::new(move |ticket, answer| {
+                    backend_for_secret_answer.answer_secret_request(ticket, answer);
+                }));
+            });
             pane.set_on_queue_handlers(
                 Arc::new(move |sid, mid| {
                     backend_for_queue_send_now.send_now_session_queue_message(sid, mid);
@@ -6596,6 +6606,9 @@ impl DeskApp {
             app.usage_window_active = window.is_window_active();
             if app.usage_window_active {
                 cx.notify();
+            } else {
+                let card = app.thread_pane.read(cx).secret_requests.clone();
+                card.update(cx, |card, cx| card.conceal(cx));
             }
         })
         .detach();
@@ -7892,6 +7905,60 @@ impl DeskApp {
             pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
         });
         self.load_tool_approvals(load);
+        self.sync_secret_requests(cx);
+    }
+
+    fn thread_pane_on_screen(&self) -> bool {
+        match self.center_mode {
+            CenterMode::Home => true,
+            CenterMode::Project => {
+                self.project_tab == ProjectTab::Chat
+                    && !self
+                        .project_overview
+                        .as_ref()
+                        .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref())
+            }
+            _ => false,
+        }
+    }
+
+    fn sync_secret_requests(&mut self, cx: &mut Context<Self>) {
+        let generation = self.backend.connection_generation();
+        let session_id = self.active_session_id.clone();
+        let gate = SecretRequestGate {
+            connected: self.surface_state.connection.connected,
+            signed_out: self.backend.is_session_revoked(),
+            archived: self.thread_pane.read(cx).session_archived,
+            read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
+            full_stop: self.bots_estop,
+            host_hold: self.surface_state.host_mode.mode != HostMode::Normal,
+            visible: self.thread_pane_on_screen(),
+        };
+        let latest_turn = self.thread_pane.read(cx).latest_turn_id.clone();
+        let card = self.thread_pane.read(cx).secret_requests.clone();
+        let load = card.update(cx, |card, cx| {
+            card.sync(
+                session_id.as_deref(),
+                generation,
+                gate,
+                latest_turn.as_deref(),
+                cx,
+            )
+        });
+        self.load_secret_requests(load);
+        let access = SecretRequestSettingAccess::resolve(
+            gate.connected && !gate.signed_out,
+            self.connection_mode.is_remote(),
+            gate.read_only,
+        );
+        self.settings_pane
+            .update(cx, |pane, cx| pane.set_secret_request_access(access, cx));
+    }
+
+    fn load_secret_requests(&self, load: Option<SecretRequestLoad>) {
+        if let Some(load) = load {
+            self.backend.load_secret_requests(load);
+        }
     }
 
     fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
@@ -7988,6 +8055,8 @@ impl DeskApp {
         self.thread_pane.update(cx, |pane, cx| {
             pane.connected = connected;
             pane.clear_tool_approvals_and_queue_on_disconnect();
+            pane.secret_requests
+                .update(cx, |card, cx| card.clear_for_disconnect(cx));
             cx.notify();
         });
         self.recalculate_confirm_counts(cx);
@@ -10864,6 +10933,9 @@ impl DeskApp {
                     .thread_pane
                     .update(cx, |pane, _| pane.retry_tool_approvals());
                 self.load_tool_approvals(load);
+                let card = self.thread_pane.read(cx).secret_requests.clone();
+                let load = card.update(cx, |card, _| card.retry_failed_load());
+                self.load_secret_requests(load);
                 self.recheck_inbox_again(cx);
                 let was_disconnected = !self.surface_state.connection.connected;
                 if was_disconnected {
@@ -12906,6 +12978,20 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.reload_pending_tool_approvals();
+            }
+            BackendMsg::SecretRequestsLoaded { load, result } => {
+                let card = self.thread_pane.read(cx).secret_requests.clone();
+                card.update(cx, |card, cx| card.loaded(&load, result, cx));
+            }
+            BackendMsg::SecretRequestAnswered { ticket, result } => {
+                let card = self.thread_pane.read(cx).secret_requests.clone();
+                let load = card.update(cx, |card, cx| card.answered(&ticket, result, cx));
+                self.load_secret_requests(load);
+            }
+            BackendMsg::SessionSecretRequestChanged { session_id } => {
+                let card = self.thread_pane.read(cx).secret_requests.clone();
+                let load = card.update(cx, |card, _| card.reload_for(&session_id));
+                self.load_secret_requests(load);
             }
             BackendMsg::SessionToolApprovalChanged { session_id } => {
                 self.reload_pending_tool_approvals();
@@ -27313,6 +27399,7 @@ fn should_show_diff_after_load(
 impl Render for DeskApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.read_previous_problem(cx);
+        self.sync_secret_requests(cx);
         if self.pending_modal_focus {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);

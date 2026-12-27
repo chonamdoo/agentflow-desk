@@ -603,7 +603,40 @@ enum PendingSettingsPatchKind {
     Other,
     IdleCompaction,
     MobileAccountManagement,
+    MobileSecretRequests { requested: bool },
     ResponseStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SecretRequestSettingAccess {
+    #[default]
+    Disconnected,
+    Remote,
+    ReadOnly,
+    LocalOwner,
+}
+
+impl SecretRequestSettingAccess {
+    pub(crate) fn resolve(connected: bool, remote: bool, read_only: bool) -> Self {
+        if !connected {
+            Self::Disconnected
+        } else if read_only {
+            Self::ReadOnly
+        } else if remote {
+            Self::Remote
+        } else {
+            Self::LocalOwner
+        }
+    }
+
+    fn lock_label(self, lang: NaraDisplayLang) -> Option<&'static str> {
+        match self {
+            Self::Disconnected => Some(lang.text("연결 끊김", "Disconnected")),
+            Self::Remote => Some(lang.text("이 Mac에서만 변경", "Local Mac only")),
+            Self::ReadOnly => Some(lang.text("보기 전용", "Read-only")),
+            Self::LocalOwner => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -624,6 +657,12 @@ impl PendingPatchQueue {
         self.items.iter().any(|&item| item == kind)
     }
 
+    fn has_mobile_secret_requests(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::MobileSecretRequests { .. }))
+    }
+
     fn resolve_dispatch_failure(
         &self,
         kind: PendingSettingsPatchKind,
@@ -642,6 +681,9 @@ impl PendingPatchQueue {
                 if !self.has(PendingSettingsPatchKind::ResponseStyle) {
                     response_style_ui.apply_settings_error(&mut settings.response_style);
                 }
+            }
+            PendingSettingsPatchKind::MobileSecretRequests { .. } => {
+                settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
             }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
         }
@@ -676,6 +718,10 @@ impl PendingPatchQueue {
                     settings.mobile.allow_account_management =
                         confirmed.mobile.allow_account_management;
                 }
+                false
+            }
+            Some(PendingSettingsPatchKind::MobileSecretRequests { .. }) => {
+                settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
                 false
             }
             _ => false,
@@ -1123,6 +1169,7 @@ pub struct SettingsPane {
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
     pending_patch_kinds: PendingPatchQueue,
+    secret_request_access: SecretRequestSettingAccess,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -1213,6 +1260,7 @@ impl SettingsPane {
             },
             idle_compaction_error: None,
             pending_patch_kinds: PendingPatchQueue::default(),
+            secret_request_access: SecretRequestSettingAccess::default(),
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -1407,6 +1455,81 @@ impl SettingsPane {
         );
         cx.notify();
         accepted
+    }
+
+    pub(crate) fn set_secret_request_access(
+        &mut self,
+        access: SecretRequestSettingAccess,
+        cx: &mut Context<Self>,
+    ) {
+        if self.secret_request_access != access {
+            self.secret_request_access = access;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_mobile_secret_requests(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.settings_loaded
+            || self.secret_request_access != SecretRequestSettingAccess::LocalOwner
+            || self.pending_patch_kinds.has_mobile_secret_requests()
+        {
+            return false;
+        }
+        let requested = !self.settings.mobile.allow_secret_requests;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "mobile": { "allowSecretRequests": requested } }),
+            PendingSettingsPatchKind::MobileSecretRequests { requested },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
+    fn render_mobile_secret_requests_row(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let lang = self.display_lang;
+        let on = self.settings.mobile.allow_secret_requests;
+        let locked = self.secret_request_access.lock_label(lang);
+        let saving = self.pending_patch_kinds.has_mobile_secret_requests();
+        let state = if let Some(label) = locked {
+            label
+        } else if !self.settings_loaded {
+            lang.text("불러오는 중…", "Loading…")
+        } else if saving {
+            lang.text("저장 중…", "Saving…")
+        } else if on {
+            lang.text("켜짐", "On")
+        } else {
+            lang.text("꺼짐", "Off")
+        };
+        Self::render_setting_row(
+            palette,
+            lang.text(
+                "모바일 비밀 값 입력 허용",
+                "Allow secret entry on mobile",
+            ),
+            Some(
+                lang.text(
+                    "AI가 요청한 비밀 값을 페어링된 모바일(mobile:standard)에서도 넣을 수 있게 합니다. 허용된 프로젝트의 대화만 해당하고, 읽기 전용 기기(mobile:readonly)는 켜져 있어도 항상 차단됩니다. 이 설정은 이 Mac의 소유자만 바꿀 수 있습니다.",
+                    "Lets paired mobile devices (mobile:standard) enter secret values an agent asks for, only in allowed projects. Read-only devices (mobile:readonly) stay blocked. Only the owner on this Mac can change this.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button_with_disabled(
+                "settings-mobile-secret-requests",
+                on,
+                (state, state),
+                locked.is_some() || saving || !self.settings_loaded,
+                palette,
+                |this, _, cx| {
+                    this.toggle_mobile_secret_requests(cx);
+                },
+                cx,
+            ),
+        )
     }
 
     fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
@@ -1728,6 +1851,25 @@ impl SettingsPane {
                     )
                     .to_string(),
                 false,
+            ));
+        } else if let Some(PendingSettingsPatchKind::MobileSecretRequests { requested }) =
+            popped_kind
+        {
+            let saved = self.settings.mobile.allow_secret_requests == requested;
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "모바일 비밀 값 입력 허용 설정을 저장했습니다.",
+                        "Saved mobile secret entry setting.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 모바일 비밀 값 입력 허용 설정을 바꾸지 않았습니다.",
+                        "The server did not change the mobile secret entry setting.",
+                    )
+                }
+                .to_string(),
+                !saved,
             ));
         }
         cx.notify();
@@ -4564,6 +4706,7 @@ impl SettingsPane {
                 cx,
             ),
         ));
+        roles_card = roles_card.child(self.render_mobile_secret_requests_row(palette, cx));
         col = col.child(roles_card);
 
         if self.is_capability_available(CapabilityId::SettingsUtilityModel) {
@@ -8976,6 +9119,51 @@ mod tests {
         assert!(settings_sync.apply_settings_error(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 0);
         assert!(current.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn mobile_secret_requests_follow_the_server_answer_and_open_only_for_the_local_owner() {
+        use SecretRequestSettingAccess as Access;
+        assert_eq!(Access::default(), Access::Disconnected);
+        assert_eq!(Access::resolve(false, false, false), Access::Disconnected);
+        assert_eq!(Access::resolve(true, true, false), Access::Remote);
+        assert_eq!(Access::resolve(true, false, true), Access::ReadOnly);
+        assert_eq!(Access::resolve(true, false, false), Access::LocalOwner);
+        for access in [Access::Disconnected, Access::Remote, Access::ReadOnly] {
+            assert!(access.lock_label(NaraDisplayLang::Ko).is_some());
+        }
+
+        let mut sync = SettingsSyncState::default();
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let mut style = ResponseStyleUiState::default();
+        let mut style_input = ComposerBuffer::new();
+        let kind = PendingSettingsPatchKind::MobileSecretRequests { requested: true };
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        queue.push(kind);
+        assert!(queue.has_mobile_secret_requests());
+        assert!(!current.mobile.allow_secret_requests);
+        assert!(sync.apply_settings_error(&mut current, true));
+        let failed = queue.resolve_patch_error(&mut current, &sync.confirmed, &mut style);
+        assert_eq!(failed, Some(kind));
+        assert!(!queue.has_mobile_secret_requests());
+        assert!(!current.mobile.allow_secret_requests);
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        queue.push(kind);
+        let mut confirmed = SettingsDocument::default();
+        confirmed.mobile.allow_secret_requests = true;
+        sync.apply_settings_document(&mut current, confirmed, true);
+        queue.resolve_patch_success(
+            &mut current,
+            &sync.confirmed,
+            &mut style,
+            ResponseStyleSettings::default(),
+            None,
+            &mut style_input,
+        );
+        assert!(current.mobile.allow_secret_requests);
     }
 
     #[test]

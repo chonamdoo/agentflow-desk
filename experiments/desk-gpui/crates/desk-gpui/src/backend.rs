@@ -81,6 +81,7 @@ use crate::host_pool::{
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::secret_request_card::{SecretAnswerTicket, SecretRequestFailure, SecretRequestLoad};
 use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
@@ -555,6 +556,17 @@ pub enum BackendMsg {
         >,
     },
     SessionToolApprovalChanged {
+        session_id: String,
+    },
+    SecretRequestsLoaded {
+        load: SecretRequestLoad,
+        result: Result<Vec<desk_protocol::SecretRequest>, SecretRequestFailure>,
+    },
+    SecretRequestAnswered {
+        ticket: SecretAnswerTicket,
+        result: Result<desk_protocol::SecretRequestStatus, SecretRequestFailure>,
+    },
+    SessionSecretRequestChanged {
         session_id: String,
     },
     SessionQueueLoaded {
@@ -1579,6 +1591,9 @@ impl BackendMsg {
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::InboxRechecked { .. }
                 | Self::ToolApprovalsLoaded { .. }
+                | Self::SecretRequestsLoaded { .. }
+                | Self::SecretRequestAnswered { .. }
+                | Self::SessionSecretRequestChanged { .. }
                 | Self::AllToolApprovalsLoaded { .. }
                 | Self::ToolApprovalDecided { .. }
                 | Self::SessionToolApprovalChanged { .. }
@@ -4485,6 +4500,51 @@ impl BackendController {
                 });
             let _ = tx
                 .send(BackendMsg::ToolApprovalDecided { approval, result })
+                .await;
+        });
+    }
+
+    pub fn load_secret_requests(&self, load: SecretRequestLoad) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SecretRequestsLoaded {
+                load,
+                result: Err(SecretRequestFailure::Unconfirmed),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_secret_requests(&load.session_id)
+                .await
+                .map_err(|err| SecretRequestFailure::from(&err));
+            let _ = tx
+                .send(BackendMsg::SecretRequestsLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn answer_secret_request(
+        &self,
+        ticket: SecretAnswerTicket,
+        answer: desk_protocol::SecretRequestAnswer,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SecretRequestAnswered {
+                ticket,
+                result: Err(SecretRequestFailure::NotSaved),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .answer_secret_request(&ticket.session_id, &ticket.request_id, answer)
+                .await
+                .map(|answered| answered.status)
+                .map_err(|err| SecretRequestFailure::from(&err));
+            let _ = tx
+                .send(BackendMsg::SecretRequestAnswered { ticket, result })
                 .await;
         });
     }
@@ -14442,6 +14502,12 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             msg: Box::new(BackendMsg::SessionToolApprovalChanged { session_id }),
         }),
+        RealtimeNotice::SessionSecretRequestUpdated { session_id, .. } => {
+            Some(BackendMsg::Scoped {
+                connection,
+                msg: Box::new(BackendMsg::SessionSecretRequestChanged { session_id }),
+            })
+        }
         RealtimeNotice::SessionQueueUpdated {
             session_id, reason, ..
         } => Some(BackendMsg::Scoped {
@@ -19418,6 +19484,11 @@ Idle: 2
                 session_id: "s-1".to_string(),
                 approval_id: None,
                 event_type: "session.tool_approval.created".to_string(),
+            },
+            RealtimeNotice::SessionSecretRequestUpdated {
+                session_id: "s-1".to_string(),
+                request_id: None,
+                status: desk_protocol::SecretRequestStatus::Pending,
             },
             RealtimeNotice::SessionQueueUpdated {
                 session_id: "s-1".to_string(),

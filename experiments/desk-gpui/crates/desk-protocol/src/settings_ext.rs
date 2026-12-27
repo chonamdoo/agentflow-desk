@@ -975,6 +975,8 @@ pub struct MobileSettings {
     pub allow_conversation_account_switch: bool,
     #[serde(default)]
     pub allow_account_management: bool,
+    #[serde(default)]
+    pub allow_secret_requests: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2432,6 +2434,24 @@ mod tests {
             }
         }));
         assert!(!disabled.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn mobile_settings_allow_secret_requests_stays_off_until_the_server_says_on() {
+        for (snapshot, expected) in [
+            (json!({}), false),
+            (
+                json!({ "mobile": { "allowAccountManagement": true } }),
+                false,
+            ),
+            (json!({ "mobile": { "allowSecretRequests": false } }), false),
+            (json!({ "mobile": { "allowSecretRequests": true } }), true),
+        ] {
+            let doc = SettingsDocument::from_snapshot_value(&snapshot);
+            assert_eq!(doc.mobile.allow_secret_requests, expected, "{snapshot}");
+            let sent = serde_json::to_value(&doc).expect("serialize settings");
+            assert_eq!(sent["mobile"]["allowSecretRequests"], json!(expected));
+        }
     }
 
     #[test]

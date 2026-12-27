@@ -62,6 +62,7 @@ pub mod rooms;
 pub mod routine_framing;
 pub mod schedule;
 pub mod search;
+pub mod secret_requests;
 pub mod session_question;
 pub mod sessions;
 pub mod settings_ext;
@@ -390,6 +391,10 @@ pub use schedule::{
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,
     TranscriptSearchRole,
+};
+pub use secret_requests::{
+    SECRET_VALUE_MAX_BYTES, SecretRequest, SecretRequestAnswer, SecretRequestAnswered,
+    SecretRequestField, SecretRequestStatus, SecretRequestValues,
 };
 pub use session_question::{
     MAX_SESSION_QUESTION_ANSWER_BYTES, MAX_SESSION_QUESTION_ANSWER_VALUES,

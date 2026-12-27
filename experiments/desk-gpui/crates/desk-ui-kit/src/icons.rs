@@ -53,10 +53,16 @@ pub enum IconName {
     History,
     Dots,
     Download,
+    Lock,
+    Eye,
+    EyeOff,
+    Bell,
+    Stop,
+    Globe,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 42] = [
+    pub const ALL: [IconName; 48] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -99,6 +105,12 @@ impl IconName {
         IconName::History,
         IconName::Dots,
         IconName::Download,
+        IconName::Lock,
+        IconName::Eye,
+        IconName::EyeOff,
+        IconName::Bell,
+        IconName::Stop,
+        IconName::Globe,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -155,6 +167,12 @@ impl IconName {
             IconName::History => "icons/history.svg",
             IconName::Dots => "icons/dots.svg",
             IconName::Download => "icons/download.svg",
+            IconName::Lock => "icons/lock.svg",
+            IconName::Eye => "icons/eye.svg",
+            IconName::EyeOff => "icons/eye-off.svg",
+            IconName::Bell => "icons/bell.svg",
+            IconName::Stop => "icons/stop.svg",
+            IconName::Globe => "icons/globe.svg",
         }
     }
 
@@ -204,6 +222,12 @@ impl IconName {
             IconName::History => include_bytes!("../../../assets/icons/history.svg"),
             IconName::Dots => include_bytes!("../../../assets/icons/dots.svg"),
             IconName::Download => include_bytes!("../../../assets/icons/download.svg"),
+            IconName::Lock => include_bytes!("../../../assets/icons/lock.svg"),
+            IconName::Eye => include_bytes!("../../../assets/icons/eye.svg"),
+            IconName::EyeOff => include_bytes!("../../../assets/icons/eye-off.svg"),
+            IconName::Bell => include_bytes!("../../../assets/icons/bell.svg"),
+            IconName::Stop => include_bytes!("../../../assets/icons/stop.svg"),
+            IconName::Globe => include_bytes!("../../../assets/icons/globe.svg"),
         }
     }
 }
