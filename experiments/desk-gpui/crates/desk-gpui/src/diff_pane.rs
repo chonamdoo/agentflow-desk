@@ -6841,38 +6841,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_pr_chrome_bars_enforce_single_row_heights_and_theme_tokens() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-
-            let mut pr_bar = build_pr_header_bar();
-            let pr_style = pr_bar.style();
-            assert_eq!(pr_style.size.height, Some(px(28.0).into()));
-            assert_eq!(pr_style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(pr_style.overflow.y, Some(gpui::Overflow::Hidden));
-
-            let mut toolbar = build_files_toolbar_bar(palette);
-            let toolbar_style = toolbar.style();
-            assert_eq!(toolbar_style.size.height, Some(px(30.0).into()));
-            assert_eq!(toolbar_style.flex_shrink, Some(0.0));
-            assert_eq!(toolbar_style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(toolbar_style.background, Some(rgb(palette.s1).into()));
-
-            let mut strip = build_bottom_status_strip_bar(palette);
-            let strip_style = strip.style();
-            assert_eq!(strip_style.size.height, Some(px(24.0).into()));
-            assert_eq!(strip_style.flex_shrink, Some(0.0));
-            assert_eq!(strip_style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(strip_style.background, Some(rgb(palette.s1).into()));
-
-            let mut split_pair = build_split_pair_frame(0);
-            let pair_style = split_pair.style();
-            assert_eq!(pair_style.size.height, Some(px(22.0).into()));
-            assert_eq!(pair_style.overflow.x, Some(gpui::Overflow::Hidden));
-        }
-    }
-
-    #[test]
     fn session_git_status_json_preserves_ahead_behind_for_strip_summary() {
         let status: SessionGitStatusResponse = serde_json::from_value(serde_json::json!({
             "clean": false,

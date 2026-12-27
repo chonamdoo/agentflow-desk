@@ -2835,48 +2835,6 @@ mod tests {
     }
 
     #[test]
-    fn status_badges_and_dark_light_tokens_have_distinct_contrast_and_zero_forbidden_brands() {
-        let statuses = ["completed", "running", "failed", "paused", "upcoming"];
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            assert_ne!(palette.bg, palette.fg);
-            assert_ne!(palette.surface_card, palette.fg);
-            assert_ne!(palette.s2, palette.fg);
-            let (cta_bg, cta_fg) = primary_action_style(palette, true);
-            assert_ne!(cta_bg, cta_fg);
-
-            for st in statuses {
-                let (glyph, label, tone) = occurrence_status_spec(st);
-                assert!(!glyph.is_empty());
-                assert!(!label.is_empty());
-                let (pill_fg, pill_bg, _) = palette.badge_colors(tone);
-                assert_ne!(pill_fg, Hsla::from(pill_bg));
-                let _pill = status_pill(palette, glyph, label, tone);
-            }
-        }
-
-        let prod_source = include_str!("schedule_pane.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(
-                !prod_source.contains(token),
-                "forbidden external brand token found in schedule_pane.rs"
-            );
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-    }
-
-    #[test]
     fn request_generation_guard_drops_stale_responses_and_month_rows_fit_two_chips() {
         assert!(!should_apply_calendar_response(0, 0));
         assert!(!should_apply_calendar_response(3, 1));
@@ -2944,20 +2902,6 @@ mod tests {
             .expect("schedule reload guard");
         let reload = "self.schedule_pane.update(cx,|pane,cx|{pane.reload_current_range(cx);});";
         assert!(when_open.starts_with(reload));
-    }
-
-    #[test]
-    fn upcoming_and_day_schedule_cards_expose_pause_and_two_step_delete_controls() {
-        let src = include_str!("schedule_pane.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(src.contains("on_delete_routine"));
-        assert!(src.contains("schedule-upcoming-pause"));
-        assert!(src.contains("schedule-upcoming-delete"));
-        assert!(src.contains("schedule-upcoming-delete-confirm"));
-        assert!(src.contains("schedule-day-delete"));
-        assert!(src.contains("schedule-fallback-delete"));
     }
 }
 

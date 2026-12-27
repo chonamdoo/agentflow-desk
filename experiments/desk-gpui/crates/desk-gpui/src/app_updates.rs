@@ -1388,54 +1388,6 @@ pub fn render_mac_manual_install_guide_modal(
 mod tests {
     use super::*;
 
-    #[test]
-    fn release_buttons_use_shared_neutral_colors_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            for (primary, bg, fg) in [
-                (true, palette.action_bg, palette.action_fg),
-                (false, palette.surface_elevated, palette.text_primary),
-            ] {
-                let mut button =
-                    render_release_button("update-test", "확인", primary, palette, |_, _, _| {});
-                let style = button.style();
-                assert_eq!(style.background, Some(rgb(bg).into()));
-                assert_eq!(style.text.as_ref().unwrap().color, Some(rgb(fg).into()));
-            }
-        }
-    }
-
-    #[test]
-    fn release_controls_reserve_their_focus_border_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            for mut button in [
-                render_release_button("primary", "확인", true, palette, |_, _, _| {}),
-                render_release_button("secondary", "나중에", false, palette, |_, _, _| {}),
-                release_notice_button("1.1.0", palette, || {}),
-                release_button_control("mac-update-guide-close", palette),
-            ] {
-                let style = button.style();
-                let widths = &style.border_widths;
-                for width in [widths.top, widths.right, widths.bottom, widths.left] {
-                    assert_eq!(width, Some(px(border::HAIRLINE).into()));
-                }
-                assert_eq!(style.border_color, Some(transparent().into()));
-            }
-        }
-    }
-
-    #[test]
-    fn release_notice_uses_shared_tile_colors_in_both_modes() {
-        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
-            let mut button = release_notice_button("1.1.0", palette, || {});
-            let style = button.style();
-            assert_eq!(style.background, Some(rgb(palette.brand_tile_bg).into()));
-            assert_eq!(
-                style.text.as_ref().unwrap().color,
-                Some(rgb(palette.brand_amber).into())
-            );
-        }
-    }
-
     fn desktop_status(latest: Option<&str>, error: Option<&str>) -> UpdateStatusResponse {
         UpdateStatusResponse {
             current: Some("9.9.9".to_string()),

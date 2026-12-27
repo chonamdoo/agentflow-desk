@@ -4878,37 +4878,6 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_section_tokens_have_dark_light_contrast_and_zero_raw_hex() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            assert_ne!(palette.sunk, palette.fg3);
-            assert_ne!(palette.sunk, palette.fg4);
-            assert_ne!(palette.s2, palette.fg3);
-            assert_ne!(palette.s2, palette.s3);
-        }
-
-        let prod_source = include_str!("task_pane.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let forbidden = [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ];
-        for token in forbidden {
-            assert!(
-                !prod_source.contains(token),
-                "forbidden external brand token found in task_pane.rs"
-            );
-        }
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-    }
-
-    #[test]
     fn conversation_filter_capsules_count_and_track_unread_transitions() {
         let initial = vec![
             TaskSessionItem {

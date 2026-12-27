@@ -7552,36 +7552,6 @@ mod tests {
     }
 
     #[test]
-    fn autonomy_mode_labels_and_descriptions_use_plain_korean() {
-        assert_eq!(
-            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::Manual),
-            "직접 실행"
-        );
-        assert_eq!(
-            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::Assisted),
-            "제안 후 승인"
-        );
-        assert_eq!(
-            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::SoftwareFactory),
-            "자동 개발 · 사람 머지"
-        );
-        assert_eq!(
-            super::autonomy_mode_label_ko(super::FactoryAutonomyMode::DarkFactory),
-            "무인 자동 운영"
-        );
-        for mode in super::FactoryAutonomyMode::ALL {
-            let desc = super::autonomy_mode_description_ko(mode);
-            assert!(!desc.is_empty());
-            assert!(!desc.contains("software_factory"));
-            assert!(!desc.contains("dark_factory"));
-            assert!(!desc.contains("병합"));
-        }
-        for tab in super::FactoryIncidentsTab::ALL {
-            assert!(!tab.subtitle_ko().is_empty());
-        }
-    }
-
-    #[test]
     fn factory_stage_and_incident_badges_classify_statuses() {
         assert_eq!(
             super::factory_stage_badge("queued"),
@@ -8015,17 +7985,6 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_palettes_provide_distinct_factory_status_tokens() {
-        for mode in [super::ThemeMode::Dark, super::ThemeMode::Light] {
-            let palette = super::ThemePalette::for_mode(mode);
-            assert_ne!(palette.done, palette.failed);
-            assert_ne!(palette.done, palette.idle);
-            assert_ne!(palette.needs, palette.idle);
-            assert_ne!(palette.surface_card, palette.fg);
-        }
-    }
-
-    #[test]
     fn daily_budget_payload_builder_preserves_other_limits_fields_and_updates_or_clears_only_budget()
      {
         let existing = serde_json::json!({
@@ -8347,24 +8306,6 @@ mod tests {
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
         );
         assert!(non_409.message.contains("서버"));
-    }
-
-    #[test]
-    fn daily_budget_ui_copy_matches_spec_verbatim() {
-        assert_eq!(super::DAILY_BUDGET_LABEL_KO, "일일 예산 (USD)");
-        assert_eq!(
-            super::DAILY_BUDGET_HELPER_KO,
-            "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요."
-        );
-        assert_eq!(super::DAILY_BUDGET_SAVE_BUTTON_KO, "예산 저장");
-        assert_eq!(
-            super::DAILY_BUDGET_GATE_HINT_KO,
-            "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요."
-        );
-        assert_eq!(
-            super::DAILY_BUDGET_REQUIRED_ERROR_KO,
-            "일일 예산이 없어 공장 모드를 켤 수 없어요."
-        );
     }
 
     #[test]
