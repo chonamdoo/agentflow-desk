@@ -3798,6 +3798,93 @@ impl DeskDb {
         self.create_or_group_qa_request(&resolved)
     }
 
+    pub fn create_or_group_qa_request_with_projection_after_git(
+        &self,
+        input: &Value,
+        data_dir: &Path,
+        expected_project_path: &str,
+        resolved_head_sha: &str,
+    ) -> Result<CreateQaRequestOutcome, DbError> {
+        let mut resolved = input.clone();
+        let Some(obj) = resolved.as_object_mut() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_request",
+                message: "Expected JSON object body".to_string(),
+            });
+        };
+        obj.remove("commitSha");
+        let (project_id, explicit_af_run) = parse_qa_request_scope(&resolved)?;
+        let normalized_head = resolved_head_sha.trim();
+        if !is_valid_qa_commit_sha(normalized_head) {
+            return Err(DbError::Conflict {
+                code: "commit_sha_unavailable",
+                message: "Resolved git HEAD is not a valid non-zero commit SHA".to_string(),
+            });
+        }
+        let head_lower = normalized_head.to_ascii_lowercase();
+        let mono = now_mono_ms();
+        self.with_conn(|conn| {
+            sweep_expired_qa_leases_on_conn(conn, mono)?;
+            let outcome = with_write_tx(conn, |tx| {
+                let row: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT path, archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                        [&project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((current_path, archived_at)) = row else {
+                    return Err(DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!(
+                            "Project not found; cannot resolve commitSha for '{project_id}'"
+                        ),
+                    });
+                };
+                if archived_at.is_some() {
+                    return Err(DbError::Conflict {
+                        code: "project_archived",
+                        message: "Project is archived; cannot resolve commitSha".to_string(),
+                    });
+                }
+                if current_path != expected_project_path {
+                    return Err(DbError::Conflict {
+                        code: "commit_sha_unavailable",
+                        message: "Project path changed while resolving commitSha; retry request"
+                            .to_string(),
+                    });
+                }
+                let effective_sha =
+                    match crate::projection::ProjectionReader::for_data_dir(data_dir)
+                        .lookup_pr_commit_sha(
+                            &project_id,
+                            Some(&current_path),
+                            explicit_af_run.as_deref(),
+                        )? {
+                        crate::projection::ProjectionPrShaLookup::Found(proj_sha) => proj_sha,
+                        crate::projection::ProjectionPrShaLookup::NoPrForRun => {
+                            let run_label = explicit_af_run.as_deref().unwrap_or("");
+                            return Err(DbError::Conflict {
+                                code: "pr_required",
+                                message: format!(
+                                    "No pull request commit SHA found in af projection for run '{run_label}'"
+                                ),
+                            });
+                        }
+                        crate::projection::ProjectionPrShaLookup::ProjectionUnavailable => {
+                            head_lower.clone()
+                        }
+                    };
+                if let Some(obj) = resolved.as_object_mut() {
+                    obj.insert("commitSha".to_string(), Value::String(effective_sha));
+                }
+                let params = parse_qa_request_params(&resolved)?;
+                create_or_group_qa_request_tx(tx, &params)
+            })?;
+            finish_qa_request_outcome(conn, outcome)
+        })
+    }
+
     /// Creates a QA request or groups into an active request for the same `(projectId, afRun)`.
     pub fn create_or_group_qa_request(
         &self,
@@ -3807,136 +3894,8 @@ impl DeskDb {
         let mono = now_mono_ms();
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
-            enum TxResult {
-                Created(String),
-                Grouped(String),
-                SpecMismatch(Value, String),
-            }
-            let outcome = with_write_tx(conn, |tx| {
-                let sql = format!(
-                    "SELECT {QA_REQUEST_COLS} FROM qa_requests
-                     WHERE project_id = ?1 AND af_run = ?2
-                       AND state IN ('draft', 'approved')
-                       AND discarded_at IS NULL
-                     ORDER BY created_at ASC LIMIT 1"
-                );
-                let existing = tx
-                    .query_row(
-                        &sql,
-                        params![params.project_id, params.af_run],
-                        row_to_qa_request_json,
-                    )
-                    .optional()?;
-                if let Some(existing_val) = existing {
-                    let existing_id = existing_val
-                        .get("requestId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let existing_commit = existing_val
-                        .get("commitSha")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let existing_suite = existing_val
-                        .get("suiteId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let mut existing_plats: Vec<String> = existing_val
-                        .get("requiredPlatforms")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    existing_plats.sort();
-                    existing_plats.dedup();
-
-                    let existing_expected_artifacts: BTreeMap<String, String> = existing_val
-                        .get("expectedArtifacts")
-                        .and_then(Value::as_object)
-                        .map(|map| {
-                            map.iter()
-                                .filter_map(|(k, v)| {
-                                    v.as_str()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| (k.clone(), s.to_ascii_lowercase()))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let same_spec = existing_commit.eq_ignore_ascii_case(&params.commit_sha)
-                        && existing_suite == params.suite_id
-                        && existing_plats == params.required_platforms
-                        && existing_expected_artifacts == params.expected_artifacts;
-                    if !same_spec {
-                        let summary = json!({
-                            "requestId": existing_val["requestId"],
-                            "projectId": existing_val["projectId"],
-                            "afRun": existing_val["afRun"],
-                            "commitSha": existing_val["commitSha"],
-                            "suiteId": existing_val["suiteId"],
-                            "suiteVersion": existing_val["suiteVersion"],
-                            "requiredPlatforms": existing_val["requiredPlatforms"],
-                            "expectedArtifacts": existing_val["expectedArtifacts"],
-                            "participants": existing_val["participants"],
-                            "state": existing_val["state"],
-                            "payloadSha256": existing_val["payloadSha256"],
-                        });
-                        return Ok(TxResult::SpecMismatch(
-                            summary,
-                            format!(
-                                "Active QA request {existing_id} for run {} has a different spec",
-                                params.af_run
-                            ),
-                        ));
-                    }
-
-                    let mut participants: Vec<String> = existing_val
-                        .get("participants")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for p in &params.participants {
-                        if !participants.contains(p) {
-                            participants.push(p.clone());
-                        }
-                    }
-                    let participants_json = serde_json::to_string(&participants)?;
-                    let now = now_iso();
-                    tx.execute(
-                        "UPDATE qa_requests
-                         SET participants_json = ?1, updated_at = ?2
-                         WHERE request_id = ?3",
-                        params![participants_json, now, existing_id],
-                    )?;
-                    return Ok(TxResult::Grouped(existing_id));
-                }
-
-                insert_qa_request_tx(tx, &params)?;
-                Ok(TxResult::Created(params.request_id.clone()))
-            })?;
-
-            match outcome {
-                TxResult::Created(rid) => Ok(CreateQaRequestOutcome::Created(
-                    get_qa_request_on_conn(conn, &rid)?,
-                )),
-                TxResult::Grouped(rid) => Ok(CreateQaRequestOutcome::Grouped(
-                    get_qa_request_on_conn(conn, &rid)?,
-                )),
-                TxResult::SpecMismatch(existing, message) => {
-                    Ok(CreateQaRequestOutcome::SpecMismatch { existing, message })
-                }
-            }
+            let outcome = with_write_tx(conn, |tx| create_or_group_qa_request_tx(tx, &params))?;
+            finish_qa_request_outcome(conn, outcome)
         })
     }
 
@@ -4701,6 +4660,146 @@ fn parse_qa_request_params(input: &Value) -> Result<QaRequestCreateParams, DbErr
         room_id,
         participants,
     })
+}
+
+enum QaTxResult {
+    Created(String),
+    Grouped(String),
+    SpecMismatch(Value, String),
+}
+
+fn create_or_group_qa_request_tx(
+    tx: &Connection,
+    params: &QaRequestCreateParams,
+) -> Result<QaTxResult, DbError> {
+    let sql = format!(
+        "SELECT {QA_REQUEST_COLS} FROM qa_requests
+         WHERE project_id = ?1 AND af_run = ?2
+           AND state IN ('draft', 'approved')
+           AND discarded_at IS NULL
+         ORDER BY created_at ASC LIMIT 1"
+    );
+    let existing = tx
+        .query_row(
+            &sql,
+            params![params.project_id, params.af_run],
+            row_to_qa_request_json,
+        )
+        .optional()?;
+    if let Some(existing_val) = existing {
+        let existing_id = existing_val
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let existing_commit = existing_val
+            .get("commitSha")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let existing_suite = existing_val
+            .get("suiteId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut existing_plats: Vec<String> = existing_val
+            .get("requiredPlatforms")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        existing_plats.sort();
+        existing_plats.dedup();
+
+        let existing_expected_artifacts: BTreeMap<String, String> = existing_val
+            .get("expectedArtifacts")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (k.clone(), s.to_ascii_lowercase()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let same_spec = existing_commit.eq_ignore_ascii_case(&params.commit_sha)
+            && existing_suite == params.suite_id
+            && existing_plats == params.required_platforms
+            && existing_expected_artifacts == params.expected_artifacts;
+        if !same_spec {
+            let summary = json!({
+                "requestId": existing_val["requestId"],
+                "projectId": existing_val["projectId"],
+                "afRun": existing_val["afRun"],
+                "commitSha": existing_val["commitSha"],
+                "suiteId": existing_val["suiteId"],
+                "suiteVersion": existing_val["suiteVersion"],
+                "requiredPlatforms": existing_val["requiredPlatforms"],
+                "expectedArtifacts": existing_val["expectedArtifacts"],
+                "participants": existing_val["participants"],
+                "state": existing_val["state"],
+                "payloadSha256": existing_val["payloadSha256"],
+            });
+            return Ok(QaTxResult::SpecMismatch(
+                summary,
+                format!(
+                    "Active QA request {existing_id} for run {} has a different spec",
+                    params.af_run
+                ),
+            ));
+        }
+
+        let mut participants: Vec<String> = existing_val
+            .get("participants")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in &params.participants {
+            if !participants.contains(p) {
+                participants.push(p.clone());
+            }
+        }
+        let participants_json = serde_json::to_string(&participants)?;
+        let now = now_iso();
+        tx.execute(
+            "UPDATE qa_requests
+             SET participants_json = ?1, updated_at = ?2
+             WHERE request_id = ?3",
+            params![participants_json, now, existing_id],
+        )?;
+        return Ok(QaTxResult::Grouped(existing_id));
+    }
+
+    insert_qa_request_tx(tx, params)?;
+    Ok(QaTxResult::Created(params.request_id.clone()))
+}
+
+fn finish_qa_request_outcome(
+    conn: &Connection,
+    outcome: QaTxResult,
+) -> Result<CreateQaRequestOutcome, DbError> {
+    match outcome {
+        QaTxResult::Created(rid) => Ok(CreateQaRequestOutcome::Created(get_qa_request_on_conn(
+            conn, &rid,
+        )?)),
+        QaTxResult::Grouped(rid) => Ok(CreateQaRequestOutcome::Grouped(get_qa_request_on_conn(
+            conn, &rid,
+        )?)),
+        QaTxResult::SpecMismatch(existing, message) => {
+            Ok(CreateQaRequestOutcome::SpecMismatch { existing, message })
+        }
+    }
 }
 
 fn insert_qa_request_tx(tx: &Connection, params: &QaRequestCreateParams) -> Result<(), DbError> {

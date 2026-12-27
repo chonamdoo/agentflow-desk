@@ -128,7 +128,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn real_server_rejects_zero_or_missing_commit_sha_and_serves_qa_artifact_bytes() {
+async fn real_server_rejects_invalid_commit_sha_and_serves_qa_artifact_bytes() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -474,6 +474,8 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
     let missing_dir = root.join("will-delete");
     let archived_repo = root.join("archived-repo");
     let tracked_repo = root.join("tracked-repo");
+    let outer_repo = root.join("outer-repo");
+    let outer_plain_sub = outer_repo.join("plain-subdir");
     for d in [
         &data_dir,
         &lock_home,
@@ -485,6 +487,8 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
         &missing_dir,
         &archived_repo,
         &tracked_repo,
+        &outer_repo,
+        &outer_plain_sub,
     ] {
         fs::create_dir_all(d).expect("mkdir");
     }
@@ -504,6 +508,7 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
     let _secret_sha = init_commit(&secret_repo, "secret head");
     let _archived_sha = init_commit(&archived_repo, "archived head");
     let _tracked_head_sha = init_commit(&tracked_repo, "tracked git head");
+    let _outer_head_sha = init_commit(&outer_repo, "outer head");
     run_git(&unborn_repo, &["init", "-b", "main"]);
 
     let migrations_dir = af_desk_db::test_support::migrations_dir();
@@ -562,6 +567,7 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
     let pid_missing = create_project("MissingProj3220", &missing_dir).await;
     let pid_archived = create_project("ArchivedProj3220", &archived_repo).await;
     let pid_tracked = create_project("TrackedProj3220", &tracked_repo).await;
+    let pid_outer_sub = create_project("OuterSubProj3220", &outer_plain_sub).await;
 
     fs::remove_dir_all(&missing_dir).expect("remove missing_dir");
     let (st, archived_res) = send_json(
@@ -616,6 +622,12 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
             "commit_sha_unavailable",
         ),
         (
+            "outer-subdir",
+            pid_outer_sub.as_str(),
+            StatusCode::CONFLICT,
+            "commit_sha_unavailable",
+        ),
+        (
             "unborn-head",
             pid_unborn.as_str(),
             StatusCode::CONFLICT,
@@ -656,11 +668,11 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
         .await;
         assert_eq!(st, expected_status, "{label}: {err}");
         assert_eq!(err["error"]["code"], expected_code, "{label}: {err}");
+        let msg = err["error"]["message"].as_str().unwrap_or("");
+        assert!(!msg.is_empty(), "{label}: missing message");
         assert!(
-            err["error"]["message"]
-                .as_str()
-                .is_some_and(|m| !m.is_empty()),
-            "{label}: missing message"
+            !msg.contains(&root.display().to_string()),
+            "{label}: message must not expose server absolute path: {msg}"
         );
     }
 
@@ -810,4 +822,25 @@ async fn real_server_resolves_commit_sha_from_repo_and_enforces_errors_and_mobil
         "tracked no-pr must not fall back to git HEAD: {tracked_no_pr}"
     );
     assert_eq!(tracked_no_pr["error"]["code"], "pr_required");
+
+    fs::write(data_dir.join("projection.db"), b"corrupt-projection-bytes")
+        .expect("corrupt projection.db");
+    let (st, corrupt_proj_err) = send_json(
+        port,
+        "POST",
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-corrupt-proj-omit",
+            "projectId": pid_tracked,
+            "afRun": "run-corrupt-omit",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "corrupt projection.db with omitted commitSha must fail closed 500: {corrupt_proj_err}"
+    );
 }
