@@ -4,7 +4,7 @@ mod chat_transport;
 mod inbox_recheck;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -77,12 +77,14 @@ use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workfl
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
 use crate::thread_pane::{
     ThreadExportFormat, ThreadItemView, ThreadRoleKind, WorkItemOpError, WorkItemsUpdateKind,
 };
+use crate::todo_list::TodoList;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -2898,6 +2900,15 @@ impl BackendController {
         }
     }
 
+    pub(crate) fn leave_managed_server_running(&self) {
+        self.stop_managed_server_supervisor();
+        if let Ok(mut slot) = self.managed_server_slot.lock()
+            && let Some(server) = slot.take()
+        {
+            server.leave_running();
+        }
+    }
+
     pub fn current_base_url(&self) -> Option<String> {
         let guard = self.client_slot.lock().expect("client slot");
         let client = guard.as_ref()?;
@@ -3235,12 +3246,14 @@ impl BackendController {
                     return;
                 }
             };
+            let mut found_pid = None;
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
                 explicit_local_connection(url, token).await
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
                     Ok((discovered, managed_server)) => {
+                        found_pid = Some(discovered.server_pid);
                         build_from_discovered(&args, explicit_token, discovered, managed_server)
                     }
                     Err(err) => Err(err),
@@ -3259,14 +3272,17 @@ impl BackendController {
                         auto_discovered,
                         managed_server,
                         remote_tunnel: _,
-                        connection_mode,
+                        mut connection_mode,
                         initial_host_mode,
                     } = *conn;
-                    let has_managed = managed_server.is_some();
-                    let prev_managed = {
-                        let mut guard = managed_slot.lock().expect("managed server slot");
-                        std::mem::replace(&mut *guard, managed_server)
+                    let (has_managed, prev_managed) = {
+                        let mut guard = managed_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        let replaced = keep_or_replace(&mut guard, managed_server, found_pid);
+                        (guard.is_some(), replaced)
                     };
+                    if let ConnectionMode::Local { is_standalone, .. } = &mut connection_mode {
+                        *is_standalone = has_managed;
+                    }
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
@@ -15231,13 +15247,13 @@ fn format_other_item(
 
     let lower_kind = kind.trim().to_ascii_lowercase();
     if lower_kind == "todo_list"
-        && let Some(todo_summary) = format_codex_todo_list_summary(v)
+        && let Some(list) = TodoList::from_item(v, turn_ended)
     {
         return Some(ThreadItemView {
             id,
-            badge: "할 일".to_string(),
-            role_kind: ThreadRoleKind::Other,
-            body: truncate_inline(&todo_summary, MAX_INLINE_SUMMARY_CHARS),
+            badge: list.title(),
+            body: list.plain_text(),
+            role_kind: ThreadRoleKind::TodoList(Arc::new(list)),
             meta: None,
             error_summary: None,
             file_evidence: None,
@@ -15401,41 +15417,6 @@ fn summarize_output_text(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
-fn format_codex_todo_list_summary(v: &serde_json::Value) -> Option<String> {
-    let items = v.get("items").and_then(serde_json::Value::as_array)?;
-    let formatted: Vec<String> = items
-        .iter()
-        .filter_map(|entry| {
-            let text = entry
-                .get("text")
-                .or_else(|| entry.get("title"))
-                .or_else(|| entry.get("summary"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(clean_non_json_inline)?;
-            let done = entry
-                .get("completed")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let marker = if done { "[✓]" } else { "[ ]" };
-            Some(format!("{marker} {text}"))
-        })
-        .collect();
-    if formatted.is_empty() {
-        return None;
-    }
-    let total = formatted.len();
-    let preview = formatted
-        .into_iter()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if total > 3 {
-        Some(format!("{preview} 외 {}건", total - 3))
-    } else {
-        Some(preview)
-    }
-}
-
 fn format_codex_plan_summary(v: &serde_json::Value) -> Option<String> {
     if let Some(text) = v
         .get("text")
@@ -15597,9 +15578,6 @@ fn summarize_json_value_depth(
                 for_output,
             ) {
                 return Some(target);
-            }
-            if let Some(todo) = format_codex_todo_list_summary(val) {
-                return Some(todo);
             }
             None
         }
@@ -17418,7 +17396,10 @@ Idle: 2
         }
 
         assert_eq!(
-            items.iter().map(|item| item.role_kind).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.role_kind.clone())
+                .collect::<Vec<_>>(),
             [
                 ThreadRoleKind::HookSummary,
                 ThreadRoleKind::User,
@@ -21530,6 +21511,69 @@ Idle: 2
     }
 
     #[test]
+    fn a_todo_list_shows_the_same_for_every_provider() {
+        let reply = || {
+            make_record(
+                "t1",
+                1,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "assistant_message",
+                    "id": "m1",
+                    "text": "답변",
+                    "status": "completed"
+                }))
+                .expect("assistant message"),
+            )
+        };
+        let todo = || {
+            make_record(
+                "t1",
+                2,
+                serde_json::from_value(serde_json::json!({
+                    "kind": "todo_list",
+                    "id": "todo-1",
+                    "status": "in_progress",
+                    "todos": [
+                        { "text": "읽기", "status": "completed" },
+                        { "text": "고치기", "status": "in_progress" }
+                    ]
+                }))
+                .expect("todo list"),
+            )
+        };
+        let lists_for = |provider: &str, items: Vec<ItemRecord>| {
+            let mut session = sample_session();
+            session.provider = provider.to_string();
+            build_thread_items(&SessionSnapshot {
+                seq: 1,
+                session,
+                project_archived: false,
+                threads: vec![],
+                turns: vec![],
+                items,
+                work_items: vec![],
+                earlier_turns: 0,
+                has_more_turns: None,
+                focused: None,
+            })
+            .into_iter()
+            .filter_map(|view| match view.role_kind {
+                ThreadRoleKind::TodoList(list) => Some((view.badge, list)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        for provider in ["claude", "codex", "agy", "local-llm-added-later"] {
+            let shown = lists_for(provider, vec![reply(), todo()]);
+            assert_eq!(shown.len(), 1, "{provider}");
+            assert_eq!(shown[0].0, "할 일 1/2", "{provider}");
+            assert_eq!(shown[0].1.entries.len(), 2, "{provider}");
+            assert!(lists_for(provider, vec![reply()]).is_empty(), "{provider}");
+        }
+    }
+
+    #[test]
     fn item_to_view_formats_codex_tool_calls_todo_list_plan_and_reasoning() {
         let mut days = HashSet::new();
         let mk_record = |item: Item| ItemRecord {
@@ -21546,17 +21590,25 @@ Idle: 2
             &mk_record(Item::Other(serde_json::json!({
                 "id": "todo-1",
                 "kind": "todo_list",
-                "items": [
-                    { "text": "Inspect providers", "completed": true },
-                    { "text": "Wire WorkingCard", "completed": false }
+                "status": "in_progress",
+                "todos": [
+                    { "text": "Inspect providers", "status": "completed" },
+                    { "text": "Wire WorkingCard", "status": "in_progress" }
                 ]
             }))),
             None,
             &mut days,
         )
         .expect("todo_list view");
-        assert_eq!(todo.badge, "할 일");
-        assert_eq!(todo.body, "[✓] Inspect providers · [ ] Wire WorkingCard");
+        assert_eq!(todo.badge, "할 일 1/2");
+        assert_eq!(
+            todo.body,
+            "- Inspect providers (완료)\n- Wire WorkingCard (진행 중)"
+        );
+        let ThreadRoleKind::TodoList(list) = &todo.role_kind else {
+            panic!("todo_list must render as a list, got {:?}", todo.role_kind);
+        };
+        assert_eq!(list.entries.len(), 2);
 
         let plan = item_to_view(
             &mk_record(Item::Other(serde_json::json!({
