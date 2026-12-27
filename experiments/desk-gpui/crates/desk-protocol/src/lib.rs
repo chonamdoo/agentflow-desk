@@ -39,6 +39,7 @@ pub mod incident_approvals;
 pub mod inline_genui;
 pub mod inline_report;
 mod live_game;
+pub mod live_surface;
 pub mod liveness;
 pub mod lsp;
 pub mod mcp;

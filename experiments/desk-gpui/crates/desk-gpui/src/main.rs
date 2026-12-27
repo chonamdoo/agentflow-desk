@@ -3015,6 +3015,7 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
+    live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
@@ -5496,6 +5497,25 @@ impl DeskApp {
             pane
         });
 
+        let live_surface_client_slot = client_slot.clone();
+        let live_surface_runtime = backend.runtime.clone();
+        let live_surface_expand_tx = backend.ui_tx.clone();
+        let live_surface_collapse_tx = backend.ui_tx.clone();
+        let live_surface_panel = cx.new(|cx| {
+            let mut panel = features::live_surface::panel::LiveSurfacePanel::new(cx);
+            panel.set_backend_context(live_surface_client_slot, live_surface_runtime);
+            panel.set_panel_handlers(
+                Arc::new(move || {
+                    let _ = live_surface_expand_tx.try_send(BackendMsg::OpenLiveSurfaceRightPanel);
+                }),
+                Arc::new(move || {
+                    let _ =
+                        live_surface_collapse_tx.try_send(BackendMsg::CloseLiveSurfaceRightPanel);
+                }),
+            );
+            panel
+        });
+
         let previous_problems = previous_problem::PreviousProblems::new(args.home.as_deref());
         if let Some((path, epoch)) = previous_problems.pending_load() {
             backend.load_hidden_problems(path, epoch);
@@ -6405,6 +6425,7 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
+            live_surface_panel,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
@@ -7937,6 +7958,10 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.right_panel.close_live_surface();
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.clear_session(cx);
+        });
         self.thread_pane.update(cx, |pane, cx| {
             pane.begin_new_task_draft(None);
             pane.new_task_draft = false;
@@ -9183,6 +9208,9 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_session(Some(sid.to_owned()), cx);
+        });
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
@@ -9426,6 +9454,10 @@ impl DeskApp {
         }
         self.starting_fresh_home = true;
         self.action_notice = None;
+        self.right_panel.close_live_surface();
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.clear_session(cx);
+        });
         self.backend.start_fresh_orchestrator();
         cx.notify();
     }
@@ -11977,6 +12009,10 @@ impl DeskApp {
                         pane.clear_session();
                         cx.notify();
                     });
+                    self.right_panel.close_live_surface();
+                    self.live_surface_panel.update(cx, |panel, cx| {
+                        panel.clear_session(cx);
+                    });
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
@@ -12028,6 +12064,10 @@ impl DeskApp {
                             self.diff_pane.update(cx, |pane, cx| {
                                 pane.clear_session();
                                 cx.notify();
+                            });
+                            self.right_panel.close_live_surface();
+                            self.live_surface_panel.update(cx, |panel, cx| {
+                                panel.clear_session(cx);
                             });
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.begin_new_task_draft(project_name);
@@ -13657,6 +13697,14 @@ impl DeskApp {
             }
             BackendMsg::CloseImagePreview => {
                 self.right_panel.close_image_preview();
+                cx.notify();
+            }
+            BackendMsg::OpenLiveSurfaceRightPanel => {
+                self.right_panel.open_live_surface();
+                cx.notify();
+            }
+            BackendMsg::CloseLiveSurfaceRightPanel => {
+                self.right_panel.close_live_surface();
                 cx.notify();
             }
             BackendMsg::ToggleDiffPane => {
@@ -20271,6 +20319,9 @@ impl DeskApp {
         self.studios_think_pane.update(cx, |p, cx| {
             p.set_theme(mode, cx);
         });
+        self.live_surface_panel.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
+        });
         self.connect_wizard_modal.update(cx, |p, cx| {
             p.theme_mode = mode;
             cx.notify();
@@ -25606,6 +25657,39 @@ impl DeskApp {
                 "image-preview-drawer-slide",
                 "image-preview-drawer-stacked-fade",
                 0.76,
+            );
+        }
+
+        if active_right_panel == ActiveRightPanel::LiveSurface {
+            let panel = self
+                .live_surface_panel
+                .update(cx, |p, cx| p.render_right_panel(palette, cx))
+                .into_any_element();
+            let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
+            return wrap_animated_right_drawer(
+                center,
+                panel,
+                layout,
+                palette,
+                "live-surface-drawer-slide",
+                "live-surface-drawer-stacked-fade",
+                0.76,
+            );
+        }
+
+        if is_chat_workspace
+            && let Some(pip_card) = self
+                .live_surface_panel
+                .update(cx, |p, cx| p.render_pip(palette, cx))
+        {
+            return render_fill_row_clip().child(
+                div().relative().size_full().min_h_0().child(center).child(
+                    div()
+                        .absolute()
+                        .right(px(space::S4U))
+                        .bottom(px(space::S4U))
+                        .child(pip_card),
+                ),
             );
         }
 
