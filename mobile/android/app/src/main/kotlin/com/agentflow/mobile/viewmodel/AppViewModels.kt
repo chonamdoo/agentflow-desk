@@ -3860,7 +3860,13 @@ class SettingsViewModel @Inject constructor(
         loadJob?.cancel(); val gen = ++loadGeneration; val conn = connectionEpoch
         mutableAccountFailover.update { it.copy(isLoading = true, errorMessage = null) }
         loadJob = viewModelScope.launch {
-            accountFailoverRepository.load()
+            val result = try {
+                accountFailoverRepository.load()
+            } catch (cancelled: CancellationException) {
+                if (gen == loadGeneration && conn == connectionEpoch) publishFailoverState(false, null)
+                throw cancelled
+            }
+            result
                 .onSuccess { loaded ->
                     if (gen != loadGeneration || conn != connectionEpoch) return@onSuccess
                     failoverSnapshot = loaded.copy(policies = persistentMapOf())
