@@ -15,10 +15,11 @@ use crate::error::DeskError;
 use crate::inbox::{DismissInboxResponse, InboxItem, RuntimeResponse};
 use crate::mcp::McpPreviewResponse;
 use crate::mcp_marketplace::{
-    McpMarketplaceCatalogResponse, McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest,
-    McpMarketplaceInstallsResponse, McpMarketplacePreviewRequest, McpMarketplacePreviewResponse,
-    McpMarketplacePreviewTestRequest, McpMarketplaceTestInstallResponse,
-    McpMarketplaceToggleRequest, McpServerTestResult,
+    McpCustomInstallRequest, McpCustomPreviewTestRequest, McpMarketplaceCatalogResponse,
+    McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest, McpMarketplaceInstallsResponse,
+    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
+    McpMarketplaceTestInstallResponse, McpMarketplaceToggleRequest, McpOAuthRefreshEnvelope,
+    McpOAuthSaveTokenRequest, McpOAuthTokenEnvelope, McpServerTestResult,
 };
 use crate::orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectRequestBody, HomeProjectRequestResponse,
@@ -2086,6 +2087,70 @@ impl DeskClient {
         req: &McpMarketplaceInstallRequest,
     ) -> Result<McpMarketplaceInstallEnvelope, DeskError> {
         self.post_json("api/mcp-marketplace/install", req).await
+    }
+
+    pub async fn preview_test_custom_mcp_marketplace(
+        &self,
+        req: &McpCustomPreviewTestRequest,
+    ) -> Result<McpServerTestResult, DeskError> {
+        self.post_json("api/mcp-marketplace/preview-test", req)
+            .await
+    }
+
+    pub async fn install_custom_mcp_marketplace(
+        &self,
+        req: &McpCustomInstallRequest,
+    ) -> Result<McpMarketplaceInstallEnvelope, DeskError> {
+        self.post_json("api/mcp-marketplace/install", req).await
+    }
+
+    pub async fn save_mcp_oauth_token(
+        &self,
+        install_id: &str,
+        req: &McpOAuthSaveTokenRequest,
+    ) -> Result<McpOAuthTokenEnvelope, DeskError> {
+        if install_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/mcp-marketplace/installs")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(install_id)
+            .push("oauth")
+            .push("token");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(req)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn refresh_mcp_oauth_token(
+        &self,
+        install_id: &str,
+    ) -> Result<McpOAuthRefreshEnvelope, DeskError> {
+        if install_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "install_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config.http_url("api/mcp-marketplace/installs")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
+            .push(install_id)
+            .push("oauth")
+            .push("refresh");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
     }
 
     pub async fn test_mcp_marketplace_install(

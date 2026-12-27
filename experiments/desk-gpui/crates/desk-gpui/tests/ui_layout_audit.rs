@@ -1136,9 +1136,12 @@ fn audit_other_modals(
         let mut m = McpInstallModal::new(
             cx,
             McpInstallCallbacks {
-                on_request_preview: Arc::new(|_| {}),
-                on_test_preview: Arc::new(|_| {}),
-                on_confirm_install: Arc::new(|_| {}),
+                on_request_preview: Arc::new(|_, _| {}),
+                on_test_preview: Arc::new(|_, _| {}),
+                on_confirm_install: Arc::new(|_, _| {}),
+                on_test_custom: Arc::new(|_, _| {}),
+                on_confirm_custom_install: Arc::new(|_, _| {}),
+                on_save_oauth_token: Arc::new(|_, _, _| {}),
                 on_close: Arc::new(|| {}),
             },
         );

@@ -282,15 +282,18 @@ pub use mcp::{
     sanitize_mcp_error_message, scoped_mcp_config_hash,
 };
 pub use mcp_marketplace::{
-    McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
-    McpMarketplaceCommandTemplate, McpMarketplaceConfigField, McpMarketplaceHostCompat,
-    McpMarketplaceHostKind, McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest,
-    McpMarketplaceInstallView, McpMarketplaceInstallsResponse, McpMarketplacePinnedPackage,
-    McpMarketplacePreviewRequest, McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest,
-    McpMarketplaceProviderTarget, McpMarketplaceRequiredSecret, McpMarketplaceRiskTier,
-    McpMarketplaceTestInstallResponse, McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest,
-    McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec, McpServerTestResult,
-    McpTestTool,
+    McpCatalogEntry, McpCustomInstallRequest, McpCustomPreviewTestRequest,
+    McpMarketplaceCatalogResponse, McpMarketplaceCategory, McpMarketplaceCommandTemplate,
+    McpMarketplaceConfigField, McpMarketplaceHostCompat, McpMarketplaceHostKind,
+    McpMarketplaceInstallEnvelope, McpMarketplaceInstallRequest, McpMarketplaceInstallView,
+    McpMarketplaceInstallsResponse, McpMarketplacePinnedPackage, McpMarketplacePreviewRequest,
+    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceProviderTarget,
+    McpMarketplaceRequiredSecret, McpMarketplaceRiskTier, McpMarketplaceTestInstallResponse,
+    McpMarketplaceTestServerInfo, McpMarketplaceToggleRequest, McpMarketplaceTransport,
+    McpMarketplaceTrustTier, McpOAuthAuthStatus, McpOAuthMetadata, McpOAuthRefreshEnvelope,
+    McpOAuthSaveTokenRequest, McpOAuthTokenEnvelope, McpOAuthTokenPayload, McpServerSpec,
+    McpServerTestResult, McpTestTool, McpVaultWarning, is_valid_mcp_install_id,
+    is_valid_mcp_secret_key,
 };
 pub use network::{
     DeviceRevokeResponse, MobilePairCandidate, MobilePairRequest, MobilePairResponse, MobileScope,
