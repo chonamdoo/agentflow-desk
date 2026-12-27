@@ -7,6 +7,8 @@ use desk_protocol::{AutomationExportFile, SkippedAutomation};
 use serde_json::{Value, json};
 
 use crate::composer::{decode_base64, encode_base64};
+use crate::ui_components::nara::NaraDisplayLang;
+use desk_ui_kit::lang_format;
 
 const SAME_NAME_TRIES: usize = 100;
 const MAX_IMPORT_ZIP_BYTES: u64 = 1024 * 1024;
@@ -32,35 +34,63 @@ pub struct SavedAutomations {
 }
 
 impl SavedAutomations {
-    pub fn notice(&self) -> String {
+    pub fn notice(&self, lang: NaraDisplayLang) -> String {
         match (self.count, self.skipped.len()) {
-            (0, 0) => "내보낼 자동화가 없어요.".to_string(),
-            (0, skipped) => format!("자동화 {skipped}개를 모두 내보내지 못했어요."),
-            (count, 0) => format!("자동화 {count}개를 저장했어요."),
+            (0, 0) => lang
+                .text(
+                    "내보낼 자동화가 없어요.",
+                    "There are no automations to export.",
+                )
+                .to_string(),
+            (0, skipped) => lang_format!(
+                lang,
+                "자동화 {skipped}개를 모두 내보내지 못했어요.",
+                "None of the {skipped} automations could be exported."
+            ),
+            (count, 0) => lang_format!(
+                lang,
+                "자동화 {count}개를 저장했어요.",
+                "Saved {count} automations."
+            ),
             (count, skipped) => {
-                format!("자동화 {count}개를 저장했고 {skipped}개는 빠졌어요.")
+                lang_format!(
+                    lang,
+                    "자동화 {count}개를 저장했고 {skipped}개는 빠졌어요.",
+                    "Saved {count} automations and left out {skipped}."
+                )
             }
         }
     }
 
-    pub fn lines(&self) -> Vec<String> {
+    pub fn lines(&self, lang: NaraDisplayLang) -> Vec<String> {
         let saved = self
             .path
             .iter()
-            .map(|path| format!("저장한 파일: {}", path.display()));
-        let skipped = self
-            .skipped
-            .iter()
-            .map(|item| format!("빠진 자동화: {} · {}", item.name, skip_reason(&item.reason)));
+            .map(|path| lang_format!(lang, "저장한 파일: {}", "Saved file: {}", path.display()));
+        let skipped = self.skipped.iter().map(|item| {
+            lang_format!(
+                lang,
+                "빠진 자동화: {} · {}",
+                "Left out: {} · {}",
+                item.name,
+                skip_reason(&item.reason, lang)
+            )
+        });
         saved.chain(skipped).collect()
     }
 }
 
-fn skip_reason(reason: &str) -> &str {
+fn skip_reason(reason: &str, lang: NaraDisplayLang) -> &str {
     match reason {
-        "50 file limit" => "한 번에 50개까지만 내보낼 수 있어요",
-        "Invalid or larger than 128 KB" => "내용이 올바르지 않거나 128KB보다 커요",
-        "1 MB ZIP limit" => "묶음 파일이 1MB를 넘어요",
+        "50 file limit" => lang.text(
+            "한 번에 50개까지만 내보낼 수 있어요",
+            "Only 50 can be exported at a time",
+        ),
+        "Invalid or larger than 128 KB" => lang.text(
+            "내용이 올바르지 않거나 128KB보다 커요",
+            "The content is invalid or larger than 128 KB",
+        ),
+        "1 MB ZIP limit" => lang.text("묶음 파일이 1MB를 넘어요", "The bundle is larger than 1 MB"),
         other => other,
     }
 }
@@ -76,8 +106,9 @@ pub fn save_automations_gated(
     export: AutomationExportFile,
     gate: &Mutex<u64>,
     expected_gen: u64,
+    lang: NaraDisplayLang,
 ) -> Result<Option<SavedAutomations>, String> {
-    save_automations_gated_with_hook(folder, export, gate, expected_gen, || {})
+    save_automations_gated_with_hook(folder, export, gate, expected_gen, || {}, lang)
 }
 
 fn save_automations_gated_with_hook(
@@ -86,6 +117,7 @@ fn save_automations_gated_with_hook(
     gate: &Mutex<u64>,
     expected_gen: u64,
     on_staged: impl FnOnce(),
+    lang: NaraDisplayLang,
 ) -> Result<Option<SavedAutomations>, String> {
     let bytes = if export.count == 0 {
         None
@@ -93,7 +125,10 @@ fn save_automations_gated_with_hook(
         Some(
             decode_base64(&export.zip_base64)
                 .filter(|bytes| !bytes.is_empty())
-                .ok_or("서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.")?,
+                .ok_or(lang.text(
+                    "서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.",
+                    "Couldn't read the file the server sent. Try again.",
+                ))?,
         )
     };
     if *gate.lock().unwrap_or_else(|err| err.into_inner()) != expected_gen {
@@ -111,10 +146,10 @@ fn save_automations_gated_with_hook(
             skipped: export.skipped,
         }));
     };
-    let stem = sanitize_export_file_name(&export.file_name)?;
+    let stem = sanitize_export_file_name(&export.file_name, lang)?;
     let resolved_folder = folder.map(PathBuf::from).unwrap_or_else(downloads_folder);
-    let staged = stage_temp_file(&resolved_folder, &bytes, on_staged)?;
-    let published = publish_staged(&staged, &stem, gate, expected_gen);
+    let staged = stage_temp_file(&resolved_folder, &bytes, on_staged, lang)?;
+    let published = publish_staged(&staged, &stem, gate, expected_gen, lang);
     cleanup_staged(&staged);
     Ok(published?.map(|path| SavedAutomations {
         path: Some(path),
@@ -129,7 +164,7 @@ pub fn save_automations(
     export: AutomationExportFile,
 ) -> Result<SavedAutomations, String> {
     let gate = Mutex::new(0u64);
-    save_automations_gated(Some(folder), export, &gate, 0)?
+    save_automations_gated(Some(folder), export, &gate, 0, NaraDisplayLang::Ko)?
         .ok_or_else(|| "내보내기 요청이 취소됐어요.".to_string())
 }
 
@@ -146,8 +181,14 @@ fn is_reserved_windows_name(stem: &str) -> bool {
             && matches!(head.as_bytes()[3], b'1'..=b'9'))
 }
 
-fn sanitize_export_file_name(raw: &str) -> Result<String, String> {
-    let invalid = || "서버가 보낸 파일 이름을 읽지 못했어요. 다시 해 주세요.".to_string();
+fn sanitize_export_file_name(raw: &str, lang: NaraDisplayLang) -> Result<String, String> {
+    let invalid = || {
+        lang.text(
+            "서버가 보낸 파일 이름을 읽지 못했어요. 다시 해 주세요.",
+            "Couldn't read the file name the server sent. Try again.",
+        )
+        .to_string()
+    };
     if raw.is_empty()
         || raw.len() > MAX_FILE_NAME_BYTES
         || raw
@@ -246,23 +287,30 @@ fn stage_temp_file(
     folder: &Path,
     bytes: &[u8],
     on_staging: impl FnOnce(),
+    lang: NaraDisplayLang,
 ) -> Result<StagedExport, String> {
     let failed = |err: std::io::Error| {
-        format!(
+        lang_format!(
+            lang,
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
+            "Couldn't save the file in the {} folder. Check the folder permission and free space. ({err})",
             folder.display()
         )
     };
     let folder_changed = || {
-        format!(
+        lang_format!(
+            lang,
             "{} 폴더가 저장 도중 바뀌어서 파일을 저장하지 않았어요.",
+            "The {} folder changed while saving, so the file was not saved.",
             folder.display()
         )
     };
     let folder_meta = std::fs::symlink_metadata(folder).map_err(failed)?;
     if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
-        return Err(format!(
+        return Err(lang_format!(
+            lang,
             "{} 폴더는 바로가기이거나 일반 폴더가 아니어서 저장하지 않았어요.",
+            "The {} folder is a shortcut or not a regular folder, so nothing was saved.",
             folder.display()
         ));
     }
@@ -321,8 +369,10 @@ fn stage_temp_file(
         }
         return Ok(staged);
     }
-    Err(format!(
+    Err(lang_format!(
+        lang,
         "{} 폴더에 임시 파일을 만들지 못했어요. 정리한 뒤 다시 해 주세요.",
+        "Couldn't create a temporary file in the {} folder. Clean it up and try again.",
         folder.display()
     ))
 }
@@ -332,16 +382,21 @@ fn publish_staged(
     stem: &str,
     gate: &Mutex<u64>,
     expected_gen: u64,
+    lang: NaraDisplayLang,
 ) -> Result<Option<PathBuf>, String> {
     let failed = |err: std::io::Error| {
-        format!(
+        lang_format!(
+            lang,
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
+            "Couldn't save the file in the {} folder. Check the folder permission and free space. ({err})",
             staged.folder.display()
         )
     };
     let folder_changed = || {
-        format!(
+        lang_format!(
+            lang,
             "{} 폴더가 저장 도중 바뀌어서 파일을 저장하지 않았어요.",
+            "The {} folder changed while saving, so the file was not saved.",
             staged.folder.display()
         )
     };
@@ -384,8 +439,10 @@ fn publish_staged(
             Err(err) => return Err(failed(err)),
         }
     }
-    Err(format!(
+    Err(lang_format!(
+        lang,
         "{} 폴더에 같은 이름의 파일이 너무 많아요. 정리한 뒤 다시 해 주세요.",
+        "The {} folder has too many files with the same name. Clean it up and try again.",
         staged.folder.display()
     ))
 }
@@ -398,7 +455,7 @@ pub fn is_absolute_zip_path(typed: &str) -> bool {
     path.is_absolute() && is_zip
 }
 
-pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
+pub fn saved_file_payload(typed: &str, lang: NaraDisplayLang) -> Option<Result<Value, String>> {
     if !is_absolute_zip_path(typed) {
         return None;
     }
@@ -415,13 +472,17 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
         Err(err) => {
             #[cfg(target_os = "macos")]
             if err.raw_os_error() == Some(ELOOP_ERRNO) {
-                return Some(Err(format!(
+                return Some(Err(lang_format!(
+                    lang,
                     "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
+                    "{} is not a regular file, so it was not read.",
                     path.display()
                 )));
             }
-            return Some(Err(format!(
+            return Some(Err(lang_format!(
+                lang,
                 "{} 파일을 읽지 못했어요. ({err})",
+                "Couldn't read the file {}. ({err})",
                 path.display()
             )));
         }
@@ -429,41 +490,51 @@ pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(err) => {
-            return Some(Err(format!(
+            return Some(Err(lang_format!(
+                lang,
                 "{} 파일을 읽지 못했어요. ({err})",
+                "Couldn't read the file {}. ({err})",
                 path.display()
             )));
         }
     };
     if !meta.file_type().is_file() {
-        return Some(Err(format!(
+        return Some(Err(lang_format!(
+            lang,
             "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
+            "{} is not a regular file, so it was not read.",
             path.display()
         )));
     }
     if meta.len() > MAX_IMPORT_ZIP_BYTES {
-        return Some(Err(format!(
+        return Some(Err(lang_format!(
+            lang,
             "{} 파일이 1MB를 넘어 가져오지 못했어요.",
+            "The file {} is larger than 1 MB, so it was not imported.",
             path.display()
         )));
     }
     let mut bytes = Vec::new();
     if let Err(err) = file.take(MAX_IMPORT_ZIP_BYTES + 1).read_to_end(&mut bytes) {
-        return Some(Err(format!(
+        return Some(Err(lang_format!(
+            lang,
             "{} 파일을 읽지 못했어요. ({err})",
+            "Couldn't read the file {}. ({err})",
             path.display()
         )));
     }
     if (bytes.len() as u64) > MAX_IMPORT_ZIP_BYTES {
-        return Some(Err(format!(
+        return Some(Err(lang_format!(
+            lang,
             "{} 파일이 1MB를 넘어 가져오지 못했어요.",
+            "The file {} is larger than 1 MB, so it was not imported.",
             path.display()
         )));
     }
     Some(Ok(json!({"zipBase64": encode_base64(&bytes)})))
 }
 
-pub fn import_result(answer: &Value) -> Result<String, String> {
+pub fn import_result(answer: &Value, lang: NaraDisplayLang) -> Result<String, String> {
     let refused: Vec<String> = answer["failed"]
         .as_array()
         .into_iter()
@@ -478,11 +549,27 @@ pub fn import_result(answer: &Value) -> Result<String, String> {
         .find_map(|key| answer[*key].as_array())
         .map_or(0, Vec::len);
     match (brought, refused.is_empty()) {
-        (0, true) => Err("파일에 가져올 자동화가 없어요.".to_string()),
-        (0, false) => Err(format!("가져오지 못했어요: {}", refused.join(", "))),
-        (count, true) => Ok(format!("자동화 {count}개를 가져왔습니다.")),
-        (count, false) => Ok(format!(
+        (0, true) => Err(lang
+            .text(
+                "파일에 가져올 자동화가 없어요.",
+                "The file has no automations to import.",
+            )
+            .to_string()),
+        (0, false) => Err(lang_format!(
+            lang,
+            "가져오지 못했어요: {}",
+            "Couldn't import: {}",
+            refused.join(", ")
+        )),
+        (count, true) => Ok(lang_format!(
+            lang,
+            "자동화 {count}개를 가져왔습니다.",
+            "Imported {count} automations."
+        )),
+        (count, false) => Ok(lang_format!(
+            lang,
             "자동화 {count}개를 가져왔습니다. 가져오지 못한 파일: {}",
+            "Imported {count} automations. Files not imported: {}",
             refused.join(", ")
         )),
     }
@@ -520,8 +607,14 @@ mod tests {
                 save_automations(&folder, export(2, &encode_base64(&bytes))).expect("saved");
             assert_eq!(saved.path.as_deref(), Some(folder.join(name).as_path()));
             assert_eq!(std::fs::read(folder.join(name)).expect("file"), bytes);
-            assert_eq!(saved.notice(), "자동화 2개를 저장했고 1개는 빠졌어요.");
-            assert!(saved.lines()[1].contains("큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요"));
+            assert_eq!(
+                saved.notice(NaraDisplayLang::Ko),
+                "자동화 2개를 저장했고 1개는 빠졌어요."
+            );
+            assert!(
+                saved.lines(NaraDisplayLang::Ko)[1]
+                    .contains("큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요")
+            );
         }
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -531,8 +624,14 @@ mod tests {
         let folder = folder("stale-gate");
         let gate = Mutex::new(2u64);
         let zip = encode_base64(b"PK\x05\x06");
-        let res = save_automations_gated(Some(&folder), export(1, &zip), &gate, 1)
-            .expect("stale check succeeds");
+        let res = save_automations_gated(
+            Some(&folder),
+            export(1, &zip),
+            &gate,
+            1,
+            NaraDisplayLang::Ko,
+        )
+        .expect("stale check succeeds");
         assert_eq!(res, None);
         assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
         let _ = std::fs::remove_dir_all(&folder);
@@ -544,8 +643,12 @@ mod tests {
         let gate = Mutex::new(5u64);
         let zip = encode_base64(b"PK\x05\x06");
         let mut hook_ran = false;
-        let res =
-            save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 5, || {
+        let res = save_automations_gated_with_hook(
+            Some(&folder),
+            export(1, &zip),
+            &gate,
+            5,
+            || {
                 hook_ran = true;
                 let mut guard = gate
                     .try_lock()
@@ -556,8 +659,10 @@ mod tests {
                     "temp file should already be staged outside the lock"
                 );
                 *guard = 6;
-            })
-            .expect("late stale check succeeds");
+            },
+            NaraDisplayLang::Ko,
+        )
+        .expect("late stale check succeeds");
         assert!(hook_ran);
         assert_eq!(res, None);
         assert_eq!(
@@ -565,12 +670,18 @@ mod tests {
             0,
             "temp file must be removed when generation changes before publish"
         );
-        let saved =
-            save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 6, || {
+        let saved = save_automations_gated_with_hook(
+            Some(&folder),
+            export(1, &zip),
+            &gate,
+            6,
+            || {
                 assert!(gate.try_lock().is_ok());
-            })
-            .expect("matching save succeeds")
-            .expect("published");
+            },
+            NaraDisplayLang::Ko,
+        )
+        .expect("matching save succeeds")
+        .expect("published");
         assert_eq!(
             saved.path.as_deref(),
             Some(folder.join("agentflow-automations.zip").as_path())
@@ -653,17 +764,17 @@ mod tests {
 
     #[test]
     fn only_a_full_path_to_a_regular_bounded_zip_is_read_as_a_file() {
-        assert!(saved_file_payload(r#"{"automations":[]}"#).is_none());
-        assert!(saved_file_payload("automations.zip").is_none());
+        assert!(saved_file_payload(r#"{"automations":[]}"#, NaraDisplayLang::Ko).is_none());
+        assert!(saved_file_payload("automations.zip", NaraDisplayLang::Ko).is_none());
         assert!(matches!(
-            saved_file_payload("/no/such/automations.zip"),
+            saved_file_payload("/no/such/automations.zip", NaraDisplayLang::Ko),
             Some(Err(reason)) if reason.contains("/no/such/automations.zip")
         ));
         let folder = folder("import-guard");
         let big = folder.join("big.zip");
         std::fs::write(&big, vec![0u8; (MAX_IMPORT_ZIP_BYTES as usize) + 1]).expect("big zip");
         assert!(matches!(
-            saved_file_payload(big.to_str().expect("utf8")),
+            saved_file_payload(big.to_str().expect("utf8"), NaraDisplayLang::Ko),
             Some(Err(reason)) if reason.contains("1MB")
         ));
         let real = folder.join("real.zip");
@@ -673,18 +784,18 @@ mod tests {
             let link = folder.join("link.zip");
             std::os::unix::fs::symlink(&real, &link).expect("symlink zip");
             assert!(matches!(
-                saved_file_payload(link.to_str().expect("utf8")),
+                saved_file_payload(link.to_str().expect("utf8"), NaraDisplayLang::Ko),
                 Some(Err(reason)) if reason.contains("일반 파일")
             ));
         }
         let dir_zip = folder.join("dir.zip");
         std::fs::create_dir_all(&dir_zip).expect("dir zip");
         assert!(matches!(
-            saved_file_payload(dir_zip.to_str().expect("utf8")),
+            saved_file_payload(dir_zip.to_str().expect("utf8"), NaraDisplayLang::Ko),
             Some(Err(reason)) if reason.contains("일반 파일")
         ));
         assert_eq!(
-            saved_file_payload(real.to_str().expect("utf8")),
+            saved_file_payload(real.to_str().expect("utf8"), NaraDisplayLang::Ko),
             Some(Ok(json!({"zipBase64": encode_base64(b"PK\x05\x06")})))
         );
         let _ = std::fs::remove_dir_all(&folder);
@@ -694,13 +805,19 @@ mod tests {
     fn an_import_that_made_nothing_is_not_a_success() {
         let refused = json!({"created": [], "failed": [{"fileName": "a.md", "error": "no name"}]});
         assert_eq!(
-            import_result(&refused),
+            import_result(&refused, NaraDisplayLang::Ko),
             Err("가져오지 못했어요: a.md (no name)".to_string())
         );
         let partly = json!({"created": [{}], "failed": [{"fileName": "a.md", "error": "no name"}]});
-        assert!(import_result(&partly).is_ok_and(|notice| notice.contains("a.md (no name)")));
+        assert!(
+            import_result(&partly, NaraDisplayLang::Ko)
+                .is_ok_and(|notice| notice.contains("a.md (no name)"))
+        );
         assert_eq!(
-            import_result(&json!({"ok": true, "count": 1, "imported": [{}]})),
+            import_result(
+                &json!({"ok": true, "count": 1, "imported": [{}]}),
+                NaraDisplayLang::Ko
+            ),
             Ok("자동화 1개를 가져왔습니다.".to_string())
         );
     }

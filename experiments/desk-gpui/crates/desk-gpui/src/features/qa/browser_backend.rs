@@ -1,3 +1,4 @@
+use crate::ui_components::nara::NaraDisplayLang;
 use std::sync::Arc;
 
 use desk_protocol::qa_browser::{
@@ -86,13 +87,19 @@ pub async fn execute_mobile_input(
     platform: QaPlatform,
     id: &str,
     request: QaMobileInput,
+    lang: NaraDisplayLang,
 ) -> Result<BrowserUpdate, String> {
     let response = client
         .send_qa_mobile_input(platform, id, &request)
         .await
         .map_err(|err| err.to_string())?;
     if !response.ok {
-        return Err("기기가 입력을 처리하지 못했어요.".to_string());
+        return Err(lang
+            .text(
+                "기기가 입력을 처리하지 못했어요.",
+                "The device could not process the input.",
+            )
+            .to_string());
     }
     Ok(BrowserUpdate::DeviceInputAccepted)
 }
@@ -101,13 +108,19 @@ pub async fn execute_mobile_boot(
     client: &DeskClient,
     platform: QaPlatform,
     id: &str,
+    lang: NaraDisplayLang,
 ) -> Result<BrowserUpdate, String> {
-    let response = client
-        .boot_mobile_device(platform, id)
-        .await
-        .map_err(|_| "기기를 부팅하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string())?;
+    let response = client.boot_mobile_device(platform, id).await.map_err(|_| {
+        lang.text(
+            "기기를 부팅하지 못했어요. 잠시 후 다시 시도해 주세요.",
+            "Couldn't boot the device. Try again shortly.",
+        )
+        .to_string()
+    })?;
     if !response.ok {
-        return Err("기기를 부팅하지 못했어요.".to_string());
+        return Err(lang
+            .text("기기를 부팅하지 못했어요.", "Couldn't boot the device.")
+            .to_string());
     }
     Ok(BrowserUpdate::DeviceBootRequested)
 }
@@ -116,13 +129,25 @@ pub async fn execute_mobile_shutdown(
     client: &DeskClient,
     platform: QaPlatform,
     id: String,
+    lang: NaraDisplayLang,
 ) -> Result<BrowserUpdate, String> {
     let response = client
         .shutdown_mobile_device(platform, &id)
         .await
-        .map_err(|_| "기기를 종료하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string())?;
+        .map_err(|_| {
+            lang.text(
+                "기기를 종료하지 못했어요. 잠시 후 다시 시도해 주세요.",
+                "Couldn't shut down the device. Try again shortly.",
+            )
+            .to_string()
+        })?;
     if !response.ok {
-        return Err("기기를 종료하지 못했어요.".to_string());
+        return Err(lang
+            .text(
+                "기기를 종료하지 못했어요.",
+                "Couldn't shut down the device.",
+            )
+            .to_string());
     }
     Ok(BrowserUpdate::DeviceShutdownRequested(platform, id))
 }
@@ -131,6 +156,7 @@ pub async fn execute_web_action(
     client: &DeskClient,
     id: &str,
     action: BrowserAction,
+    lang: NaraDisplayLang,
 ) -> Result<BrowserUpdate, String> {
     let response = match action {
         BrowserAction::Navigate(url) => {
@@ -157,14 +183,24 @@ pub async fn execute_web_action(
                 .await
                 .map_err(|err| err.to_string())?;
             if !response.closed || response.session_id != id {
-                return Err("브라우저 세션 종료를 확인하지 못했어요.".to_string());
+                return Err(lang
+                    .text(
+                        "브라우저 세션 종료를 확인하지 못했어요.",
+                        "Couldn't confirm that the browser session ended.",
+                    )
+                    .to_string());
             }
             return Ok(BrowserUpdate::Closed(response.session_id));
         }
     }
     .map_err(|err| err.to_string())?;
     if response.session.session_id != id {
-        return Err("브라우저 세션 응답이 현재 세션과 일치하지 않아요.".to_string());
+        return Err(lang
+            .text(
+                "브라우저 세션 응답이 현재 세션과 일치하지 않아요.",
+                "The browser session response doesn't match the current session.",
+            )
+            .to_string());
     }
     Ok(BrowserUpdate::Session(response.session))
 }

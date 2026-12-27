@@ -11,6 +11,8 @@ pub(crate) mod home_project_request;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
 
+use desk_ui_kit::lang_format;
+use desk_ui_kit::nara::NaraDisplayLang;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -606,6 +608,7 @@ pub(crate) fn render_custom_flow_chip(
 pub(crate) fn render_connections_channel_chips(
     palette: &ThemePalette,
     probe: Option<&ChildLayoutProbe>,
+    lang: NaraDisplayLang,
 ) -> Div {
     let mut channel_chips = div()
         .w_full()
@@ -613,7 +616,13 @@ pub(crate) fn render_connections_channel_chips(
         .flex()
         .flex_wrap()
         .gap(px(space::S1_5U));
-    for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
+    for name in [
+        "Slack",
+        "Discord",
+        "Telegram",
+        "Gmail",
+        lang.text("소셜", "Social"),
+    ] {
         channel_chips = channel_chips.child(
             div()
                 .flex_shrink_0()
@@ -721,6 +730,30 @@ pub(crate) fn quota_period_name(window_id: &str) -> (u8, &str) {
     }
 }
 
+pub(crate) fn quota_period_label(window_id: &str, lang: NaraDisplayLang) -> &str {
+    let (_, name) = quota_period_name(window_id);
+    if lang == NaraDisplayLang::Ko {
+        return name;
+    }
+    match name {
+        "주간" => "Weekly",
+        "5시간" => "5-hour",
+        "주간 (Opus)" => "Weekly (Opus)",
+        "주간 (Sonnet)" => "Weekly (Sonnet)",
+        "일간" => "Daily",
+        "월간" => "Monthly",
+        "30일" => "30-day",
+        "분당 요청" => "Requests per minute",
+        "분당 토큰" => "Tokens per minute",
+        "기본 한도" => "Primary",
+        "추가 한도" => "Secondary",
+        "세션" => "Session",
+        "계정" => "Account",
+        "기간 미확인" => "Unknown period",
+        other => other,
+    }
+}
+
 fn remaining_quota_percent(used_percent: Option<f64>) -> Option<u8> {
     used_percent.filter(|used| used.is_finite()).map(|used| {
         if used >= 100.0 {
@@ -758,7 +791,11 @@ pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) 
     Some(local.format("%-m/%-d %H:%M").to_string())
 }
 
-pub(crate) fn quota_reset_countdown_ko(raw: &str, now_secs: i64) -> Option<String> {
+pub(crate) fn quota_reset_countdown(
+    raw: &str,
+    now_secs: i64,
+    lang: NaraDisplayLang,
+) -> Option<String> {
     let reset_secs = chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|t| t.timestamp())
@@ -774,39 +811,64 @@ pub(crate) fn quota_reset_countdown_ko(raw: &str, now_secs: i64) -> Option<Strin
     }
     let total_mins = delta / 60;
     if total_mins < 1 {
-        return Some("초기화까지 1분 미만".to_string());
+        return Some(
+            lang.text("초기화까지 1분 미만", "Resets in under 1m")
+                .to_string(),
+        );
     }
     if total_mins < 60 {
-        return Some(format!("초기화까지 {total_mins}분"));
+        return Some(lang_format!(
+            lang,
+            "초기화까지 {total_mins}분",
+            "Resets in {total_mins}m"
+        ));
     }
     let total_hours = total_mins / 60;
     let rem_mins = total_mins % 60;
     if total_hours < 24 {
         return Some(if rem_mins > 0 {
-            format!("초기화까지 {total_hours}시간 {rem_mins}분")
+            lang_format!(
+                lang,
+                "초기화까지 {total_hours}시간 {rem_mins}분",
+                "Resets in {total_hours}h {rem_mins}m"
+            )
         } else {
-            format!("초기화까지 {total_hours}시간")
+            lang_format!(
+                lang,
+                "초기화까지 {total_hours}시간",
+                "Resets in {total_hours}h"
+            )
         });
     }
     let days = total_hours / 24;
     let rem_hours = total_hours % 24;
     Some(if rem_hours > 0 {
-        format!("초기화까지 {days}일 {rem_hours}시간")
+        lang_format!(
+            lang,
+            "초기화까지 {days}일 {rem_hours}시간",
+            "Resets in {days}d {rem_hours}h"
+        )
     } else {
-        format!("초기화까지 {days}일")
+        lang_format!(lang, "초기화까지 {days}일", "Resets in {days}d")
     })
 }
 
-pub(crate) fn quota_measured_at_label_ko(
+pub(crate) fn quota_measured_at_label(
     raw: &str,
     offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
 ) -> Option<String> {
     let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
     let local = match offset {
         Some(offset) => instant.with_timezone(&offset),
         None => instant.with_timezone(&chrono::Local).fixed_offset(),
     };
-    Some(format!("잰 시각 {}", local.format("%H:%M")))
+    Some(lang_format!(
+        lang,
+        "잰 시각 {}",
+        "Measured at {}",
+        local.format("%H:%M")
+    ))
 }
 
 pub(crate) fn quota_is_exhausted(remaining_percent: Option<u8>, is_limited: bool) -> bool {
@@ -830,30 +892,55 @@ pub(crate) fn quota_reading(
     used: Option<f64>,
     expired: bool,
     warn_at: f64,
+    lang: NaraDisplayLang,
 ) -> (Option<u8>, &'static str, StatusTone) {
     let status = status.trim();
     if status.eq_ignore_ascii_case("stale") {
-        return (None, "최신 한도 미확인", StatusTone::Idle);
+        return (
+            None,
+            lang.text("최신 한도 미확인", "Latest limit unknown"),
+            StatusTone::Idle,
+        );
     }
     if expired || status.eq_ignore_ascii_case("expired") {
-        return (None, "초기화 후 미확인", StatusTone::Idle);
+        return (
+            None,
+            lang.text("초기화 후 미확인", "Unknown after reset"),
+            StatusTone::Idle,
+        );
     }
     let remaining = remaining_quota_percent(used);
     if status.eq_ignore_ascii_case("restricted")
         || (status.eq_ignore_ascii_case("limited") && remaining != Some(0))
     {
-        return (remaining, "사용 제한", StatusTone::Failed);
+        return (
+            remaining,
+            lang.text("사용 제한", "Restricted"),
+            StatusTone::Failed,
+        );
     }
     if status.eq_ignore_ascii_case("unknown") || status.eq_ignore_ascii_case("unobserved") {
-        return (None, "확인 안 됨", StatusTone::Idle);
+        return (
+            None,
+            lang.text("확인 안 됨", "Not checked"),
+            StatusTone::Idle,
+        );
     }
     match remaining {
-        Some(0) => (remaining, "한도 도달", StatusTone::Failed),
+        Some(0) => (
+            remaining,
+            lang.text("한도 도달", "Limit reached"),
+            StatusTone::Failed,
+        ),
         _ if status.eq_ignore_ascii_case("warning") || used.is_some_and(|p| p >= warn_at) => {
-            (remaining, "주의", StatusTone::Needs)
+            (remaining, lang.text("주의", "Low"), StatusTone::Needs)
         }
-        Some(_) => (remaining, "정상", StatusTone::Done),
-        None => (None, "확인 안 됨", StatusTone::Idle),
+        Some(_) => (remaining, lang.text("정상", "OK"), StatusTone::Done),
+        None => (
+            None,
+            lang.text("확인 안 됨", "Not checked"),
+            StatusTone::Idle,
+        ),
     }
 }
 
@@ -922,9 +1009,9 @@ pub(crate) fn render_shell_quota_window(
     remaining: Option<u8>,
     status: Option<&str>,
     reset: Option<&str>,
-    bar_width: f32,
-    color: u32,
+    (bar_width, color): (f32, u32),
     palette: &ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Div {
     div()
         .flex()
@@ -944,7 +1031,7 @@ pub(crate) fn render_shell_quota_window(
                     .flex_shrink_0()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
-                    .child(format!("{pct}% 남음")),
+                    .child(lang_format!(lang, "{pct}% 남음", "{pct}% left")),
             )
         })
         .when_some(status, |row, text| {
@@ -2099,9 +2186,14 @@ pub(crate) fn render_settings_switch(
     title: &str,
     enabled: bool,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Stateful<Div> {
     use crate::theme::settings_layout::{SWITCH_HEIGHT, SWITCH_INSET, SWITCH_KNOB, SWITCH_WIDTH};
-    let action = if enabled { "끄기" } else { "켜기" };
+    let action = if enabled {
+        lang.text("끄기", "off")
+    } else {
+        lang.text("켜기", "on")
+    };
     div()
         .id(id)
         .focusable()
@@ -2723,10 +2815,10 @@ pub fn render_bot_model_badge(label: &str, palette: &'static ThemePalette) -> Di
         .child(label.to_string())
 }
 
-pub fn format_remote_device_name(raw: &str) -> String {
+pub fn format_remote_device_name(raw: &str, lang: NaraDisplayLang) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "모바일 기기".to_string();
+        return lang.text("모바일 기기", "Mobile device").to_string();
     }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.contains("mozilla/") && !lower.contains("applewebkit") && trimmed.len() <= 48 {
@@ -2738,9 +2830,9 @@ pub fn format_remote_device_name(raw: &str) -> String {
         "iPad"
     } else if lower.contains("android") {
         if lower.contains("mobile") {
-            "Android 스마트폰"
+            lang.text("Android 스마트폰", "Android phone")
         } else {
-            "Android 태블릿"
+            lang.text("Android 태블릿", "Android tablet")
         }
     } else if lower.contains("mac os") {
         "Mac"
@@ -2749,7 +2841,7 @@ pub fn format_remote_device_name(raw: &str) -> String {
     } else if lower.contains("linux") {
         "Linux"
     } else {
-        "기기"
+        lang.text("기기", "Device")
     };
     let browser = if lower.contains("edg/") {
         Some("Edge")
@@ -2768,28 +2860,55 @@ pub fn format_remote_device_name(raw: &str) -> String {
     }
 }
 
-pub fn device_scope_pill_spec(scope: Option<&str>) -> (&'static str, &'static str, StatusTone) {
-    match scope.map(str::trim).unwrap_or("") {
-        "mobile:readonly" | "readonly" | "read_only" => ("○", "읽기 전용", StatusTone::Idle),
-        "qa:node" => ("●", "QA 노드", StatusTone::Done),
-        "desktop:attach" => ("●", "데스크톱 연결", StatusTone::Running),
-        _ => ("●", "표준 제어", StatusTone::Running),
-    }
-}
-
-pub fn device_scope_summary_ko(scope: Option<&str>) -> &'static str {
+pub fn device_scope_pill_spec(
+    scope: Option<&str>,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     match scope.map(str::trim).unwrap_or("") {
         "mobile:readonly" | "readonly" | "read_only" => {
-            "화면 조회만 가능하고 승인이나 실행은 막혀 있습니다."
+            ("○", lang.text("읽기 전용", "Read only"), StatusTone::Idle)
         }
-        "qa:node" => "QA 검증 작업만 실행할 수 있습니다.",
-        "desktop:attach" => "원격 데스크톱 연결 권한이 허용되어 있습니다.",
-        _ => "화면 조회와 승인·원격 제어를 할 수 있습니다.",
+        "qa:node" => ("●", lang.text("QA 노드", "QA node"), StatusTone::Done),
+        "desktop:attach" => (
+            "●",
+            lang.text("데스크톱 연결", "Desktop connection"),
+            StatusTone::Running,
+        ),
+        _ => (
+            "●",
+            lang.text("표준 제어", "Standard control"),
+            StatusTone::Running,
+        ),
     }
 }
 
-pub fn render_device_scope_pill(palette: &'static ThemePalette, scope: Option<&str>) -> Div {
-    let (glyph, label, tone) = device_scope_pill_spec(scope);
+pub fn device_scope_summary(scope: Option<&str>, lang: NaraDisplayLang) -> &'static str {
+    match scope.map(str::trim).unwrap_or("") {
+        "mobile:readonly" | "readonly" | "read_only" => lang.text(
+            "화면 조회만 가능하고 승인이나 실행은 막혀 있습니다.",
+            "Can view screens only. Approving and running are blocked.",
+        ),
+        "qa:node" => lang.text(
+            "QA 검증 작업만 실행할 수 있습니다.",
+            "Can run QA checks only.",
+        ),
+        "desktop:attach" => lang.text(
+            "원격 데스크톱 연결 권한이 허용되어 있습니다.",
+            "Allowed to connect to the remote desktop.",
+        ),
+        _ => lang.text(
+            "화면 조회와 승인·원격 제어를 할 수 있습니다.",
+            "Can view screens, approve, and control remotely.",
+        ),
+    }
+}
+
+pub fn render_device_scope_pill(
+    palette: &'static ThemePalette,
+    scope: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Div {
+    let (glyph, label, tone) = device_scope_pill_spec(scope, lang);
     status_pill(palette, glyph, label, tone)
 }
 
@@ -3420,26 +3539,58 @@ mod tests {
             .expect("now")
             .timestamp();
         assert_eq!(
-            quota_reset_countdown_ko("2026-12-27T10:00:30Z", now).as_deref(),
+            quota_reset_countdown(
+                "2026-12-27T10:00:30Z",
+                now,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
             Some("초기화까지 1분 미만")
         );
         assert_eq!(
-            quota_reset_countdown_ko("2026-12-27T10:42:00Z", now).as_deref(),
+            quota_reset_countdown(
+                "2026-12-27T10:42:00Z",
+                now,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
             Some("초기화까지 42분")
         );
         assert_eq!(
-            quota_reset_countdown_ko("2026-12-27T13:15:00Z", now).as_deref(),
+            quota_reset_countdown(
+                "2026-12-27T13:15:00Z",
+                now,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
             Some("초기화까지 3시간 15분")
         );
         assert_eq!(
-            quota_reset_countdown_ko("2026-12-29T12:00:00Z", now).as_deref(),
+            quota_reset_countdown(
+                "2026-12-29T12:00:00Z",
+                now,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
             Some("초기화까지 2일 2시간")
         );
-        assert_eq!(quota_reset_countdown_ko("2026-12-27T09:59:00Z", now), None);
+        assert_eq!(
+            quota_reset_countdown(
+                "2026-12-27T09:59:00Z",
+                now,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
+            None
+        );
 
         let kst = chrono::FixedOffset::east_opt(9 * 3600);
         assert_eq!(
-            quota_measured_at_label_ko("2026-12-27T05:23:00Z", kst).as_deref(),
+            quota_measured_at_label(
+                "2026-12-27T05:23:00Z",
+                kst,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
             Some("잰 시각 14:23")
         );
 

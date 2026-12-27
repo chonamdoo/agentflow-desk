@@ -10,6 +10,7 @@ use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::reports_pane::{ReportsPane, ReportsPaneCallbacks};
+use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["reports_pane.rs"];
 const LONG_PROJECT_NAME: &str =
@@ -19,6 +20,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ReportsPane, SOURCES;
     "typical", Typical, typical, || sv(&["사용량 · 리포트", "일별 추이 및 세부 내역"]), None;
     "empty", Empty, empty, || sv(&["사용량 · 리포트"]), None;
     "dense", Dense, dense, || sv(&["사용량 · 리포트", "일별 추이 및 세부 내역", "예산 · 알림"]), None;
+    "english", Dense, english, || sv(&["Usage & reports", "Daily trend and breakdown", "Budgets & alerts", "!text:사용량 · 리포트", "!text:예산 · 알림"]), None;
     "blocked", Blocked, blocked, || sv(&["사용량 · 리포트", "리포트를 불러오지 못했습니다: 리포트 데이터를 불러오지 못했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["사용량 · 리포트", "매우긴프로젝트이름-글로벌결제및보안정산자동검증파이프라인-2026…"]), None;
 );
@@ -70,9 +72,30 @@ fn build_pane(
     budgets: Option<UsageBudgetsResponse>,
     report_error: Option<String>,
 ) -> GalleryView {
+    build_pane_in(
+        fx,
+        NaraDisplayLang::Ko,
+        report,
+        breakdown,
+        limits,
+        budgets,
+        report_error,
+    )
+}
+
+fn build_pane_in(
+    fx: &mut FixtureCx,
+    lang: NaraDisplayLang,
+    report: Option<UsageReportResponse>,
+    breakdown: Option<UsageBreakdownResponse>,
+    limits: Option<UsageLimitsResponse>,
+    budgets: Option<UsageBudgetsResponse>,
+    report_error: Option<String>,
+) -> GalleryView {
     let theme = fx.theme;
     let entity = fx.app.new(|cx| {
         let mut pane = ReportsPane::new(cx, noop_callbacks());
+        pane.display_lang = lang;
         pane.set_theme_mode(theme, cx);
         pane.set_registry(ProviderRegistry::default());
         pane.seed_preview_dates_and_data(
@@ -178,8 +201,17 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
-    build_pane(
+    dense_in(fx, NaraDisplayLang::Ko)
+}
+
+fn english(fx: &mut FixtureCx) -> GalleryView {
+    dense_in(fx, NaraDisplayLang::En)
+}
+
+fn dense_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
+    build_pane_in(
         fx,
+        lang,
         Some(UsageReportResponse {
             from: "2026-11-09".to_string(),
             to: "2026-12-08".to_string(),

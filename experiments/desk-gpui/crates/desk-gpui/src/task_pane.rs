@@ -1992,6 +1992,7 @@ impl TaskListPane {
                 palette,
                 self.layout_probe.clone(),
                 move || on_open_notice(),
+                self.display_lang,
             )
         });
         let footer = div()

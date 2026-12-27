@@ -231,8 +231,12 @@ fn measure_factory_stop_row(window: &mut Window, cx: &mut App) -> Result<(), Str
                         })
                 });
                 let capture = cells.clone();
-                let row = SettingsPane::factory_stop_row(ThemePalette::for_mode(mode), buttons)
-                    .on_children_prepainted(move |children, _, _| *capture.borrow_mut() = children);
+                let row = SettingsPane::factory_stop_row(
+                    ThemePalette::for_mode(mode),
+                    buttons,
+                    crate::ui_components::nara::NaraDisplayLang::Ko,
+                )
+                .on_children_prepainted(move |children, _, _| *capture.borrow_mut() = children);
                 let mut root = div()
                     .w(px(width))
                     .max_w(px(760.))
@@ -2665,6 +2669,23 @@ fn verify_idle_compaction_layout_and_flows(
     Ok(())
 }
 
+fn expect_settings_language(
+    pane: &gpui::Entity<SettingsPane>,
+    want: crate::ui_components::nara::NaraDisplayLang,
+    step: &str,
+    cx: &App,
+) -> Result<(), String> {
+    let settings = pane.read(cx);
+    let actual = (settings.display_lang, settings.code_review.display_lang);
+    if actual == (want, want) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{step}: expected settings and code_review in {want:?}, got {actual:?}"
+        ))
+    }
+}
+
 fn verify_live_language_layout_and_switching(
     window: &mut Window,
     cx: &mut App,
@@ -2743,9 +2764,7 @@ fn verify_live_language_layout_and_switching(
     pane.update(cx, |p, cx| {
         p.apply_settings_document(en_doc, true, cx);
     });
-    if pane.read(cx).display_lang != NaraDisplayLang::En {
-        return Err("expected live display_lang=En after patch".to_string());
-    }
+    expect_settings_language(&pane, NaraDisplayLang::En, "PATCH response", cx)?;
 
     for lang in [NaraDisplayLang::En, NaraDisplayLang::Ko] {
         let code = match lang {
@@ -2774,11 +2793,7 @@ fn verify_live_language_layout_and_switching(
         pane.update(cx, |p, cx| {
             p.apply_settings_document_for_language_seq(doc, true, seq, cx);
         });
-        if pane.read(cx).display_lang != lang {
-            return Err(format!(
-                "expected display_lang={lang:?} after set_language({code})"
-            ));
-        }
+        expect_settings_language(&pane, lang, "set_language response", cx)?;
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let palette = ThemePalette::for_mode(mode);
             for width in [360.0_f32, 900.0_f32, 1280.0_f32] {
@@ -2877,9 +2892,26 @@ fn verify_live_language_layout_and_switching(
     pane.update(cx, |p, cx| {
         p.apply_settings_document(ko_doc, true, cx);
     });
-    if pane.read(cx).display_lang != NaraDisplayLang::Ko {
-        return Err("expected live restore display_lang=Ko".to_string());
+    expect_settings_language(&pane, NaraDisplayLang::Ko, "PATCH restore", cx)?;
+
+    for (code, lang) in [("en", NaraDisplayLang::En), ("ko", NaraDisplayLang::Ko)] {
+        let doc: desk_protocol::SettingsDocument = serde_json::from_value(json!({
+            "appearance": { "language": code },
+            "locale": code
+        }))
+        .map_err(|e| format!("parse {code} GET doc: {e}"))?;
+        pane.update(cx, |p, cx| {
+            p.apply_settings_document_for_language_seq(doc, false, None, cx);
+        });
+        expect_settings_language(&pane, lang, "GET response", cx)?;
     }
+
+    let rejected_seq = pane.update(cx, |p, cx| p.set_language_with_seq("en", cx));
+    expect_settings_language(&pane, NaraDisplayLang::En, "optimistic switch", cx)?;
+    pane.update(cx, |p, cx| {
+        p.apply_settings_error_for_language_seq("rejected".to_string(), true, rejected_seq, cx);
+    });
+    expect_settings_language(&pane, NaraDisplayLang::Ko, "rejected PATCH", cx)?;
 
     println!("verify_live_language_layout_and_switching: PASSED");
     Ok(())
@@ -2887,6 +2919,62 @@ fn verify_live_language_layout_and_switching(
 
 #[path = "support/mobile_account_management_real_server_journey.rs"]
 mod mobile_account_management_real_server_journey;
+
+fn expect_every_pane_language(
+    app: &DeskApp,
+    want: crate::ui_components::nara::NaraDisplayLang,
+    cx: &App,
+) -> Result<(), String> {
+    let diff = app.diff_pane.read(cx);
+    let settings = app.settings_pane.read(cx);
+    let stale: Vec<&str> = [
+        ("app", app.display_lang),
+        ("task", app.task_pane.read(cx).display_lang),
+        ("inbox", app.inbox_pane.read(cx).display_lang),
+        ("thread", app.thread_pane.read(cx).display_lang),
+        ("factory_stop", app.factory_stop.read(cx).display_lang),
+        ("tool/diff", diff.display_lang),
+        ("tool/browser", diff.browser.read(cx).display_lang),
+        (
+            "tool/workbench_git",
+            diff.workbench_git.read(cx).display_lang,
+        ),
+        (
+            "tool/live_surface",
+            app.live_surface_panel.read(cx).display_lang,
+        ),
+        ("tool/schedule", app.schedule_pane.read(cx).display_lang),
+        (
+            "tool/automations",
+            app.automations_pane.read(cx).display_lang,
+        ),
+        (
+            "tool/incidents",
+            app.factory_incidents_pane.read(cx).display_lang,
+        ),
+        ("use/reports", app.reports_pane.read(cx).display_lang),
+        ("set/settings", settings.display_lang),
+        ("set/code_review", settings.code_review.display_lang),
+        ("set/accounts", app.provider_accounts_state.display_lang),
+        (
+            "set/account_search",
+            app.provider_account_search_input.read(cx).display_lang,
+        ),
+        (
+            "set/add_account",
+            app.add_account_modal.read(cx).state.display_lang,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, lang)| *lang != want)
+    .map(|(pane, _)| pane)
+    .collect();
+    if stale.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("panes did not switch to {want:?}: {stale:?}"))
+    }
+}
 
 struct ProbeRoot;
 
@@ -2909,8 +2997,9 @@ impl Render for ProbeRoot {
                     Ok(Ok(rows)) => {
                         for row in &rows {
                             println!(
-                                "settings_pane_layout {:?}/{:?}@{}x{}: root=[{:.1}..{:.1}] ({:.1}x{:.1}) outer=[{:.1}..{:.1}]",
+                                "settings_pane_layout {:?}/{:?}/{:?}@{}x{}: root=[{:.1}..{:.1}] ({:.1}x{:.1}) outer=[{:.1}..{:.1}]",
                                 row.tab,
+                                row.lang,
                                 row.theme,
                                 row.window_width,
                                 row.window_height,
@@ -2990,15 +3079,11 @@ impl Render for ProbeRoot {
                             };
                             let step2 = cx.update(|cx| {
                                 let a = app.read(cx);
-                                if a.display_lang != crate::ui_components::nara::NaraDisplayLang::En
-                                    || a.task_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::En
-                                {
-                                    return Err(
-                                        "initial settings_pane language change did not propagate to DeskApp"
-                                            .to_string(),
-                                    );
-                                }
+                                expect_every_pane_language(
+                                    a,
+                                    crate::ui_components::nara::NaraDisplayLang::En,
+                                    cx,
+                                )?;
                                 let session_slot = Arc::new(Mutex::new(None::<String>));
                                 let _gen1 = backend_for_reconnect
                                     .realtime_gen
@@ -3037,25 +3122,11 @@ impl Render for ProbeRoot {
                             }
                             let step3 = cx.update(|cx| {
                                 let a = app.read(cx);
-                                if a.display_lang != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.task_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.diff_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.inbox_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.reports_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.thread_pane.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                    || a.factory_stop.read(cx).display_lang
-                                        != crate::ui_components::nara::NaraDisplayLang::Ko
-                                {
-                                    return Err(
-                                        "replaced settings_pane language change did not propagate across DeskApp panes"
-                                            .to_string(),
-                                    );
-                                }
+                                expect_every_pane_language(
+                                    a,
+                                    crate::ui_components::nara::NaraDisplayLang::Ko,
+                                    cx,
+                                )?;
                                 Ok::<_, String>(())
                             });
                             if let Err(e) = step3 {

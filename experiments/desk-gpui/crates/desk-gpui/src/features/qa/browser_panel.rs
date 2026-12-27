@@ -1,5 +1,7 @@
 use crate::theme::dim;
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::render_wrap_row_tight;
+use desk_ui_kit::lang_format;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -35,17 +37,30 @@ use crate::ui_components::render_block_scroll_viewport;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(700);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(6);
-const PRESETS: [(QaBrowserPreset, &str); 4] = [
-    (QaBrowserPreset::Desktop, "데스크톱"),
-    (QaBrowserPreset::Iphone, "iPhone"),
-    (QaBrowserPreset::Android, "Android"),
-    (QaBrowserPreset::Tablet, "태블릿"),
+const ADDRESS_HINT: (&str, &str) = ("페이지 주소", "Page address");
+const INPUT_TEXT_HINT: (&str, &str) = (
+    "페이지나 기기에 입력할 텍스트",
+    "Text to enter on the page or device",
+);
+const EXPECTED_TEXT_HINT: (&str, &str) = (
+    "페이지에 있어야 할 텍스트 (선택)",
+    "Text the page should contain (optional)",
+);
+const PRESETS: [(QaBrowserPreset, &str, &str); 4] = [
+    (QaBrowserPreset::Desktop, "데스크톱", "Desktop"),
+    (QaBrowserPreset::Iphone, "iPhone", "iPhone"),
+    (QaBrowserPreset::Android, "Android", "Android"),
+    (QaBrowserPreset::Tablet, "태블릿", "Tablet"),
 ];
 const DEFAULT_IOS_TOUCH_BLOCKED_REASON: &str = "iOS 시뮬레이터 터치·텍스트 입력 도구를 사용할 수 없어 현재 부팅, 앱 실행, 화면 캡처만 지원합니다. 터치와 텍스트 자동 입력은 비활성화되었습니다.";
+const DEFAULT_IOS_TOUCH_BLOCKED_REASON_EN: &str = "iOS Simulator touch and text input tools aren't available, so only boot, app launch, and screen capture work. Automatic touch and text input are off.";
 const DEFAULT_DEVICE_TOUCH_BLOCKED_REASON: &str =
     "이 기기는 현재 화면 보기만 지원하며 터치와 텍스트 자동 입력은 지원되지 않습니다.";
+const DEFAULT_DEVICE_TOUCH_BLOCKED_REASON_EN: &str = "This device only supports viewing the screen. Automatic touch and text input aren't supported.";
 const DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON: &str =
     "기기 상태를 다시 확인할 때까지 터치와 텍스트 입력이 비활성화되었습니다.";
+const DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON_EN: &str =
+    "Touch and text input are off until the device status is checked again.";
 
 pub type BrowserRequestHandler = Arc<dyn Fn(u64, BrowserCommand) + Send + Sync>;
 
@@ -65,6 +80,7 @@ enum PendingEdit {
 }
 
 pub struct QaBrowserPanel {
+    pub display_lang: NaraDisplayLang,
     request: BrowserRequestHandler,
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<Runtime>>,
@@ -114,9 +130,9 @@ pub struct QaBrowserPanel {
 
 impl QaBrowserPanel {
     pub fn new(request: BrowserRequestHandler, cx: &mut Context<Self>) -> Self {
-        let address = cx.new(|cx| BrowserField::new("페이지 주소", cx));
-        let text = cx.new(|cx| BrowserField::new("페이지나 기기에 입력할 텍스트", cx));
-        let expected_text = cx.new(|cx| BrowserField::new("페이지에 있어야 할 텍스트 (선택)", cx));
+        let address = cx.new(|cx| BrowserField::new(ADDRESS_HINT.0, cx));
+        let text = cx.new(|cx| BrowserField::new(INPUT_TEXT_HINT.0, cx));
+        let expected_text = cx.new(|cx| BrowserField::new(EXPECTED_TEXT_HINT.0, cx));
         cx.subscribe(&address, |this, _, _: &FieldSubmitted, cx| {
             this.submit_address(cx)
         })
@@ -132,6 +148,7 @@ impl QaBrowserPanel {
         cx.on_release(|this, cx| this.clear_frame(cx)).detach();
 
         Self {
+            display_lang: NaraDisplayLang::Ko,
             request,
             client_slot: None,
             runtime: None,
@@ -178,6 +195,18 @@ impl QaBrowserPanel {
             diagnostics_error: None,
             layout_probe: None,
         }
+    }
+
+    pub fn set_display_lang(&mut self, lang: NaraDisplayLang, cx: &mut Context<Self>) {
+        self.display_lang = lang;
+        for (field, (ko, en)) in [
+            (&self.address, ADDRESS_HINT),
+            (&self.text, INPUT_TEXT_HINT),
+            (&self.expected_text, EXPECTED_TEXT_HINT),
+        ] {
+            field.update(cx, |field, cx| field.set_placeholder(lang.text(ko, en), cx));
+        }
+        cx.notify();
     }
 
     pub fn set_backend_context(
@@ -471,12 +500,19 @@ impl QaBrowserPanel {
         edit: PendingEdit,
         cx: &mut App,
     ) {
+        let lang = self.display_lang;
         match result {
             Ok(BrowserUpdate::Session(session)) if !session.session_id.is_empty() => {
                 self.apply_session(session, &edit, cx);
             }
             Ok(BrowserUpdate::Session(_)) => {
-                self.action_error = Some("브라우저 세션 ID가 비어 있어요.".to_string());
+                self.action_error = Some(
+                    lang.text(
+                        "브라우저 세션 ID가 비어 있어요.",
+                        "The browser session ID is empty.",
+                    )
+                    .to_string(),
+                );
                 return;
             }
             Ok(BrowserUpdate::Closed(id)) => {
@@ -546,9 +582,9 @@ impl QaBrowserPanel {
             self.address
                 .update(cx, |field, cx| field.set_text(&session.url, cx));
         }
-        if let Some((preset, _)) = PRESETS
+        if let Some((preset, ..)) = PRESETS
             .iter()
-            .find(|(preset, _)| preset.as_str() == session.preset)
+            .find(|(preset, ..)| preset.as_str() == session.preset)
         {
             self.preset = *preset;
         }
@@ -556,6 +592,7 @@ impl QaBrowserPanel {
     }
 
     fn apply_preview(&mut self, result: Result<BrowserUpdate, String>, cx: &mut App) {
+        let lang = self.display_lang;
         let (frame, diagnostics) = match result {
             Ok(BrowserUpdate::Preview { frame, diagnostics }) => (frame, diagnostics),
             Err(error) => {
@@ -575,7 +612,15 @@ impl QaBrowserPanel {
                     self.diagnostics = Some(diagnostics);
                     self.diagnostics_error = None;
                 }
-                Ok(_) => self.diagnostics_error = Some("세션 진단을 확인할 수 없어요.".to_string()),
+                Ok(_) => {
+                    self.diagnostics_error = Some(
+                        lang.text(
+                            "세션 진단을 확인할 수 없어요.",
+                            "Session diagnostics aren't available.",
+                        )
+                        .to_string(),
+                    )
+                }
                 Err(error) => self.diagnostics_error = Some(error),
             }
         }
@@ -688,12 +733,17 @@ impl QaBrowserPanel {
     }
 
     pub fn open_loopback_url(&mut self, url: String, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let trimmed = url.trim().to_string();
         if !crate::backend::is_allowed_local_browser_url(&trimmed)
             || !crate::media_preview::is_allowed_loopback_preview_url(&trimmed)
         {
             self.action_error = Some(
-                "로컬 주소(127.0.0.1 또는 localhost)만 브라우저에서 열 수 있어요.".to_string(),
+                lang.text(
+                    "로컬 주소(127.0.0.1 또는 localhost)만 브라우저에서 열 수 있어요.",
+                    "Only local addresses (127.0.0.1 or localhost) can open in the browser.",
+                )
+                .to_string(),
             );
             cx.notify();
             return;
@@ -840,10 +890,11 @@ impl QaBrowserPanel {
     }
 
     fn blocked_device_touch_reason(&self) -> Option<String> {
+        let lang = self.display_lang;
         self.device
             .as_ref()
             .filter(|device| !device.can_touch)
-            .map(|device| device_touch_blocked_reason(device, self.devices_error.is_some()))
+            .map(|device| device_touch_blocked_reason(device, self.devices_error.is_some(), lang))
     }
 
     fn surface_touch_blocked_status(&mut self, cx: &mut Context<Self>) -> bool {
@@ -995,12 +1046,13 @@ impl QaBrowserPanel {
 
 impl QaBrowserPanel {
     fn render_toolbar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let lang = self.display_lang;
         let ready = self.pending_action.is_none();
         let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
         let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         if let Some(device) = &self.device {
             let shutdown_device = device.clone();
-            let capability = device_capability_label(device, self.devices_error.is_none());
+            let capability = device_capability_label(device, self.devices_error.is_none(), lang);
             let show_shutdown = can_shutdown_device(device);
             let shutdown_enabled = show_shutdown && ready && self.devices_error.is_none();
             return div()
@@ -1045,6 +1097,7 @@ impl QaBrowserPanel {
                                         "qa-browser-active-device-shutdown",
                                         shutdown_enabled,
                                         palette,
+                                        lang,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -1055,14 +1108,20 @@ impl QaBrowserPanel {
                             })
                         })
                         .child(
-                            control("qa-browser-web-mode", "웹 보기", ready, false, palette)
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.pending_action.is_none() {
-                                        this.enter_web_mode(cx);
-                                        cx.notify();
-                                    }
-                                })),
+                            control(
+                                "qa-browser-web-mode",
+                                lang.text("웹 보기", "Web view"),
+                                ready,
+                                false,
+                                palette,
+                            )
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.pending_action.is_none() {
+                                    this.enter_web_mode(cx);
+                                    cx.notify();
+                                }
+                            })),
                         ),
                 );
         }
@@ -1081,7 +1140,7 @@ impl QaBrowserPanel {
                         row.child(
                             control(
                                 "qa-browser-start",
-                                "브라우저 시작",
+                                lang.text("브라우저 시작", "Start browser"),
                                 ready && self.available != Some(false),
                                 true,
                                 palette,
@@ -1094,7 +1153,7 @@ impl QaBrowserPanel {
                         row.child(status_pill(
                             palette,
                             "○",
-                            "브라우저 QA 비활성화",
+                            lang.text("브라우저 QA 비활성화", "Browser QA is off"),
                             StatusTone::Idle,
                         ))
                     }),
@@ -1110,9 +1169,15 @@ impl QaBrowserPanel {
                 .gap(px(space::S1_5U))
                 .child(div().flex_1().min_w_0().child(self.address.clone()))
                 .child(
-                    control("qa-browser-go", "이동", ready, true, palette)
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_address(cx))),
+                    control(
+                        "qa-browser-go",
+                        lang.text("이동", "Go"),
+                        ready,
+                        true,
+                        palette,
+                    )
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_address(cx))),
                 ),
         );
         let back = control("qa-browser-back", "←", ready, false, palette).on_click(cx.listener(
@@ -1124,24 +1189,35 @@ impl QaBrowserPanel {
                 );
             },
         ));
-        let reload = control("qa-browser-reload", "새로고침", ready, false, palette)
-            .child(icon_svg(
-                IconName::Refresh,
-                type_scale::UI,
-                rgb(palette.fg2).into(),
-            ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.send_input(
-                    QaBrowserInput::new(QaBrowserInputKind::Reload),
-                    PendingEdit::None,
-                    cx,
-                );
-            }));
-        let close = control("qa-browser-close", "종료", ready, false, palette).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.send_web(BrowserAction::Close, PendingEdit::None, cx);
-            }),
-        );
+        let reload = control(
+            "qa-browser-reload",
+            lang.text("새로고침", "Refresh"),
+            ready,
+            false,
+            palette,
+        )
+        .child(icon_svg(
+            IconName::Refresh,
+            type_scale::UI,
+            rgb(palette.fg2).into(),
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.send_input(
+                QaBrowserInput::new(QaBrowserInputKind::Reload),
+                PendingEdit::None,
+                cx,
+            );
+        }));
+        let close = control(
+            "qa-browser-close",
+            lang.text("종료", "End"),
+            ready,
+            false,
+            palette,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.send_web(BrowserAction::Close, PendingEdit::None, cx);
+        }));
         toolbar.child(
             div()
                 .flex()
@@ -1158,11 +1234,13 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let lang = self.display_lang;
         if self.device.is_some() {
             return None;
         }
         let ready = self.pending_action.is_none();
-        let presets = PRESETS.map(|(preset, label)| {
+        let presets = PRESETS.map(|(preset, ko, en)| {
+            let label = lang.text(ko, en);
             let selected = self.device.is_none() && self.preset == preset;
             control(preset.as_str(), label, ready, selected, palette)
                 .on_click(cx.listener(move |this, _, _, cx| this.select_preset(preset, cx)))
@@ -1172,7 +1250,10 @@ impl QaBrowserPanel {
                 .flex()
                 .flex_col()
                 .gap(px(space::S1U))
-                .child(section_label("화면 크기", palette))
+                .child(section_label(
+                    lang.text("화면 크기", "Screen size"),
+                    palette,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1184,13 +1265,14 @@ impl QaBrowserPanel {
     }
 
     fn render_devices(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let lang = self.display_lang;
         let ready = self.pending_action.is_none();
         let devices_ok = self.devices_error.is_none();
         let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         let devices = self.devices.iter().enumerate().map(|(index, device)| {
             let running = is_device_running(device);
             let booting = is_device_booting(device);
-            let (glyph, state_label, state_tone) = device_state_badge(device);
+            let (glyph, state_label, state_tone) = device_state_badge(device, lang);
             let badge = status_pill(palette, glyph, state_label, state_tone);
             let device = device.clone();
             let label = format!("{} · {}", device.platform.display_label(), device.name);
@@ -1236,6 +1318,7 @@ impl QaBrowserPanel {
                                     ("qa-browser-device-shutdown", index),
                                     shutdown_enabled,
                                     palette,
+                                    lang,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -1287,7 +1370,7 @@ impl QaBrowserPanel {
                 .child(
                     control(
                         ("qa-browser-device-boot", index),
-                        "켜기",
+                        lang.text("켜기", "Turn on"),
                         boot_enabled,
                         false,
                         palette,
@@ -1304,9 +1387,17 @@ impl QaBrowserPanel {
         let empty = self.devices.is_empty();
         let running_count = self.devices.iter().filter(|d| is_device_running(d)).count();
         let devices_heading = if running_count > 0 {
-            format!("가상 기기 · {running_count}개 실행 중 (안 쓰면 끄기로 메모리 절약)")
+            lang_format!(
+                lang,
+                "가상 기기 · {running_count}개 실행 중 (안 쓰면 끄기로 메모리 절약)",
+                "Virtual devices · {running_count} running (turn off unused ones to save memory)"
+            )
         } else {
-            "가상 기기 (필요할 때만 켜기)".to_string()
+            lang.text(
+                "가상 기기 (필요할 때만 켜기)",
+                "Virtual devices (turn on only when needed)",
+            )
+            .to_string()
         };
         div()
             .flex()
@@ -1362,7 +1453,10 @@ impl QaBrowserPanel {
                     ),
             )
             .when(empty && self.devices_error.is_none(), |element| {
-                element.child(section_label("감지된 기기가 없어요.", palette))
+                element.child(section_label(
+                    lang.text("감지된 기기가 없어요.", "No devices found."),
+                    palette,
+                ))
             })
     }
 
@@ -1371,6 +1465,7 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let lang = self.display_lang;
         if !self.is_capability_available(CapabilityId::QaHeadlessBrowser)
             || self.session.is_some()
             || self.device.is_some()
@@ -1400,7 +1495,10 @@ impl QaBrowserPanel {
                 .flex()
                 .flex_col()
                 .gap(px(space::S1U))
-                .child(section_label("열려 있는 브라우저", palette))
+                .child(section_label(
+                    lang.text("열려 있는 브라우저", "Open browsers"),
+                    palette,
+                ))
                 .child(
                     div()
                         .id("qa-browser-session-list")
@@ -1429,6 +1527,7 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let lang = self.display_lang;
         let focused = self.canvas_focus.is_focused(window);
         let mut canvas = div()
             .id("qa-browser-canvas")
@@ -1448,14 +1547,20 @@ impl QaBrowserPanel {
         let Some(frame) = &self.frame else {
             let label = if self.device.is_some() || self.session.is_some() {
                 if self.frame_error.is_some() {
-                    "화면을 불러오지 못했어요."
+                    lang.text("화면을 불러오지 못했어요.", "Couldn't load the screen.")
                 } else {
-                    "화면을 불러오는 중이에요."
+                    lang.text("화면을 불러오는 중이에요.", "Loading the screen.")
                 }
             } else if self.available == Some(false) {
-                "서버에서 실행할 수 있는 브라우저를 찾지 못했어요."
+                lang.text(
+                    "서버에서 실행할 수 있는 브라우저를 찾지 못했어요.",
+                    "The server found no browser it can run.",
+                )
             } else {
-                "브라우저를 시작하거나 기기를 선택하세요."
+                lang.text(
+                    "브라우저를 시작하거나 기기를 선택하세요.",
+                    "Start a browser or select a device.",
+                )
             };
             if self.device.as_ref().is_some_and(|device| !device.can_touch) {
                 canvas = canvas.on_mouse_down(
@@ -1521,15 +1626,15 @@ impl QaBrowserPanel {
         device: &QaMobileDevice,
         palette: &'static ThemePalette,
     ) -> Stateful<Div> {
+        let lang = self.display_lang;
         let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
-        let reason = self
-            .status
-            .clone()
-            .unwrap_or_else(|| device_touch_blocked_reason(device, self.devices_error.is_some()));
+        let reason = self.status.clone().unwrap_or_else(|| {
+            device_touch_blocked_reason(device, self.devices_error.is_some(), lang)
+        });
         let pill_label = if self.status.is_some() {
-            "입력 차단됨"
+            lang.text("입력 차단됨", "Input blocked")
         } else {
-            "화면 보기 전용"
+            lang.text("화면 보기 전용", "View only")
         };
         div()
             .id("qa-browser-touch-blocked-banner")
@@ -1552,7 +1657,10 @@ impl QaBrowserPanel {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
-                            .child("터치 · 텍스트 입력 비활성화"),
+                            .child(lang.text(
+                                "터치 · 텍스트 입력 비활성화",
+                                "Touch and text input are off",
+                            )),
                     ),
             )
             .child(
@@ -1570,14 +1678,33 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let lang = self.display_lang;
         let (label, error) = if let Some(error) = &self.action_error {
-            ("요청을 처리하지 못했어요.", error)
+            (
+                lang.text("요청을 처리하지 못했어요.", "Couldn't process the request."),
+                error,
+            )
         } else if let Some(error) = &self.frame_error {
-            ("화면을 갱신하지 못했어요.", error)
+            (
+                lang.text("화면을 갱신하지 못했어요.", "Couldn't refresh the screen."),
+                error,
+            )
         } else if let Some(error) = &self.discovery_error {
-            ("브라우저 목록을 불러오지 못했어요.", error)
+            (
+                lang.text(
+                    "브라우저 목록을 불러오지 못했어요.",
+                    "Couldn't load the browser list.",
+                ),
+                error,
+            )
         } else if let Some(error) = &self.devices_error {
-            ("기기 목록을 불러오지 못했어요.", error)
+            (
+                lang.text(
+                    "기기 목록을 불러오지 못했어요.",
+                    "Couldn't load the device list.",
+                ),
+                error,
+            )
         } else {
             return None;
         };
@@ -1601,7 +1728,7 @@ impl QaBrowserPanel {
                         .child(
                             control(
                                 "qa-browser-error-details",
-                                "문제 해결 정보",
+                                lang.text("문제 해결 정보", "Troubleshooting"),
                                 true,
                                 self.error_details_open,
                                 palette,
@@ -1629,14 +1756,27 @@ impl QaBrowserPanel {
     }
 
     fn render_diagnostics(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let lang = self.display_lang;
         let console_errors = self
             .session
             .as_ref()
             .map_or(0, |session| session.console_error_count);
         let tabs = [
-            (DiagnosticsTab::Console, "qa-browser-console", "콘솔"),
-            (DiagnosticsTab::Network, "qa-browser-network", "네트워크"),
-            (DiagnosticsTab::Assert, "qa-browser-assert", "QA 검사"),
+            (
+                DiagnosticsTab::Console,
+                "qa-browser-console",
+                lang.text("콘솔", "Console"),
+            ),
+            (
+                DiagnosticsTab::Network,
+                "qa-browser-network",
+                lang.text("네트워크", "Network"),
+            ),
+            (
+                DiagnosticsTab::Assert,
+                "qa-browser-assert",
+                lang.text("QA 검사", "QA check"),
+            ),
         ]
         .map(|(tab, id, label)| {
             control(id, label, true, self.diagnostics_tab == Some(tab), palette)
@@ -1690,6 +1830,7 @@ impl QaBrowserPanel {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let body = div().w_full().min_w_0().text_size(px(type_scale::XS2));
         if tab == DiagnosticsTab::Assert {
             return body.child(self.render_assertion(palette, cx));
@@ -1698,7 +1839,10 @@ impl QaBrowserPanel {
             return body.child(diagnostic_line(error.clone(), palette, true));
         }
         let Some(diagnostics) = &self.diagnostics else {
-            return body.child(section_label("진단을 불러오는 중이에요.", palette));
+            return body.child(section_label(
+                lang.text("진단을 불러오는 중이에요.", "Loading diagnostics."),
+                palette,
+            ));
         };
         match tab {
             DiagnosticsTab::Console if !diagnostics.console.is_empty() => {
@@ -1712,9 +1856,10 @@ impl QaBrowserPanel {
             }
             DiagnosticsTab::Network if !diagnostics.network_errors.is_empty() => {
                 body.children(diagnostics.network_errors.iter().map(|entry| {
-                    let status = entry
-                        .status
-                        .map_or_else(|| "요청 실패".to_string(), |status| status.to_string());
+                    let status = entry.status.map_or_else(
+                        || lang.text("요청 실패", "Request failed").to_string(),
+                        |status| status.to_string(),
+                    );
                     diagnostic_line(
                         format!("{status} {} {}", entry.url, entry.error_text),
                         palette,
@@ -1722,11 +1867,15 @@ impl QaBrowserPanel {
                     )
                 }))
             }
-            _ => body.child(section_label("표시할 항목이 없어요.", palette)),
+            _ => body.child(section_label(
+                lang.text("표시할 항목이 없어요.", "Nothing to show."),
+                palette,
+            )),
         }
     }
 
     fn render_assertion(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let lang = self.display_lang;
         let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
         let ready = web_avail && self.session.is_some() && self.pending_action.is_none();
         div()
@@ -1744,7 +1893,10 @@ impl QaBrowserPanel {
                         row.child(
                             control(
                                 "qa-browser-run-assertion",
-                                "콘솔 오류와 텍스트 확인",
+                                lang.text(
+                                    "콘솔 오류와 텍스트 확인",
+                                    "Check console errors and text",
+                                ),
                                 ready,
                                 true,
                                 palette,
@@ -1775,6 +1927,7 @@ impl QaBrowserPanel {
 
 impl Render for QaBrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         let web_avail = self.is_capability_available(CapabilityId::QaHeadlessBrowser);
         let mobile_avail = self.is_capability_available(CapabilityId::QaMobileTooling);
         if let Some(slot) = self.client_slot.clone()
@@ -1789,7 +1942,12 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => Ok(execute_web_discover(&c).await),
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self
@@ -1804,7 +1962,12 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => Ok(execute_mobile_discover(&c).await),
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_mobile_discovery == Some(id) {
@@ -1817,7 +1980,12 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => execute_web_start(&c, req).await,
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
@@ -1829,8 +1997,15 @@ impl Render for QaBrowserPanel {
                             let client = client.clone();
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
-                                    Some(c) => execute_web_action(&c, &session_id, action).await,
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    Some(c) => {
+                                        execute_web_action(&c, &session_id, action, lang).await
+                                    }
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
@@ -1843,7 +2018,12 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => Ok(execute_web_poll(&c, &session_id, prev).await),
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_frame.is_some_and(|(p, _)| p == id) {
@@ -1855,8 +2035,15 @@ impl Render for QaBrowserPanel {
                             let client = client.clone();
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
-                                    Some(c) => execute_mobile_boot(&c, platform, &device_id).await,
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    Some(c) => {
+                                        execute_mobile_boot(&c, platform, &device_id, lang).await
+                                    }
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
@@ -1869,9 +2056,14 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => {
-                                        execute_mobile_shutdown(&c, platform, device_id).await
+                                        execute_mobile_shutdown(&c, platform, device_id, lang).await
                                     }
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
@@ -1884,9 +2076,15 @@ impl Render for QaBrowserPanel {
                             self.spawn_browser_update(id, cx, async move {
                                 match client {
                                     Some(c) => {
-                                        execute_mobile_input(&c, platform, &device_id, req).await
+                                        execute_mobile_input(&c, platform, &device_id, req, lang)
+                                            .await
                                     }
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_action.as_ref().is_some_and(|(p, _)| *p == id) {
@@ -1902,7 +2100,12 @@ impl Render for QaBrowserPanel {
                                         Ok(execute_mobile_poll(&c, platform, &device_id, prev)
                                             .await)
                                     }
-                                    None => Err("서버에 연결되지 않았어요.".to_string()),
+                                    None => Err(lang
+                                        .text(
+                                            "서버에 연결되지 않았어요.",
+                                            "Not connected to the server.",
+                                        )
+                                        .to_string()),
                                 }
                             });
                         } else if self.pending_frame.is_some_and(|(p, _)| p == id) {
@@ -1980,9 +2183,15 @@ impl Render for QaBrowserPanel {
                             .flex_shrink_0()
                             .child(div().flex_1().min_w_0().child(self.text.clone()))
                             .child(
-                                control("qa-browser-send-text", "입력", enabled, false, palette)
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(|this, _, _, cx| this.submit_text(cx))),
+                                control(
+                                    "qa-browser-send-text",
+                                    lang.text("입력", "Enter"),
+                                    enabled,
+                                    false,
+                                    palette,
+                                )
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| this.submit_text(cx))),
                             ),
                     )
                 },
@@ -2103,25 +2312,36 @@ fn resolve_inventory_mobile_selection(
     None
 }
 
-fn device_state_badge(device: &QaMobileDevice) -> (&'static str, &'static str, StatusTone) {
+fn device_state_badge(
+    device: &QaMobileDevice,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     if is_device_running(device) {
-        ("●", "실행 중", StatusTone::Done)
+        ("●", lang.text("실행 중", "Running"), StatusTone::Done)
     } else if is_device_booting(device) {
-        ("◐", "부팅 중", StatusTone::Running)
+        ("◐", lang.text("부팅 중", "Booting"), StatusTone::Running)
     } else {
-        ("○", "종료됨", StatusTone::Idle)
+        ("○", lang.text("종료됨", "Off"), StatusTone::Idle)
     }
 }
 
-fn device_capability_label(device: &QaMobileDevice, devices_ok: bool) -> &'static str {
+fn device_capability_label(
+    device: &QaMobileDevice,
+    devices_ok: bool,
+    lang: NaraDisplayLang,
+) -> &'static str {
     if is_device_running(device) && device.can_touch && devices_ok {
-        "터치 가능"
+        lang.text("터치 가능", "Touch available")
     } else {
-        "화면 보기 전용"
+        lang.text("화면 보기 전용", "View only")
     }
 }
 
-fn device_touch_blocked_reason(device: &QaMobileDevice, devices_error: bool) -> String {
+fn device_touch_blocked_reason(
+    device: &QaMobileDevice,
+    devices_error: bool,
+    lang: NaraDisplayLang,
+) -> String {
     if let Some(reason) = device
         .touch_blocked_reason
         .as_deref()
@@ -2131,11 +2351,26 @@ fn device_touch_blocked_reason(device: &QaMobileDevice, devices_error: bool) -> 
         return reason.to_string();
     }
     if devices_error {
-        return DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON.to_string();
+        return lang
+            .text(
+                DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON,
+                DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON_EN,
+            )
+            .to_string();
     }
     match device.platform {
-        desk_protocol::QaPlatform::Ios => DEFAULT_IOS_TOUCH_BLOCKED_REASON.to_string(),
-        desk_protocol::QaPlatform::Android => DEFAULT_DEVICE_TOUCH_BLOCKED_REASON.to_string(),
+        desk_protocol::QaPlatform::Ios => lang
+            .text(
+                DEFAULT_IOS_TOUCH_BLOCKED_REASON,
+                DEFAULT_IOS_TOUCH_BLOCKED_REASON_EN,
+            )
+            .to_string(),
+        desk_protocol::QaPlatform::Android => lang
+            .text(
+                DEFAULT_DEVICE_TOUCH_BLOCKED_REASON,
+                DEFAULT_DEVICE_TOUCH_BLOCKED_REASON_EN,
+            )
+            .to_string(),
     }
 }
 
@@ -2173,6 +2408,7 @@ fn shutdown_control(
     id: impl Into<ElementId>,
     enabled: bool,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Stateful<Div> {
     let (fg, bg, border) = if enabled {
         danger_pill_colors(palette)
@@ -2193,7 +2429,7 @@ fn shutdown_control(
         .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .when(enabled, |button| button.cursor_pointer())
-        .child("끄기")
+        .child(lang.text("끄기", "Turn off"))
 }
 
 fn control(
@@ -2325,17 +2561,35 @@ mod tests {
                 "7224A642-4489-4042-9E66-212682FBA799",
             ]
         );
-        assert_eq!(device_state_badge(&devices[0]).1, "실행 중");
-        assert_eq!(device_capability_label(&devices[0], true), "터치 가능");
-        assert_eq!(device_state_badge(&devices[1]).1, "실행 중");
-        assert_eq!(device_capability_label(&devices[1], true), "화면 보기 전용");
         assert_eq!(
-            device_state_badge(&devices[2]),
+            device_state_badge(&devices[0], NaraDisplayLang::Ko).1,
+            "실행 중"
+        );
+        assert_eq!(
+            device_capability_label(&devices[0], true, NaraDisplayLang::Ko),
+            "터치 가능"
+        );
+        assert_eq!(
+            device_state_badge(&devices[1], NaraDisplayLang::Ko).1,
+            "실행 중"
+        );
+        assert_eq!(
+            device_capability_label(&devices[1], true, NaraDisplayLang::Ko),
+            "화면 보기 전용"
+        );
+        assert_eq!(
+            device_state_badge(&devices[2], NaraDisplayLang::Ko),
             ("◐", "부팅 중", StatusTone::Running)
         );
         assert!(is_device_booting(&devices[2]));
-        assert_eq!(device_state_badge(&devices[3]).1, "종료됨");
-        assert_eq!(device_state_badge(&devices[4]).1, "종료됨");
+        assert_eq!(
+            device_state_badge(&devices[3], NaraDisplayLang::Ko).1,
+            "종료됨"
+        );
+        assert_eq!(
+            device_state_badge(&devices[4], NaraDisplayLang::Ko).1,
+            "종료됨"
+        );
 
         assert_eq!(
             pick_running_mobile_device(&devices, Some("ios"), None).map(|d| d.device_id),
@@ -2453,8 +2707,8 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
             let (danger_fg, danger_bg, _) = danger_pill_colors(palette);
-            let mut enabled = shutdown_control("enabled", true, palette);
-            let mut disabled = shutdown_control("disabled", false, palette);
+            let mut enabled = shutdown_control("enabled", true, palette, NaraDisplayLang::Ko);
+            let mut disabled = shutdown_control("disabled", false, palette, NaraDisplayLang::Ko);
             assert_eq!(enabled.style().background, Some(danger_bg.into()));
             assert_eq!(
                 enabled.style().text.as_ref().and_then(|text| text.color),
@@ -2481,7 +2735,7 @@ mod tests {
             touch_blocked_reason: Some("custom server blocked reason".to_string()),
         };
         assert_eq!(
-            device_touch_blocked_reason(&ios_with_reason, false),
+            device_touch_blocked_reason(&ios_with_reason, false, NaraDisplayLang::Ko),
             "custom server blocked reason"
         );
 
@@ -2490,7 +2744,7 @@ mod tests {
             ..ios_with_reason.clone()
         };
         assert_eq!(
-            device_touch_blocked_reason(&ios_without_reason, false),
+            device_touch_blocked_reason(&ios_without_reason, false, NaraDisplayLang::Ko),
             DEFAULT_IOS_TOUCH_BLOCKED_REASON
         );
 
@@ -2503,11 +2757,11 @@ mod tests {
             touch_blocked_reason: None,
         };
         assert_eq!(
-            device_touch_blocked_reason(&android_unavailable, true),
+            device_touch_blocked_reason(&android_unavailable, true, NaraDisplayLang::Ko),
             DEVICES_UNAVAILABLE_TOUCH_BLOCKED_REASON
         );
         assert_eq!(
-            device_touch_blocked_reason(&android_unavailable, false),
+            device_touch_blocked_reason(&android_unavailable, false, NaraDisplayLang::Ko),
             DEFAULT_DEVICE_TOUCH_BLOCKED_REASON
         );
     }
@@ -2524,8 +2778,14 @@ mod tests {
             can_touch: true,
             touch_blocked_reason: None,
         };
-        assert_eq!(device_state_badge(&ios_ready).1, "실행 중");
-        assert_eq!(device_capability_label(&ios_ready, true), "터치 가능");
+        assert_eq!(
+            device_state_badge(&ios_ready, NaraDisplayLang::Ko).1,
+            "실행 중"
+        );
+        assert_eq!(
+            device_capability_label(&ios_ready, true, NaraDisplayLang::Ko),
+            "터치 가능"
+        );
         assert!(can_shutdown_device(&ios_ready));
         assert_eq!(
             pick_running_mobile_device(std::slice::from_ref(&ios_ready), Some("ios"), None)

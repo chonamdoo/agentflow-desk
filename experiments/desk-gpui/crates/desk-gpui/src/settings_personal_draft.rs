@@ -12,7 +12,24 @@ const REQUEST_FAILED: &str = "초안을 만들지 못했어요. 다시 시도해
 const REQUEST_UNCONFIRMED: &str =
     "초안 결과를 확인하지 못했어요. 초안 만들기를 누르면 같은 요청을 다시 확인해요.";
 const REQUEST_HELP: &str = "초안 만들기를 누르면 여기에 입력한 내용만 AI 모델에 보내요. 1000자까지 쓸 수 있어요. 답장은 발송하지 않아요.";
+const REQUEST_HELP_EN: &str = "When you select Create draft, only what you enter here is sent to the AI model. Up to 1,000 characters. The reply isn't sent.";
 const APPLY_HELP: &str = "이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.";
+const APPLY_HELP_EN: &str = "When you select Apply once, your saved examples and this draft are sent to the AI model. The reply isn't sent. If you edit the draft yourself, the style can't be applied.";
+
+fn request_notice_copy(notice: &'static str, lang: NaraDisplayLang) -> &'static str {
+    match notice {
+        REQUEST_REJECTED => lang.text(
+            REQUEST_REJECTED,
+            "A draft can't be made from this. Check for sensitive content and the length.",
+        ),
+        REQUEST_FAILED => lang.text(REQUEST_FAILED, "Couldn't create the draft. Try again."),
+        REQUEST_UNCONFIRMED => lang.text(
+            REQUEST_UNCONFIRMED,
+            "Couldn't confirm the draft. Select Create draft to check the same request again.",
+        ),
+        other => other,
+    }
+}
 
 #[derive(Clone)]
 struct Version {
@@ -49,17 +66,17 @@ enum Notice {
 }
 
 impl Notice {
-    fn text(self) -> &'static str {
+    fn copy(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::NoExamples => "저장한 예문이 없어요. 예문을 저장한 뒤 적용해 주세요.",
-            Self::ExamplesChanged => "예문이 바뀌어 적용하지 않았어요. 초안을 유지해요.",
-            Self::Unconfirmed => "적용 결과를 확인하지 못했어요. 다시 적용해 주세요.",
-            Self::Expired => "이 초안에는 더 이상 말투를 적용할 수 없어요.",
+            Self::NoExamples => lang.text("저장한 예문이 없어요. 예문을 저장한 뒤 적용해 주세요.", "No saved examples. Save an example, then apply."),
+            Self::ExamplesChanged => lang.text("예문이 바뀌어 적용하지 않았어요. 초안을 유지해요.", "The examples changed, so the style wasn't applied. Your draft is kept."),
+            Self::Unconfirmed => lang.text("적용 결과를 확인하지 못했어요. 다시 적용해 주세요.", "Couldn't confirm the result. Apply it again."),
+            Self::Expired => lang.text("이 초안에는 더 이상 말투를 적용할 수 없어요.", "The style can no longer be applied to this draft."),
             Self::Unverified => {
-                "내용이 그대로인지 확인하지 못해 적용하지 않았어요. 원래 초안을 유지해요."
+                lang.text("내용이 그대로인지 확인하지 못해 적용하지 않았어요. 원래 초안을 유지해요.", "Couldn't confirm that the content stayed the same, so the style wasn't applied. The original draft is kept.")
             }
-            Self::Cancelled => "적용을 취소했어요. 원래 초안을 유지해요.",
-            Self::Failed => "말투를 적용하지 못했어요. 원래 초안을 유지해요.",
+            Self::Cancelled => lang.text("적용을 취소했어요. 원래 초안을 유지해요.", "Canceled. The original draft is kept."),
+            Self::Failed => lang.text("말투를 적용하지 못했어요. 원래 초안을 유지해요.", "Couldn't apply the style. The original draft is kept."),
         }
     }
 
@@ -511,6 +528,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        let lang = self.display_lang;
         self.personal_connection()?;
         self.personal.style.as_ref()?;
         self.personal.draft.edited();
@@ -525,11 +543,15 @@ impl SettingsPane {
         };
         let mut row = render_wrap_row();
         let Some(draft) = &drafting.draft else {
-            let mut card = Self::render_section_card(palette, "개인 답장 작성", Some(REQUEST_HELP));
+            let mut card = Self::render_section_card(
+                palette,
+                lang.text("개인 답장 작성", "Write a personal reply"),
+                Some(lang.text(REQUEST_HELP, REQUEST_HELP_EN)),
+            );
             if !drafting.opened {
                 return Some(card.child(row.child(Self::render_action_button(
                     "personal-draft-start",
-                    "답장 초안 작성",
+                    lang.text("답장 초안 작성", "Write a reply draft"),
                     false,
                     palette,
                     |this, window, cx| {
@@ -540,13 +562,18 @@ impl SettingsPane {
                 ))));
             }
             if drafting.creating {
-                card = card.child(line("초안을 만들고 있어요."));
+                card = card.child(line(
+                    lang.text("초안을 만들고 있어요.", "Creating the draft…"),
+                ));
             } else {
                 card = card.child(self.render_input_box(
                     SettingsInputSpec {
                         id: "personal-draft-request",
                         field: SettingsTextField::PersonalDraftRequest,
-                        placeholder: "답장에 담을 내용을 입력하세요",
+                        placeholder: lang.text(
+                            "답장에 담을 내용을 입력하세요",
+                            "Enter what the reply should say",
+                        ),
                         masked: false,
                     },
                     palette,
@@ -557,7 +584,7 @@ impl SettingsPane {
                 if self.personal.can_create() {
                     row = row.child(Self::render_action_button(
                         "personal-draft-create",
-                        "초안 만들기",
+                        lang.text("초안 만들기", "Create draft"),
                         true,
                         palette,
                         |this, _, cx| this.create_personal_draft(cx),
@@ -567,7 +594,7 @@ impl SettingsPane {
             }
             row = row.child(Self::render_action_button(
                 "personal-draft-close",
-                "작성 닫기",
+                lang.text("작성 닫기", "Close"),
                 false,
                 palette,
                 |this, _, cx| {
@@ -577,36 +604,46 @@ impl SettingsPane {
                 },
                 cx,
             ));
-            return Some(card.child(row).children(drafting.notice.map(line)));
+            return Some(
+                card.child(row).children(
+                    drafting
+                        .notice
+                        .map(|notice| line(request_notice_copy(notice, lang))),
+                ),
+            );
         };
 
         let at = draft.version.clone();
-        let mut card = Self::render_section_card(palette, "개인 답장 초안", Some(APPLY_HELP))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(type_scale::UI))
-                    .text_color(rgb(palette.fg))
-                    .child(SharedString::from(draft.body.clone())),
-            )
-            .child(self.render_input_box(
-                SettingsInputSpec {
-                    id: "personal-draft-body",
-                    field: SettingsTextField::PersonalDraftBody,
-                    placeholder: "개인 답장 초안",
-                    masked: false,
-                },
-                palette,
-                is_focused,
-                caret_visible,
-                cx,
-            ));
+        let mut card = Self::render_section_card(
+            palette,
+            lang.text("개인 답장 초안", "Personal reply draft"),
+            Some(lang.text(APPLY_HELP, APPLY_HELP_EN)),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(type_scale::UI))
+                .text_color(rgb(palette.fg))
+                .child(SharedString::from(draft.body.clone())),
+        )
+        .child(self.render_input_box(
+            SettingsInputSpec {
+                id: "personal-draft-body",
+                field: SettingsTextField::PersonalDraftBody,
+                placeholder: lang.text("개인 답장 초안", "Personal reply draft"),
+                masked: false,
+            },
+            palette,
+            is_focused,
+            caret_visible,
+            cx,
+        ));
         match draft.phase {
             Phase::Ready if self.personal.can_apply() => {
                 row = row.child(Self::render_action_button(
                     "personal-draft-apply",
-                    "이번만 적용",
+                    lang.text("이번만 적용", "Apply once"),
                     true,
                     palette,
                     move |this, _, cx| this.apply_personal_draft(at.clone(), cx),
@@ -616,7 +653,7 @@ impl SettingsPane {
             Phase::Pending => {
                 row = row.child(Self::render_action_button(
                     "personal-draft-cancel",
-                    "적용 취소",
+                    lang.text("적용 취소", "Cancel applying"),
                     false,
                     palette,
                     move |this, _, cx| {
@@ -629,7 +666,7 @@ impl SettingsPane {
             Phase::Applied => {
                 row = row.child(Self::render_action_button(
                     "personal-draft-undo",
-                    "되돌리기",
+                    lang.text("되돌리기", "Undo"),
                     false,
                     palette,
                     move |this, _, cx| {
@@ -643,7 +680,7 @@ impl SettingsPane {
         }
         row = row.child(Self::render_action_button(
             "personal-draft-another",
-            "초안 버리고 새로 작성",
+            lang.text("초안 버리고 새로 작성", "Discard and start over"),
             false,
             palette,
             |this, window, cx| {
@@ -654,9 +691,12 @@ impl SettingsPane {
         ));
         card = card.child(row);
         let status = match draft.phase {
-            Phase::Pending => Some("말투를 적용하고 있어요."),
-            Phase::Applied => Some("이 초안에 말투를 적용했어요."),
-            _ => draft.notice.map(Notice::text),
+            Phase::Pending => Some(lang.text("말투를 적용하고 있어요.", "Applying the style…")),
+            Phase::Applied => Some(lang.text(
+                "이 초안에 말투를 적용했어요.",
+                "Applied your style to this draft.",
+            )),
+            _ => draft.notice.map(|notice| notice.copy(lang)),
         };
         Some(card.children(status.map(line)))
     }

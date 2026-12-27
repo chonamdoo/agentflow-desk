@@ -1,11 +1,13 @@
 pub(crate) mod incident_action;
 
 use crate::theme::dim;
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     render_fill_column, render_mono_caption, render_row_between, render_row_between_tight,
     render_row_title_semibold, render_surface_card_column, render_ui_title_semibold,
     render_wrap_row, render_wrap_row_between, render_wrap_row_tight,
 };
+use desk_ui_kit::lang_format;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -62,24 +64,24 @@ pub enum FactoryIncidentsTab {
 impl FactoryIncidentsTab {
     pub const ALL: [Self; 3] = [Self::Factory, Self::Vision, Self::Incidents];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::Factory => "팩토리 보드",
-            Self::Vision => "비전 문서",
-            Self::Incidents => "장애 접수",
+            Self::Factory => lang.text("팩토리 보드", "Factory board"),
+            Self::Vision => lang.text("비전 문서", "Vision doc"),
+            Self::Incidents => lang.text("장애 접수", "Incidents"),
         }
     }
 
-    pub fn subtitle_ko(self) -> &'static str {
+    pub fn subtitle(self, lang: NaraDisplayLang) -> &'static str {
         match self {
             Self::Factory => {
-                "실행 방식을 고르고 할 일을 추가하거나 자동 개발 진행 상황을 확인합니다."
+                lang.text("실행 방식을 고르고 할 일을 추가하거나 자동 개발 진행 상황을 확인합니다.", "Choose how work runs, add tasks, or check automated development progress.")
             }
             Self::Vision => {
-                "자동 실행의 기준이 되는 목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 마크다운으로 관리합니다."
+                lang.text("자동 실행의 기준이 되는 목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 마크다운으로 관리합니다.", "Manage the goals, users, principles, scope limits, and quality bar that guide automation, in Markdown.")
             }
             Self::Incidents => {
-                "발생한 문제를 초안으로 기록하고 검토·승인·게시 단계를 직접 결정합니다."
+                lang.text("발생한 문제를 초안으로 기록하고 검토·승인·게시 단계를 직접 결정합니다.", "Record problems as drafts and decide on review, approval, and publishing yourself.")
             }
         }
     }
@@ -106,34 +108,67 @@ pub const VISION_STARTER_TEMPLATE: &str = "\
 - `billing/**`
 ";
 
-pub const fn autonomy_mode_label_ko(mode: FactoryAutonomyMode) -> &'static str {
+pub const VISION_STARTER_TEMPLATE_EN: &str = "\
+# Goals
+- Describe the core problem this project solves and its goals.
+
+# Users
+- Describe who uses this feature and in what situations.
+
+# Principles
+- List the design and operating principles every change must follow.
+
+# Out of scope
+- List what automation must not touch at this stage.
+
+# Quality bar
+- List the tests and checks that must pass before work is done.
+
+# Protected paths
+- `auth/**`
+- `billing/**`
+";
+
+pub const fn autonomy_mode_label(mode: FactoryAutonomyMode, lang: NaraDisplayLang) -> &'static str {
     match mode {
-        FactoryAutonomyMode::Manual => "직접 실행",
-        FactoryAutonomyMode::Assisted => "제안 후 승인",
-        FactoryAutonomyMode::SoftwareFactory => "자동 개발 · 사람 머지",
-        FactoryAutonomyMode::DarkFactory => "무인 자동 운영",
+        FactoryAutonomyMode::Manual => lang.text("직접 실행", "Manual"),
+        FactoryAutonomyMode::Assisted => lang.text("제안 후 승인", "Suggest, then approve"),
+        FactoryAutonomyMode::SoftwareFactory => {
+            lang.text("자동 개발 · 사람 머지", "Automated · human merge")
+        }
+        FactoryAutonomyMode::DarkFactory => lang.text("무인 자동 운영", "Fully autonomous"),
     }
 }
 
-pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static str {
+pub const fn autonomy_mode_description(
+    mode: FactoryAutonomyMode,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match mode {
-        FactoryAutonomyMode::Manual => "사용자가 작업을 직접 추가하고 실행할 때만 동작합니다.",
-        FactoryAutonomyMode::Assisted => "할 일을 찾아 제안하면, 사용자가 승인한 뒤 실행합니다.",
+        FactoryAutonomyMode::Manual => lang.text("사용자가 작업을 직접 추가하고 실행할 때만 동작합니다.", "Runs only when you add and start work yourself."),
+        FactoryAutonomyMode::Assisted => lang.text("할 일을 찾아 제안하면, 사용자가 승인한 뒤 실행합니다.", "Finds and suggests work, then runs it after you approve."),
         FactoryAutonomyMode::SoftwareFactory => {
-            "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 머지만 사람이 승인합니다."
+            lang.text("비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 머지만 사람이 승인합니다.", "Builds, verifies, and opens PRs from the vision doc. Only merging needs a person.")
         }
         FactoryAutonomyMode::DarkFactory => {
-            "비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다."
+            lang.text("비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다.", "Repeats everything from discovery to completion once the vision doc and safety checks pass.")
         }
     }
 }
 
 pub const DAILY_BUDGET_LABEL_KO: &str = "일일 예산 (USD)";
+pub const DAILY_BUDGET_LABEL_EN: &str = "Daily budget (USD)";
 pub const DAILY_SPEND_TODAY_PREFIX_KO: &str = "오늘 사용";
+pub const DAILY_SPEND_TODAY_PREFIX_EN: &str = "Spent today";
 pub const DAILY_BUDGET_HELPER_KO: &str = "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요.";
+pub const DAILY_BUDGET_HELPER_EN: &str = "The most the factory can spend on starting new work in a day. When it is exceeded, only new work stops, and it resumes at the next midnight.";
 pub const DAILY_BUDGET_SAVE_BUTTON_KO: &str = "예산 저장";
+pub const DAILY_BUDGET_SAVE_BUTTON_EN: &str = "Save budget";
 pub const DAILY_BUDGET_GATE_HINT_KO: &str = "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요.";
+pub const DAILY_BUDGET_GATE_HINT_EN: &str = "Save a daily budget before turning on a factory mode.";
 pub const DAILY_BUDGET_REQUIRED_ERROR_KO: &str = "일일 예산이 없어 공장 모드를 켤 수 없어요.";
+pub const DAILY_BUDGET_REQUIRED_ERROR_EN: &str =
+    "A factory mode can't be turned on without a daily budget.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DailyBudgetInputState {
@@ -172,17 +207,19 @@ pub fn format_daily_budget_input(budget_usd: Option<f64>) -> String {
     }
 }
 
-pub fn format_daily_spend_summary_ko(
+pub fn format_daily_spend_summary(
     spend_today_usd: Option<f64>,
     daily_budget_usd: Option<f64>,
+    lang: NaraDisplayLang,
 ) -> Option<String> {
+    let prefix = lang.text(DAILY_SPEND_TODAY_PREFIX_KO, DAILY_SPEND_TODAY_PREFIX_EN);
     let spend = spend_today_usd
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| if v == 0.0 { 0.0 } else { v })?;
     let budget = daily_budget_usd.filter(|&v| is_valid_daily_budget_usd(v));
     Some(match budget {
-        Some(limit) => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2} / ${limit:.2}"),
-        None => format!("{DAILY_SPEND_TODAY_PREFIX_KO} ${spend:.2}"),
+        Some(limit) => format!("{prefix} ${spend:.2} / ${limit:.2}"),
+        None => format!("{prefix} ${spend:.2}"),
     })
 }
 
@@ -500,16 +537,27 @@ pub fn build_autonomy_payload_with_learn_from_reviews(
     )
 }
 
-pub fn factory_fix_attempts_badge(item: &FactoryItemRecord) -> Option<(String, StatusTone)> {
+pub fn factory_fix_attempts_badge(
+    item: &FactoryItemRecord,
+    lang: NaraDisplayLang,
+) -> Option<(String, StatusTone)> {
     let attempts = item.fix_attempts();
     if attempts == 0 {
         return None;
     }
     let max = item.max_fix_attempts();
     let label = match max {
-        Some(limit) if attempts > limit => format!("수정 {attempts}회 (상한 {limit}회)"),
-        Some(limit) => format!("수정 {attempts}/{limit}회"),
-        None => format!("수정 {attempts}회"),
+        Some(limit) if attempts > limit => lang_format!(
+            lang,
+            "수정 {attempts}회 (상한 {limit}회)",
+            "{attempts} fixes (limit {limit})"
+        ),
+        Some(limit) => lang_format!(
+            lang,
+            "수정 {attempts}/{limit}회",
+            "{attempts}/{limit} fixes"
+        ),
+        None => lang_format!(lang, "수정 {attempts}회", "{attempts} fixes"),
     };
     let tone = match item.stage.as_str() {
         "held" => StatusTone::Needs,
@@ -519,100 +567,129 @@ pub fn factory_fix_attempts_badge(item: &FactoryItemRecord) -> Option<(String, S
     Some((label, tone))
 }
 
-pub fn factory_spec_approval_badge(item: &FactoryItemRecord) -> Option<(&'static str, StatusTone)> {
+pub fn factory_spec_approval_badge(
+    item: &FactoryItemRecord,
+    lang: NaraDisplayLang,
+) -> Option<(&'static str, StatusTone)> {
     let state = item
         .item
         .get("specApproval")
         .and_then(|s| s.get("state"))
         .and_then(Value::as_str)?;
     match state {
-        "pending" if item.stage == "building" => Some(("계획 승인 대기", StatusTone::Needs)),
-        "changes_requested" => Some(("계획 수정 요청", StatusTone::Failed)),
-        "approved" => Some(("계획 승인됨", StatusTone::Done)),
+        "pending" if item.stage == "building" => Some((
+            lang.text("계획 승인 대기", "Plan awaiting approval"),
+            StatusTone::Needs,
+        )),
+        "changes_requested" => Some((
+            lang.text("계획 수정 요청", "Plan changes requested"),
+            StatusTone::Failed,
+        )),
+        "approved" => Some((lang.text("계획 승인됨", "Plan approved"), StatusTone::Done)),
         _ => None,
     }
 }
 
-pub fn post_merge_result_badge(result: PostMergeResult) -> (&'static str, StatusTone) {
+pub fn post_merge_result_badge(
+    result: PostMergeResult,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
     match result {
-        PostMergeResult::Watching => ("감시 중", StatusTone::Running),
-        PostMergeResult::Passed => ("통과", StatusTone::Done),
-        PostMergeResult::Failed => ("실패", StatusTone::Failed),
-        PostMergeResult::Unknown => ("확인 못 함", StatusTone::Needs),
+        PostMergeResult::Watching => (lang.text("감시 중", "Watching"), StatusTone::Running),
+        PostMergeResult::Passed => (lang.text("통과", "Passed"), StatusTone::Done),
+        PostMergeResult::Failed => (lang.text("실패", "Failed"), StatusTone::Failed),
+        PostMergeResult::Unknown => (lang.text("확인 못 함", "Not confirmed"), StatusTone::Needs),
     }
 }
 
-pub fn post_merge_signal_label_ko(source: PostMergeSignalSource) -> &'static str {
+pub fn post_merge_signal_label(
+    source: PostMergeSignalSource,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match source {
         PostMergeSignalSource::Ci => "CI",
-        PostMergeSignalSource::Deployment => "배포",
-        PostMergeSignalSource::Health => "서비스 응답",
-        PostMergeSignalSource::Unknown => "확인 못 함",
+        PostMergeSignalSource::Deployment => lang.text("배포", "Deployment"),
+        PostMergeSignalSource::Health => lang.text("서비스 응답", "Service response"),
+        PostMergeSignalSource::Unknown => lang.text("확인 못 함", "Not confirmed"),
     }
 }
 
-pub fn post_merge_revert_check_label_ko(check: PostMergeRevertCheck) -> &'static str {
+pub fn post_merge_revert_check_label(
+    check: PostMergeRevertCheck,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match check {
-        PostMergeRevertCheck::Exact => "이 병합을 그대로 되돌리는 내용입니다",
-        PostMergeRevertCheck::Pending => "비교 확인 중",
-        PostMergeRevertCheck::Different => "이 병합만 되돌리는 내용과 다릅니다",
-        PostMergeRevertCheck::Conflict => "기본 브랜치와 충돌",
-        PostMergeRevertCheck::Unknown => "확인 못 함",
+        PostMergeRevertCheck::Exact => lang.text(
+            "이 병합을 그대로 되돌리는 내용입니다",
+            "Reverts exactly this merge",
+        ),
+        PostMergeRevertCheck::Pending => lang.text("비교 확인 중", "Comparing"),
+        PostMergeRevertCheck::Different => lang.text(
+            "이 병합만 되돌리는 내용과 다릅니다",
+            "Differs from a plain revert of this merge",
+        ),
+        PostMergeRevertCheck::Conflict => {
+            lang.text("기본 브랜치와 충돌", "Conflicts with the base branch")
+        }
+        PostMergeRevertCheck::Unknown => lang.text("확인 못 함", "Not confirmed"),
     }
 }
 
-pub fn post_merge_human_reason_ko(reason: PostMergeHumanReason) -> &'static str {
+pub fn post_merge_human_reason(
+    reason: PostMergeHumanReason,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match reason {
         PostMergeHumanReason::RepoChanged => {
-            "프로젝트의 GitHub 저장소가 바뀌어 이 병합은 더 확인하지 않습니다."
+            lang.text("프로젝트의 GitHub 저장소가 바뀌어 이 병합은 더 확인하지 않습니다.", "The project's GitHub repository changed, so this merge is no longer checked.")
         }
         PostMergeHumanReason::PreviousNotGreen => {
-            "되돌리기 PR을 만들지 않았습니다. 바로 전 커밋이 통과였는지 확인되지 않았습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. 바로 전 커밋이 통과였는지 확인되지 않았습니다.", "No revert PR was created. The previous commit could not be confirmed as passing.")
         }
         PostMergeHumanReason::LaterMerge => {
-            "되돌리기 PR을 만들지 않았습니다. 이 병합 뒤 다른 커밋이 들어왔거나 없다고 확인하지 못했습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. 이 병합 뒤 다른 커밋이 들어왔거나 없다고 확인하지 못했습니다.", "No revert PR was created. Other commits landed after this merge, or it could not be ruled out.")
         }
         PostMergeHumanReason::MigrationChanged => {
-            "되돌리기 PR을 만들지 않았습니다. DB 마이그레이션을 바꿨거나 안 바꿨다고 확인하지 못했습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. DB 마이그레이션을 바꿨거나 안 바꿨다고 확인하지 못했습니다.", "No revert PR was created. The merge changed a DB migration, or it could not be ruled out.")
         }
         PostMergeHumanReason::ProtectedPath => {
-            "되돌리기 PR을 만들지 않았습니다. 보호 경로를 바꿨거나 안 바꿨다고 확인하지 못했습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. 보호 경로를 바꿨거나 안 바꿨다고 확인하지 못했습니다.", "No revert PR was created. The merge changed a protected path, or it could not be ruled out.")
         }
         PostMergeHumanReason::IsRevert => {
-            "되돌리기 PR을 만들지 않았습니다. 이 병합이 이미 되돌리기이거나 아니라고 확인하지 못했습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. 이 병합이 이미 되돌리기이거나 아니라고 확인하지 못했습니다.", "No revert PR was created. This merge is already a revert, or it could not be ruled out.")
         }
         PostMergeHumanReason::MultiCommitRebase => {
-            "되돌리기 PR을 만들지 않았습니다. 여러 커밋을 옮긴 rebase 병합일 수 있습니다."
+            lang.text("되돌리기 PR을 만들지 않았습니다. 여러 커밋을 옮긴 rebase 병합일 수 있습니다.", "No revert PR was created. This may be a rebase merge that moved several commits.")
         }
         PostMergeHumanReason::GhUnavailable => {
-            "되돌리기 PR을 만들지 못했습니다. GitHub CLI(gh)가 없거나 되돌리기 명령을 지원하지 않습니다."
+            lang.text("되돌리기 PR을 만들지 못했습니다. GitHub CLI(gh)가 없거나 되돌리기 명령을 지원하지 않습니다.", "The revert PR could not be created. GitHub CLI (gh) is missing or does not support the revert command.")
         }
         PostMergeHumanReason::GhPermission => {
-            "되돌리기 PR을 만들지 못했습니다. gh 로그인과 저장소 쓰기 권한을 확인하세요."
+            lang.text("되돌리기 PR을 만들지 못했습니다. gh 로그인과 저장소 쓰기 권한을 확인하세요.", "The revert PR could not be created. Check your gh sign-in and repository write permission.")
         }
         PostMergeHumanReason::Conflict => {
-            "되돌리기 PR을 만들지 못했습니다. 되돌리면 충돌이 납니다."
+            lang.text("되돌리기 PR을 만들지 못했습니다. 되돌리면 충돌이 납니다.", "The revert PR could not be created. Reverting causes a conflict.")
         }
         PostMergeHumanReason::CreateFailed => {
-            "되돌리기 PR이 만들어졌는지 확인하지 못했습니다. GitHub에서 직접 확인하세요."
+            lang.text("되돌리기 PR이 만들어졌는지 확인하지 못했습니다. GitHub에서 직접 확인하세요.", "Could not confirm whether the revert PR was created. Check GitHub directly.")
         }
         PostMergeHumanReason::RevertClosed => {
-            "되돌리기 PR이 닫혔습니다. 다시 열면 이어서 확인합니다."
+            lang.text("되돌리기 PR이 닫혔습니다. 다시 열면 이어서 확인합니다.", "The revert PR was closed. Reopen it to continue checking.")
         }
-        PostMergeHumanReason::Unknown => "확인 못 함",
+        PostMergeHumanReason::Unknown => lang.text("확인 못 함", "Not confirmed"),
     }
 }
 
-pub fn factory_paused_reason_ko(reason: &str) -> String {
+pub fn factory_paused_reason(reason: &str, lang: NaraDisplayLang) -> String {
     match reason.trim() {
         "regression" => {
-            "병합 뒤 실패가 확인돼 공장을 멈췄어요. 원인과 되돌리기 PR을 확인한 뒤 다시 시작하세요."
+            lang.text("병합 뒤 실패가 확인돼 공장을 멈췄어요. 원인과 되돌리기 PR을 확인한 뒤 다시 시작하세요.", "A failure was confirmed after a merge, so the factory stopped. Check the cause and the revert PR, then resume.")
                 .to_string()
         }
-        "daily_budget" => "하루 예산을 다 써서 공장을 멈췄어요.".to_string(),
-        "daily_budget_required" => "하루 예산이 설정되지 않아 공장을 멈췄어요.".to_string(),
-        "failures" => "연속으로 실패해 공장을 멈췄어요.".to_string(),
-        _ => "일시정지 사유: 확인 못 함".to_string(),
+        "daily_budget" => lang.text("하루 예산을 다 써서 공장을 멈췄어요.", "The factory stopped because today's budget is used up.").to_string(),
+        "daily_budget_required" => lang.text("하루 예산이 설정되지 않아 공장을 멈췄어요.", "The factory stopped because no daily budget is set.").to_string(),
+        "failures" => lang.text("연속으로 실패해 공장을 멈췄어요.", "The factory stopped after repeated failures.").to_string(),
+        _ => lang.text("일시정지 사유: 확인 못 함", "Pause reason: not confirmed").to_string(),
     }
 }
 
@@ -623,10 +700,15 @@ pub fn post_merge_safe_url(raw: &str) -> Option<String> {
     crate::evidence_decision_card::is_safe_evidence_link_url(raw).then(|| raw.to_string())
 }
 
-pub fn post_merge_migration_paths_label_ko(paths: Option<&[String]>) -> String {
+pub fn post_merge_migration_paths_label(paths: Option<&[String]>, lang: NaraDisplayLang) -> String {
     match paths {
-        None => "미지정 · 저장소에서 확인".to_string(),
-        Some([]) => "없음".to_string(),
+        None => lang
+            .text(
+                "미지정 · 저장소에서 확인",
+                "Not set · checked from the repository",
+            )
+            .to_string(),
+        Some([]) => lang.text("없음", "None").to_string(),
         Some(list) => list.join(", "),
     }
 }
@@ -655,6 +737,7 @@ pub struct FactoryDigestSummary {
 
 pub fn summarize_factory_digest(
     record: &desk_protocol::FactoryDigestRecord,
+    lang: NaraDisplayLang,
 ) -> FactoryDigestSummary {
     let shipped = record
         .digest
@@ -683,11 +766,17 @@ pub fn summarize_factory_digest(
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(shipped_count + waiting_count + rejected_count);
-    let summary_text = format!(
-        "완료 {shipped_count}건 · 진행·대기 {waiting_count}건 · 제외·실패 {rejected_count}건 (전체 {total_items}건)"
+    let summary_text = lang_format!(
+        lang,
+        "완료 {shipped_count}건 · 진행·대기 {waiting_count}건 · 제외·실패 {rejected_count}건 (전체 {total_items}건)",
+        "Done {shipped_count} · In progress or waiting {waiting_count} · Excluded or failed {rejected_count} (total {total_items})"
     );
     let mut highlights = Vec::new();
-    for (prefix, group) in [("완료", shipped), ("진행", waiting), ("제외", rejected)] {
+    for (prefix, group) in [
+        (lang.text("완료", "Done"), shipped),
+        (lang.text("진행", "In progress"), waiting),
+        (lang.text("제외", "Excluded"), rejected),
+    ] {
         for entry in group {
             if highlights.len() >= 3 {
                 break;
@@ -710,7 +799,7 @@ pub fn summarize_factory_digest(
             .digest
             .get("day")
             .and_then(Value::as_str)
-            .unwrap_or("날짜 없음")
+            .unwrap_or(lang.text("날짜 없음", "No date"))
             .to_string()
     } else {
         record.day.clone()
@@ -760,25 +849,31 @@ pub enum FactoryConflictKind {
 }
 
 impl FactoryConflictKind {
-    pub const fn title_ko(self) -> &'static str {
+    pub const fn title(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::VisionRequired => "비전 문서 필요",
-            Self::DailyBudgetRequired => "일일 예산 필요",
-            Self::AutoMergeUnavailable | Self::DrainUnavailable => "지원하지 않는 설정",
-            Self::FactoryDisabled => "공장 기능 꺼짐",
-            Self::FactoryLoopNotActive | Self::NotDarkFactoryMode => "실행 방식 조건 미충족",
-            Self::HostBootHold | Self::GlobalKillSwitchActive | Self::ProjectKillSwitchActive => {
-                "안전 중지 상태"
+            Self::VisionRequired => lang.text("비전 문서 필요", "Vision doc required"),
+            Self::DailyBudgetRequired => lang.text("일일 예산 필요", "Daily budget required"),
+            Self::AutoMergeUnavailable | Self::DrainUnavailable => {
+                lang.text("지원하지 않는 설정", "Unsupported setting")
             }
-            Self::RevisionConflict => "동시 변경 충돌",
-            Self::DuplicateItem => "중복 항목",
-            Self::NoOpenPr => "열린 PR 없음",
-            Self::LiveRunActive => "실행 진행 중",
-            Self::UnconfirmedBuildRun => "실행 상태 확인 중",
-            Self::TerminalItem => "종료된 항목",
-            Self::ResumeRequired => "재개 확인 필요",
-            Self::SpecChanged => "계획 버전 변경",
-            Self::InvalidTransition | Self::SpecNotPending | Self::Other => "요청 상태 충돌",
+            Self::FactoryDisabled => lang.text("공장 기능 꺼짐", "Factory is off"),
+            Self::FactoryLoopNotActive | Self::NotDarkFactoryMode => {
+                lang.text("실행 방식 조건 미충족", "Run mode requirement not met")
+            }
+            Self::HostBootHold | Self::GlobalKillSwitchActive | Self::ProjectKillSwitchActive => {
+                lang.text("안전 중지 상태", "Safety stop")
+            }
+            Self::RevisionConflict => lang.text("동시 변경 충돌", "Conflicting change"),
+            Self::DuplicateItem => lang.text("중복 항목", "Duplicate item"),
+            Self::NoOpenPr => lang.text("열린 PR 없음", "No open PR"),
+            Self::LiveRunActive => lang.text("실행 진행 중", "Run in progress"),
+            Self::UnconfirmedBuildRun => lang.text("실행 상태 확인 중", "Checking run status"),
+            Self::TerminalItem => lang.text("종료된 항목", "Finished item"),
+            Self::ResumeRequired => lang.text("재개 확인 필요", "Resume required"),
+            Self::SpecChanged => lang.text("계획 버전 변경", "Plan version changed"),
+            Self::InvalidTransition | Self::SpecNotPending | Self::Other => {
+                lang.text("요청 상태 충돌", "Request conflicts with the current state")
+            }
         }
     }
 
@@ -804,62 +899,65 @@ pub struct FactoryBannerError {
     pub message: String,
 }
 
-fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictKind, String) {
+fn classify_409_conflict_code(
+    code: &str,
+    lang: NaraDisplayLang,
+) -> (FactoryErrorKind, FactoryConflictKind, String) {
     match code {
         "vision_required" => (
             FactoryErrorKind::VisionRequired,
             FactoryConflictKind::VisionRequired,
-            "자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.".to_string(),
+            lang.text("자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.", "Write and save a vision doc before turning on automation.").to_string(),
         ),
         "daily_budget_required" => (
             FactoryErrorKind::General,
             FactoryConflictKind::DailyBudgetRequired,
-            DAILY_BUDGET_REQUIRED_ERROR_KO.to_string(),
+            lang.text(DAILY_BUDGET_REQUIRED_ERROR_KO, DAILY_BUDGET_REQUIRED_ERROR_EN).to_string(),
         ),
         "auto_merge_unavailable" => (
             FactoryErrorKind::General,
             FactoryConflictKind::AutoMergeUnavailable,
-            "이 공장에서는 자동 머지 기능을 사용할 수 없어요.".to_string(),
+            lang.text("이 공장에서는 자동 머지 기능을 사용할 수 없어요.", "This factory can't use auto-merge.").to_string(),
         ),
         "drain_unavailable" => (
             FactoryErrorKind::General,
             FactoryConflictKind::DrainUnavailable,
-            "진행 중인 작업만 마무리하는 중지 방식은 지원하지 않아요. 즉시 중지를 사용해 주세요."
+            lang.text("진행 중인 작업만 마무리하는 중지 방식은 지원하지 않아요. 즉시 중지를 사용해 주세요.", "Stopping after current work finishes is not supported. Use Stop now instead.")
                 .to_string(),
         ),
         "factory_disabled" => (
             FactoryErrorKind::General,
             FactoryConflictKind::FactoryDisabled,
-            "전역 설정에서 자동 개발 공장이 꺼져 있어요. 설정에서 공장 기능을 먼저 켜 주세요."
+            lang.text("전역 설정에서 자동 개발 공장이 꺼져 있어요. 설정에서 공장 기능을 먼저 켜 주세요.", "The automated factory is off in global settings. Turn it on in Settings first.")
                 .to_string(),
         ),
         "factory_loop_not_active" => (
             FactoryErrorKind::General,
             FactoryConflictKind::FactoryLoopNotActive,
-            "실행 방식이 자동 개발 또는 무인 자동 운영일 때만 점검을 실행할 수 있어요."
+            lang.text("실행 방식이 자동 개발 또는 무인 자동 운영일 때만 점검을 실행할 수 있어요.", "Checks can run only in the Automated or Fully autonomous mode.")
                 .to_string(),
         ),
         "not_dark_factory_mode" => (
             FactoryErrorKind::General,
             FactoryConflictKind::NotDarkFactoryMode,
-            "할 일 찾기는 무인 자동 운영 모드에서만 실행할 수 있어요.".to_string(),
+            lang.text("할 일 찾기는 무인 자동 운영 모드에서만 실행할 수 있어요.", "Finding work runs only in the Fully autonomous mode.").to_string(),
         ),
         "host_boot_hold" => (
             FactoryErrorKind::General,
             FactoryConflictKind::HostBootHold,
-            "호스트가 안전 대기 상태여서 새 작업을 시작할 수 없어요. 호스트를 먼저 재개해 주세요."
+            lang.text("호스트가 안전 대기 상태여서 새 작업을 시작할 수 없어요. 호스트를 먼저 재개해 주세요.", "The host is in safe hold, so new work can't start. Resume the host first.")
                 .to_string(),
         ),
         "factory_global_kill_switch_active" => (
             FactoryErrorKind::General,
             FactoryConflictKind::GlobalKillSwitchActive,
-            "전체 공장 긴급 중지가 켜져 있어요. 전체 긴급 중지를 먼저 해제한 뒤 다시 시도해 주세요."
+            lang.text("전체 공장 긴급 중지가 켜져 있어요. 전체 긴급 중지를 먼저 해제한 뒤 다시 시도해 주세요.", "The emergency stop for all factories is on. Turn it off and try again.")
                 .to_string(),
         ),
         "project_kill_switch_active" => (
             FactoryErrorKind::General,
             FactoryConflictKind::ProjectKillSwitchActive,
-            "이 프로젝트의 긴급 중지가 켜져 있어요. 프로젝트 공장을 먼저 재개해 주세요."
+            lang.text("이 프로젝트의 긴급 중지가 켜져 있어요. 프로젝트 공장을 먼저 재개해 주세요.", "This project's emergency stop is on. Resume the project factory first.")
                 .to_string(),
         ),
         "factory_revision_required"
@@ -870,63 +968,63 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
         | "revision_conflict" => (
             FactoryErrorKind::General,
             FactoryConflictKind::RevisionConflict,
-            "다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요."
+            lang.text("다른 변경이 먼저 반영되어 요청을 처리하지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.", "Another change was applied first, so the request was not processed. Refresh and try again.")
                 .to_string(),
         ),
         "factory_item_work_key_exists" | "factory_item_origin_exists" | "factory_item_exists" => (
             FactoryErrorKind::General,
             FactoryConflictKind::DuplicateItem,
-            "같은 이슈나 작업 키를 가진 항목이 이미 목록에 있어요.".to_string(),
+            lang.text("같은 이슈나 작업 키를 가진 항목이 이미 목록에 있어요.", "An item with the same issue or work key is already in the list.").to_string(),
         ),
         "no_open_pr" => (
             FactoryErrorKind::General,
             FactoryConflictKind::NoOpenPr,
-            "열린 PR이 없어 다시 검토할 수 없어요. 다시 구현을 실행해 주세요.".to_string(),
+            lang.text("열린 PR이 없어 다시 검토할 수 없어요. 다시 구현을 실행해 주세요.", "There is no open PR to review again. Run the build again.").to_string(),
         ),
         "live_run_active" => (
             FactoryErrorKind::General,
             FactoryConflictKind::LiveRunActive,
-            "작업 실행이 아직 진행 중이어서 다시 시도할 수 없어요. 실행이 끝난 뒤 다시 시도해 주세요."
+            lang.text("작업 실행이 아직 진행 중이어서 다시 시도할 수 없어요. 실행이 끝난 뒤 다시 시도해 주세요.", "The work is still running, so it can't be retried. Try again after it finishes.")
                 .to_string(),
         ),
         "unconfirmed_build_run" => (
             FactoryErrorKind::General,
             FactoryConflictKind::UnconfirmedBuildRun,
-            "실행 상태를 확인하는 중이어서 아직 다시 시도할 수 없어요. 새로고침한 뒤 다시 시도해 주세요."
+            lang.text("실행 상태를 확인하는 중이어서 아직 다시 시도할 수 없어요. 새로고침한 뒤 다시 시도해 주세요.", "The run status is still being checked, so it can't be retried yet. Refresh and try again.")
                 .to_string(),
         ),
         "terminal_factory_item" => (
             FactoryErrorKind::General,
             FactoryConflictKind::TerminalItem,
-            "이미 완료되거나 제외된 항목은 다시 시도할 수 없어요.".to_string(),
+            lang.text("이미 완료되거나 제외된 항목은 다시 시도할 수 없어요.", "A finished or excluded item can't be retried.").to_string(),
         ),
         "resume_required" => (
             FactoryErrorKind::General,
             FactoryConflictKind::ResumeRequired,
-            "중단 후 사람 확인이 필요한 항목이에요. 먼저 공장을 재개해 주세요.".to_string(),
+            lang.text("중단 후 사람 확인이 필요한 항목이에요. 먼저 공장을 재개해 주세요.", "This item was stopped and needs a person to check it. Resume the factory first.").to_string(),
         ),
         "invalid_factory_transition" => (
             FactoryErrorKind::General,
             FactoryConflictKind::InvalidTransition,
-            "현재 항목 상태에서는 요청한 작업을 실행할 수 없어요. 목록을 새로고침한 뒤 상태를 확인해 주세요."
+            lang.text("현재 항목 상태에서는 요청한 작업을 실행할 수 없어요. 목록을 새로고침한 뒤 상태를 확인해 주세요.", "This action isn't available in the item's current state. Refresh the list and check the state.")
                 .to_string(),
         ),
         "spec_changed" => (
             FactoryErrorKind::General,
             FactoryConflictKind::SpecChanged,
-            "보고 있던 사이에 작업 계획이 바뀌어 요청을 처리하지 못했어요. 최신 계획을 불러온 뒤 다시 확인해 주세요."
+            lang.text("보고 있던 사이에 작업 계획이 바뀌어 요청을 처리하지 못했어요. 최신 계획을 불러온 뒤 다시 확인해 주세요.", "The work plan changed while you were viewing it, so the request was not processed. Load the latest plan and check again.")
                 .to_string(),
         ),
         "spec_not_pending" => (
             FactoryErrorKind::General,
             FactoryConflictKind::SpecNotPending,
-            "승인 대기 중인 구현 계획이 없어 처리할 수 없어요. 새로고침한 뒤 확인해 주세요."
+            lang.text("승인 대기 중인 구현 계획이 없어 처리할 수 없어요. 새로고침한 뒤 확인해 주세요.", "There is no build plan awaiting approval. Refresh and check.")
                 .to_string(),
         ),
         _ => (
             FactoryErrorKind::General,
             FactoryConflictKind::Other,
-            "현재 상태와 충돌해 요청을 처리하지 못했습니다. 상태를 확인하고 새로고침한 뒤 다시 시도해 주세요."
+            lang.text("현재 상태와 충돌해 요청을 처리하지 못했습니다. 상태를 확인하고 새로고침한 뒤 다시 시도해 주세요.", "The request conflicts with the current state. Check the state, refresh, and try again.")
                 .to_string(),
         ),
     }
@@ -952,7 +1050,7 @@ fn extract_inline_409_code(lower: &str) -> Option<&str> {
 }
 
 /// Parses raw HTTP/JSON or transport error strings into plain Korean guidance.
-pub fn format_factory_error(raw: &str) -> FactoryBannerError {
+pub fn format_factory_error(raw: &str, lang: NaraDisplayLang) -> FactoryBannerError {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     let parsed_code = trimmed
@@ -974,7 +1072,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
                 || lower.starts_with("vision_required")
                 || lower.contains("vision.md")))
     {
-        let (kind, conflict, message) = classify_409_conflict_code("vision_required");
+        let (kind, conflict, message) = classify_409_conflict_code("vision_required", lang);
         return FactoryBannerError {
             kind,
             conflict: Some(conflict),
@@ -990,7 +1088,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
                     || lower.contains(" daily_budget_required")
                     || lower.starts_with("daily_budget_required"))))
     {
-        let (kind, conflict, message) = classify_409_conflict_code("daily_budget_required");
+        let (kind, conflict, message) = classify_409_conflict_code("daily_budget_required", lang);
         return FactoryBannerError {
             kind,
             conflict: Some(conflict),
@@ -1005,11 +1103,11 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
 
     if let Some(code) = effective_409_code {
         let is_known_409_code = !matches!(
-            classify_409_conflict_code(code).1,
+            classify_409_conflict_code(code, lang).1,
             FactoryConflictKind::Other
         );
         if is_known_409_code || lower.contains("http error 409") || lower.starts_with("409 ") {
-            let (kind, conflict, message) = classify_409_conflict_code(code);
+            let (kind, conflict, message) = classify_409_conflict_code(code, lang);
             return FactoryBannerError {
                 kind,
                 conflict: Some(conflict),
@@ -1019,7 +1117,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     }
 
     if lower.contains("http error 409") {
-        let (kind, conflict, message) = classify_409_conflict_code("");
+        let (kind, conflict, message) = classify_409_conflict_code("", lang);
         return FactoryBannerError {
             kind,
             conflict: Some(conflict),
@@ -1035,7 +1133,11 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
             conflict: None,
-            message: "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요."
+            message: lang
+                .text(
+                    "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요.",
+                    "The selected project or work item was not found. Refresh and check.",
+                )
                 .to_string(),
         };
     }
@@ -1047,7 +1149,11 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
             conflict: None,
-            message: "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요."
+            message: lang
+                .text(
+                    "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요.",
+                    "You don't have permission for this request. Check your connection.",
+                )
                 .to_string(),
         };
     }
@@ -1067,7 +1173,11 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
             conflict: None,
-            message: "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요."
+            message: lang
+                .text(
+                    "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요.",
+                    "The input could not be processed. Check the required fields and try again.",
+                )
                 .to_string(),
         };
     }
@@ -1080,7 +1190,12 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
             conflict: None,
-            message: "서버에서 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
+            message: lang
+                .text(
+                    "서버에서 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.",
+                    "The server could not process the request. Try again shortly.",
+                )
+                .to_string(),
         };
     }
 
@@ -1100,7 +1215,7 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
             kind: FactoryErrorKind::General,
             conflict: None,
             message:
-                "로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요."
+                lang.text("로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.", "Couldn't connect to the local server. Check that it is running and try again.")
                     .to_string(),
         };
     }
@@ -1133,31 +1248,54 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     FactoryBannerError {
         kind: FactoryErrorKind::General,
         conflict: None,
-        message: "요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.".to_string(),
+        message: lang
+            .text(
+                "요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.",
+                "The request could not be processed. Try again shortly.",
+            )
+            .to_string(),
     }
 }
 
-pub fn merge_vision_starter_template(existing: &str) -> (String, usize) {
+pub fn merge_vision_starter_template(existing: &str, lang: NaraDisplayLang) -> (String, usize) {
     if existing.trim().is_empty() {
-        return (VISION_STARTER_TEMPLATE.to_string(), 5);
+        return (
+            lang.text(VISION_STARTER_TEMPLATE, VISION_STARTER_TEMPLATE_EN)
+                .to_string(),
+            5,
+        );
     }
     let summary = analyze_vision_markdown(existing);
     let mut missing = Vec::new();
     if !summary.has_goals {
-        missing.push("# 목표\n- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.");
+        missing.push(lang.text(
+            "# 목표\n- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.",
+            "# Goals\n- Describe the core problem this project solves and its goals.",
+        ));
     }
     if !summary.has_users {
-        missing
-            .push("# 대상 사용자\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.");
+        missing.push(lang.text(
+            "# 대상 사용자\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.",
+            "# Users\n- Describe who uses this feature and in what situations.",
+        ));
     }
     if !summary.has_principles {
-        missing.push("# 원칙\n- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.");
+        missing.push(lang.text(
+            "# 원칙\n- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.",
+            "# Principles\n- List the design and operating principles every change must follow.",
+        ));
     }
     if !summary.has_out_of_scope {
-        missing.push("# 제외 범위\n- 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.");
+        missing.push(lang.text(
+            "# 제외 범위\n- 이번 단계에서 자동으로 건드리지 않을 범위를 적습니다.",
+            "# Out of scope\n- List what automation must not touch at this stage.",
+        ));
     }
     if !summary.has_quality_bar {
-        missing.push("# 품질 기준\n- 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.");
+        missing.push(lang.text(
+            "# 품질 기준\n- 완료 전 반드시 통과해야 할 테스트와 검증 기준을 적습니다.",
+            "# Quality bar\n- List the tests and checks that must pass before work is done.",
+        ));
     }
     if missing.is_empty() {
         return (existing.to_string(), 0);
@@ -1699,8 +1837,11 @@ enum ReloadKind {
 
 const VISION_ROOM: usize = crate::composer::DEFAULT_COMPOSER_MAX_BYTES;
 const VISION_TOO_LONG: &str = "비전 문서가 이 화면에 다 들어가지 않습니다(최대 256KB). 저장하면 뒷부분이 사라져 저장하지 않았습니다. 문서 파일을 직접 고쳐 주세요.";
+const VISION_TOO_LONG_EN: &str = "The vision doc doesn't fit on this screen (256 KB maximum). Saving would drop the end, so it was not saved. Edit the file directly.";
 const VISION_CHANGED_ELSEWHERE: &str = "편집하는 동안 다른 곳에서 비전 문서를 바꿨습니다. 아직 저장하지 않았습니다. 새로고침하면 바뀐 글이 보이고, 다시 저장하면 이 화면의 글로 바뀝니다.";
+const VISION_CHANGED_ELSEWHERE_EN: &str = "The vision doc changed elsewhere while you were editing. Nothing is saved yet. Refresh to see the changed text, or save again to use the text on this screen.";
 const VISION_READ_LATE: &str = "저장된 비전 문서를 이제 읽었습니다. 아직 저장하지 않았습니다. 새로고침하면 저장된 글이 보이고, 다시 저장하면 이 화면의 글로 바뀝니다.";
+const VISION_READ_LATE_EN: &str = "The saved vision doc was only just read. Nothing is saved yet. Refresh to see the saved text, or save again to use the text on this screen.";
 
 pub(crate) fn can_start_vision_save(
     loading: bool,
@@ -1720,11 +1861,11 @@ fn should_reload_after_stale_vision_save(
 
 const VISION_CONFLICT_PREVIEW_CHARS: usize = 600;
 
-fn format_vision_conflict_preview(latest: &ProjectVisionResponse) -> String {
+fn format_vision_conflict_preview(latest: &ProjectVisionResponse, lang: NaraDisplayLang) -> String {
     let text = latest.vision_text();
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return "(비어 있음)".to_string();
+        return lang.text("(비어 있음)", "(empty)").to_string();
     }
     let total = trimmed.chars().count();
     if total <= VISION_CONFLICT_PREVIEW_CHARS {
@@ -1734,7 +1875,12 @@ fn format_vision_conflict_preview(latest: &ProjectVisionResponse) -> String {
         .chars()
         .take(VISION_CONFLICT_PREVIEW_CHARS)
         .collect();
-    format!("{head}\n… 외 {}자", total - VISION_CONFLICT_PREVIEW_CHARS)
+    lang_format!(
+        lang,
+        "{head}\n… 외 {}자",
+        "{head}\n… {} more characters",
+        total - VISION_CONFLICT_PREVIEW_CHARS
+    )
 }
 
 fn record_vision_conflict(
@@ -1765,42 +1911,88 @@ pub(crate) fn reconcile_vision_save_success(
     submitted_text: &str,
     current_editor_text: &str,
     vision_raw: &mut String,
-) -> Option<&'static str> {
+) -> Option<[&'static str; 2]> {
     if current_generation != submitted_generation || active_project_id != Some(submitted_project_id)
     {
         return None;
     }
     *vision_raw = submitted_text.to_string();
     if current_editor_text == submitted_text {
-        Some("비전 문서를 저장했습니다.")
+        Some(["비전 문서를 저장했습니다.", "Vision doc saved."])
     } else {
-        Some("이전 내용을 저장했습니다. 이어서 수정한 내용을 반영하려면 다시 저장해 주세요.")
+        Some([
+            "이전 내용을 저장했습니다. 이어서 수정한 내용을 반영하려면 다시 저장해 주세요.",
+            "The earlier text was saved. Save again to include your later edits.",
+        ])
     }
 }
 
-pub fn factory_control_success_ko(action: &str, response: &FactoryLoopRecord) -> String {
+pub fn factory_control_success(
+    action: &str,
+    response: &FactoryLoopRecord,
+    lang: NaraDisplayLang,
+) -> String {
     let executed = response.loop_data.get("executed").and_then(Value::as_bool);
     if matches!(action, "factory/tick" | "factory/scout") && executed == Some(false) {
         let reason = response.loop_data.get("reason").and_then(Value::as_str);
         return match reason {
-            Some("no_autonomous_worker_attached") => {
-                "작업자가 연결되지 않아 다음 단계를 실행하지 않았습니다.".to_string()
-            }
-            Some("gh_unauthenticated") => "GitHub 인증이 필요해 실행하지 못했습니다.".to_string(),
-            Some("github_repo_not_configured") => {
-                "GitHub 저장소가 연결되지 않아 할 일을 찾지 못했습니다.".to_string()
-            }
-            Some("daily_budget") => {
-                "일일 예산 한도에 도달해 새 작업을 시작하지 않았습니다.".to_string()
-            }
-            Some("failures") => "연속 실패로 일시정지되어 실행하지 않았습니다.".to_string(),
-            Some("regression") => {
-                "기본 브랜치 회귀 감지로 일시정지되어 실행하지 않았습니다.".to_string()
-            }
-            Some("boot_hold") => "호스트가 안전 대기 상태여서 실행하지 않았습니다.".to_string(),
-            Some("estop") => "긴급 중지가 켜져 있어 실행하지 않았습니다.".to_string(),
-            _ if action == "factory/scout" => "새로운 할 일을 찾지 못했습니다.".to_string(),
-            _ => "요청을 받았지만 실행하지 않았습니다.".to_string(),
+            Some("no_autonomous_worker_attached") => lang
+                .text(
+                    "작업자가 연결되지 않아 다음 단계를 실행하지 않았습니다.",
+                    "No worker is connected, so the next step did not run.",
+                )
+                .to_string(),
+            Some("gh_unauthenticated") => lang
+                .text(
+                    "GitHub 인증이 필요해 실행하지 못했습니다.",
+                    "GitHub sign-in is required, so it did not run.",
+                )
+                .to_string(),
+            Some("github_repo_not_configured") => lang
+                .text(
+                    "GitHub 저장소가 연결되지 않아 할 일을 찾지 못했습니다.",
+                    "No GitHub repository is connected, so no work was found.",
+                )
+                .to_string(),
+            Some("daily_budget") => lang
+                .text(
+                    "일일 예산 한도에 도달해 새 작업을 시작하지 않았습니다.",
+                    "The daily budget limit was reached, so no new work started.",
+                )
+                .to_string(),
+            Some("failures") => lang
+                .text(
+                    "연속 실패로 일시정지되어 실행하지 않았습니다.",
+                    "It did not run because it is paused after repeated failures.",
+                )
+                .to_string(),
+            Some("regression") => lang
+                .text(
+                    "기본 브랜치 회귀 감지로 일시정지되어 실행하지 않았습니다.",
+                    "It did not run because it is paused after a base branch regression.",
+                )
+                .to_string(),
+            Some("boot_hold") => lang
+                .text(
+                    "호스트가 안전 대기 상태여서 실행하지 않았습니다.",
+                    "It did not run because the host is in safe hold.",
+                )
+                .to_string(),
+            Some("estop") => lang
+                .text(
+                    "긴급 중지가 켜져 있어 실행하지 않았습니다.",
+                    "It did not run because the emergency stop is on.",
+                )
+                .to_string(),
+            _ if action == "factory/scout" => lang
+                .text("새로운 할 일을 찾지 못했습니다.", "No new work was found.")
+                .to_string(),
+            _ => lang
+                .text(
+                    "요청을 받았지만 실행하지 않았습니다.",
+                    "The request was received but nothing ran.",
+                )
+                .to_string(),
         };
     }
     let queued_count = response
@@ -1826,24 +2018,47 @@ pub fn factory_control_success_ko(action: &str, response: &FactoryLoopRecord) ->
     match action {
         "factory/tick" => match (executed_count, queued_count) {
             (Some(exec_n), Some(q_n)) => {
-                format!("다음 단계를 실행했습니다 (실행 {exec_n}건 · 대기 {q_n}건).")
+                lang_format!(
+                    lang,
+                    "다음 단계를 실행했습니다 (실행 {exec_n}건 · 대기 {q_n}건).",
+                    "Ran the next step (ran {exec_n} · waiting {q_n})."
+                )
             }
-            _ => "다음 단계를 실행했습니다.".to_string(),
+            _ => lang
+                .text("다음 단계를 실행했습니다.", "Ran the next step.")
+                .to_string(),
         },
         "factory/scout" => match (intaken_count, queued_count) {
             (n, Some(q_n)) if n > 0 => {
-                format!("할 일 찾기를 실행했습니다 (가져옴 {n}건 · 대기 {q_n}건).")
+                lang_format!(
+                    lang,
+                    "할 일 찾기를 실행했습니다 (가져옴 {n}건 · 대기 {q_n}건).",
+                    "Looked for work (added {n} · waiting {q_n})."
+                )
             }
-            _ => "할 일 찾기를 실행했습니다.".to_string(),
+            _ => lang
+                .text("할 일 찾기를 실행했습니다.", "Looked for work.")
+                .to_string(),
         },
-        "factory/resume" => "자동 실행을 다시 시작했습니다.".to_string(),
-        "kill-switch" => "이 프로젝트의 자동 실행을 정지했습니다.".to_string(),
-        _ => "요청을 완료했습니다.".to_string(),
+        "factory/resume" => lang
+            .text("자동 실행을 다시 시작했습니다.", "Automation resumed.")
+            .to_string(),
+        "kill-switch" => lang
+            .text(
+                "이 프로젝트의 자동 실행을 정지했습니다.",
+                "Automation is stopped for this project.",
+            )
+            .to_string(),
+        _ => lang
+            .text("요청을 완료했습니다.", "The request is complete.")
+            .to_string(),
     }
 }
 
 pub(crate) const INCIDENT_PUBLISH_UNSUPPORTED_NOTICE: &str =
     "외부 발행을 지원하지 않는 서버입니다. 로컬 초안은 계속 관리할 수 있습니다.";
+pub(crate) const INCIDENT_PUBLISH_UNSUPPORTED_NOTICE_EN: &str =
+    "This server does not support external publishing. You can still manage local drafts.";
 
 fn is_incident_publish_action(action: &str) -> bool {
     matches!(action.trim(), "approve" | "publish")
@@ -1873,27 +2088,27 @@ fn should_apply_incident_action_response(current_gen: u64, asked_gen: u64) -> bo
     current_gen == asked_gen
 }
 
-const INCIDENT_TRIAGE_ACTIONS: [(&str, &str); 9] = [
-    ("forward-diagnostic", "진단 전달"),
-    ("reassign", "담당자 변경"),
-    ("merge", "합치기"),
-    ("split", "나누기"),
-    ("link", "항목 연결"),
-    ("approve", "승인"),
-    ("publish", "게시"),
-    ("tracking", "추적 기록"),
-    ("evaluate-reopen", "재확인 평가"),
+const INCIDENT_TRIAGE_ACTIONS: [(&str, &str, &str); 9] = [
+    ("forward-diagnostic", "진단 전달", "Send diagnostics"),
+    ("reassign", "담당자 변경", "Change owner"),
+    ("merge", "합치기", "Merge"),
+    ("split", "나누기", "Split"),
+    ("link", "항목 연결", "Link item"),
+    ("approve", "승인", "Approve"),
+    ("publish", "게시", "Publish"),
+    ("tracking", "추적 기록", "Track"),
+    ("evaluate-reopen", "재확인 평가", "Recheck"),
 ];
 
-fn incident_action_label_ko(action: &str) -> &'static str {
+fn incident_action_label(action: &str, lang: NaraDisplayLang) -> &'static str {
     let trimmed = action.trim();
     if trimmed == "report" {
-        return "초안 등록";
+        return lang.text("초안 등록", "Draft created");
     }
     INCIDENT_TRIAGE_ACTIONS
         .iter()
-        .find_map(|&(wire, label)| (wire == trimmed).then_some(label))
-        .unwrap_or("초안 처리")
+        .find_map(|&(wire, ko, en)| (wire == trimmed).then_some(lang.text(ko, en)))
+        .unwrap_or(lang.text("초안 처리", "Draft action"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2020,40 +2235,61 @@ pub fn format_factory_duration_ms(ms: i64) -> String {
     format!("{hours}h {rem_mins}m")
 }
 
-pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
+pub fn factory_stage_badge(stage: &str, lang: NaraDisplayLang) -> (&'static str, StatusTone) {
     match stage.trim().to_ascii_lowercase().as_str() {
-        "queued" => ("대기 중", StatusTone::Idle),
-        "ignored" => ("무시됨", StatusTone::Idle),
-        "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
-        "watching" => ("감시 중", StatusTone::Running),
-        "reviewing" => ("검토 중", StatusTone::Needs),
-        "held" => ("보류", StatusTone::Needs),
-        "merged" | "shipped" => ("머지됨", StatusTone::Merged),
-        "rejected" | "failed" | "reverted" => ("실패·반려", StatusTone::Failed),
-        _ => ("대기 중", StatusTone::Idle),
+        "queued" => (lang.text("대기 중", "Waiting"), StatusTone::Idle),
+        "ignored" => (lang.text("무시됨", "Ignored"), StatusTone::Idle),
+        "scouting" | "building" | "verifying" => {
+            (lang.text("진행 중", "In progress"), StatusTone::Running)
+        }
+        "watching" => (lang.text("감시 중", "Watching"), StatusTone::Running),
+        "reviewing" => (lang.text("검토 중", "In review"), StatusTone::Needs),
+        "held" => (lang.text("보류", "On hold"), StatusTone::Needs),
+        "merged" | "shipped" => (lang.text("머지됨", "Merged"), StatusTone::Merged),
+        "rejected" | "failed" | "reverted" => (
+            lang.text("실패·반려", "Failed · rejected"),
+            StatusTone::Failed,
+        ),
+        _ => (lang.text("대기 중", "Waiting"), StatusTone::Idle),
     }
 }
 
 pub const FACTORY_WORKER_DETACHED_KO: &str = "작업자 미연결: 켜도 실행되지 않아요";
+pub const FACTORY_WORKER_DETACHED_EN: &str =
+    "No worker connected: turning this on won't run anything";
 
-pub fn factory_worker_status_line_ko(worker: Option<&FactoryWorkerStatus>) -> Option<&'static str> {
+pub fn factory_worker_status_line(
+    worker: Option<&FactoryWorkerStatus>,
+    lang: NaraDisplayLang,
+) -> Option<&'static str> {
     match worker {
-        Some(status) if !status.attached => Some(FACTORY_WORKER_DETACHED_KO),
+        Some(status) if !status.attached => {
+            Some(lang.text(FACTORY_WORKER_DETACHED_KO, FACTORY_WORKER_DETACHED_EN))
+        }
         _ => None,
     }
 }
 
-pub fn factory_loop_state_badge(state: Option<&str>) -> (&'static str, StatusTone) {
+pub fn factory_loop_state_badge(
+    state: Option<&str>,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
     match state.map(str::trim) {
-        Some("running") => ("실행 중", StatusTone::Running),
-        Some("discovering") => ("할 일 찾는 중", StatusTone::Running),
-        Some("building") => ("구현 중", StatusTone::Running),
-        Some("verifying") => ("검증 중", StatusTone::Running),
-        Some("draining") => ("남은 작업 처리 중", StatusTone::Needs),
-        Some("stopped") => ("정지됨", StatusTone::Failed),
-        Some("paused") => ("일시정지", StatusTone::Needs),
-        Some("idle") | Some("") | None => ("대기 중", StatusTone::Idle),
-        Some(_) => ("확인 필요", StatusTone::Needs),
+        Some("running") => (lang.text("실행 중", "Running"), StatusTone::Running),
+        Some("discovering") => (
+            lang.text("할 일 찾는 중", "Finding work"),
+            StatusTone::Running,
+        ),
+        Some("building") => (lang.text("구현 중", "Building"), StatusTone::Running),
+        Some("verifying") => (lang.text("검증 중", "Verifying"), StatusTone::Running),
+        Some("draining") => (
+            lang.text("남은 작업 처리 중", "Finishing remaining work"),
+            StatusTone::Needs,
+        ),
+        Some("stopped") => (lang.text("정지됨", "Stopped"), StatusTone::Failed),
+        Some("paused") => (lang.text("일시정지", "Paused"), StatusTone::Needs),
+        Some("idle") | Some("") | None => (lang.text("대기 중", "Idle"), StatusTone::Idle),
+        Some(_) => (lang.text("확인 필요", "Needs a check"), StatusTone::Needs),
     }
 }
 
@@ -2062,6 +2298,7 @@ pub(crate) fn factory_flow_steps(
     vision_filled: usize,
     vision_total: usize,
     vision_is_empty: bool,
+    lang: NaraDisplayLang,
 ) -> [NaraFlowStep; 3] {
     let vision_state = if vision_is_empty {
         PartState::Waiting
@@ -2071,12 +2308,20 @@ pub(crate) fn factory_flow_steps(
         PartState::Idle
     };
     let normalized = raw_loop_state.map(|s| s.trim().to_ascii_lowercase());
-    let (default_label, default_tone) = factory_loop_state_badge(normalized.as_deref());
+    let (default_label, default_tone) = factory_loop_state_badge(normalized.as_deref(), lang);
     let (loop_owner, loop_state, verify_owner, verify_state) = match normalized.as_deref() {
-        Some("verifying") => ("완료", PartState::Done, "검증 중", PartState::Running),
-        Some("verified") | Some("done") | Some("completed") => {
-            ("완료", PartState::Done, "완료", PartState::Done)
-        }
+        Some("verifying") => (
+            lang.text("완료", "Done"),
+            PartState::Done,
+            lang.text("검증 중", "Verifying"),
+            PartState::Running,
+        ),
+        Some("verified") | Some("done") | Some("completed") => (
+            lang.text("완료", "Done"),
+            PartState::Done,
+            lang.text("완료", "Done"),
+            PartState::Done,
+        ),
         _ => {
             let state = match default_tone {
                 StatusTone::Running => PartState::Running,
@@ -2085,22 +2330,27 @@ pub(crate) fn factory_flow_steps(
                 StatusTone::Done | StatusTone::Merged | StatusTone::Sealed => PartState::Done,
                 StatusTone::Idle => PartState::Idle,
             };
-            (default_label, state, "사람", PartState::Idle)
+            (
+                default_label,
+                state,
+                lang.text("사람", "Person"),
+                PartState::Idle,
+            )
         }
     };
     [
         NaraFlowStep {
-            label: "비전 문서".to_string(),
+            label: lang.text("비전 문서", "Vision doc").to_string(),
             owner: format!("{vision_filled}/{vision_total}"),
             state: vision_state,
         },
         NaraFlowStep {
-            label: "루프".to_string(),
+            label: lang.text("루프", "Loop").to_string(),
             owner: loop_owner.to_string(),
             state: loop_state,
         },
         NaraFlowStep {
-            label: "검증".to_string(),
+            label: lang.text("검증", "Verify").to_string(),
             owner: verify_owner.to_string(),
             state: verify_state,
         },
@@ -2108,20 +2358,26 @@ pub(crate) fn factory_flow_steps(
 }
 
 /// Maps an incident action string to a Korean status label and [`StatusTone`].
-pub fn incident_action_badge(action: &str) -> (&'static str, StatusTone) {
+pub fn incident_action_badge(action: &str, lang: NaraDisplayLang) -> (&'static str, StatusTone) {
     match action.trim() {
-        "report" => ("초안 등록", StatusTone::Needs),
-        "forward-diagnostic" => ("진단 전달", StatusTone::Running),
-        "reassign" => ("담당자 변경", StatusTone::Running),
-        "merge" => ("합치기", StatusTone::Needs),
-        "split" => ("나누기", StatusTone::Needs),
-        "link" => ("항목 연결", StatusTone::Running),
-        "publish-config" => ("게시 설정", StatusTone::Idle),
-        "approve" => ("승인됨", StatusTone::Done),
-        "publish" => ("게시됨", StatusTone::Merged),
-        "tracking" => ("추적 중", StatusTone::Running),
-        "evaluate-reopen" => ("재확인 평가", StatusTone::Needs),
-        _ => ("처리 기록", StatusTone::Idle),
+        "report" => (lang.text("초안 등록", "Draft created"), StatusTone::Needs),
+        "forward-diagnostic" => (
+            lang.text("진단 전달", "Diagnostics sent"),
+            StatusTone::Running,
+        ),
+        "reassign" => (
+            lang.text("담당자 변경", "Owner changed"),
+            StatusTone::Running,
+        ),
+        "merge" => (lang.text("합치기", "Merge"), StatusTone::Needs),
+        "split" => (lang.text("나누기", "Split"), StatusTone::Needs),
+        "link" => (lang.text("항목 연결", "Item linked"), StatusTone::Running),
+        "publish-config" => (lang.text("게시 설정", "Publish settings"), StatusTone::Idle),
+        "approve" => (lang.text("승인됨", "Approved"), StatusTone::Done),
+        "publish" => (lang.text("게시됨", "Published"), StatusTone::Merged),
+        "tracking" => (lang.text("추적 중", "Tracking"), StatusTone::Running),
+        "evaluate-reopen" => (lang.text("재확인 평가", "Recheck"), StatusTone::Needs),
+        _ => (lang.text("처리 기록", "Action log"), StatusTone::Idle),
     }
 }
 
@@ -2135,6 +2391,7 @@ fn set_composer(buf: &mut ComposerBuffer, value: &str) {
 /// Native GPUI Factory, Vision, and Incidents operations workbench pane.
 pub struct FactoryIncidentsPane {
     pub focus_handle: FocusHandle,
+    pub display_lang: NaraDisplayLang,
     theme_mode: ThemeMode,
     runtime: Arc<Runtime>,
     client: Option<DeskClient>,
@@ -2206,13 +2463,29 @@ pub struct FactoryIncidentsPane {
 
 fn resolve_draft_detail_outcome(
     res: Result<Value, (Option<u16>, String)>,
+    lang: NaraDisplayLang,
 ) -> (Option<Value>, Option<String>) {
     match res {
         Ok(detail) => (Some(detail), None),
-        Err((Some(404), _)) => (None, Some("저장된 초안 상세 정보가 없습니다.".to_string())),
+        Err((Some(404), _)) => (
+            None,
+            Some(
+                lang.text(
+                    "저장된 초안 상세 정보가 없습니다.",
+                    "There are no saved details for this draft.",
+                )
+                .to_string(),
+            ),
+        ),
         Err((Some(400), _)) => (
             None,
-            Some("올바르지 않은 장애 초안 식별자입니다.".to_string()),
+            Some(
+                lang.text(
+                    "올바르지 않은 장애 초안 식별자입니다.",
+                    "The incident draft ID is not valid.",
+                )
+                .to_string(),
+            ),
         ),
         Err((_, err)) => (None, Some(err)),
     }
@@ -2220,26 +2493,48 @@ fn resolve_draft_detail_outcome(
 
 pub const SPEC_CHANGES_FEEDBACK_MAX_CHARS: usize = 4_000;
 
-pub fn validate_spec_changes_feedback(raw: &str) -> Result<String, String> {
+pub fn validate_spec_changes_feedback(raw: &str, lang: NaraDisplayLang) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("수정 요청 사유를 입력해 주세요.".to_string());
+        return Err(lang
+            .text(
+                "수정 요청 사유를 입력해 주세요.",
+                "Enter a reason for the change request.",
+            )
+            .to_string());
     }
     if raw.chars().count() > SPEC_CHANGES_FEEDBACK_MAX_CHARS {
-        return Err("수정 요청 사유는 4,000자 이하로 입력해 주세요.".to_string());
+        return Err(lang
+            .text(
+                "수정 요청 사유는 4,000자 이하로 입력해 주세요.",
+                "Keep the change request reason to 4,000 characters or fewer.",
+            )
+            .to_string());
     }
     Ok(trimmed.to_string())
 }
 
-fn validate_spot_check_problem_note(raw: &str) -> Result<String, String> {
+fn validate_spot_check_problem_note(raw: &str, lang: NaraDisplayLang) -> Result<String, String> {
     if normalize_spot_check_note(Some(raw)).is_none() {
-        return Err("발견한 문제를 입력해 주세요.".to_string());
+        return Err(lang
+            .text(
+                "발견한 문제를 입력해 주세요.",
+                "Describe the problem you found.",
+            )
+            .to_string());
     }
     match SpotCheckVerdict::Problem.validated_note(Some(raw)) {
         Ok(Some(text)) => Ok(text.to_owned()),
-        Ok(None) => Err("발견한 문제를 입력해 주세요.".to_string()),
-        Err(_) => Err(format!(
-            "문제 설명은 {SPOT_CHECK_NOTE_MAX}자 이하로 입력해 주세요."
+        Ok(None) => Err(lang
+            .text(
+                "발견한 문제를 입력해 주세요.",
+                "Describe the problem you found.",
+            )
+            .to_string()),
+        Err(_) => Err(lang_format!(
+            lang,
+            "문제 설명은 {SPOT_CHECK_NOTE_MAX}자 이하로 입력해 주세요.",
+            "Keep the problem description to {SPOT_CHECK_NOTE_MAX} characters or fewer."
         )),
     }
 }
@@ -2252,6 +2547,7 @@ impl FactoryIncidentsPane {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            display_lang: NaraDisplayLang::Ko,
             theme_mode: ThemeMode::Dark,
             runtime,
             client: None,
@@ -2407,7 +2703,8 @@ impl FactoryIncidentsPane {
     }
 
     pub fn record_error(&mut self, raw: &str, cx: &mut Context<Self>) {
-        self.error_message = Some(format_factory_error(raw));
+        let lang = self.display_lang;
+        self.error_message = Some(format_factory_error(raw, lang));
         self.status_message = None;
         cx.notify();
     }
@@ -2443,21 +2740,34 @@ impl FactoryIncidentsPane {
     }
 
     pub fn apply_vision_template(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let was_empty = self.vision_text().trim().is_empty();
-        let (merged, added) = merge_vision_starter_template(self.vision_text());
+        let (merged, added) = merge_vision_starter_template(self.vision_text(), lang);
         if added == 0 {
             self.error_message = None;
-            self.status_message = Some("권장 항목 5개가 이미 모두 작성되어 있습니다.".to_string());
+            self.status_message = Some(
+                lang.text(
+                    "권장 항목 5개가 이미 모두 작성되어 있습니다.",
+                    "All 5 recommended sections are already filled in.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
         self.vision_editor.apply_full_text_edit(&merged);
         self.error_message = None;
         self.status_message = Some(if was_empty {
-            "기본 템플릿을 채웠습니다. 내용을 수정한 뒤 '비전 저장'을 눌러 주세요.".to_string()
+            lang.text(
+                "기본 템플릿을 채웠습니다. 내용을 수정한 뒤 '비전 저장'을 눌러 주세요.",
+                "The starter template was added. Edit it, then press Save vision.",
+            )
+            .to_string()
         } else {
-            format!(
-                "기존 내용을 유지한 채 빠진 권장 항목 {added}개를 추가했습니다. 확인 후 '비전 저장'을 눌러 주세요."
+            lang_format!(
+                lang,
+                "기존 내용을 유지한 채 빠진 권장 항목 {added}개를 추가했습니다. 확인 후 '비전 저장'을 눌러 주세요.",
+                "Added {added} missing recommended sections and kept your text. Check it, then press Save vision."
             )
         });
         cx.notify();
@@ -2649,11 +2959,18 @@ impl FactoryIncidentsPane {
             .and_then(FactoryLoopRecord::spend_today_usd)
     }
 
-    pub fn spend_today_summary_ko(&self) -> Option<String> {
+    pub fn spend_today_summary(&self) -> Option<String> {
+        let lang = self.display_lang;
         if self.factory_state.as_ref()?.start_throttle.is_some() {
-            return Some("오늘 사용 · 비용 미확인".to_string());
+            return Some(
+                lang.text(
+                    "오늘 사용 · 비용 미확인",
+                    "Spent today · cost not confirmed",
+                )
+                .to_string(),
+            );
         }
-        format_daily_spend_summary_ko(self.spend_today_usd(), self.saved_daily_budget_usd())
+        format_daily_spend_summary(self.spend_today_usd(), self.saved_daily_budget_usd(), lang)
     }
 
     pub fn is_daily_budget_exceeded(&self) -> bool {
@@ -2708,8 +3025,10 @@ impl FactoryIncidentsPane {
         self.selected_incident_id.as_deref()
     }
 
-    pub fn incident_row_summary_text(entry: &IncidentRecordEntry) -> String {
-        let summary = entry.resolved_summary().unwrap_or("요약 없음");
+    pub fn incident_row_summary_text(entry: &IncidentRecordEntry, lang: NaraDisplayLang) -> String {
+        let summary = entry
+            .resolved_summary()
+            .unwrap_or(lang.text("요약 없음", "No summary"));
         match entry.resolved_target() {
             Some(target) if target != summary => format!("{summary} · {target}"),
             _ => summary.to_string(),
@@ -2749,6 +3068,7 @@ impl FactoryIncidentsPane {
     }
 
     fn delete_factory_lesson(&mut self, lesson_id: String, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.lesson_deleting {
             return;
         }
@@ -2756,7 +3076,12 @@ impl FactoryIncidentsPane {
             self.error_message = Some(FactoryBannerError {
                 kind: FactoryErrorKind::General,
                 conflict: None,
-                message: "Nara 서버에 연결되지 않았습니다.".to_string(),
+                message: lang
+                    .text(
+                        "Nara 서버에 연결되지 않았습니다.",
+                        "Not connected to the Nara server.",
+                    )
+                    .to_string(),
             });
             cx.notify();
             return;
@@ -2765,7 +3090,9 @@ impl FactoryIncidentsPane {
             self.error_message = Some(FactoryBannerError {
                 kind: FactoryErrorKind::General,
                 conflict: None,
-                message: "프로젝트를 선택해 주세요.".to_string(),
+                message: lang
+                    .text("프로젝트를 선택해 주세요.", "Select a project.")
+                    .to_string(),
             });
             cx.notify();
             return;
@@ -2796,14 +3123,23 @@ impl FactoryIncidentsPane {
                     pane.confirm_delete_lesson_id = None;
                     match res {
                         Ok(true) => {
-                            pane.status_message = Some("교훈을 삭제했습니다.".to_string());
+                            pane.status_message = Some(
+                                pane.display_lang
+                                    .text("교훈을 삭제했습니다.", "Lesson deleted.")
+                                    .to_string(),
+                            );
                             pane.reload(cx);
                         }
                         Ok(false) => {
                             pane.error_message = Some(FactoryBannerError {
                                 kind: FactoryErrorKind::General,
                                 conflict: None,
-                                message: "교훈이 삭제되지 않았습니다. 목록을 다시 확인해 주세요."
+                                message: pane
+                                    .display_lang
+                                    .text(
+                                        "교훈이 삭제되지 않았습니다. 목록을 다시 확인해 주세요.",
+                                        "The lesson was not deleted. Check the list again.",
+                                    )
                                     .to_string(),
                             });
                         }
@@ -2829,6 +3165,7 @@ impl FactoryIncidentsPane {
         expected_id: &str,
         res: Result<Value, (Option<u16>, String)>,
     ) -> bool {
+        let lang = self.display_lang;
         if self.draft_detail_gen != req_gen {
             return false;
         }
@@ -2836,7 +3173,7 @@ impl FactoryIncidentsPane {
         if self.selected_incident_id.as_deref() != Some(expected_id) {
             return true;
         }
-        let (detail, err) = resolve_draft_detail_outcome(res);
+        let (detail, err) = resolve_draft_detail_outcome(res, lang);
         self.selected_draft_detail = detail;
         self.draft_detail_id = Some(expected_id.to_string());
         self.draft_detail_error = err;
@@ -2883,6 +3220,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let lang = self.display_lang;
         let lessons: &[FactoryLessonRecord] = self
             .factory_state
             .as_ref()
@@ -2899,7 +3237,12 @@ impl FactoryIncidentsPane {
                     .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
-                    .child(format!("누적 교훈 ({})", lessons.len())),
+                    .child(lang_format!(
+                        lang,
+                        "누적 교훈 ({})",
+                        "Lessons ({})",
+                        lessons.len()
+                    )),
             );
         if lessons.is_empty() {
             return section.child(
@@ -2912,7 +3255,7 @@ impl FactoryIncidentsPane {
                     .border_color(rgba(palette.border_subtle))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child("저장된 공장 교훈이 없습니다."),
+                    .child(lang.text("저장된 공장 교훈이 없습니다.", "No factory lessons saved.")),
             );
         }
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -2992,15 +3335,15 @@ impl FactoryIncidentsPane {
                                         this.delete_factory_lesson(lid_exec.clone(), cx);
                                     }))
                                     .child(if self.lesson_deleting {
-                                        "삭제 중…"
+                                        lang.text("삭제 중…", "Deleting…")
                                     } else {
-                                        "확인 삭제"
+                                        lang.text("확인 삭제", "Confirm delete")
                                     }),
                             )
                             .child(
                                 render_secondary_button(
                                     ("fi-lesson-del-cancel", ix),
-                                    "취소",
+                                    lang.text("취소", "Cancel"),
                                     palette,
                                 )
                                 .rounded(px(radius::SM))
@@ -3013,12 +3356,18 @@ impl FactoryIncidentsPane {
                             )
                     } else {
                         div().child(
-                            render_secondary_button(("fi-lesson-del", ix), "삭제", palette)
-                                .rounded(px(radius::SM))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            render_secondary_button(
+                                ("fi-lesson-del", ix),
+                                lang.text("삭제", "Delete"),
+                                palette,
+                            )
+                            .rounded(px(radius::SM))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.confirm_delete_lesson_id = Some(lid_confirm.clone());
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     }),
             );
@@ -3326,11 +3675,18 @@ impl FactoryIncidentsPane {
     }
 
     pub fn run_factory_control(&mut self, action: &'static str, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         self.busy = true;
@@ -3350,8 +3706,11 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(loop_rec) => {
                             pane.error_message = None;
-                            pane.status_message =
-                                Some(factory_control_success_ko(action, &loop_rec));
+                            pane.status_message = Some(factory_control_success(
+                                action,
+                                &loop_rec,
+                                pane.display_lang,
+                            ));
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -3364,6 +3723,7 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !is_autonomy_mode_button_enabled(mode, self.saved_daily_budget_usd(), self.busy) {
             return;
         }
@@ -3371,7 +3731,13 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         let mode_wire = mode.as_str();
@@ -3412,9 +3778,11 @@ impl FactoryIncidentsPane {
                                 pane.factory_limits = Some(limits);
                                 pane.has_snapshot_limits = true;
                             }
-                            pane.status_message = Some(format!(
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
                                 "실행 방식을 '{}' 모드로 바꿨습니다.",
-                                autonomy_mode_label_ko(mode)
+                                "Run mode changed to '{}'.",
+                                autonomy_mode_label(mode, pane.display_lang)
                             ));
                             pane.reload(cx);
                         }
@@ -3428,6 +3796,7 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn toggle_spec_approval(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
@@ -3441,7 +3810,13 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         let next_enabled = !saved_spec_approval_enabled(self.effective_factory_limits());
@@ -3487,9 +3862,15 @@ impl FactoryIncidentsPane {
                             pane.has_snapshot_limits = true;
                             pane.status_message = Some(
                                 if next_enabled {
-                                    "구현 전 계획 승인을 켰습니다."
+                                    pane.display_lang.text(
+                                        "구현 전 계획 승인을 켰습니다.",
+                                        "Plan approval before building is on.",
+                                    )
                                 } else {
-                                    "구현 전 계획 승인을 껐습니다."
+                                    pane.display_lang.text(
+                                        "구현 전 계획 승인을 껐습니다.",
+                                        "Plan approval before building is off.",
+                                    )
                                 }
                                 .to_string(),
                             );
@@ -3527,11 +3908,18 @@ impl FactoryIncidentsPane {
         success_message: String,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
@@ -3584,6 +3972,7 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn set_max_concurrent_builds(&mut self, value: u32, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !self.can_edit_factory_tuning() {
             return;
         }
@@ -3604,19 +3993,30 @@ impl FactoryIncidentsPane {
         let Some(next_limits) = payload.get("limits").cloned().map(|next| {
             merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
         }) else {
-            self.record_error("동시 빌드 수 설정을 만들지 못했습니다.", cx);
+            self.record_error(
+                lang.text(
+                    "동시 빌드 수 설정을 만들지 못했습니다.",
+                    "Couldn't prepare the concurrent build setting.",
+                ),
+                cx,
+            );
             return;
         };
         self.apply_factory_tuning_mutation(
             payload,
             Some(next_limits),
             None,
-            format!("동시 빌드 수를 {value}개로 저장했습니다."),
+            lang_format!(
+                lang,
+                "동시 빌드 수를 {value}개로 저장했습니다.",
+                "Concurrent builds saved as {value}."
+            ),
             cx,
         );
     }
 
     pub(crate) fn set_max_fix_attempts(&mut self, value: u32, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !self.can_edit_factory_tuning() {
             return;
         }
@@ -3637,19 +4037,30 @@ impl FactoryIncidentsPane {
         let Some(next_limits) = payload.get("limits").cloned().map(|next| {
             merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
         }) else {
-            self.record_error("리뷰 수정 횟수 설정을 만들지 못했습니다.", cx);
+            self.record_error(
+                lang.text(
+                    "리뷰 수정 횟수 설정을 만들지 못했습니다.",
+                    "Couldn't prepare the review fix setting.",
+                ),
+                cx,
+            );
             return;
         };
         self.apply_factory_tuning_mutation(
             payload,
             Some(next_limits),
             None,
-            format!("리뷰 수정 횟수를 {value}회로 저장했습니다."),
+            lang_format!(
+                lang,
+                "리뷰 수정 횟수를 {value}회로 저장했습니다.",
+                "Review fix attempts saved as {value}."
+            ),
             cx,
         );
     }
 
     pub(crate) fn toggle_learn_from_reviews(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !self.can_edit_learn_from_reviews() {
             return;
         }
@@ -3665,15 +4076,16 @@ impl FactoryIncidentsPane {
             }
         };
         let message = if next_enabled {
-            "리뷰 학습을 켰습니다."
+            lang.text("리뷰 학습을 켰습니다.", "Learning from reviews is on.")
         } else {
-            "리뷰 학습을 껐습니다."
+            lang.text("리뷰 학습을 껐습니다.", "Learning from reviews is off.")
         }
         .to_string();
         self.apply_factory_tuning_mutation(payload, None, Some(next_enabled), message, cx);
     }
 
     pub(crate) fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
         };
@@ -3706,7 +4118,13 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
@@ -3747,8 +4165,15 @@ impl FactoryIncidentsPane {
                                 );
                             }
                             pane.status_message = Some(match next_budget {
-                                Some(value) => format!("일일 예산을 ${value}로 저장했습니다."),
-                                None => "일일 예산을 비웠습니다.".to_string(),
+                                Some(value) => lang_format!(
+                                    pane.display_lang,
+                                    "일일 예산을 ${value}로 저장했습니다.",
+                                    "Daily budget saved as ${value}."
+                                ),
+                                None => pane
+                                    .display_lang
+                                    .text("일일 예산을 비웠습니다.", "Daily budget cleared.")
+                                    .to_string(),
                             });
                             pane.reload(cx);
                         }
@@ -3762,6 +4187,7 @@ impl FactoryIncidentsPane {
     }
 
     fn admit_work(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
@@ -3769,12 +4195,24 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         let work_key = self.admit_work_key.text().trim().to_string();
         if work_key.is_empty() {
-            self.record_error("이슈·작업 번호를 입력해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "이슈·작업 번호를 입력해 주세요.",
+                    "Enter an issue or work number.",
+                ),
+                cx,
+            );
             return;
         }
         let title_raw = self.admit_title.text().trim().to_string();
@@ -3818,8 +4256,12 @@ impl FactoryIncidentsPane {
                             pane.error_message = None;
                             set_composer(&mut pane.admit_work_key, "");
                             set_composer(&mut pane.admit_title, "");
-                            pane.status_message =
-                                Some(format!("할 일을 목록에 추가했습니다 ({}).", item.work_key));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "할 일을 목록에 추가했습니다 ({}).",
+                                "Added to the work list ({}).",
+                                item.work_key
+                            ));
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -3832,11 +4274,18 @@ impl FactoryIncidentsPane {
     }
 
     fn generate_digest(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         self.busy = true;
@@ -3856,8 +4305,12 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(digest) => {
                             pane.error_message = None;
-                            pane.status_message =
-                                Some(format!("진행 요약을 만들었습니다 ({}).", digest.day));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "진행 요약을 만들었습니다 ({}).",
+                                "Progress summary created ({}).",
+                                digest.day
+                            ));
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -3895,9 +4348,15 @@ impl FactoryIncidentsPane {
                             pane.error_message = None;
                             pane.status_message = Some(
                                 if mode == "rebuild" {
-                                    "다시 구현 대기열에 올렸습니다."
+                                    pane.display_lang.text(
+                                        "다시 구현 대기열에 올렸습니다.",
+                                        "Queued to build again.",
+                                    )
                                 } else {
-                                    "다시 검토를 요청했습니다."
+                                    pane.display_lang.text(
+                                        "다시 검토를 요청했습니다.",
+                                        "Requested another review.",
+                                    )
                                 }
                                 .to_string(),
                             );
@@ -3956,13 +4415,19 @@ impl FactoryIncidentsPane {
     }
 
     pub fn open_spec_changes_editor(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         self.active_tab = FactoryIncidentsTab::Factory;
         self.clear_spec_changes_feedback();
         self.spec_changes_notice = None;
         self.spec_changes_target = Some(item_id);
         self.active_field = Some(FiField::SpecChangesFeedback);
-        self.status_message =
-            Some("수정 요청 사유를 입력한 뒤 '수정 요청 보내기'를 눌러 주세요.".to_string());
+        self.status_message = Some(
+            lang.text(
+                "수정 요청 사유를 입력한 뒤 '수정 요청 보내기'를 눌러 주세요.",
+                "Enter a reason, then press Send change request.",
+            )
+            .to_string(),
+        );
         self.reload(cx);
         cx.notify();
     }
@@ -3975,12 +4440,13 @@ impl FactoryIncidentsPane {
         version: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let validated_feedback = if decision == "changes_requested" {
             let raw = feedback.as_deref().unwrap_or("");
-            match validate_spec_changes_feedback(raw) {
+            match validate_spec_changes_feedback(raw, lang) {
                 Ok(text) => Some(text),
                 Err(message) => {
                     self.spec_changes_notice = Some((item_id, message));
@@ -4036,16 +4502,20 @@ impl FactoryIncidentsPane {
                             }
                             pane.status_message = Some(
                                 if decision == "approve" {
-                                    "작업 계획을 승인했습니다."
+                                    pane.display_lang
+                                        .text("작업 계획을 승인했습니다.", "Work plan approved.")
                                 } else {
-                                    "작업 계획 수정을 요청했습니다."
+                                    pane.display_lang.text(
+                                        "작업 계획 수정을 요청했습니다.",
+                                        "Work plan changes requested.",
+                                    )
                                 }
                                 .to_string(),
                             );
                             pane.reload(cx);
                         }
                         Err(err) => {
-                            let parsed = format_factory_error(&err);
+                            let parsed = format_factory_error(&err, pane.display_lang);
                             let should_refresh = matches!(
                                 parsed.conflict,
                                 Some(
@@ -4079,6 +4549,7 @@ impl FactoryIncidentsPane {
     }
 
     fn item_spot_check(&mut self, item_id: String, state: &'static str, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
@@ -4089,7 +4560,7 @@ impl FactoryIncidentsPane {
             return;
         };
         let note = if state == "problem" {
-            match validate_spot_check_problem_note(self.spot_check_note.text()) {
+            match validate_spot_check_problem_note(self.spot_check_note.text(), lang) {
                 Ok(text) => Some(text),
                 Err(message) => {
                     self.spot_check_notice = Some((item_id, Err(message)));
@@ -4133,17 +4604,17 @@ impl FactoryIncidentsPane {
                             }
                             pane.error_message = None;
                             let note = if state == "looks_good" {
-                                "문제 없음으로 기록했습니다."
+                                pane.display_lang.text("문제 없음으로 기록했습니다.", "Recorded as no problem.")
                             } else {
-                                "문제 표시를 기록했습니다."
+                                pane.display_lang.text("문제 표시를 기록했습니다.", "Problem recorded.")
                             };
                             pane.spot_check_notice = Some((item_id, Ok(note)));
                             pane.reload(cx);
                         }
                         Err(err) => {
                             let message = match err {
-                                desk_protocol::DeskError::Transport(_) => "기록을 저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.".to_owned(),
-                                other => format_factory_error(&other.to_string()).message,
+                                desk_protocol::DeskError::Transport(_) => pane.display_lang.text("기록을 저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.", "The record was not saved. Check your connection and try again.").to_owned(),
+                                other => format_factory_error(&other.to_string(), pane.display_lang).message,
                             };
                             pane.spot_check_notice = Some((item_id, Err(message)));
                         }
@@ -4164,6 +4635,7 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn save_vision(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.vision_conflict_latest.is_some()
             || !can_start_vision_save(
                 self.loading,
@@ -4178,7 +4650,13 @@ impl FactoryIncidentsPane {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
-            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "활성 프로젝트를 먼저 선택해 주세요.",
+                    "Select an active project first.",
+                ),
+                cx,
+            );
             return;
         };
         if self.in_flight_vision_saves.contains(&pid) {
@@ -4190,7 +4668,7 @@ impl FactoryIncidentsPane {
             .as_ref()
             .is_some_and(|read| read.vision_text().len() > VISION_ROOM)
         {
-            self.record_error(VISION_TOO_LONG, cx);
+            self.record_error(lang.text(VISION_TOO_LONG, VISION_TOO_LONG_EN), cx);
             return;
         }
         let submitted_pid = pid.clone();
@@ -4236,9 +4714,9 @@ impl FactoryIncidentsPane {
                             pane.vision_read = Some(latest);
                             pane.record_error(
                                 if was_read {
-                                    VISION_CHANGED_ELSEWHERE
+                                    pane.display_lang.text(VISION_CHANGED_ELSEWHERE, VISION_CHANGED_ELSEWHERE_EN)
                                 } else {
-                                    VISION_READ_LATE
+                                    pane.display_lang.text(VISION_READ_LATE, VISION_READ_LATE_EN)
                                 },
                                 cx,
                             );
@@ -4248,7 +4726,7 @@ impl FactoryIncidentsPane {
                             pane.vision_conflict_latest = None;
                             pane.vision_read = Some(saved);
                             let current_text = pane.vision_text().to_string();
-                            if let Some(msg) = reconcile_vision_save_success(
+                            if let Some([ko, en]) = reconcile_vision_save_success(
                                 pane.vision_save_generation,
                                 save_gen,
                                 pane.active_project_id.as_deref(),
@@ -4258,7 +4736,7 @@ impl FactoryIncidentsPane {
                                 &mut pane.vision_raw,
                             ) {
                                 pane.error_message = None;
-                                pane.status_message = Some(msg.to_string());
+                                pane.status_message = Some(pane.display_lang.text(ko, en).to_string());
                             }
                             pane.vision_save_generation =
                                 pane.vision_save_generation.wrapping_add(1);
@@ -4271,12 +4749,12 @@ impl FactoryIncidentsPane {
                                         latest,
                                     );
                                     pane.record_error(
-                                        "다른 곳에서 비전 문서가 먼저 바뀌었어요. 작성 중인 초안은 유지했습니다. 충돌 해소 방법을 골라 주세요.",
+                                        pane.display_lang.text("다른 곳에서 비전 문서가 먼저 바뀌었어요. 작성 중인 초안은 유지했습니다. 충돌 해소 방법을 골라 주세요.", "The vision doc changed elsewhere first. Your draft is kept. Choose how to resolve the conflict."),
                                         cx,
                                     );
                                 } else {
                                     let message = err.refusal_message().unwrap_or_else(|| {
-                                        "비전 문서를 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요."
+                                        pane.display_lang.text("비전 문서를 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요.", "Couldn't save the vision doc. Try again shortly.")
                                             .to_string()
                                     });
                                     pane.record_error(&message, cx);
@@ -4299,25 +4777,44 @@ impl FactoryIncidentsPane {
         draft_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.record_error("Nara 서버에 연결되지 않았습니다.", cx);
+            self.record_error(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                ),
+                cx,
+            );
             return;
         };
         if is_incident_publish_action(action) && !self.incident_publish_supported() {
-            self.record_error(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE, cx);
+            self.record_error(
+                lang.text(
+                    INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+                    INCIDENT_PUBLISH_UNSUPPORTED_NOTICE_EN,
+                ),
+                cx,
+            );
             return;
         }
         let summary = self.incident_summary.text().trim().to_string();
         if action == "report" && summary.is_empty() {
-            self.record_error("장애 증상이나 재현 방법을 먼저 입력해 주세요.", cx);
+            self.record_error(
+                lang.text(
+                    "장애 증상이나 재현 방법을 먼저 입력해 주세요.",
+                    "Enter the symptoms or steps to reproduce first.",
+                ),
+                cx,
+            );
             return;
         }
         let target = self.incident_target.text().to_string();
         let selected = draft_id.as_deref().unwrap_or_default();
-        let typed = match incident_action::typed_value(action, &target, selected) {
+        let typed = match incident_action::typed_value(action, &target, selected, lang) {
             Ok(typed) => typed,
             Err(reason) => {
                 self.record_error(reason, cx);
@@ -4341,7 +4838,7 @@ impl FactoryIncidentsPane {
         let asked = self.incident_action_gen;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = incident_action::send(&client, action, payload, typed).await;
+            let res = incident_action::send(&client, action, payload, typed, lang).await;
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -4368,9 +4865,11 @@ impl FactoryIncidentsPane {
                                 .get_or_insert_with(IncidentsStoreResponse::default);
                             store.upsert_record_value(&ack.record);
                             pane.load_incident_draft_detail(ack.id.clone(), cx);
-                            pane.status_message = Some(format!(
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
                                 "{} 처리를 기록했습니다 ({}).",
-                                incident_action_label_ko(action),
+                                "{} was recorded ({}).",
+                                incident_action_label(action, pane.display_lang),
                                 ack.id
                             ));
                             pane.reload(cx);
@@ -4662,12 +5161,13 @@ impl FactoryIncidentsPane {
     }
 
     fn render_tab_intro(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let lang = self.display_lang;
         div()
             .w_full()
             .text_size(px(type_scale::UI))
             .line_height(px(type_scale::LH_UI))
             .text_color(rgb(palette.fg3))
-            .child(self.active_tab.subtitle_ko())
+            .child(self.active_tab.subtitle(lang))
     }
 
     pub(crate) fn render_top_bar_title_group(
@@ -4675,12 +5175,13 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut tabs = render_segmented_toggle_group(palette);
 
         for (ix, tab) in FactoryIncidentsTab::ALL.into_iter().enumerate() {
             let active = self.active_tab == tab;
             tabs = tabs.child(
-                render_segmented_toggle_item(("fi-tab", ix), tab.label_ko(), active, palette)
+                render_segmented_toggle_item(("fi-tab", ix), tab.label(lang), active, palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tab(tab, cx);
                     })),
@@ -4691,7 +5192,7 @@ impl FactoryIncidentsPane {
             .active_project_name
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("프로젝트 미선택");
+            .unwrap_or(lang.text("프로젝트 미선택", "No project selected"));
 
         self.probe_children(
             "fi-top-left",
@@ -4703,10 +5204,11 @@ impl FactoryIncidentsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S2_5U))
-                .child(
-                    render_row_title_semibold(palette)
-                        .child(format!("팩토리 · 장애 ({project_label})")),
-                )
+                .child(render_row_title_semibold(palette).child(lang_format!(
+                    lang,
+                    "팩토리 · 장애 ({project_label})",
+                    "Factory & Incidents ({project_label})"
+                )))
                 .child(self.probe_children("fi-tabs", tabs)),
         )
     }
@@ -4716,6 +5218,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         self.probe_children(
             "fi-top-bar",
             div()
@@ -4749,7 +5252,7 @@ impl FactoryIncidentsPane {
                                         12.0,
                                         Hsla::from(rgb(palette.fg2)),
                                     ))
-                                    .child("새로고침"),
+                                    .child(lang.text("새로고침", "Refresh")),
                             ),
                     ),
                 ),
@@ -4761,6 +5264,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let current_mode = self
             .autonomy_mode
             .as_deref()
@@ -4773,7 +5277,7 @@ impl FactoryIncidentsPane {
             let chip = if enabled {
                 render_pill_toggle_button(
                     ("fi-autonomy", ix),
-                    autonomy_mode_label_ko(mode),
+                    autonomy_mode_label(mode, lang),
                     active,
                     palette,
                 )
@@ -4800,7 +5304,7 @@ impl FactoryIncidentsPane {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.text_disabled))
                     .cursor_default()
-                    .child(autonomy_mode_label_ko(mode))
+                    .child(autonomy_mode_label(mode, lang))
             };
             autonomy_chips = autonomy_chips.child(chip);
         }
@@ -4825,7 +5329,8 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let spend_summary = self.spend_today_summary_ko();
+        let lang = self.display_lang;
+        let spend_summary = self.spend_today_summary();
         let over_budget = self.is_daily_budget_exceeded();
         render_wrap_row_between()
             .child(
@@ -4836,7 +5341,7 @@ impl FactoryIncidentsPane {
                     .line_height(px(type_scale::LH_XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
-                    .child(DAILY_BUDGET_LABEL_KO),
+                    .child(lang.text(DAILY_BUDGET_LABEL_KO, DAILY_BUDGET_LABEL_EN)),
             )
             .when_some(spend_summary, |d, summary| {
                 d.child(
@@ -4862,6 +5367,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let current_mode = self.resolved_autonomy_mode();
         let input_state = parse_daily_budget_input(self.daily_budget_input_text());
         let can_save = can_submit_daily_budget(
@@ -4884,7 +5390,7 @@ impl FactoryIncidentsPane {
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(DAILY_BUDGET_SAVE_BUTTON_KO);
+            .child(lang.text(DAILY_BUDGET_SAVE_BUTTON_KO, DAILY_BUDGET_SAVE_BUTTON_EN));
         if can_save {
             save_button = save_button
                 .cursor_pointer()
@@ -4899,7 +5405,7 @@ impl FactoryIncidentsPane {
                     self.render_input_box(
                         "fi-daily-budget-input",
                         FiField::DailyBudgetUsd,
-                        "예: 25",
+                        lang.text("예: 25", "e.g. 25"),
                         window,
                         palette,
                         cx,
@@ -4920,40 +5426,41 @@ impl FactoryIncidentsPane {
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg3))
-                    .child(DAILY_BUDGET_HELPER_KO),
+                    .child(lang.text(DAILY_BUDGET_HELPER_KO, DAILY_BUDGET_HELPER_EN)),
             )
     }
 
     pub(crate) fn render_kpi_strip(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let lang = self.display_lang;
         let sc = self.scorecard.as_ref();
         let metrics = [
             (
-                "완료",
+                lang.text("완료", "Done"),
                 sc.map(|s| s.finished.to_string())
                     .unwrap_or_else(|| "0".to_string()),
             ),
             (
-                "머지됨",
+                lang.text("머지됨", "Merged"),
                 sc.map(|s| s.merged.to_string())
                     .unwrap_or_else(|| "0".to_string()),
             ),
             (
-                "한 번에 통과",
+                lang.text("한 번에 통과", "Passed first try"),
                 sc.map(|s| s.first_pass.to_string())
                     .unwrap_or_else(|| "0".to_string()),
             ),
             (
-                "실패",
+                lang.text("실패", "Failed"),
                 sc.map(|s| s.failed.to_string())
                     .unwrap_or_else(|| "0".to_string()),
             ),
             (
-                "미해결 점검",
+                lang.text("미해결 점검", "Open checks"),
                 sc.map(|s| format!("{}/{}", s.spot_problems, s.spot_checked))
                     .unwrap_or_else(|| "0/0".to_string()),
             ),
             (
-                "최근 30일 비용",
+                lang.text("최근 30일 비용", "Cost, last 30 days"),
                 sc.map(|s| format!("${:.2}", s.cost_usd))
                     .unwrap_or_else(|| "$0.00".to_string()),
             ),
@@ -4998,6 +5505,7 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        let lang = self.display_lang;
         let durations = self
             .scorecard
             .as_ref()
@@ -5013,7 +5521,7 @@ impl FactoryIncidentsPane {
             .max(1);
         let mut rows = div().w_full().flex().flex_col().gap(px(space::S2U));
         for entry in durations {
-            let (stage_label, tone) = factory_stage_badge(&entry.stage);
+            let (stage_label, tone) = factory_stage_badge(&entry.stage, lang);
             let ratio =
                 ((entry.median_duration_ms.max(0) as f32) / (max_median as f32)).clamp(0.06, 1.0);
             let (fg_color, _, _) = palette.badge_colors(tone);
@@ -5035,7 +5543,12 @@ impl FactoryIncidentsPane {
                                         div()
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg3))
-                                            .child(format!("{}건", entry.item_count)),
+                                            .child(lang_format!(
+                                                lang,
+                                                "{}건",
+                                                "{} items",
+                                                entry.item_count
+                                            )),
                                     ),
                             )
                             .child(
@@ -5043,8 +5556,10 @@ impl FactoryIncidentsPane {
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
-                                    .child(format!(
+                                    .child(lang_format!(
+                                        lang,
                                         "중앙 {} · 평균 {} · 최대 {}",
+                                        "Median {} · Average {} · Max {}",
                                         format_factory_duration_ms(entry.median_duration_ms),
                                         format_factory_duration_ms(entry.avg_duration_ms),
                                         format_factory_duration_ms(entry.max_duration_ms),
@@ -5085,7 +5600,7 @@ impl FactoryIncidentsPane {
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .child("단계별 소요 시간 리포트"),
+                        .child(lang.text("단계별 소요 시간 리포트", "Time spent per stage")),
                 )
                 .child(rows),
         )
@@ -5095,6 +5610,7 @@ impl FactoryIncidentsPane {
         title: &'static str,
         ok: bool,
         palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
     ) -> gpui::Div {
         let tone = if ok {
             StatusTone::Done
@@ -5115,7 +5631,11 @@ impl FactoryIncidentsPane {
                 status_pill(
                     palette,
                     if ok { "✓" } else { "•" },
-                    if ok { "충족" } else { "미작성" },
+                    if ok {
+                        lang.text("충족", "Filled in")
+                    } else {
+                        lang.text("미작성", "Missing")
+                    },
                     tone,
                 )
                 .flex_shrink_0(),
@@ -5123,13 +5643,34 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn render_vision_checklist(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let lang = self.display_lang;
         let summary = analyze_vision_markdown(self.vision_text());
         let checks = [
-            ("목표", "# 목표", summary.has_goals),
-            ("대상 사용자", "# 대상 사용자", summary.has_users),
-            ("원칙", "# 원칙", summary.has_principles),
-            ("제외 범위", "# 제외 범위", summary.has_out_of_scope),
-            ("품질 기준", "# 품질 기준", summary.has_quality_bar),
+            (
+                lang.text("목표", "Goals"),
+                lang.text("# 목표", "# Goals"),
+                summary.has_goals,
+            ),
+            (
+                lang.text("대상 사용자", "Users"),
+                lang.text("# 대상 사용자", "# Users"),
+                summary.has_users,
+            ),
+            (
+                lang.text("원칙", "Principles"),
+                lang.text("# 원칙", "# Principles"),
+                summary.has_principles,
+            ),
+            (
+                lang.text("제외 범위", "Out of scope"),
+                lang.text("# 제외 범위", "# Out of scope"),
+                summary.has_out_of_scope,
+            ),
+            (
+                lang.text("품질 기준", "Quality bar"),
+                lang.text("# 품질 기준", "# Quality bar"),
+                summary.has_quality_bar,
+            ),
         ];
 
         let mut checklist_grid = div().w_full().flex().flex_wrap().gap(px(space::S2U));
@@ -5156,7 +5697,7 @@ impl FactoryIncidentsPane {
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(Self::render_vision_checklist_card_header(
-                        title, ok, palette,
+                        title, ok, palette, lang,
                     ))
                     .child(
                         div()
@@ -5175,13 +5716,17 @@ impl FactoryIncidentsPane {
         loop_label: &'static str,
         loop_tone: StatusTone,
         palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
     ) -> gpui::Div {
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
-            .child(render_row_title_semibold(palette).child("자동 실행 설정"))
+            .child(
+                render_row_title_semibold(palette)
+                    .child(lang.text("자동 실행 설정", "Automation settings")),
+            )
             .child(status_pill(palette, "●", loop_label, loop_tone).flex_shrink_0())
     }
 
@@ -5189,8 +5734,9 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
     ) -> Option<gpui::Div> {
+        let lang = self.display_lang;
         let line =
-            factory_worker_status_line_ko(self.factory_state().and_then(|s| s.worker.as_ref()))?;
+            factory_worker_status_line(self.factory_state().and_then(|s| s.worker.as_ref()), lang)?;
         Some(
             div()
                 .w_full()
@@ -5206,6 +5752,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         div()
             .flex()
@@ -5228,34 +5775,46 @@ impl FactoryIncidentsPane {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_factory_control("factory/tick", cx);
                     }))
-                    .child("다음 단계 진행"),
+                    .child(lang.text("다음 단계 진행", "Run next step")),
             )
             .child(
-                render_secondary_button("fi-ctrl-scout", "할 일 찾기", palette)
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::S1_5U))
-                    .text_color(rgb(palette.fg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.run_factory_control("factory/scout", cx);
-                    })),
+                render_secondary_button(
+                    "fi-ctrl-scout",
+                    lang.text("할 일 찾기", "Find work"),
+                    palette,
+                )
+                .px(px(space::legacy::PX11))
+                .py(px(space::S1_5U))
+                .text_color(rgb(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_factory_control("factory/scout", cx);
+                })),
             )
             .child(
-                render_secondary_button("fi-ctrl-resume", "다시 시작", palette)
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::S1_5U))
-                    .text_color(rgb(palette.fg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.run_factory_control("factory/resume", cx);
-                    })),
+                render_secondary_button(
+                    "fi-ctrl-resume",
+                    lang.text("다시 시작", "Resume"),
+                    palette,
+                )
+                .px(px(space::legacy::PX11))
+                .py(px(space::S1_5U))
+                .text_color(rgb(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_factory_control("factory/resume", cx);
+                })),
             )
             .child(
-                render_secondary_button("fi-ctrl-digest", "진행 요약 만들기", palette)
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::S1_5U))
-                    .text_color(rgb(palette.fg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.generate_digest(cx);
-                    })),
+                render_secondary_button(
+                    "fi-ctrl-digest",
+                    lang.text("진행 요약 만들기", "Create progress summary"),
+                    palette,
+                )
+                .px(px(space::legacy::PX11))
+                .py(px(space::S1_5U))
+                .text_color(rgb(palette.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.generate_digest(cx);
+                })),
             )
     }
 
@@ -5305,14 +5864,15 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        let lang = self.display_lang;
         if self.resolved_autonomy_mode() == Some(FactoryAutonomyMode::DarkFactory) {
             return None;
         }
         let enabled = saved_spec_approval_enabled(self.effective_factory_limits());
         let (badge_label, badge_tone) = if enabled {
-            ("켜짐", StatusTone::Done)
+            (lang.text("켜짐", "On"), StatusTone::Done)
         } else {
-            ("꺼짐", StatusTone::Idle)
+            (lang.text("꺼짐", "Off"), StatusTone::Idle)
         };
         let row = div()
             .w_full()
@@ -5347,7 +5907,7 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("구현 전 계획 승인"),
+                                    .child(lang.text("구현 전 계획 승인", "Approve plans before building")),
                             )
                             .child(status_pill(palette, "•", badge_label, badge_tone).flex_shrink_0()),
                     )
@@ -5356,13 +5916,13 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("켜면 대기 중인 할 일을 바로 구현하지 않고 작업 계획 승인을 먼저 요청합니다."),
+                            .child(lang.text("켜면 대기 중인 할 일을 바로 구현하지 않고 작업 계획 승인을 먼저 요청합니다.", "When on, waiting work asks for plan approval before it is built.")),
                     ),
             )
             .child(
                 render_secondary_button(
                     "fi-spec-approval-toggle",
-                    if enabled { "승인 끄기" } else { "승인 켜기" },
+                    if enabled { lang.text("승인 끄기", "Turn off approval") } else { lang.text("승인 켜기", "Turn on approval") },
                     palette,
                 )
                 .px(px(space::S2_5U))
@@ -5380,6 +5940,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let can_edit = self.can_edit_factory_tuning();
         let learn_loaded = self.factory_state.is_some();
         let can_edit_learn = self.can_edit_learn_from_reviews();
@@ -5448,14 +6009,17 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("동시 빌드 수"),
+                            .child(lang.text("동시 빌드 수", "Concurrent builds")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("한 번에 동시에 구현하는 작업 개수예요."),
+                            .child(lang.text(
+                                "한 번에 동시에 구현하는 작업 개수예요.",
+                                "How many tasks are built at the same time.",
+                            )),
                     ),
             )
             .child(
@@ -5485,7 +6049,7 @@ impl FactoryIncidentsPane {
             let active = max_fixes == option;
             let mut chip = render_segmented_toggle_item(
                 ("fi-max-fix-opt", option as usize),
-                format!("{option}회"),
+                lang_format!(lang, "{option}회", "{option}×"),
                 active,
                 palette,
             );
@@ -5527,24 +6091,36 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("리뷰 수정 횟수"),
+                            .child(lang.text("리뷰 수정 횟수", "Review fix attempts")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("리뷰에서 수정을 요청했을 때 자동으로 고치는 최대 횟수예요. 0회면 바로 사람에게 확인을 요청해요."),
+                            .child(lang.text("리뷰에서 수정을 요청했을 때 자동으로 고치는 최대 횟수예요. 0회면 바로 사람에게 확인을 요청해요.", "The most times a review change request is fixed automatically. With 0, a person is asked right away.")),
                     ),
             )
             .child(fix_group);
 
         let (learn_badge, learn_tone, learn_btn_label) = if !learn_loaded {
-            ("불러오는 중", StatusTone::Idle, "학습 설정")
+            (
+                lang.text("불러오는 중", "Loading"),
+                StatusTone::Idle,
+                lang.text("학습 설정", "Learning settings"),
+            )
         } else if learn_enabled {
-            ("켜짐", StatusTone::Done, "학습 끄기")
+            (
+                lang.text("켜짐", "On"),
+                StatusTone::Done,
+                lang.text("학습 끄기", "Turn off learning"),
+            )
         } else {
-            ("꺼짐", StatusTone::Idle, "학습 켜기")
+            (
+                lang.text("꺼짐", "Off"),
+                StatusTone::Idle,
+                lang.text("학습 켜기", "Turn on learning"),
+            )
         };
         let mut learn_btn =
             render_secondary_button("fi-learn-from-reviews-toggle", learn_btn_label, palette)
@@ -5597,7 +6173,7 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("리뷰 학습"),
+                                    .child(lang.text("리뷰 학습", "Learn from reviews")),
                             )
                             .child(
                                 status_pill(palette, "•", learn_badge, learn_tone).flex_shrink_0(),
@@ -5608,7 +6184,7 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("켜면 리뷰 교훈을 저장해 다음 구현·리뷰 브리핑에 반영합니다."),
+                            .child(lang.text("켜면 리뷰 교훈을 저장해 다음 구현·리뷰 브리핑에 반영합니다.", "When on, review lessons are saved and added to the next build and review briefing.")),
                     ),
             )
             .child(learn_btn);
@@ -5628,18 +6204,19 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
     ) -> Option<gpui::Stateful<gpui::Div>> {
+        let lang = self.display_lang;
         if !self.post_merge_watch_available() {
             return None;
         }
         let settings = PostMergeWatchSettings::from_limits(self.effective_factory_limits())
             .unwrap_or_default();
         let (badge_label, badge_tone) = if settings.enabled {
-            ("켜짐", StatusTone::Done)
+            (lang.text("켜짐", "On"), StatusTone::Done)
         } else {
-            ("꺼짐", StatusTone::Idle)
+            (lang.text("꺼짐", "Off"), StatusTone::Idle)
         };
         let envs = if settings.environments.is_empty() {
-            "지정 안 됨".to_string()
+            lang.text("지정 안 됨", "Not set").to_string()
         } else {
             settings.environments.join(", ")
         };
@@ -5648,9 +6225,10 @@ impl FactoryIncidentsPane {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("지정 안 됨")
+            .unwrap_or(lang.text("지정 안 됨", "Not set"))
             .to_string();
-        let migrations = post_merge_migration_paths_label_ko(settings.migration_paths.as_deref());
+        let migrations =
+            post_merge_migration_paths_label(settings.migration_paths.as_deref(), lang);
         Some(
             div()
                 .id("fi-post-merge-settings")
@@ -5685,7 +6263,7 @@ impl FactoryIncidentsPane {
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
-                                        .child("병합 뒤 배포 감시"),
+                                        .child(lang.text("병합 뒤 배포 감시", "Watch deployment after merge")),
                                 )
                                 .child(
                                     status_pill(palette, "•", badge_label, badge_tone)
@@ -5698,7 +6276,7 @@ impl FactoryIncidentsPane {
                                 .whitespace_nowrap()
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg3))
-                                .child("읽기 전용 · 웹에서 변경"),
+                                .child(lang.text("읽기 전용 · 웹에서 변경", "Read-only · change on the web")),
                         ),
                 )
                 .child(
@@ -5706,8 +6284,8 @@ impl FactoryIncidentsPane {
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(format!(
-                            "배포 환경: {envs} · 서비스 응답: {health} · 마이그레이션 경로: {migrations}"
+                        .child(lang_format!(lang,
+                            "배포 환경: {envs} · 서비스 응답: {health} · 마이그레이션 경로: {migrations}", "Environments: {envs} · Service response: {health} · Migration paths: {migrations}"
                         )),
                 ),
         )
@@ -5719,21 +6297,33 @@ impl FactoryIncidentsPane {
         post_merge: &PostMergeState,
         palette: &'static ThemePalette,
     ) -> gpui::Stateful<gpui::Div> {
-        let (label, tone) = post_merge_result_badge(post_merge.result);
-        let source_line = post_merge
-            .source
-            .map(|src| format!("실패 신호: {}", post_merge_signal_label_ko(src)));
+        let lang = self.display_lang;
+        let (label, tone) = post_merge_result_badge(post_merge.result, lang);
+        let source_line = post_merge.source.map(|src| {
+            lang_format!(
+                lang,
+                "실패 신호: {}",
+                "Failure signal: {}",
+                post_merge_signal_label(src, lang)
+            )
+        });
         let time_line = match (
             format_post_merge_timestamp_local(post_merge.since.as_deref()),
             format_post_merge_timestamp_local(post_merge.until.as_deref()),
         ) {
-            (Some(since), Some(until)) => Some(format!("시작 {since} · 기한 {until}")),
-            (Some(since), None) => Some(format!("시작 {since}")),
-            (None, Some(until)) => Some(format!("기한 {until}")),
+            (Some(since), Some(until)) => Some(lang_format!(
+                lang,
+                "시작 {since} · 기한 {until}",
+                "Started {since} · Due {until}"
+            )),
+            (Some(since), None) => Some(lang_format!(lang, "시작 {since}", "Started {since}")),
+            (None, Some(until)) => Some(lang_format!(lang, "기한 {until}", "Due {until}")),
             (None, None) => None,
         };
         let no_deployment = post_merge.has_no_deployment_record();
-        let reason_line = post_merge.human_reason.map(post_merge_human_reason_ko);
+        let reason_line = post_merge
+            .human_reason
+            .map(|reason| post_merge_human_reason(reason, lang));
         let revert = post_merge.revert.as_ref();
 
         div()
@@ -5763,7 +6353,7 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("병합 뒤 배포 감시"),
+                            .child(lang.text("병합 뒤 배포 감시", "Deployment watch after merge")),
                     )
                     .child(status_pill(palette, "•", label, tone).flex_shrink_0()),
             )
@@ -5790,7 +6380,7 @@ impl FactoryIncidentsPane {
                         .id(("fi-post-merge-no-deployment", ix))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
-                        .child("배포 기록 없음"),
+                        .child(lang.text("배포 기록 없음", "No deployment record")),
                 )
             })
             .when_some(reason_line, |d, line| {
@@ -5804,8 +6394,8 @@ impl FactoryIncidentsPane {
                 )
             })
             .when_some(revert, |d, rev| {
-                let pr_label = format!("되돌리기 PR #{}", rev.number);
-                let check_label = post_merge_revert_check_label_ko(rev.check);
+                let pr_label = lang_format!(lang, "되돌리기 PR #{}", "Revert PR #{}", rev.number);
+                let check_label = post_merge_revert_check_label(rev.check, lang);
                 let safe_url = post_merge_safe_url(&rev.url);
                 d.child(
                     div()
@@ -5859,6 +6449,7 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let digests = self
             .factory_state
             .as_ref()
@@ -5869,7 +6460,12 @@ impl FactoryIncidentsPane {
                 .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
-                .child(format!("진행 요약 ({})", digests.len())),
+                .child(lang_format!(
+                    lang,
+                    "진행 요약 ({})",
+                    "Progress summaries ({})",
+                    digests.len()
+                )),
         );
         if digests.is_empty() {
             section = section.child(
@@ -5891,20 +6487,20 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("아직 만든 진행 요약이 없습니다"),
+                            .child(lang.text("아직 만든 진행 요약이 없습니다", "No progress summaries yet")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("위의 '진행 요약 만들기'를 누르면 최근 작업 결과가 날짜별로 이곳에 쌓입니다."),
+                            .child(lang.text("위의 '진행 요약 만들기'를 누르면 최근 작업 결과가 날짜별로 이곳에 쌓입니다.", "Press Create progress summary above and recent results will collect here by date.")),
                     ),
             );
             return self.probe_children("fi-digests-section", section);
         }
 
         for (ix, record) in digests.iter().take(10).enumerate() {
-            let summary = summarize_factory_digest(record);
+            let summary = summarize_factory_digest(record, lang);
             let counts = div()
                 .flex()
                 .flex_wrap()
@@ -5915,7 +6511,7 @@ impl FactoryIncidentsPane {
                     status_pill(
                         palette,
                         "•",
-                        format!("완료 {}", summary.shipped_count),
+                        lang_format!(lang, "완료 {}", "Done {}", summary.shipped_count),
                         StatusTone::Done,
                     )
                     .flex_shrink_0(),
@@ -5924,7 +6520,12 @@ impl FactoryIncidentsPane {
                     status_pill(
                         palette,
                         "•",
-                        format!("진행·대기 {}", summary.waiting_count),
+                        lang_format!(
+                            lang,
+                            "진행·대기 {}",
+                            "In progress · waiting {}",
+                            summary.waiting_count
+                        ),
                         if summary.waiting_count > 0 {
                             StatusTone::Running
                         } else {
@@ -5937,7 +6538,12 @@ impl FactoryIncidentsPane {
                     status_pill(
                         palette,
                         "•",
-                        format!("제외·실패 {}", summary.rejected_count),
+                        lang_format!(
+                            lang,
+                            "제외·실패 {}",
+                            "Excluded · failed {}",
+                            summary.rejected_count
+                        ),
                         if summary.rejected_count > 0 {
                             StatusTone::Failed
                         } else {
@@ -6022,6 +6628,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = div()
             .w_full()
             .flex()
@@ -6045,13 +6652,15 @@ impl FactoryIncidentsPane {
         let mode_description = match current_mode {
             Some(mode) => format!(
                 "{}: {}",
-                autonomy_mode_label_ko(mode),
-                autonomy_mode_description_ko(mode)
+                autonomy_mode_label(mode, lang),
+                autonomy_mode_description(mode, lang)
             ),
-            None => format!(
+            None => lang_format!(
+                lang,
                 "기본 실행 방식은 '{}'입니다. {}",
-                autonomy_mode_label_ko(FactoryAutonomyMode::Assisted),
-                autonomy_mode_description_ko(FactoryAutonomyMode::Assisted)
+                "The default run mode is '{}'. {}",
+                autonomy_mode_label(FactoryAutonomyMode::Assisted, lang),
+                autonomy_mode_description(FactoryAutonomyMode::Assisted, lang)
             ),
         };
 
@@ -6062,13 +6671,14 @@ impl FactoryIncidentsPane {
                     || (state == "stopped" && rec.paused_reason() == Some("regression"))
             })
             .and_then(FactoryLoopRecord::paused_reason)
-            .map(factory_paused_reason_ko);
+            .map(|reason| factory_paused_reason(reason, lang));
         let post_merge_available = self.post_merge_watch_available();
         let factory_flow_steps = factory_flow_steps(
             loop_record.map(|l| l.state.as_str()),
             vision_summary.filled_sections,
             vision_summary.total_sections,
             vision_is_empty,
+            lang,
         );
 
         col = col.child(
@@ -6082,17 +6692,17 @@ impl FactoryIncidentsPane {
                 .flex()
                 .flex_col()
                 .gap(px(space::S3U))
-                .child(render_row_title_semibold(palette).child("자동 실행 설정"))
+                .child(render_row_title_semibold(palette).child(lang.text("자동 실행 설정", "Automation settings")))
                 .child(nara_flow(&factory_flow_steps, palette))
                 .when_some(self.factory_state().and_then(|s| s.start_throttle.as_ref()), |d, throttle| {
                     let reason = throttle.reason.as_str();
                     let detail = throttle.detail.as_deref().unwrap_or_default();
-                    let label = format!("비용을 확인하지 못해 새 실행 시작을 멈춤 ({reason}) {detail}");
+                    let label = lang_format!(lang, "비용을 확인하지 못해 새 실행 시작을 멈춤 ({reason}) {detail}", "New runs are paused because the cost could not be confirmed ({reason}) {detail}");
                     d.child(self.cost_readout("fi-start-throttle", label).w_full()
                         .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
                 })
                 .when_some(self.factory_state().and_then(|s| s.worker_refusal.as_ref()), |d, refusal| {
-                    let label = format!("새 작업을 시작하지 않아요. {}", refusal.message);
+                    let label = lang_format!(lang, "새 작업을 시작하지 않아요. {}", "No new work will start. {}", refusal.message);
                     d.child(self.cost_readout("fi-worker-refusal", label).w_full()
                         .text_size(px(type_scale::XS2)).text_color(rgb(palette.needs)))
                 })
@@ -6127,7 +6737,7 @@ impl FactoryIncidentsPane {
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg3))
-                                .child("실행 방식"),
+                                .child(lang.text("실행 방식", "Run mode")),
                         )
                         .child(autonomy_chips)
                         .when(!has_valid_saved_budget, |d| {
@@ -6144,7 +6754,7 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_UI))
                                     .text_color(rgb(palette.fg2))
-                                    .child(DAILY_BUDGET_GATE_HINT_KO),
+                                    .child(lang.text(DAILY_BUDGET_GATE_HINT_KO, DAILY_BUDGET_GATE_HINT_EN)),
                             )
                         })
                         .child(
@@ -6192,7 +6802,7 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_UI))
                                     .text_color(rgb(palette.fg2))
-                                    .child("비전 문서가 비어 있습니다. '자동 개발 · 사람 머지'나 '무인 자동 운영'을 쓰려면 먼저 비전 문서를 작성해 주세요."),
+                                    .child(lang.text("비전 문서가 비어 있습니다. '자동 개발 · 사람 머지'나 '무인 자동 운영'을 쓰려면 먼저 비전 문서를 작성해 주세요.", "The vision doc is empty. Write it before using Automated · human merge or Fully autonomous.")),
                             )
                             .child(
                                 div()
@@ -6213,7 +6823,7 @@ impl FactoryIncidentsPane {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_vision_editor(window, cx);
                                     }))
-                                    .child("비전 문서 작성"),
+                                    .child(lang.text("비전 문서 작성", "Write vision doc")),
                             ),
                     )
                 })
@@ -6247,7 +6857,7 @@ impl FactoryIncidentsPane {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_factory_control("kill-switch", cx);
                                         }))
-                                        .child("이 프로젝트 정지"),
+                                        .child(lang.text("이 프로젝트 정지", "Stop this project")),
                                 ),
                         )
                         .child(
@@ -6256,7 +6866,7 @@ impl FactoryIncidentsPane {
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
                                 .text_color(rgb(palette.fg3))
-                                .child("다음 단계 진행은 대기 중인 일을 한 단계 실행하고, 할 일 찾기는 새 작업 후보를 찾습니다. 진행 요약 만들기는 최근 결과를 정리합니다."),
+                                .child(lang.text("다음 단계 진행은 대기 중인 일을 한 단계 실행하고, 할 일 찾기는 새 작업 후보를 찾습니다. 진행 요약 만들기는 최근 결과를 정리합니다.", "Run next step moves waiting work forward one step. Find work looks for new tasks. Create progress summary organizes recent results.")),
                         ),
                 ),
         );
@@ -6278,13 +6888,13 @@ impl FactoryIncidentsPane {
                                 .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
-                                .child("할 일 직접 추가"),
+                                .child(lang.text("할 일 직접 추가", "Add work")),
                         )
                         .child(
                             div()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
-                                .child("이슈 번호나 작업 ID를 넣으면 바로 대기 목록에 등록됩니다."),
+                                .child(lang.text("이슈 번호나 작업 ID를 넣으면 바로 대기 목록에 등록됩니다.", "Enter an issue number or work ID to add it to the waiting list.")),
                         ),
                 )
                 .child(
@@ -6293,7 +6903,7 @@ impl FactoryIncidentsPane {
                             self.render_input_box(
                                 "fi-admit-key",
                                 FiField::AdmitWorkKey,
-                                "이슈·작업 번호 (예: issue:42)",
+                                lang.text("이슈·작업 번호 (예: issue:42)", "Issue or work number (e.g. issue:42)"),
                                 window,
                                 palette,
                                 cx,
@@ -6303,7 +6913,7 @@ impl FactoryIncidentsPane {
                             self.render_input_box(
                                 "fi-admit-title",
                                 FiField::AdmitTitle,
-                                "작업 제목 (선택)",
+                                lang.text("작업 제목 (선택)", "Work title (optional)"),
                                 window,
                                 palette,
                                 cx,
@@ -6323,7 +6933,7 @@ impl FactoryIncidentsPane {
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.admit_work(cx)))
-                                .child("목록에 추가"),
+                                .child(lang.text("목록에 추가", "Add to list")),
                         ),
                 ),
         );
@@ -6338,7 +6948,12 @@ impl FactoryIncidentsPane {
                 .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
-                .child(format!("할 일 목록 ({})", items.len())),
+                .child(lang_format!(
+                    lang,
+                    "할 일 목록 ({})",
+                    "Work list ({})",
+                    items.len()
+                )),
         );
         if items.is_empty() {
             col = col.child(
@@ -6359,18 +6974,18 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("등록된 할 일이 없습니다"),
+                            .child(lang.text("등록된 할 일이 없습니다", "No work in the list")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("위에서 할 일을 직접 추가하거나 '할 일 찾기'를 눌러 작업을 가져오세요."),
+                            .child(lang.text("위에서 할 일을 직접 추가하거나 '할 일 찾기'를 눌러 작업을 가져오세요.", "Add work above or press Find work to bring in tasks.")),
                     ),
             );
         } else {
             for (ix, item) in items.iter().enumerate() {
-                let (stage_label, tone) = factory_stage_badge(&item.stage);
+                let (stage_label, tone) = factory_stage_badge(&item.stage, lang);
                 let title = resolve_factory_item_title(&item.item, &item.work_key);
                 let spec_pending = item.stage == "building"
                     && item
@@ -6379,8 +6994,8 @@ impl FactoryIncidentsPane {
                         .and_then(|s| s.get("state"))
                         .and_then(Value::as_str)
                         == Some("pending");
-                let spec_badge = factory_spec_approval_badge(item);
-                let fix_attempts_badge = factory_fix_attempts_badge(item);
+                let spec_badge = factory_spec_approval_badge(item, lang);
+                let fix_attempts_badge = factory_fix_attempts_badge(item, lang);
                 let spec_feedback = item
                     .item
                     .get("specApproval")
@@ -6436,7 +7051,7 @@ impl FactoryIncidentsPane {
                             .child(
                                 render_secondary_button(
                                     "fi-spec-changes-notice-dismiss",
-                                    "닫기",
+                                    lang.text("닫기", "Close"),
                                     palette,
                                 )
                                 .min_h(px(crate::theme::component_size::CONTROL_LG))
@@ -6489,16 +7104,22 @@ impl FactoryIncidentsPane {
                                     .child(message.to_owned()),
                             )
                             .child(
-                                render_secondary_button("fi-spot-notice-dismiss", "닫기", palette)
-                                    .min_h(px(crate::theme::component_size::CONTROL_LG))
-                                    .min_w(px(crate::theme::component_size::CONTROL_LG))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                render_secondary_button(
+                                    "fi-spot-notice-dismiss",
+                                    lang.text("닫기", "Close"),
+                                    palette,
+                                )
+                                .min_h(px(crate::theme::component_size::CONTROL_LG))
+                                .min_w(px(crate::theme::component_size::CONTROL_LG))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.spot_check_notice = None;
                                         if this.spot_check_target.is_some() {
                                             this.focus_field(FiField::SpotCheckNote, window, cx);
                                         }
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     );
                 }
@@ -6582,7 +7203,7 @@ impl FactoryIncidentsPane {
                                                 .w_full()
                                                 .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.fg2))
-                                                .child(format!("수정 요청 메모: {fb}")),
+                                                .child(lang_format!(lang, "수정 요청 메모: {fb}", "Change request note: {fb}")),
                                         )
                                     }),
                             )
@@ -6617,13 +7238,13 @@ impl FactoryIncidentsPane {
                                                         cx,
                                                     );
                                                 }))
-                                                .child("계획 승인"),
+                                                .child(lang.text("계획 승인", "Approve plan")),
                                         )
                                         .when(spec_editing, |d| {
                                             d.child(
                                                 render_secondary_button(
                                                     ("fi-spec-changes-cancel", ix),
-                                                    "취소",
+                                                    lang.text("취소", "Cancel"),
                                                     palette,
                                                 )
                                                 .px(px(space::S2U))
@@ -6643,14 +7264,14 @@ impl FactoryIncidentsPane {
                                             (if spec_editing {
                                                 render_primary_button(
                                                     ("fi-spec-changes", ix),
-                                                    "수정 요청 보내기",
+                                                    lang.text("수정 요청 보내기", "Send change request"),
                                                     palette,
                                                     !self.busy,
                                                 )
                                             } else {
                                                 render_secondary_button(
                                                     ("fi-spec-changes", ix),
-                                                    "수정 요청",
+                                                    lang.text("수정 요청", "Request changes"),
                                                     palette,
                                                 )
                                             })
@@ -6694,7 +7315,7 @@ impl FactoryIncidentsPane {
                                             .child(
                                                 render_secondary_button(
                                                     ("fi-retry-review", ix),
-                                                    "다시 검토",
+                                                    lang.text("다시 검토", "Review again"),
                                                     palette,
                                                 )
                                                 .px(px(space::S2U))
@@ -6712,7 +7333,7 @@ impl FactoryIncidentsPane {
                                             .child(
                                                 render_secondary_button(
                                                     ("fi-retry-rebuild", ix),
-                                                    "다시 구현",
+                                                    lang.text("다시 구현", "Build again"),
                                                     palette,
                                                 )
                                                 .px(px(space::S2U))
@@ -6733,7 +7354,7 @@ impl FactoryIncidentsPane {
                                         d.child(
                                             render_secondary_button(
                                                 ("fi-spot-ok", ix),
-                                                if editing { "취소" } else { "문제 없음" },
+                                                if editing { lang.text("취소", "Cancel") } else { lang.text("문제 없음", "No problem") },
                                                 palette,
                                             )
                                             .min_h(px(crate::theme::component_size::CONTROL_LG))
@@ -6764,14 +7385,14 @@ impl FactoryIncidentsPane {
                                             (if editing {
                                                 render_primary_button(
                                                     ("fi-spot-problem", ix),
-                                                    "문제 기록",
+                                                    lang.text("문제 기록", "Record problem"),
                                                     palette,
                                                     !self.busy,
                                                 )
                                             } else {
                                                 render_secondary_button(
                                                     ("fi-spot-problem", ix),
-                                                    "문제 표시",
+                                                    lang.text("문제 표시", "Report problem"),
                                                     palette,
                                                 )
                                             })
@@ -6822,7 +7443,7 @@ impl FactoryIncidentsPane {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.item_dismiss(id_dismiss.clone(), cx);
                                                 }))
-                                                .child("제외"),
+                                                .child(lang.text("제외", "Exclude")),
                                         )
                                     }),
                             )
@@ -6833,7 +7454,7 @@ impl FactoryIncidentsPane {
                                 d.child(self.render_input_box(
                                     "fi-spec-changes-feedback",
                                     FiField::SpecChangesFeedback,
-                                    "무엇을 바꿔야 하는지 입력해 주세요 (필수, 4,000자 이하)",
+                                    lang.text("무엇을 바꿔야 하는지 입력해 주세요 (필수, 4,000자 이하)", "Describe what needs to change (required, up to 4,000 characters)"),
                                     window,
                                     palette,
                                     cx,
@@ -6843,7 +7464,7 @@ impl FactoryIncidentsPane {
                                 d.child(self.render_input_box(
                                     "fi-spot-note",
                                     FiField::SpotCheckNote,
-                                    "발견한 문제를 입력해 주세요 (필수)",
+                                    lang.text("발견한 문제를 입력해 주세요 (필수)", "Describe the problem you found (required)"),
                                     window,
                                     palette,
                                     cx,
@@ -6860,6 +7481,7 @@ impl FactoryIncidentsPane {
     }
 
     fn resolve_vision_conflict_keep_draft(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let resolved_latest = self.vision_conflict_latest.clone();
         if resolve_vision_conflict_state(
             &mut self.vision_conflict_latest,
@@ -6872,7 +7494,7 @@ impl FactoryIncidentsPane {
             self.vision_read = resolved_latest;
             self.error_message = None;
             self.status_message = Some(
-                "내 초안으로 덮어쓰기 기준을 맞췄어요. 다시 '비전 저장'을 누르면 원격 내용을 덮어씁니다."
+                lang.text("내 초안으로 덮어쓰기 기준을 맞췄어요. 다시 '비전 저장'을 누르면 원격 내용을 덮어씁니다.", "Your draft is ready to overwrite. Press Save vision again to replace the remote text.")
                     .to_string(),
             );
             cx.notify();
@@ -6880,6 +7502,7 @@ impl FactoryIncidentsPane {
     }
 
     fn resolve_vision_conflict_use_latest(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let resolved_latest = self.vision_conflict_latest.clone();
         if let Some(latest_text) = resolve_vision_conflict_state(
             &mut self.vision_conflict_latest,
@@ -6890,7 +7513,13 @@ impl FactoryIncidentsPane {
             self.vision_read = resolved_latest;
             self.vision_editor.reset(&latest_text);
             self.error_message = None;
-            self.status_message = Some("최신 비전 문서로 교체했습니다.".to_string());
+            self.status_message = Some(
+                lang.text(
+                    "최신 비전 문서로 교체했습니다.",
+                    "Replaced with the latest vision doc.",
+                )
+                .to_string(),
+            );
             cx.notify();
         }
     }
@@ -6901,6 +7530,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let vision_text = self.vision_text();
         let summary = analyze_vision_markdown(vision_text);
         let project_vision_saving = self.is_active_project_vision_saving();
@@ -6916,9 +7546,9 @@ impl FactoryIncidentsPane {
         let checklist_grid = self.render_vision_checklist(palette);
 
         let line_count_label = if vision_text.trim().is_empty() {
-            "비어 있음".to_string()
+            lang.text("비어 있음", "Empty").to_string()
         } else {
-            format!("{}줄", vision_text.lines().count())
+            lang_format!(lang, "{}줄", "{} lines", vision_text.lines().count())
         };
 
         div()
@@ -6958,8 +7588,8 @@ impl FactoryIncidentsPane {
                                             .text_size(px(type_scale::BODY))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
-                                            .child(format!(
-                                                "비전 권장 항목 ({}/{})",
+                                            .child(lang_format!(lang,
+                                                "비전 권장 항목 ({}/{})", "Recommended vision sections ({}/{})",
                                                 summary.filled_sections, summary.total_sections
                                             )),
                                     )
@@ -6967,7 +7597,7 @@ impl FactoryIncidentsPane {
                                         div()
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg3))
-                                            .child("자동 실행을 켜려면 비어 있지 않은 비전 문서를 저장해야 합니다. 아래 5개 권장 항목을 채우면 작업 방향이 분명해집니다."),
+                                            .child(lang.text("자동 실행을 켜려면 비어 있지 않은 비전 문서를 저장해야 합니다. 아래 5개 권장 항목을 채우면 작업 방향이 분명해집니다.", "Save a vision doc that isn't empty to turn on automation. Filling in the 5 sections below makes the direction clear.")),
                                     ),
                             )
                             .child(
@@ -6980,7 +7610,7 @@ impl FactoryIncidentsPane {
                                     .child(
                                         render_secondary_button(
                                             "fi-vision-fill-template",
-                                            "기본 템플릿 채우기",
+                                            lang.text("기본 템플릿 채우기", "Fill in starter template"),
                                             palette,
                                         )
                                         .px(px(space::legacy::PX11))
@@ -7011,16 +7641,16 @@ impl FactoryIncidentsPane {
                                                 ))
                                             })
                                             .child(if project_vision_saving {
-                                                "저장 중…"
+                                                lang.text("저장 중…", "Saving…")
                                             } else {
-                                                "비전 저장"
+                                                lang.text("비전 저장", "Save vision")
                                             }),
                                     ),
                             ),
                     )
                     .child(checklist_grid)
                     .when_some(self.vision_conflict_latest.as_ref(), |d, latest| {
-                        let preview = format_vision_conflict_preview(latest);
+                        let preview = format_vision_conflict_preview(latest, lang);
                         let rev_suffix = latest
                             .rev
                             .as_deref()
@@ -7041,8 +7671,8 @@ impl FactoryIncidentsPane {
                                     div()
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg))
-                                        .child(format!(
-                                            "다른 곳에서 비전 문서가 먼저 수정되었어요{rev_suffix}. 아래 원격 최신 내용을 확인한 뒤 처리 방법을 골라 주세요."
+                                        .child(lang_format!(lang,
+                                            "다른 곳에서 비전 문서가 먼저 수정되었어요{rev_suffix}. 아래 원격 최신 내용을 확인한 뒤 처리 방법을 골라 주세요.", "The vision doc was edited elsewhere first{rev_suffix}. Check the latest remote text below and choose what to do."
                                         )),
                                 )
                                 .child(
@@ -7066,7 +7696,7 @@ impl FactoryIncidentsPane {
                                         .child(
                                             render_secondary_button(
                                                 "fi-vision-conflict-keep-draft",
-                                                "내 초안으로 덮어쓰기",
+                                                lang.text("내 초안으로 덮어쓰기", "Overwrite with my draft"),
                                                 palette,
                                             )
                                             .px(px(space::legacy::PX11))
@@ -7080,7 +7710,7 @@ impl FactoryIncidentsPane {
                                         .child(
                                             render_secondary_button(
                                                 "fi-vision-conflict-use-latest",
-                                                "최신 내용으로 교체",
+                                                lang.text("최신 내용으로 교체", "Use the latest text"),
                                                 palette,
                                             )
                                             .px(px(space::legacy::PX11))
@@ -7105,8 +7735,8 @@ impl FactoryIncidentsPane {
                                 .border_color(rgba(palette.line))
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg2))
-                                .child(format!(
-                                    "수정 금지 경로: {}",
+                                .child(lang_format!(lang,
+                                    "수정 금지 경로: {}", "Protected paths: {}",
                                     summary.protected_globs.join(", ")
                                 )),
                         )
@@ -7127,7 +7757,7 @@ impl FactoryIncidentsPane {
                         render_wrap_row_between()
                             .child(
                                 render_ui_title_semibold(palette)
-                                    .child("비전 문서 편집"),
+                                    .child(lang.text("비전 문서 편집", "Edit vision doc")),
                             )
                             .child(
                                 render_mono_caption(palette)
@@ -7137,7 +7767,7 @@ impl FactoryIncidentsPane {
                     .child(self.render_input_box(
                         "fi-vision-editor",
                         FiField::VisionText,
-                        "목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 적거나 '기본 템플릿 채우기'를 눌러 시작하세요.",
+                        lang.text("목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 적거나 '기본 템플릿 채우기'를 눌러 시작하세요.", "Write the goals, users, principles, scope limits, and quality bar, or press Fill in starter template to begin."),
                         window,
                         palette,
                         cx,
@@ -7151,6 +7781,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let entries = self.incident_entries();
         let selected = self
@@ -7176,7 +7807,7 @@ impl FactoryIncidentsPane {
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg2))
-                    .child("외부 전송은 기본으로 꺼져 있습니다. 접수된 내용은 바로 실행되지 않으며, 분류·승인·게시 모두 사용자가 직접 누를 때만 기록됩니다."),
+                    .child(lang.text("외부 전송은 기본으로 꺼져 있습니다. 접수된 내용은 바로 실행되지 않으며, 분류·승인·게시 모두 사용자가 직접 누를 때만 기록됩니다.", "External sending is off by default. Reports don't run right away. Triage, approval, and publishing are recorded only when you press them.")),
             )
             .child(
                 div()
@@ -7199,13 +7830,13 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("새 장애 초안 등록"),
+                                    .child(lang.text("새 장애 초안 등록", "New incident draft")),
                             )
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
-                                    .child("발생한 오류나 이상 동작을 짧게 적어 로컬 초안으로 저장합니다."),
+                                    .child(lang.text("발생한 오류나 이상 동작을 짧게 적어 로컬 초안으로 저장합니다.", "Briefly describe the error or odd behavior to save it as a local draft.")),
                             ),
                     )
                     .child(
@@ -7213,7 +7844,7 @@ impl FactoryIncidentsPane {
                             .child(div().min_w(px(dim::legacy::D220)).flex_1().child(self.render_input_box(
                                 "fi-inc-summary",
                                 FiField::IncidentSummary,
-                                "발생한 문제나 재현 방법을 간단히 적어 주세요.",
+                                lang.text("발생한 문제나 재현 방법을 간단히 적어 주세요.", "Briefly describe the problem or how to reproduce it."),
                                 window,
                                 palette,
                                 cx,
@@ -7234,7 +7865,7 @@ impl FactoryIncidentsPane {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_incident_action("report", None, cx);
                                     }))
-                                    .child("초안 등록"),
+                                    .child(lang.text("초안 등록", "Create draft")),
                             ),
                     ),
             );
@@ -7242,16 +7873,25 @@ impl FactoryIncidentsPane {
         if entries.is_empty() {
             let steps = [
                 (
-                    "1. 초안 등록",
-                    "증상과 재현 방법을 로컬 초안으로 기록합니다.",
+                    lang.text("1. 초안 등록", "1. Create a draft"),
+                    lang.text(
+                        "증상과 재현 방법을 로컬 초안으로 기록합니다.",
+                        "Record the symptoms and steps to reproduce as a local draft.",
+                    ),
                 ),
                 (
-                    "2. 원인 확인·분류",
-                    "진단 전달, 담당자 변경, 중복 항목 합치기를 진행합니다.",
+                    lang.text("2. 원인 확인·분류", "2. Find the cause and triage"),
+                    lang.text(
+                        "진단 전달, 담당자 변경, 중복 항목 합치기를 진행합니다.",
+                        "Send diagnostics, change the owner, or merge duplicates.",
+                    ),
                 ),
                 (
-                    "3. 승인 후 게시",
-                    "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다.",
+                    lang.text("3. 승인 후 게시", "3. Approve, then publish"),
+                    lang.text(
+                        "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다.",
+                        "After the review, you approve and publish it yourself.",
+                    ),
                 ),
             ];
             let mut step_row = div().w_full().flex().flex_wrap().gap(px(space::S2U));
@@ -7306,13 +7946,13 @@ impl FactoryIncidentsPane {
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
-                                    .child("접수된 장애 초안이 없습니다"),
+                                    .child(lang.text("접수된 장애 초안이 없습니다", "No incident drafts")),
                             )
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
-                                    .child("문제가 생기면 위 입력란에 증상을 적어 초안을 만드세요. 접수된 초안은 아래 순서로 처리합니다."),
+                                    .child(lang.text("문제가 생기면 위 입력란에 증상을 적어 초안을 만드세요. 접수된 초안은 아래 순서로 처리합니다.", "If something goes wrong, describe it in the box above to create a draft. Drafts are handled in the order below.")),
                             ),
                     )
                     .child(step_row),
@@ -7321,8 +7961,8 @@ impl FactoryIncidentsPane {
 
         for (ix, entry) in entries.iter().enumerate() {
             let is_selected = selected.is_some_and(|s| s.id == entry.id);
-            let (action_label, tone) = incident_action_badge(&entry.action);
-            let summary = Self::incident_row_summary_text(entry);
+            let (action_label, tone) = incident_action_badge(&entry.action, lang);
+            let summary = Self::incident_row_summary_text(entry, lang);
             let entry_id = entry.id.clone();
 
             col = col.child(
@@ -7384,7 +8024,8 @@ impl FactoryIncidentsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S1_5U));
-            for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
+            for (ix, (act, ko, en)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
+                let label = lang.text(ko, en);
                 let target_id = sel_id.clone();
                 let blocked = is_incident_publish_action(act) && !publish_supported;
                 let button = if blocked {
@@ -7436,7 +8077,12 @@ impl FactoryIncidentsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("선택한 초안 처리 · {}", sel.id)),
+                            .child(lang_format!(
+                                lang,
+                                "선택한 초안 처리 · {}",
+                                "Selected draft · {}",
+                                sel.id
+                            )),
                     )
                     .when_some(sel.resolved_summary(), |d, summary_text| {
                         d.child(
@@ -7455,7 +8101,10 @@ impl FactoryIncidentsPane {
                                 div()
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
-                                    .child("초안 상세 정보를 불러오는 중…"),
+                                    .child(lang.text(
+                                        "초안 상세 정보를 불러오는 중…",
+                                        "Loading draft details…",
+                                    )),
                             )
                         },
                     )
@@ -7489,7 +8138,7 @@ impl FactoryIncidentsPane {
                                 .get("tracking")
                                 .and_then(|t| t.get("status").or_else(|| t.get("url")))
                                 .and_then(Value::as_str)
-                                .unwrap_or("없음");
+                                .unwrap_or(lang.text("없음", "None"));
                             d.child(
                                 div()
                                     .id("fi-inc-draft-detail")
@@ -7502,18 +8151,21 @@ impl FactoryIncidentsPane {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(space::S2U))
-                                    .child(
-                                        render_mono_caption(palette)
-                                            .child(format!("저장소: {repo}")),
-                                    )
-                                    .child(
-                                        render_mono_caption(palette)
-                                            .child(format!("공개 범위: {visibility}")),
-                                    )
-                                    .child(
-                                        render_mono_caption(palette)
-                                            .child(format!("추적: {tracking_state}")),
-                                    )
+                                    .child(render_mono_caption(palette).child(lang_format!(
+                                        lang,
+                                        "저장소: {repo}",
+                                        "Repository: {repo}"
+                                    )))
+                                    .child(render_mono_caption(palette).child(lang_format!(
+                                        lang,
+                                        "공개 범위: {visibility}",
+                                        "Visibility: {visibility}"
+                                    )))
+                                    .child(render_mono_caption(palette).child(lang_format!(
+                                        lang,
+                                        "추적: {tracking_state}",
+                                        "Tracking: {tracking_state}"
+                                    )))
                                     .children(self.shown_saved_values().into_iter().map(|saved| {
                                         render_mono_caption(palette)
                                             .max_w_full()
@@ -7526,7 +8178,7 @@ impl FactoryIncidentsPane {
                     .child(self.render_input_box(
                         "fi-inc-target",
                         FiField::IncidentTarget,
-                        incident_action::INPUT_HINT,
+                        lang.text(incident_action::INPUT_HINT, incident_action::INPUT_HINT_EN),
                         window,
                         palette,
                         cx,
@@ -7553,7 +8205,10 @@ impl FactoryIncidentsPane {
                                         .text_size(px(type_scale::XS2))
                                         .line_height(px(type_scale::LH_XS2))
                                         .text_color(needs_fg)
-                                        .child(INCIDENT_PUBLISH_UNSUPPORTED_NOTICE),
+                                        .child(lang.text(
+                                            INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+                                            INCIDENT_PUBLISH_UNSUPPORTED_NOTICE_EN,
+                                        )),
                                 ),
                         )
                     })
@@ -7569,6 +8224,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let border = rgba(palette.line2);
         let show_vision_cta = err.kind == FactoryErrorKind::VisionRequired
             && self.active_tab() != FactoryIncidentsTab::Vision;
@@ -7601,7 +8257,7 @@ impl FactoryIncidentsPane {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_vision_editor(window, cx);
                         }))
-                        .child("비전 문서 작성하기"),
+                        .child(lang.text("비전 문서 작성하기", "Write the vision doc")),
                 )
             })
             .when(show_reload_cta, |d| {
@@ -7624,7 +8280,7 @@ impl FactoryIncidentsPane {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.refresh(cx);
                         }))
-                        .child("새로고침"),
+                        .child(lang.text("새로고침", "Refresh")),
                 )
             })
             .child(
@@ -7645,7 +8301,7 @@ impl FactoryIncidentsPane {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.clear_error(cx);
                     }))
-                    .child("닫기"),
+                    .child(lang.text("닫기", "Close")),
             )
     }
 
@@ -7655,6 +8311,7 @@ impl FactoryIncidentsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         div()
             .w_full()
@@ -7676,19 +8333,16 @@ impl FactoryIncidentsPane {
                     .flex()
                     .flex_col()
                     .gap(px(space::S0_5U))
-                    .when_some(
-                        err.conflict.map(FactoryConflictKind::title_ko),
-                        |d, title| {
-                            d.child(
-                                div()
-                                    .id("fi-error-conflict-title")
-                                    .text_size(px(type_scale::XS3))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_fg)
-                                    .child(title),
-                            )
-                        },
-                    )
+                    .when_some(err.conflict.map(|kind| kind.title(lang)), |d, title| {
+                        d.child(
+                            div()
+                                .id("fi-error-conflict-title")
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger_fg)
+                                .child(title),
+                        )
+                    })
                     .child(
                         div()
                             .id("fi-error-message")
@@ -7865,6 +8519,7 @@ impl EntityInputHandler for FactoryIncidentsPane {
 
 impl Render for FactoryIncidentsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let current_tab = self.active_tab();
 
@@ -7942,7 +8597,7 @@ impl Render for FactoryIncidentsPane {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_status(cx);
                             }))
-                            .child("닫기"),
+                            .child(lang.text("닫기", "Close")),
                     ),
             );
         }
@@ -8401,6 +9056,7 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui_components::nara::NaraDisplayLang;
     #[test]
     fn stale_vision_save_reloads_only_when_back_on_same_project_and_keeps_new_drafts() {
         use super::{
@@ -8666,13 +9322,15 @@ mod tests {
 
     #[test]
     fn merge_vision_starter_template_preserves_existing_text_and_fills_missing_sections() {
-        let (full, added_full) = super::merge_vision_starter_template("   \n ");
+        let (full, added_full) =
+            super::merge_vision_starter_template("   \n ", NaraDisplayLang::Ko);
         assert_eq!(added_full, 5);
         assert_eq!(full, super::VISION_STARTER_TEMPLATE);
         assert_eq!(super::analyze_vision_markdown(&full).filled_sections, 5);
 
         let partial = "# Goals\n- 우리 팀만의 맞춤형 목표\n\n# Quality bar\n- 모든 테스트 통과";
-        let (merged, added_partial) = super::merge_vision_starter_template(partial);
+        let (merged, added_partial) =
+            super::merge_vision_starter_template(partial, NaraDisplayLang::Ko);
         assert_eq!(added_partial, 3);
         assert!(merged.contains("우리 팀만의 맞춤형 목표"));
         assert!(merged.contains("모든 테스트 통과"));
@@ -8684,7 +9342,8 @@ mod tests {
         assert!(summary.has_out_of_scope);
         assert!(summary.has_quality_bar);
 
-        let (unchanged, added_none) = super::merge_vision_starter_template(&merged);
+        let (unchanged, added_none) =
+            super::merge_vision_starter_template(&merged, NaraDisplayLang::Ko);
         assert_eq!(added_none, 0);
         assert_eq!(unchanged, merged);
     }
@@ -8705,7 +9364,7 @@ mod tests {
     #[test]
     fn format_factory_error_maps_raw_http_json_and_transport_errors_to_plain_korean() {
         let raw_409 = r#"http error 409: {"error":{"code":"vision_required","message":"A non-empty VISION.md document is required before enabling software_factory or dark_factory mode"}}"#;
-        let parsed = super::format_factory_error(raw_409);
+        let parsed = super::format_factory_error(raw_409, NaraDisplayLang::Ko);
         assert_eq!(parsed.kind, super::FactoryErrorKind::VisionRequired);
         assert!(parsed.message.contains("비전 문서"));
         assert!(!parsed.message.contains("http error"));
@@ -8715,33 +9374,44 @@ mod tests {
 
         let conflict = super::format_factory_error(
             r#"http error 409: {"error":{"code":"factory_revision_required","message":"stale"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_eq!(conflict.kind, super::FactoryErrorKind::General);
         assert!(!conflict.message.contains("http error"));
         assert!(!conflict.message.contains("409"));
 
-        let server_err = super::format_factory_error("http error 500: internal server error");
+        let server_err = super::format_factory_error(
+            "http error 500: internal server error",
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(server_err.kind, super::FactoryErrorKind::General);
         assert!(!server_err.message.contains("500"));
 
-        let net_err = super::format_factory_error("error sending request: connection refused");
+        let net_err = super::format_factory_error(
+            "error sending request: connection refused",
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(net_err.kind, super::FactoryErrorKind::General);
         assert!(net_err.message.contains("로컬 서버"));
 
-        let transport_err = super::format_factory_error("transport error: 연결 끊김");
+        let transport_err =
+            super::format_factory_error("transport error: 연결 끊김", NaraDisplayLang::Ko);
         assert_eq!(transport_err.kind, super::FactoryErrorKind::General);
         assert!(transport_err.message.contains("로컬 서버"));
         assert!(!transport_err.message.contains("transport"));
 
-        let raw_mixed_korean = super::format_factory_error("SQLITE_BUSY: 데이터베이스 잠김");
+        let raw_mixed_korean =
+            super::format_factory_error("SQLITE_BUSY: 데이터베이스 잠김", NaraDisplayLang::Ko);
         assert_eq!(raw_mixed_korean.kind, super::FactoryErrorKind::General);
         assert!(!raw_mixed_korean.message.contains("SQLITE_BUSY"));
 
-        let plain_ko = super::format_factory_error("활성 프로젝트를 먼저 선택해 주세요.");
+        let plain_ko =
+            super::format_factory_error("활성 프로젝트를 먼저 선택해 주세요.", NaraDisplayLang::Ko);
         assert_eq!(plain_ko.kind, super::FactoryErrorKind::General);
         assert_eq!(plain_ko.message, "활성 프로젝트를 먼저 선택해 주세요.");
 
-        let timestamp_ko = super::format_factory_error("14:00 이후 다시 시도해 주세요.");
+        let timestamp_ko =
+            super::format_factory_error("14:00 이후 다시 시도해 주세요.", NaraDisplayLang::Ko);
         assert_eq!(timestamp_ko.kind, super::FactoryErrorKind::General);
         assert_eq!(timestamp_ko.message, "14:00 이후 다시 시도해 주세요.");
     }
@@ -8807,98 +9477,102 @@ mod tests {
     #[test]
     fn factory_stage_and_incident_badges_classify_statuses() {
         assert_eq!(
-            super::factory_stage_badge("queued"),
+            super::factory_stage_badge("queued", NaraDisplayLang::Ko),
             ("대기 중", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_stage_badge("ignored"),
+            super::factory_stage_badge("ignored", NaraDisplayLang::Ko),
             ("무시됨", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_stage_badge("IGNORED"),
+            super::factory_stage_badge("IGNORED", NaraDisplayLang::Ko),
             ("무시됨", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_worker_status_line_ko(Some(&super::FactoryWorkerStatus {
-                attached: false,
-                reason: "build_disabled".to_string(),
-            })),
+            super::factory_worker_status_line(
+                Some(&super::FactoryWorkerStatus {
+                    attached: false,
+                    reason: "build_disabled".to_string(),
+                }),
+                NaraDisplayLang::Ko
+            ),
             Some(super::FACTORY_WORKER_DETACHED_KO)
         );
         assert_eq!(
-            super::factory_stage_badge("merged"),
+            super::factory_stage_badge("merged", NaraDisplayLang::Ko),
             ("머지됨", super::StatusTone::Merged)
         );
         assert_eq!(
-            super::factory_stage_badge("held"),
+            super::factory_stage_badge("held", NaraDisplayLang::Ko),
             ("보류", super::StatusTone::Needs)
         );
         assert_eq!(
-            super::factory_stage_badge("building").1,
+            super::factory_stage_badge("building", NaraDisplayLang::Ko).1,
             super::StatusTone::Running
         );
         assert_eq!(
-            super::factory_loop_state_badge(None),
+            super::factory_loop_state_badge(None, NaraDisplayLang::Ko),
             ("대기 중", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("")),
+            super::factory_loop_state_badge(Some(""), NaraDisplayLang::Ko),
             ("대기 중", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("idle")),
+            super::factory_loop_state_badge(Some("idle"), NaraDisplayLang::Ko),
             ("대기 중", super::StatusTone::Idle)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("draining")),
+            super::factory_loop_state_badge(Some("draining"), NaraDisplayLang::Ko),
             ("남은 작업 처리 중", super::StatusTone::Needs)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("paused")),
+            super::factory_loop_state_badge(Some("paused"), NaraDisplayLang::Ko),
             ("일시정지", super::StatusTone::Needs)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("stopped")),
+            super::factory_loop_state_badge(Some("stopped"), NaraDisplayLang::Ko),
             ("정지됨", super::StatusTone::Failed)
         );
         assert_eq!(
-            super::factory_loop_state_badge(Some("mystery")),
+            super::factory_loop_state_badge(Some("mystery"), NaraDisplayLang::Ko),
             ("확인 필요", super::StatusTone::Needs)
         );
-        let verifying = super::factory_flow_steps(Some("verifying"), 5, 5, false);
+        let verifying =
+            super::factory_flow_steps(Some("verifying"), 5, 5, false, NaraDisplayLang::Ko);
         assert_eq!(verifying[0].state, super::PartState::Done);
         assert_eq!(verifying[1].state, super::PartState::Done);
         assert_eq!(verifying[2].state, super::PartState::Running);
         assert_eq!(verifying[2].owner, "검증 중");
-        let done = super::factory_flow_steps(Some("verified"), 5, 5, false);
+        let done = super::factory_flow_steps(Some("verified"), 5, 5, false, NaraDisplayLang::Ko);
         assert_eq!(done[1].state, super::PartState::Done);
         assert_eq!(done[2].state, super::PartState::Done);
         assert_eq!(done[2].owner, "완료");
-        let running = super::factory_flow_steps(Some("building"), 2, 5, false);
+        let running = super::factory_flow_steps(Some("building"), 2, 5, false, NaraDisplayLang::Ko);
         assert_eq!(running[0].state, super::PartState::Idle);
         assert_eq!(running[1].state, super::PartState::Running);
         assert_eq!(running[2].state, super::PartState::Idle);
-        let paused = super::factory_flow_steps(Some("paused"), 0, 5, true);
+        let paused = super::factory_flow_steps(Some("paused"), 0, 5, true, NaraDisplayLang::Ko);
         assert_eq!(paused[0].state, super::PartState::Waiting);
         assert_eq!(paused[1].state, super::PartState::Waiting);
         assert_eq!(paused[2].state, super::PartState::Idle);
-        let stopped = super::factory_flow_steps(Some("stopped"), 5, 5, false);
+        let stopped = super::factory_flow_steps(Some("stopped"), 5, 5, false, NaraDisplayLang::Ko);
         assert_eq!(stopped[1].state, super::PartState::Failed);
         assert_eq!(stopped[2].state, super::PartState::Idle);
         assert_eq!(
-            super::incident_action_badge("approve").1,
+            super::incident_action_badge("approve", NaraDisplayLang::Ko).1,
             super::StatusTone::Done
         );
         assert_eq!(
-            super::incident_action_badge("report").1,
+            super::incident_action_badge("report", NaraDisplayLang::Ko).1,
             super::StatusTone::Needs
         );
         assert_eq!(
-            super::incident_action_badge("reassign"),
+            super::incident_action_badge("reassign", NaraDisplayLang::Ko),
             ("담당자 변경", super::StatusTone::Running)
         );
         assert_eq!(
-            super::incident_action_badge("publish"),
+            super::incident_action_badge("publish", NaraDisplayLang::Ko),
             ("게시됨", super::StatusTone::Merged)
         );
 
@@ -8912,7 +9586,10 @@ mod tests {
             }),
         };
         assert_eq!(
-            super::FactoryIncidentsPane::incident_row_summary_text(&with_summary),
+            super::FactoryIncidentsPane::incident_row_summary_text(
+                &with_summary,
+                NaraDisplayLang::Ko
+            ),
             "Real incident summary · org/repo#9"
         );
 
@@ -8923,7 +9600,10 @@ mod tests {
             data: serde_json::json!({ "summary": "   ", "title": "Title fallback" }),
         };
         assert_eq!(
-            super::FactoryIncidentsPane::incident_row_summary_text(&with_title_only),
+            super::FactoryIncidentsPane::incident_row_summary_text(
+                &with_title_only,
+                NaraDisplayLang::Ko
+            ),
             "Title fallback"
         );
 
@@ -8934,7 +9614,10 @@ mod tests {
             data: serde_json::json!({}),
         };
         assert_eq!(
-            super::FactoryIncidentsPane::incident_row_summary_text(&empty_entry),
+            super::FactoryIncidentsPane::incident_row_summary_text(
+                &empty_entry,
+                NaraDisplayLang::Ko
+            ),
             "요약 없음"
         );
     }
@@ -9152,7 +9835,10 @@ mod tests {
             "A 최종본",
             &mut vision_raw,
         );
-        assert_eq!(exact_match, Some("비전 문서를 저장했습니다."));
+        assert_eq!(
+            exact_match,
+            Some(["비전 문서를 저장했습니다.", "Vision doc saved."])
+        );
         assert_eq!(vision_raw, "A 최종본");
 
         let mut in_flight = std::collections::HashSet::new();
@@ -9206,21 +9892,26 @@ mod tests {
         assert_eq!(rev.as_deref(), Some("rev-1"));
         assert_eq!(raw, "초기 문서");
         assert_eq!(
-            super::format_vision_conflict_preview(&latest),
+            super::format_vision_conflict_preview(&latest, NaraDisplayLang::Ko),
             "원격 최신 문서"
         );
         let empty = super::ProjectVisionResponse {
             vision: serde_json::Value::String("   ".to_string()),
             ..Default::default()
         };
-        assert_eq!(super::format_vision_conflict_preview(&empty), "(비어 있음)");
+        assert_eq!(
+            super::format_vision_conflict_preview(&empty, NaraDisplayLang::Ko),
+            "(비어 있음)"
+        );
         let long = super::ProjectVisionResponse {
             vision: serde_json::Value::String(
                 "가".repeat(super::VISION_CONFLICT_PREVIEW_CHARS + 20),
             ),
             ..Default::default()
         };
-        assert!(super::format_vision_conflict_preview(&long).contains("… 외 20자"));
+        assert!(
+            super::format_vision_conflict_preview(&long, NaraDisplayLang::Ko).contains("… 외 20자")
+        );
 
         let keep_draft =
             super::resolve_vision_conflict_state(&mut conflict, &mut rev, &mut raw, false);
@@ -9517,6 +10208,7 @@ mod tests {
     fn format_factory_error_maps_409_daily_budget_required_and_keeps_other_errors() {
         let json_409 = super::format_factory_error(
             r#"http error 409: {"error":{"code":"daily_budget_required","message":"A positive dailyBudgetUsd limit is required before enabling software_factory or dark_factory mode"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_eq!(json_409.kind, super::FactoryErrorKind::General);
         assert_eq!(
@@ -9524,14 +10216,17 @@ mod tests {
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
         );
 
-        let flat_409 =
-            super::format_factory_error(r#"http error 409: {"code":"daily_budget_required"}"#);
+        let flat_409 = super::format_factory_error(
+            r#"http error 409: {"code":"daily_budget_required"}"#,
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(
             flat_409.message,
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
         );
 
-        let short_409 = super::format_factory_error("409 daily_budget_required");
+        let short_409 =
+            super::format_factory_error("409 daily_budget_required", NaraDisplayLang::Ko);
         assert_eq!(
             short_409.message,
             "일일 예산이 없어 공장 모드를 켤 수 없어요."
@@ -9539,6 +10234,7 @@ mod tests {
 
         let other_409 = super::format_factory_error(
             r#"http error 409: {"error":{"code":"factory_disabled","message":"Dark Factory is disabled"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_eq!(
             other_409.conflict,
@@ -9552,6 +10248,7 @@ mod tests {
 
         let unknown_409 = super::format_factory_error(
             r#"http error 409: {"error":{"code":"some_future_conflict","message":"conflict"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_eq!(
             unknown_409.conflict,
@@ -9561,6 +10258,7 @@ mod tests {
 
         let non_409 = super::format_factory_error(
             r#"http error 500: {"error":{"code":"daily_budget_required"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_ne!(
             non_409.message,
@@ -9624,41 +10322,48 @@ mod tests {
 
     #[test]
     fn format_daily_spend_summary_ko_formats_budget_and_rejects_invalid_inputs() {
-        assert_eq!(super::format_daily_spend_summary_ko(None, Some(25.0)), None);
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(-0.01), Some(25.0)),
+            super::format_daily_spend_summary(None, Some(25.0), NaraDisplayLang::Ko),
             None
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(f64::NAN), Some(25.0)),
+            super::format_daily_spend_summary(Some(-0.01), Some(25.0), NaraDisplayLang::Ko),
             None
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(f64::INFINITY), Some(25.0)),
+            super::format_daily_spend_summary(Some(f64::NAN), Some(25.0), NaraDisplayLang::Ko),
             None
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(0.0), None).as_deref(),
+            super::format_daily_spend_summary(Some(f64::INFINITY), Some(25.0), NaraDisplayLang::Ko),
+            None
+        );
+        assert_eq!(
+            super::format_daily_spend_summary(Some(0.0), None, NaraDisplayLang::Ko).as_deref(),
             Some("오늘 사용 $0.00")
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(-0.0), Some(25.0)).as_deref(),
+            super::format_daily_spend_summary(Some(-0.0), Some(25.0), NaraDisplayLang::Ko)
+                .as_deref(),
             Some("오늘 사용 $0.00 / $25.00")
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(-0.0), None).as_deref(),
+            super::format_daily_spend_summary(Some(-0.0), None, NaraDisplayLang::Ko).as_deref(),
             Some("오늘 사용 $0.00")
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(12.5), Some(25.0)).as_deref(),
+            super::format_daily_spend_summary(Some(12.5), Some(25.0), NaraDisplayLang::Ko)
+                .as_deref(),
             Some("오늘 사용 $12.50 / $25.00")
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(22.5), Some(20.0)).as_deref(),
+            super::format_daily_spend_summary(Some(22.5), Some(20.0), NaraDisplayLang::Ko)
+                .as_deref(),
             Some("오늘 사용 $22.50 / $20.00")
         );
         assert_eq!(
-            super::format_daily_spend_summary_ko(Some(7.25), Some(0.0)).as_deref(),
+            super::format_daily_spend_summary(Some(7.25), Some(0.0), NaraDisplayLang::Ko)
+                .as_deref(),
             Some("오늘 사용 $7.25")
         );
     }
@@ -9822,7 +10527,7 @@ mod tests {
             let raw = format!(
                 r#"http error 409: {{"error":{{"code":"{code}","message":"raw server message"}}}}"#
             );
-            let parsed = super::format_factory_error(&raw);
+            let parsed = super::format_factory_error(&raw, NaraDisplayLang::Ko);
             assert_eq!(parsed.kind, expected_kind, "code={code}");
             assert_eq!(parsed.conflict, Some(expected_conflict), "code={code}");
             assert_eq!(
@@ -9836,25 +10541,30 @@ mod tests {
             assert!(!parsed.message.contains(code), "code={code}");
             assert!(!parsed.message.contains('{'), "code={code}");
             assert!(
-                !expected_conflict.title_ko().is_empty(),
+                !expected_conflict.title(NaraDisplayLang::Ko).is_empty(),
                 "empty title for code={code}"
             );
         }
 
         let no_open_pr = super::format_factory_error(
             r#"http error 409: {"error":{"code":"no_open_pr","message":"Item x has no open PR"}}"#,
+            NaraDisplayLang::Ko,
         );
         let live_run = super::format_factory_error(
             r#"http error 409: {"error":{"code":"live_run_active","message":"cannot retry"}}"#,
+            NaraDisplayLang::Ko,
         );
         let terminal = super::format_factory_error(
             r#"http error 409: {"error":{"code":"terminal_factory_item","message":"terminal"}}"#,
+            NaraDisplayLang::Ko,
         );
         let spec_changed = super::format_factory_error(
             r#"http error 409: {"error":{"code":"spec_changed","message":"stale version"}}"#,
+            NaraDisplayLang::Ko,
         );
         let spec_not_pending = super::format_factory_error(
             r#"http error 409: {"error":{"code":"spec_not_pending","message":"not pending"}}"#,
+            NaraDisplayLang::Ko,
         );
         assert_ne!(no_open_pr.message, live_run.message);
         assert_ne!(no_open_pr.message, terminal.message);
@@ -9886,7 +10596,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_spec_approval_badge(&pending_item),
+            super::factory_spec_approval_badge(&pending_item, NaraDisplayLang::Ko),
             Some(("계획 승인 대기", super::StatusTone::Needs))
         );
         let changes_item = super::FactoryItemRecord {
@@ -9898,7 +10608,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_spec_approval_badge(&changes_item),
+            super::factory_spec_approval_badge(&changes_item, NaraDisplayLang::Ko),
             Some(("계획 수정 요청", super::StatusTone::Failed))
         );
         let approved_item = super::FactoryItemRecord {
@@ -9910,7 +10620,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_spec_approval_badge(&approved_item),
+            super::factory_spec_approval_badge(&approved_item, NaraDisplayLang::Ko),
             Some(("계획 승인됨", super::StatusTone::Done))
         );
 
@@ -9925,7 +10635,7 @@ mod tests {
             }),
             created_at: "2026-12-07T12:00:00Z".to_string(),
         };
-        let summary = super::summarize_factory_digest(&digest);
+        let summary = super::summarize_factory_digest(&digest, NaraDisplayLang::Ko);
         assert_eq!(summary.day, "2026-12-07");
         assert_eq!(summary.shipped_count, 1);
         assert_eq!(summary.waiting_count, 1);
@@ -9968,21 +10678,27 @@ mod tests {
 
     #[test]
     fn draft_detail_404_preserves_selection_and_maps_errors() {
-        let (detail, err) =
-            super::resolve_draft_detail_outcome(Err((Some(404), "not found".to_string())));
+        let (detail, err) = super::resolve_draft_detail_outcome(
+            Err((Some(404), "not found".to_string())),
+            NaraDisplayLang::Ko,
+        );
         assert!(detail.is_none());
         assert_eq!(err.as_deref(), Some("저장된 초안 상세 정보가 없습니다."));
 
-        let (detail_400, err_400) =
-            super::resolve_draft_detail_outcome(Err((Some(400), "bad".to_string())));
+        let (detail_400, err_400) = super::resolve_draft_detail_outcome(
+            Err((Some(400), "bad".to_string())),
+            NaraDisplayLang::Ko,
+        );
         assert!(detail_400.is_none());
         assert_eq!(
             err_400.as_deref(),
             Some("올바르지 않은 장애 초안 식별자입니다.")
         );
 
-        let (detail_ok, err_ok) =
-            super::resolve_draft_detail_outcome(Ok(serde_json::json!({ "draft_id": "d1" })));
+        let (detail_ok, err_ok) = super::resolve_draft_detail_outcome(
+            Ok(serde_json::json!({ "draft_id": "d1" })),
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(
             detail_ok
                 .as_ref()
@@ -9997,20 +10713,24 @@ mod tests {
     fn spot_check_problem_note_distinguishes_blank_bom_from_length_limit() {
         for blank in ["", "  \t\n ", "\u{FEFF}", "\u{FEFF}\u{200B} "] {
             assert_eq!(
-                super::validate_spot_check_problem_note(blank).unwrap_err(),
+                super::validate_spot_check_problem_note(blank, NaraDisplayLang::Ko).unwrap_err(),
                 "발견한 문제를 입력해 주세요."
             );
         }
         let too_long = "a".repeat(super::SPOT_CHECK_NOTE_MAX + 1);
         assert_eq!(
-            super::validate_spot_check_problem_note(&too_long).unwrap_err(),
+            super::validate_spot_check_problem_note(&too_long, NaraDisplayLang::Ko).unwrap_err(),
             format!(
                 "문제 설명은 {}자 이하로 입력해 주세요.",
                 super::SPOT_CHECK_NOTE_MAX
             )
         );
         assert_eq!(
-            super::validate_spot_check_problem_note("\u{FEFF} retry fails \u{FEFF}").unwrap(),
+            super::validate_spot_check_problem_note(
+                "\u{FEFF} retry fails \u{FEFF}",
+                NaraDisplayLang::Ko
+            )
+            .unwrap(),
             "retry fails"
         );
     }
@@ -10096,7 +10816,10 @@ mod tests {
         ] {
             assert!(!super::is_incident_publish_action(action), "{action}");
         }
-        let banner = super::format_factory_error(super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
+        let banner = super::format_factory_error(
+            super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE,
+            NaraDisplayLang::Ko,
+        );
         assert_eq!(banner.message, super::INCIDENT_PUBLISH_UNSUPPORTED_NOTICE);
     }
 
@@ -10182,18 +10905,21 @@ mod tests {
             );
         }
 
-        let unknown_pause = super::factory_paused_reason_ko("future_unknown_reason");
+        let unknown_pause =
+            super::factory_paused_reason("future_unknown_reason", NaraDisplayLang::Ko);
         assert!(!unknown_pause.contains("future_unknown_reason"));
-        assert!(!super::factory_paused_reason_ko("regression").contains("Paused:"));
+        assert!(
+            !super::factory_paused_reason("regression", NaraDisplayLang::Ko).contains("Paused:")
+        );
 
         assert_ne!(
-            super::post_merge_migration_paths_label_ko(None),
-            super::post_merge_migration_paths_label_ko(Some(&[]))
+            super::post_merge_migration_paths_label(None, NaraDisplayLang::Ko),
+            super::post_merge_migration_paths_label(Some(&[]), NaraDisplayLang::Ko)
         );
-        let configured = super::post_merge_migration_paths_label_ko(Some(&[
-            "migrations/**".to_string(),
-            "db/migrate/**".to_string(),
-        ]));
+        let configured = super::post_merge_migration_paths_label(
+            Some(&["migrations/**".to_string(), "db/migrate/**".to_string()]),
+            NaraDisplayLang::Ko,
+        );
         assert!(configured.contains("migrations/**") && configured.contains("db/migrate/**"));
 
         assert_eq!(
@@ -10328,14 +11054,17 @@ mod tests {
                 .is_none()
         );
 
-        assert!(super::validate_spec_changes_feedback("").is_err());
-        assert!(super::validate_spec_changes_feedback("   \n\t ").is_err());
+        assert!(super::validate_spec_changes_feedback("", NaraDisplayLang::Ko).is_err());
+        assert!(super::validate_spec_changes_feedback("   \n\t ", NaraDisplayLang::Ko).is_err());
         let too_long = "가".repeat(super::SPEC_CHANGES_FEEDBACK_MAX_CHARS + 1);
-        assert!(super::validate_spec_changes_feedback(&too_long).is_err());
+        assert!(super::validate_spec_changes_feedback(&too_long, NaraDisplayLang::Ko).is_err());
         let padded_over_limit = format!(" {}", "a".repeat(super::SPEC_CHANGES_FEEDBACK_MAX_CHARS));
-        assert!(super::validate_spec_changes_feedback(&padded_over_limit).is_err());
+        assert!(
+            super::validate_spec_changes_feedback(&padded_over_limit, NaraDisplayLang::Ko).is_err()
+        );
         assert_eq!(
-            super::validate_spec_changes_feedback("  예외 처리 보완  ").expect("valid feedback"),
+            super::validate_spec_changes_feedback("  예외 처리 보완  ", NaraDisplayLang::Ko)
+                .expect("valid feedback"),
             "예외 처리 보완"
         );
         assert_eq!(
@@ -10516,7 +11245,10 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert_eq!(super::factory_fix_attempts_badge(&zero_fix), None);
+        assert_eq!(
+            super::factory_fix_attempts_badge(&zero_fix, NaraDisplayLang::Ko),
+            None
+        );
 
         let mid_fix = super::FactoryItemRecord {
             id: "i-1".to_string(),
@@ -10527,7 +11259,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_fix_attempts_badge(&mid_fix),
+            super::factory_fix_attempts_badge(&mid_fix, NaraDisplayLang::Ko),
             Some(("수정 1/2회".to_string(), super::StatusTone::Running))
         );
 
@@ -10540,7 +11272,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_fix_attempts_badge(&last_building),
+            super::factory_fix_attempts_badge(&last_building, NaraDisplayLang::Ko),
             Some(("수정 2/2회".to_string(), super::StatusTone::Running))
         );
 
@@ -10553,7 +11285,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_fix_attempts_badge(&merged_done),
+            super::factory_fix_attempts_badge(&merged_done, NaraDisplayLang::Ko),
             Some(("수정 2/2회".to_string(), super::StatusTone::Idle))
         );
 
@@ -10566,7 +11298,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_fix_attempts_badge(&cap_fix),
+            super::factory_fix_attempts_badge(&cap_fix, NaraDisplayLang::Ko),
             Some(("수정 2/2회".to_string(), super::StatusTone::Needs))
         );
 
@@ -10579,7 +11311,7 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(
-            super::factory_fix_attempts_badge(&over_cap_held),
+            super::factory_fix_attempts_badge(&over_cap_held, NaraDisplayLang::Ko),
             Some(("수정 2회 (상한 1회)".to_string(), super::StatusTone::Needs))
         );
     }

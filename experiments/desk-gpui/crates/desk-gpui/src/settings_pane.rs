@@ -4,6 +4,7 @@ use crate::ui_components::{
     render_wrap_row, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
+use desk_ui_kit::lang_format;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -33,7 +34,7 @@ use gpui::{
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
-use crate::banners::capability_reason_ko;
+use crate::banners::capability_reason;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
@@ -52,7 +53,7 @@ use crate::ui_components::nara::{
     nara_form_with_slot,
 };
 use crate::ui_components::{
-    device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
+    device_scope_summary, format_remote_device_name, render_device_scope_pill,
 };
 
 #[path = "settings_auto_context.rs"]
@@ -224,12 +225,12 @@ impl ShortcutGroup {
         ShortcutGroup::Composer,
     ];
 
-    fn title_ko(self) -> &'static str {
+    fn title_ko(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::General => "일반",
-            Self::Navigation => "탐색",
-            Self::Panels => "패널",
-            Self::Composer => "작성기",
+            Self::General => lang.text("일반", "General"),
+            Self::Navigation => lang.text("탐색", "Navigation"),
+            Self::Panels => lang.text("패널", "Panels"),
+            Self::Composer => lang.text("작성기", "Composer"),
         }
     }
 }
@@ -237,6 +238,7 @@ impl ShortcutGroup {
 pub(crate) struct ShortcutCheatsheetEntry {
     pub(crate) group: ShortcutGroup,
     pub(crate) label_ko: &'static str,
+    pub(crate) label_en: &'static str,
     pub(crate) mods: ShortcutMods,
     pub(crate) key: &'static str,
     pub(crate) binding_keystroke: Option<&'static str>,
@@ -246,6 +248,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "전체 검색 · 명령 팔레트",
+        label_en: "Search everything · Command palette",
         mods: ShortcutMods::PRIMARY,
         key: "K",
         binding_keystroke: Some("secondary-k"),
@@ -253,6 +256,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "프로젝트 전환",
+        label_en: "Switch project",
         mods: ShortcutMods::PRIMARY,
         key: "P",
         binding_keystroke: Some("secondary-p"),
@@ -260,6 +264,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "홈에서 받는 곳 선택",
+        label_en: "Choose recipient on Home",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "P",
         binding_keystroke: Some("secondary-shift-p"),
@@ -267,6 +272,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "새 작업 시작",
+        label_en: "Start new work",
         mods: ShortcutMods::PRIMARY,
         key: "N",
         binding_keystroke: Some("secondary-n"),
@@ -274,6 +280,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "설정 열기",
+        label_en: "Open Settings",
         mods: ShortcutMods::PRIMARY,
         key: ",",
         binding_keystroke: Some("secondary-,"),
@@ -281,6 +288,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "라이트 · 다크 테마 전환",
+        label_en: "Switch light · dark theme",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "T",
         binding_keystroke: Some("secondary-shift-t"),
@@ -288,6 +296,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "창 닫기",
+        label_en: "Close window",
         mods: ShortcutMods::PRIMARY,
         key: "W",
         binding_keystroke: Some("secondary-w"),
@@ -295,6 +304,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::General,
         label_ko: "앱 종료",
+        label_en: "Quit app",
         mods: ShortcutMods::PRIMARY,
         key: "Q",
         binding_keystroke: Some("secondary-q"),
@@ -302,6 +312,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "사이드바 작업 목록",
+        label_en: "Work list in sidebar",
         mods: ShortcutMods::PRIMARY,
         key: "1",
         binding_keystroke: Some("secondary-1"),
@@ -309,6 +320,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "대화 스레드",
+        label_en: "Chat thread",
         mods: ShortcutMods::PRIMARY,
         key: "2",
         binding_keystroke: Some("secondary-2"),
@@ -316,6 +328,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "홈 · 총괄",
+        label_en: "Home · Orchestrator",
         mods: ShortcutMods::PRIMARY,
         key: "3",
         binding_keystroke: Some("secondary-3"),
@@ -323,6 +336,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "우측 변경사항",
+        label_en: "Changes on the right",
         mods: ShortcutMods::PRIMARY,
         key: "4",
         binding_keystroke: Some("secondary-4"),
@@ -330,6 +344,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "수신함 · 확인 필요",
+        label_en: "Inbox · Needs you",
         mods: ShortcutMods::PRIMARY,
         key: "5",
         binding_keystroke: Some("secondary-5"),
@@ -337,6 +352,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "봇 목록",
+        label_en: "Bot list",
         mods: ShortcutMods::PRIMARY,
         key: "6",
         binding_keystroke: Some("secondary-6"),
@@ -344,6 +360,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "이전 프로젝트",
+        label_en: "Previous project",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "↑",
         binding_keystroke: Some("secondary-shift-up"),
@@ -351,6 +368,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Navigation,
         label_ko: "다음 프로젝트",
+        label_en: "Next project",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "↓",
         binding_keystroke: Some("secondary-shift-down"),
@@ -358,6 +376,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "사이드바 토글",
+        label_en: "Toggle sidebar",
         mods: ShortcutMods::PRIMARY,
         key: "\\",
         binding_keystroke: Some("secondary-\\"),
@@ -365,6 +384,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "웹 콘솔 열기",
+        label_en: "Open web console",
         mods: ShortcutMods::PRIMARY_SHIFT,
         key: "W",
         binding_keystroke: Some("secondary-shift-w"),
@@ -372,6 +392,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Panels,
         label_ko: "대화 내 찾기",
+        label_en: "Find in chat",
         mods: ShortcutMods::PRIMARY,
         key: "F",
         binding_keystroke: Some("secondary-f"),
@@ -379,6 +400,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Composer,
         label_ko: "메시지 전송 (실행 중 대기열)",
+        label_en: "Send message (queues while running)",
         mods: ShortcutMods {
             primary: false,
             ctrl: false,
@@ -391,6 +413,7 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     ShortcutCheatsheetEntry {
         group: ShortcutGroup::Composer,
         label_ko: "줄바꿈",
+        label_en: "New line",
         mods: ShortcutMods {
             primary: false,
             ctrl: false,
@@ -402,48 +425,79 @@ pub(crate) const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
     },
 ];
 
-const BUILTIN_SECRET_KEYS: &[(&str, &str)] = &[
+const BUILTIN_SECRET_KEYS: &[(&str, &str, &str)] = &[
     (
         "openai.apiKey",
         "OpenAI API 키 (이미지 생성 · 음성 받아쓰기)",
+        "OpenAI API key (images · dictation)",
     ),
-    ("gemini.apiKey", "Gemini API 키 (이미지 생성)"),
+    (
+        "gemini.apiKey",
+        "Gemini API 키 (이미지 생성)",
+        "Gemini API key (images)",
+    ),
     (
         "elevenlabs.apiKey",
         "ElevenLabs API 키 (음성 합성 · 받아쓰기)",
+        "ElevenLabs API key (speech · dictation)",
     ),
 ];
 
-const AUTONOMY_LEVEL_CARDS: &[(&str, &str, &str)] = &[
+const AUTONOMY_LEVEL_CARDS: &[(&str, [&str; 2], [&str; 2])] = &[
     (
         "read_only",
-        "읽기 전용",
-        "파일을 읽고 점검만 하며 수정·커밋·푸시는 하지 않습니다.",
+        ["읽기 전용", "Read only"],
+        [
+            "파일을 읽고 점검만 하며 수정·커밋·푸시는 하지 않습니다.",
+            "Only reads and checks files. It doesn't edit, commit, or push.",
+        ],
     ),
     (
         "supervised",
-        "승인 필요",
-        "모든 파일 수정과 명령 실행 전에 사람 승인을 요청합니다.",
+        ["승인 필요", "Ask first"],
+        [
+            "모든 파일 수정과 명령 실행 전에 사람 승인을 요청합니다.",
+            "Asks a person before every file edit and command.",
+        ],
     ),
     (
         "auto",
-        "자동 · 워크스페이스 편집 (기본 권장)",
-        "작업트리 안의 파일 편집과 일반 명령을 자동으로 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+        [
+            "자동 · 워크스페이스 편집 (기본 권장)",
+            "Auto · workspace edits (recommended)",
+        ],
+        [
+            "작업트리 안의 파일 편집과 일반 명령을 자동으로 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+            "Allows file edits and ordinary commands inside the worktree. Unattended schedules and external bots are protected separately.",
+        ],
     ),
     (
         "full",
-        "전체 허용 (위험 · 모든 확인 건너뛰기)",
-        "확인 창과 샌드박스 제한을 건너뛰고 모든 도구를 바로 실행합니다. 신뢰할 수 있는 작업에만 사용하세요.",
+        [
+            "전체 허용 (위험 · 모든 확인 건너뛰기)",
+            "Full access (risky · skips all confirmations)",
+        ],
+        [
+            "확인 창과 샌드박스 제한을 건너뛰고 모든 도구를 바로 실행합니다. 신뢰할 수 있는 작업에만 사용하세요.",
+            "Runs every tool right away, without confirmations or sandbox limits. Use it only for work you trust.",
+        ],
     ),
 ];
 
-fn autonomy_badge_spec(level: &str) -> (&'static str, &'static str, StatusTone) {
+fn autonomy_badge_spec(
+    level: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     match level {
-        "read_only" => ("○", "읽기만", StatusTone::Idle),
-        "supervised" => ("●", "매번 확인", StatusTone::Needs),
-        "auto" => ("✓", "기본 권장", StatusTone::Done),
-        "full" => ("!", "위험", StatusTone::Failed),
-        _ => ("•", "기타", StatusTone::Idle),
+        "read_only" => ("○", lang.text("읽기만", "Read only"), StatusTone::Idle),
+        "supervised" => (
+            "●",
+            lang.text("매번 확인", "Ask every time"),
+            StatusTone::Needs,
+        ),
+        "auto" => ("✓", lang.text("기본 권장", "Recommended"), StatusTone::Done),
+        "full" => ("!", lang.text("위험", "Risky"), StatusTone::Failed),
+        _ => ("•", lang.text("기타", "Other"), StatusTone::Idle),
     }
 }
 
@@ -465,11 +519,11 @@ fn resolve_project_autonomy(proj: &Project, global_default: &str) -> String {
         .to_string()
 }
 
-fn autonomy_label_ko(level: &str) -> &str {
+fn autonomy_label(level: &str, lang: NaraDisplayLang) -> &str {
     AUTONOMY_LEVEL_CARDS
         .iter()
         .find(|(id, _, _)| *id == level)
-        .map(|(_, title, _)| *title)
+        .map(|(_, title, _)| lang.text(title[0], title[1]))
         .unwrap_or(level)
 }
 
@@ -745,15 +799,22 @@ impl PendingPatchQueue {
     }
 }
 
-fn validate_response_style_custom_text(raw: &str) -> Result<String, String> {
+fn validate_response_style_custom_text(raw: &str, lang: NaraDisplayLang) -> Result<String, String> {
     let trimmed = raw.trim().to_string();
     let count = trimmed.chars().count();
     if count == 0 {
-        return Err("직접 입력할 응답 말투를 입력해 주세요.".to_string());
+        return Err(lang
+            .text(
+                "직접 입력할 응답 말투를 입력해 주세요.",
+                "Enter your custom response style.",
+            )
+            .to_string());
     }
     if count > MAX_RESPONSE_STYLE_CUSTOM_CHARS {
-        return Err(format!(
-            "응답 말투는 최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다 (현재 {count}자)."
+        return Err(lang_format!(
+            lang,
+            "응답 말투는 최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다 (현재 {count}자).",
+            "A response style can be up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters (now {count})."
         ));
     }
     Ok(trimmed)
@@ -836,23 +897,37 @@ fn sync_idle_compaction_min_used_buffer(
 }
 
 pub(crate) const IDLE_COMPACTION_CLARIFICATION_KO: &str = "1시간 넘게 쉰 긴 대화에 다시 말하면 전체 대신 요약과 최근 대화만 보내요. AI가 읽어 둔 파일은 다시 읽어야 할 수 있어요. 지금은 1시간 캐시를 쓴 Claude 대화에만 적용돼요.";
-pub(crate) const IDLE_COMPACTION_RANGE_ERROR_KO: &str = "40부터 90까지의 정수를 넣어 주세요.";
 
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 Nara를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
+pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE_EN: &str = "This is a development build with ad-hoc signing, so permissions reset every time it is rebuilt. If they were reset, remove Nara in System Settings and allow it again. With ad-hoc signing, a bot's computer control connection can be refused even after you allow permissions again, so rebuild with a proper signature.";
 
-pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
+pub(crate) fn computer_permission_badge(
+    granted: bool,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     if granted {
-        ("✓", "허용됨", StatusTone::Done)
+        ("✓", lang.text("허용됨", "Allowed"), StatusTone::Done)
     } else {
-        ("◉", "권한 필요", StatusTone::Needs)
+        (
+            "◉",
+            lang.text("권한 필요", "Permission needed"),
+            StatusTone::Needs,
+        )
     }
 }
 
-pub(crate) fn computer_helper_badge(available: bool) -> (&'static str, &'static str, StatusTone) {
+pub(crate) fn computer_helper_badge(
+    available: bool,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
     if available {
-        ("✓", "준비됨", StatusTone::Done)
+        ("✓", lang.text("준비됨", "Ready"), StatusTone::Done)
     } else {
-        ("⊘", "설치 필요", StatusTone::Failed)
+        (
+            "⊘",
+            lang.text("설치 필요", "Install needed"),
+            StatusTone::Failed,
+        )
     }
 }
 
@@ -863,11 +938,15 @@ pub(crate) fn resolve_pane_capability_state(
     desk_protocol::resolve_capability_state(caps, id)
 }
 
-fn pane_capability_unavailable_text(caps: Option<&Capabilities>, id: CapabilityId) -> &'static str {
+fn pane_capability_unavailable_text(
+    caps: Option<&Capabilities>,
+    id: CapabilityId,
+    lang: NaraDisplayLang,
+) -> &'static str {
     match resolve_pane_capability_state(caps, id) {
-        Some(CapabilityState::Available) => "사용 가능",
-        Some(CapabilityState::Unavailable { reason }) => capability_reason_ko(reason),
-        None => "서버 기능 확인 중",
+        Some(CapabilityState::Available) => lang.text("사용 가능", "Available"),
+        Some(CapabilityState::Unavailable { reason }) => capability_reason(reason, lang),
+        None => lang.text("서버 기능 확인 중", "Checking server features"),
     }
 }
 
@@ -881,7 +960,10 @@ fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
     )
 }
 
-fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, bool) {
+fn sanitize_computer_feedback(
+    result: Result<String, String>,
+    lang: NaraDisplayLang,
+) -> (String, bool) {
     match result {
         Ok(msg) => {
             let trimmed = msg.trim();
@@ -890,7 +972,11 @@ fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, boo
                 || trimmed.contains("HTTP ")
                 || trimmed.contains("status:")
             {
-                ("요청을 처리했습니다.".to_string(), false)
+                (
+                    lang.text("요청을 처리했습니다.", "Request completed.")
+                        .to_string(),
+                    false,
+                )
             } else {
                 (trimmed.to_string(), false)
             }
@@ -909,8 +995,11 @@ fn sanitize_computer_feedback_ko(result: Result<String, String>) -> (String, boo
                 (trimmed.to_string(), true)
             } else {
                 (
-                    "컴퓨터 제어 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
-                        .to_string(),
+                    lang.text(
+                        "컴퓨터 제어 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                        "Couldn't complete the computer control request. Try again in a moment.",
+                    )
+                    .to_string(),
                     true,
                 )
             }
@@ -1402,8 +1491,13 @@ impl SettingsPane {
         );
     }
 
-    pub fn preserve_display_lang(&mut self, lang: NaraDisplayLang) {
+    fn apply_display_lang(&mut self, lang: NaraDisplayLang) {
         self.display_lang = lang;
+        self.code_review.display_lang = lang;
+    }
+
+    pub fn preserve_display_lang(&mut self, lang: NaraDisplayLang) {
+        self.apply_display_lang(lang);
         self.language_sync
             .preserve(&mut self.settings_sync.confirmed, &mut self.settings, lang);
     }
@@ -1426,7 +1520,7 @@ impl SettingsPane {
         let accepted = self.dispatch_settings_patch_kind_with_lang(patch, false, Some(requested));
         let seq = if accepted {
             apply_lang_to_document(&mut self.settings, requested);
-            self.display_lang = requested;
+            self.apply_display_lang(requested);
             Some(self.language_sync.language_patch_seq)
         } else {
             None
@@ -1584,7 +1678,7 @@ impl SettingsPane {
             );
             if self.language_sync.pending_language_patches.is_empty() {
                 apply_lang_to_document(&mut self.settings, self.language_sync.committed_lang);
-                self.display_lang = self.language_sync.committed_lang;
+                self.apply_display_lang(self.language_sync.committed_lang);
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
@@ -1630,7 +1724,7 @@ impl SettingsPane {
                 let confirmed =
                     NaraDisplayLang::from_code(Some(self.settings.effective_language()));
                 self.language_sync.committed_lang = confirmed;
-                self.display_lang = confirmed;
+                self.apply_display_lang(confirmed);
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
@@ -1791,6 +1885,7 @@ impl SettingsPane {
             incoming_lang,
             (from_patch, settled, lang_seq),
         );
+        self.apply_display_lang(self.display_lang);
         let (popped_kind, saved_style) = if from_patch {
             self.pending_patch_kinds.resolve_patch_success(
                 &mut self.settings,
@@ -1900,6 +1995,7 @@ impl SettingsPane {
             );
             self.language_sync
                 .apply_error(&mut self.settings, &mut self.display_lang, lang_seq);
+            self.apply_display_lang(self.display_lang);
             let rolled_back_idle = popped_kind == Some(PendingSettingsPatchKind::IdleCompaction);
             self.sync_compaction_input();
             self.sync_idle_compaction_input(
@@ -1928,6 +2024,7 @@ impl SettingsPane {
 
     /// Applies an updated project patch result (`agentCiEnv` and defaults).
     pub fn apply_project_patch_result(&mut self, res: ProjectPatchResult, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if let Some(ci) = res.agent_ci_env {
             self.project_ci_env.insert(res.id.clone(), ci);
         }
@@ -1938,7 +2035,14 @@ impl SettingsPane {
             proj.autonomy = res.autonomy;
             proj.autonomy_mode = res.autonomy_mode;
         }
-        self.notice = Some(("프로젝트 환경 설정이 저장되었습니다.".to_string(), false));
+        self.notice = Some((
+            lang.text(
+                "프로젝트 환경 설정이 저장되었습니다.",
+                "Saved project environment settings.",
+            )
+            .to_string(),
+            false,
+        ));
         cx.notify();
     }
 
@@ -1947,6 +2051,7 @@ impl SettingsPane {
         result: Result<ComputerStatusDto, String>,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.display_lang;
         match result {
             Ok(status) => {
                 self.computer_status = Some(status);
@@ -1960,8 +2065,11 @@ impl SettingsPane {
             }
             Err(_) => {
                 self.computer_feedback = Some((
-                    "컴퓨터 제어 상태를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
-                        .to_string(),
+                    lang.text(
+                        "컴퓨터 제어 상태를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                        "Couldn't load the computer control status. Try again in a moment.",
+                    )
+                    .to_string(),
                     true,
                 ));
             }
@@ -1974,7 +2082,8 @@ impl SettingsPane {
         result: Result<String, String>,
         cx: &mut Context<Self>,
     ) {
-        self.computer_feedback = Some(sanitize_computer_feedback_ko(result));
+        let lang = self.display_lang;
+        self.computer_feedback = Some(sanitize_computer_feedback(result, lang));
         cx.notify();
     }
 
@@ -2102,7 +2211,8 @@ impl SettingsPane {
     }
 
     fn capability_unavailable_text(&self, id: CapabilityId) -> &'static str {
-        pane_capability_unavailable_text(self.capabilities.as_ref(), id)
+        let lang = self.display_lang;
+        pane_capability_unavailable_text(self.capabilities.as_ref(), id, lang)
     }
 
     fn ensure_notes_fetched_for_available(&self) {
@@ -2401,15 +2511,18 @@ impl SettingsPane {
     }
 
     fn submit_response_style_custom(&mut self, cx: &mut Context<Self>) {
-        let trimmed =
-            match validate_response_style_custom_text(self.response_style_custom_input.text()) {
-                Ok(text) => text,
-                Err(err) => {
-                    self.notice = Some((err, true));
-                    cx.notify();
-                    return;
-                }
-            };
+        let lang = self.display_lang;
+        let trimmed = match validate_response_style_custom_text(
+            self.response_style_custom_input.text(),
+            lang,
+        ) {
+            Ok(text) => text,
+            Err(err) => {
+                self.notice = Some((err, true));
+                cx.notify();
+                return;
+            }
+        };
         self.busy = true;
         self.response_style_ui.pending_patch = true;
         self.response_style_ui.custom_editor_open = true;
@@ -2432,15 +2545,27 @@ impl SettingsPane {
     }
 
     fn submit_custom_model(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(provider_id) = self.selected_custom_provider_id.clone() else {
-            self.notice = Some(("먼저 활성 프로바이더를 선택해 주세요.".to_string(), true));
+            self.notice = Some((
+                lang.text(
+                    "먼저 활성 프로바이더를 선택해 주세요.",
+                    "Select an active provider first.",
+                )
+                .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         };
         let model_id = self.custom_model_id.text().trim().to_string();
         if model_id.is_empty() || model_id.len() > 200 {
             self.notice = Some((
-                "사용자 지정 모델 ID는 1~200자여야 합니다.".to_string(),
+                lang.text(
+                    "사용자 지정 모델 ID는 1~200자여야 합니다.",
+                    "A custom model ID must be 1–200 characters.",
+                )
+                .to_string(),
                 true,
             ));
             cx.notify();
@@ -2455,7 +2580,14 @@ impl SettingsPane {
             .find(|p| p.id == provider_id)
             .is_some_and(|p| p.models.iter().any(|m| m.id == model_id));
         if listed_collision {
-            self.notice = Some(("이미 기본 목록에 포함된 모델 ID입니다.".to_string(), true));
+            self.notice = Some((
+                lang.text(
+                    "이미 기본 목록에 포함된 모델 ID입니다.",
+                    "This model ID is already in the default list.",
+                )
+                .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -2468,7 +2600,14 @@ impl SettingsPane {
             .cloned()
             .unwrap_or_default();
         if list.iter().any(|m| m.id == model_id) {
-            self.notice = Some(("이미 추가된 사용자 지정 모델 ID입니다.".to_string(), true));
+            self.notice = Some((
+                lang.text(
+                    "이미 추가된 사용자 지정 모델 ID입니다.",
+                    "This custom model ID was already added.",
+                )
+                .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -2482,7 +2621,14 @@ impl SettingsPane {
             .insert(provider_id.clone(), list.clone());
         self.custom_model_id.clear();
         self.custom_model_label.clear();
-        self.notice = Some(("사용자 지정 모델을 추가했습니다.".to_string(), false));
+        self.notice = Some((
+            lang.text(
+                "사용자 지정 모델을 추가했습니다.",
+                "Added the custom model.",
+            )
+            .to_string(),
+            false,
+        ));
         self.dispatch_settings_patch(json!({
             "models": {
                 "custom": {
@@ -2544,10 +2690,11 @@ impl SettingsPane {
     }
 
     fn submit_http_endpoint_host(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let host = self.http_host_input.text().trim().to_string();
         if !is_valid_http_endpoint_host(&host) {
             self.notice = Some((
-                "스킴·포트·로컬(.local/.ts.net 등)을 제외한 소문자 공개 DNS 호스트명을 입력해 주세요."
+                lang.text("스킴·포트·로컬(.local/.ts.net 등)을 제외한 소문자 공개 DNS 호스트명을 입력해 주세요.", "Enter a lowercase public DNS host name without a scheme, port, or local suffix (.local, .ts.net, and so on).")
                     .to_string(),
                 true,
             ));
@@ -2555,14 +2702,28 @@ impl SettingsPane {
             return;
         }
         if self.settings.providers.http_endpoint_hosts.contains(&host) {
-            self.notice = Some((format!("이미 등록된 호스트입니다: {host}"), true));
+            self.notice = Some((
+                lang_format!(
+                    lang,
+                    "이미 등록된 호스트입니다: {host}",
+                    "This host is already registered: {host}"
+                ),
+                true,
+            ));
             cx.notify();
             return;
         }
         self.settings.providers.http_endpoint_hosts.push(host);
         let hosts = self.settings.providers.http_endpoint_hosts.clone();
         self.http_host_input.clear();
-        self.notice = Some(("HTTP 엔드포인트 호스트를 추가했습니다.".to_string(), false));
+        self.notice = Some((
+            lang.text(
+                "HTTP 엔드포인트 호스트를 추가했습니다.",
+                "Added the HTTP endpoint host.",
+            )
+            .to_string(),
+            false,
+        ));
         self.dispatch_settings_patch(json!({
             "providers": {
                 "httpEndpointHosts": hosts
@@ -2586,37 +2747,65 @@ impl SettingsPane {
     }
 
     fn submit_secret_form(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let raw_key = self.secret_key_input.text().trim().to_string();
         let value = self.secret_value_input.text().trim().to_string();
         if validate_secret_key(&raw_key).is_err() {
             self.notice = Some((
-                "시크릿 키는 영문자, 숫자, '.', '_', '-'만 사용할 수 있습니다.".to_string(),
+                lang.text(
+                    "시크릿 키는 영문자, 숫자, '.', '_', '-'만 사용할 수 있습니다.",
+                    "A secret key can only use letters, numbers, '.', '_', and '-'.",
+                )
+                .to_string(),
                 true,
             ));
             cx.notify();
             return;
         }
         if value.is_empty() {
-            self.notice = Some(("저장할 시크릿 값을 입력해 주세요.".to_string(), true));
+            self.notice = Some((
+                lang.text(
+                    "저장할 시크릿 값을 입력해 주세요.",
+                    "Enter a secret value to save.",
+                )
+                .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
         self.secret_value_input.clear();
-        self.notice = Some((format!("시크릿 '{raw_key}' 저장 요청 중..."), false));
+        self.notice = Some((
+            lang_format!(
+                lang,
+                "시크릿 '{raw_key}' 저장 요청 중...",
+                "Requesting to save secret '{raw_key}'…"
+            ),
+            false,
+        ));
         (self.callbacks.on_put_secret)(raw_key, value);
         cx.notify();
     }
 
     fn submit_network_password(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let pw = self.network_password_input.text().to_string();
         if let Err(err) = validate_network_password(&pw) {
-            self.notice = Some((err.to_string(), true));
+            self.notice = Some((
+                lang.text(err, "The network password must be at least 8 characters.")
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
         self.network_password_input.clear();
         self.notice = Some((
-            "네트워크 비밀번호를 저장하고 있습니다...".to_string(),
+            lang.text(
+                "네트워크 비밀번호를 저장하고 있습니다...",
+                "Saving the network password…",
+            )
+            .to_string(),
             false,
         ));
         (self.callbacks.on_set_network_password)(pw);
@@ -2708,6 +2897,7 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         use crate::ui_components::{
             build_room_hint_tooltip, choice_menu::ChoiceMenu, render_secondary_button_frame,
         };
@@ -2755,8 +2945,13 @@ impl SettingsPane {
                 trigger,
             }
         };
-        let mut provider_items =
-            vec![self.role_entry(role, "기본 모델".into(), "auto".into(), None, cx)];
+        let mut provider_items = vec![self.role_entry(
+            role,
+            lang.text("기본 모델", "Default model").into(),
+            "auto".into(),
+            None,
+            cx,
+        )];
         provider_items.extend(
             providers
                 .iter()
@@ -2797,7 +2992,9 @@ impl SettingsPane {
                 "model",
                 model_items,
                 model_index,
-                current.model.unwrap_or_else(|| "기본 모델".into()),
+                current
+                    .model
+                    .unwrap_or_else(|| lang.text("기본 모델", "Default model").into()),
             ));
         }
         controls
@@ -3139,9 +3336,14 @@ impl SettingsPane {
     }
 
     pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !(1..=100).contains(&pct) {
             self.notice = Some((
-                "자동 압축 임계값은 1~100 사이 정수여야 합니다.".to_string(),
+                lang.text(
+                    "자동 압축 임계값은 1~100 사이 정수여야 합니다.",
+                    "The auto-compaction threshold must be a whole number from 1 to 100.",
+                )
+                .to_string(),
                 true,
             ));
             cx.notify();
@@ -3161,11 +3363,16 @@ impl SettingsPane {
     }
 
     pub fn submit_global_compaction_threshold(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(pct) =
             parse_compaction_threshold_percent(self.global_compaction_threshold_input.text())
         else {
             self.notice = Some((
-                "자동 압축 임계값은 1~100 사이 정수여야 합니다.".to_string(),
+                lang.text(
+                    "자동 압축 임계값은 1~100 사이 정수여야 합니다.",
+                    "The auto-compaction threshold must be a whole number from 1 to 100.",
+                )
+                .to_string(),
                 true,
             ));
             cx.notify();
@@ -3189,6 +3396,7 @@ impl SettingsPane {
     }
 
     pub fn apply_idle_compaction_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !self.has_idle_compaction_support() {
             return;
         }
@@ -3201,21 +3409,36 @@ impl SettingsPane {
             }),
             true,
         ) {
-            self.idle_compaction_error =
-                Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
+            self.idle_compaction_error = Some(
+                lang.text(
+                    "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.",
+                    "Loading settings. Try again in a moment.",
+                )
+                .to_string(),
+            );
         }
         cx.notify();
     }
 
     pub fn apply_idle_compaction_min_used(&mut self, pct: u8, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if !self.has_idle_compaction_support() {
             return;
         }
         if !(IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR..=IDLE_COMPACTION_MIN_USED_PERCENT_CEILING)
             .contains(&pct)
         {
-            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
-            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            self.idle_compaction_error = Some(
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+            );
+            self.notice = Some((
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         }
@@ -3232,8 +3455,13 @@ impl SettingsPane {
             }),
             true,
         ) {
-            self.idle_compaction_error =
-                Some("설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string());
+            self.idle_compaction_error = Some(
+                lang.text(
+                    "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.",
+                    "Loading settings. Try again in a moment.",
+                )
+                .to_string(),
+            );
         }
         cx.notify();
     }
@@ -3242,8 +3470,17 @@ impl SettingsPane {
         let Some(pct) =
             parse_idle_compaction_min_used_percent(self.idle_compaction_min_used_input.text())
         else {
-            self.idle_compaction_error = Some(IDLE_COMPACTION_RANGE_ERROR_KO.to_string());
-            self.notice = Some((IDLE_COMPACTION_RANGE_ERROR_KO.to_string(), true));
+            self.idle_compaction_error = Some(
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+            );
+            self.notice = Some((
+                UiCopyKey::SettingsIdleCompactionRangeError
+                    .text(self.display_lang)
+                    .to_string(),
+                true,
+            ));
             cx.notify();
             return;
         };
@@ -3337,11 +3574,18 @@ impl SettingsPane {
     pub(crate) fn factory_stop_row(
         palette: &'static ThemePalette,
         control: impl IntoElement,
+        lang: NaraDisplayLang,
     ) -> gpui::Div {
         Self::render_setting_row(
             palette,
-            "자동 작업 전체 정지",
-            Some("실행 중인 작업은 각 작업의 진행 화면에서 확인하세요.".to_owned()),
+            lang.text("자동 작업 전체 정지", "Stop all automatic work"),
+            Some(
+                lang.text(
+                    "실행 중인 작업은 각 작업의 진행 화면에서 확인하세요.",
+                    "Check running work on each task's progress screen.",
+                )
+                .to_owned(),
+            ),
             control,
         )
     }
@@ -3351,6 +3595,7 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let lang_mode = self.display_lang;
         let mut card = Self::render_section_card(
             palette,
@@ -3358,32 +3603,58 @@ impl SettingsPane {
             Some(UiCopyKey::SettingsComputerControlDesc.text(lang_mode)),
         );
 
-        let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) =
-            if let Some(status) = &self.computer_status {
-                let (ax_g, ax_l, ax_t) = computer_permission_badge(status.accessibility_granted);
-                let (sr_g, sr_l, sr_t) = computer_permission_badge(status.screen_recording_granted);
-                let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available);
-                let help = if status.helper_available {
-                    "로컬 컴퓨터 제어 헬퍼가 준비되었습니다."
-                } else {
-                    "앱 번들에 컴퓨터 제어 헬퍼가 설치되어 있지 않습니다."
-                };
-                (
-                    status_pill(palette, ax_g, ax_l, ax_t),
-                    status_pill(palette, sr_g, sr_l, sr_t),
-                    status_pill(palette, hlp_g, hlp_l, hlp_t),
-                    help,
-                    status.session_locked,
+        let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) = if let Some(status) =
+            &self.computer_status
+        {
+            let (ax_g, ax_l, ax_t) = computer_permission_badge(status.accessibility_granted, lang);
+            let (sr_g, sr_l, sr_t) =
+                computer_permission_badge(status.screen_recording_granted, lang);
+            let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available, lang);
+            let help = if status.helper_available {
+                lang.text(
+                    "로컬 컴퓨터 제어 헬퍼가 준비되었습니다.",
+                    "The local computer control helper is ready.",
                 )
             } else {
-                (
-                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
-                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
-                    status_pill(palette, "•", "확인 중", StatusTone::Idle),
-                    "헬퍼 연결 상태를 확인하고 있습니다.",
-                    false,
+                lang.text(
+                    "앱 번들에 컴퓨터 제어 헬퍼가 설치되어 있지 않습니다.",
+                    "The computer control helper isn't installed in the app bundle.",
                 )
             };
+            (
+                status_pill(palette, ax_g, ax_l, ax_t),
+                status_pill(palette, sr_g, sr_l, sr_t),
+                status_pill(palette, hlp_g, hlp_l, hlp_t),
+                help,
+                status.session_locked,
+            )
+        } else {
+            (
+                status_pill(
+                    palette,
+                    "•",
+                    lang.text("확인 중", "Checking"),
+                    StatusTone::Idle,
+                ),
+                status_pill(
+                    palette,
+                    "•",
+                    lang.text("확인 중", "Checking"),
+                    StatusTone::Idle,
+                ),
+                status_pill(
+                    palette,
+                    "•",
+                    lang.text("확인 중", "Checking"),
+                    StatusTone::Idle,
+                ),
+                lang.text(
+                    "헬퍼 연결 상태를 확인하고 있습니다.",
+                    "Checking the helper connection.",
+                ),
+                false,
+            )
+        };
 
         let helper_pills = div()
             .flex_shrink_0()
@@ -3393,25 +3664,42 @@ impl SettingsPane {
             .gap(px(space::S1_5U))
             .child(helper_badge)
             .when(session_locked, |d| {
-                d.child(status_pill(palette, "⊘", "화면 잠김", StatusTone::Needs))
+                d.child(status_pill(
+                    palette,
+                    "⊘",
+                    lang.text("화면 잠김", "Screen locked"),
+                    StatusTone::Needs,
+                ))
             });
 
         let rows = render_fixed_column_md()
             .child(Self::render_setting_row(
                 palette,
-                "손쉬운 사용",
-                Some("마우스 클릭과 키보드 입력 제어에 필요합니다.".to_string()),
+                lang.text("손쉬운 사용", "Accessibility"),
+                Some(
+                    lang.text(
+                        "마우스 클릭과 키보드 입력 제어에 필요합니다.",
+                        "Needed to control mouse clicks and keyboard input.",
+                    )
+                    .to_string(),
+                ),
                 ax_badge,
             ))
             .child(Self::render_setting_row(
                 palette,
-                "화면 기록",
-                Some("열려 있는 앱과 화면 내용을 확인하는 데 필요합니다.".to_string()),
+                lang.text("화면 기록", "Screen Recording"),
+                Some(
+                    lang.text(
+                        "열려 있는 앱과 화면 내용을 확인하는 데 필요합니다.",
+                        "Needed to see open apps and what is on the screen.",
+                    )
+                    .to_string(),
+                ),
                 sr_badge,
             ))
             .child(Self::render_setting_row(
                 palette,
-                "헬퍼 상태",
+                lang.text("헬퍼 상태", "Helper status"),
                 Some(helper_help.to_string()),
                 helper_pills,
             ));
@@ -3435,7 +3723,10 @@ impl SettingsPane {
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
-                .child(COMPUTER_ADHOC_SIGNING_NOTICE);
+                .child(lang.text(
+                    COMPUTER_ADHOC_SIGNING_NOTICE,
+                    COMPUTER_ADHOC_SIGNING_NOTICE_EN,
+                ));
             card = card.child(self.probe_children(
                 "computer-control-signing-notice",
                 div().w_full().flex_shrink_0().child(notice),
@@ -3484,12 +3775,12 @@ impl SettingsPane {
             .gap(px(space::S2U))
             .child(Self::render_action_button(
                 "settings-computer-refresh",
-                "상태 새로고침",
+                lang.text("상태 새로고침", "Refresh status"),
                 false,
                 palette,
                 |this, _, cx| {
                     this.computer_feedback = Some((
-                        "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                        this.display_lang.text("컴퓨터 제어 상태를 다시 확인하고 있습니다...", "Checking the computer control status again…").to_string(),
                         false,
                     ));
                     (this.callbacks.on_refresh_computer_status)();
@@ -3515,25 +3806,26 @@ impl SettingsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.computer_feedback = Some((
-                            "컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(),
+                            this.display_lang.text("컴퓨터 제어 권한을 초기화하고 있습니다...", "Resetting computer control permissions…").to_string(),
                             false,
                         ));
                         if let Some((client, _)) = this.backend_client_and_runtime() {
-                            this.spawn_computer_action(cx, async move {
+                            let lang = this.display_lang;
+this.spawn_computer_action(cx, async move {
                                 match client.reset_computer_permissions("all").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
-                                        Ok("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.".to_string()),
+                                        Ok(lang.text("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.", "Reset the computer control permissions. Allow them again.").to_string()),
                                     ),
                                     Err(_) => (
                                         None,
-                                        Err("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.".to_string()),
+                                        Err(lang.text("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.", "Couldn't reset the permissions. Try again in a moment.").to_string()),
                                     ),
                                 }
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
                                 cx,
                             );
                         } else {
@@ -3541,29 +3833,30 @@ impl SettingsPane {
                         }
                         cx.notify();
                     }))
-                    .child("권한 초기화");
+                    .child(lang.text("권한 초기화", "Reset permissions"));
                 row.child(Self::render_action_button(
                     "settings-computer-open-accessibility",
-                    "손쉬운 사용 열기",
+                    lang.text("손쉬운 사용 열기", "Open Accessibility"),
                     false,
                     palette,
                     |this, _, cx| {
                         if let Some((client, _)) = this.backend_client_and_runtime() {
-                            this.spawn_computer_action(cx, async move {
+                            let lang = this.display_lang;
+this.spawn_computer_action(cx, async move {
                                 match client.open_computer_permissions("accessibility").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
-                                        Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()),
+                                        Ok(lang.text("손쉬운 사용 설정 화면을 열었습니다.", "Opened the Accessibility settings.").to_string()),
                                     ),
                                     Err(_) => (
                                         None,
-                                        Err("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.".to_string()),
+                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
                                     ),
                                 }
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
                                 cx,
                             );
                         } else {
@@ -3576,26 +3869,27 @@ impl SettingsPane {
                 ))
                 .child(Self::render_action_button(
                     "settings-computer-open-screen-recording",
-                    "화면 기록 열기",
+                    lang.text("화면 기록 열기", "Open Screen Recording"),
                     false,
                     palette,
                     |this, _, cx| {
                         if let Some((client, _)) = this.backend_client_and_runtime() {
-                            this.spawn_computer_action(cx, async move {
+                            let lang = this.display_lang;
+this.spawn_computer_action(cx, async move {
                                 match client.open_computer_permissions("screen_recording").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
-                                        Ok("화면 기록 설정 화면을 열었습니다.".to_string()),
+                                        Ok(lang.text("화면 기록 설정 화면을 열었습니다.", "Opened the Screen Recording settings.").to_string()),
                                     ),
                                     Err(_) => (
                                         None,
-                                        Err("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.".to_string()),
+                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
                                     ),
                                 }
                             });
                         } else if this.client_slot.is_some() {
                             this.apply_computer_action_result(
-                                Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
                                 cx,
                             );
                         } else {
@@ -3613,7 +3907,7 @@ impl SettingsPane {
                 row.child(status_pill(
                     palette,
                     "○",
-                    format!("권한 설정 {reason}"),
+                    lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}"),
                     StatusTone::Idle,
                 ))
             });
@@ -3778,14 +4072,11 @@ impl SettingsPane {
                         cx,
                     ));
             let meta_hint = if over_limit {
-                match lang_mode {
-                    NaraDisplayLang::Ko => {
-                        format!("최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.")
-                    }
-                    NaraDisplayLang::En => {
-                        format!("Up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters.")
-                    }
-                }
+                lang_format!(
+                    lang_mode,
+                    "최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.",
+                    "Up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters."
+                )
             } else if draft_trimmed.is_empty() {
                 lang_mode
                     .text(
@@ -4385,7 +4676,11 @@ impl SettingsPane {
                     cx,
                 ),
             ))
-            .child(Self::factory_stop_row(palette, self.factory_stop.clone()))
+            .child(Self::factory_stop_row(
+                palette,
+                self.factory_stop.clone(),
+                ui_lang,
+            ))
             .child(Self::render_setting_row(
                 palette,
                 ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
@@ -4564,11 +4859,11 @@ impl SettingsPane {
         }
         af_card = af_card.child(Self::render_setting_row(
             palette,
-            "저장 폴더 경로",
+            ui_lang.text("저장 폴더 경로", "Data folder path"),
             Some(root_path),
             Self::render_action_button(
                 "settings-af-state-refresh",
-                "새로고침",
+                ui_lang.text("새로고침", "Refresh"),
                 false,
                 palette,
                 |this, _, _| (this.callbacks.on_refresh_af_state)(),
@@ -4586,19 +4881,32 @@ impl SettingsPane {
         spacious: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let roles = [
             (
                 "orchestrator",
-                "총괄",
-                "홈에서 여러 프로젝트의 요청을 조율합니다.",
+                lang.text("총괄", "Orchestrator"),
+                lang.text(
+                    "홈에서 여러 프로젝트의 요청을 조율합니다.",
+                    "Coordinates requests across projects from Home.",
+                ),
             ),
             (
                 "pm",
-                "프로젝트 매니저",
-                "프로젝트별 계획과 작업을 맡습니다.",
+                lang.text("프로젝트 매니저", "Project Manager"),
+                lang.text(
+                    "프로젝트별 계획과 작업을 맡습니다.",
+                    "Handles plans and work for each project.",
+                ),
             ),
         ];
-        self.render_role_rows(palette, "역할별 기본 모델", roles, spacious, cx)
+        self.render_role_rows(
+            palette,
+            lang.text("역할별 기본 모델", "Default model by role"),
+            roles,
+            spacious,
+            cx,
+        )
     }
 
     fn render_role_rows(
@@ -4637,28 +4945,33 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = render_section_stack();
 
         let mut roles_card = self.render_role_rows(
             palette,
-            "코딩 세션",
-            [("agent", "코딩 에이전트", "새 코딩 세션의 기본값")],
+            lang.text("코딩 세션", "Coding session"),
+            [(
+                "agent",
+                lang.text("코딩 에이전트", "Coding agent"),
+                lang.text("새 코딩 세션의 기본값", "Default for new coding sessions"),
+            )],
             false,
             cx,
         );
         let mobile_switch_on = self.settings.mobile.allow_conversation_account_switch;
         roles_card = roles_card.child(Self::render_setting_row(
             palette,
-            "모바일 계정 전환 허용",
+            lang.text("모바일 계정 전환 허용", "Allow account switching on mobile"),
             Some(
-                "페어링된 모바일(mobile:standard)이 허용된 프로젝트에서 새 대화 계정을 수동으로 고를 수 있게 합니다. 읽기 전용 기기(mobile:readonly)는 켜져 있어도 항상 차단됩니다."
+                lang.text("페어링된 모바일(mobile:standard)이 허용된 프로젝트에서 새 대화 계정을 수동으로 고를 수 있게 합니다. 읽기 전용 기기(mobile:readonly)는 켜져 있어도 항상 차단됩니다.", "Lets a paired mobile device (mobile:standard) pick the account for a new chat in allowed projects. Read-only devices (mobile:readonly) are always blocked, even when this is on.")
                     .to_string(),
             ),
             Self::render_toggle_button(
                 "settings-mobile-account-switch",
                 mobile_switch_on,
-                "켜짐",
-                "꺼짐",
+                lang.text("켜짐", "On"),
+                lang.text("꺼짐", "Off"),
                 palette,
                 move |this, _, cx| {
                     let next = !this.settings.mobile.allow_conversation_account_switch;
@@ -4721,30 +5034,37 @@ impl SettingsPane {
                 .clone()
                 .unwrap_or_else(|| {
                     if util_prov == "auto" {
-                        "모델 없이 로컬 규칙만 사용".to_string()
+                        lang.text("모델 없이 로컬 규칙만 사용", "Local rules only, no model")
+                            .to_string()
                     } else {
-                        "기본 모델".to_string()
+                        lang.text("기본 모델", "Default model").to_string()
                     }
                 });
             let mut util_card = Self::render_section_card(
                 palette,
-                "보조(Utility) 모델",
-                Some("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다."),
+                lang.text("보조(Utility) 모델", "Utility model"),
+                Some(lang.text("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다.", "Used for titles, follow-up suggestions, and summaries. With auto, no model is called.")),
             );
             let util_detail = match self.raw_providers.iter().find(|p| p.id == util_prov) {
-                Some(p) if !self.one_shot_provider_ids.contains(&p.id) => format!(
+                Some(p) if !self.one_shot_provider_ids.contains(&p.id) => lang_format!(
+                    lang,
                     "현재: {} · 단발 글 호출을 지원하지 않아 모델을 부르지 않습니다. 다른 모델을 고르세요.",
+                    "Current: {} · It doesn't support one-shot text calls, so no model is called. Choose another model.",
                     p.display_name
                 ),
-                _ => format!("현재: {util_prov} · {util_model}"),
+                _ => lang_format!(
+                    lang,
+                    "현재: {util_prov} · {util_model}",
+                    "Current: {util_prov} · {util_model}"
+                ),
             };
             util_card = util_card.child(Self::render_setting_row(
                 palette,
-                "보조 모델 선택",
+                lang.text("보조 모델 선택", "Choose utility model"),
                 Some(util_detail),
                 Self::render_action_button(
                     "settings-utility-provider-cycle",
-                    format!("전환: {util_prov}"),
+                    lang_format!(lang, "전환: {util_prov}", "Switch: {util_prov}"),
                     false,
                     palette,
                     |this, _, cx| this.cycle_utility_provider(cx),
@@ -4753,10 +5073,26 @@ impl SettingsPane {
             ));
             let jobs = self.settings.utility_model.jobs.clone();
             for (job_key, job_label, checked) in [
-                ("followups", "후속 제안 생성", jobs.followups),
-                ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
-                ("noticeSummaries", "확인 알림 요약", jobs.notice_summaries),
-                ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
+                (
+                    "followups",
+                    lang.text("후속 제안 생성", "Create follow-up suggestions"),
+                    jobs.followups,
+                ),
+                (
+                    "sessionTitles",
+                    lang.text("세션 제목 자동 생성", "Create session titles"),
+                    jobs.session_titles,
+                ),
+                (
+                    "noticeSummaries",
+                    lang.text("확인 알림 요약", "Summarize notices"),
+                    jobs.notice_summaries,
+                ),
+                (
+                    "handoffSummaries",
+                    lang.text("핸드오프 요약", "Summarize handoffs"),
+                    jobs.handoff_summaries,
+                ),
             ] {
                 util_card = util_card.child(Self::render_setting_row(
                     palette,
@@ -4765,8 +5101,8 @@ impl SettingsPane {
                     Self::render_toggle_button(
                         format!("settings-util-job-{job_key}"),
                         checked,
-                        "켜짐",
-                        "꺼짐",
+                        lang.text("켜짐", "On"),
+                        lang.text("꺼짐", "Off"),
                         palette,
                         move |this, _, cx| {
                             let next = !checked;
@@ -4799,8 +5135,8 @@ impl SettingsPane {
 
         let mut visibility_card = Self::render_section_card(
             palette,
-            "모델 표시 · 숨김 및 새로고침",
-            Some("피커에서 숨길 모델을 토글하거나 프로바이더별 최신 모델 목록을 다시 불러옵니다."),
+            lang.text("모델 표시 · 숨김 및 새로고침", "Show, hide, and refresh models"),
+            Some(lang.text("피커에서 숨길 모델을 토글하거나 프로바이더별 최신 모델 목록을 다시 불러옵니다.", "Choose which models to hide in the picker, or reload each provider's latest model list.")),
         );
         let enabled_providers: Vec<PickerProvider> =
             self.enabled_raw_providers().into_iter().cloned().collect();
@@ -4809,7 +5145,10 @@ impl SettingsPane {
                 div()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
-                    .child("활성화된 프로바이더가 연결되면 모델 목록이 표시됩니다."),
+                    .child(lang.text(
+                        "활성화된 프로바이더가 연결되면 모델 목록이 표시됩니다.",
+                        "The model list appears once an active provider is connected.",
+                    )),
             );
         } else {
             for p in &enabled_providers {
@@ -4836,7 +5175,7 @@ impl SettingsPane {
                         if is_shown {
                             m.label.clone()
                         } else {
-                            format!("숨김 · {}", m.label)
+                            lang_format!(lang, "숨김 · {}", "Hidden · {}", m.label)
                         },
                         is_shown,
                         palette,
@@ -4850,14 +5189,16 @@ impl SettingsPane {
                     .child(Self::render_setting_row(
                         palette,
                         p.display_name.clone(),
-                        Some(format!(
+                        Some(lang_format!(
+                            lang,
                             "{} / {}개 표시됨",
+                            "{} / {} shown",
                             p.models.len().saturating_sub(hidden_count),
                             p.models.len()
                         )),
                         Self::render_action_button(
                             format!("settings-refresh-models-{}", p.id),
-                            "모델 새로고침",
+                            lang.text("모델 새로고침", "Refresh models"),
                             false,
                             palette,
                             move |this, _, _| {
@@ -4873,8 +5214,11 @@ impl SettingsPane {
 
         let mut custom_card = Self::render_section_card(
             palette,
-            "사용자 지정 모델",
-            Some("프로바이더 목록에 없는 신규 또는 사설 모델 ID를 추가합니다."),
+            lang.text("사용자 지정 모델", "Custom models"),
+            Some(lang.text(
+                "프로바이더 목록에 없는 신규 또는 사설 모델 ID를 추가합니다.",
+                "Add a new or private model ID that isn't in the provider's list.",
+            )),
         );
         if !enabled_providers.is_empty() {
             let mut prov_pills = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
@@ -4935,7 +5279,10 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-custom-model-id",
                                 field: SettingsTextField::CustomModelId,
-                                placeholder: "모델 ID (예: claude-custom-1)",
+                                placeholder: lang.text(
+                                    "모델 ID (예: claude-custom-1)",
+                                    "Model ID (e.g. claude-custom-1)",
+                                ),
                                 masked: false,
                             },
                             palette,
@@ -4949,7 +5296,8 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-custom-model-label",
                                 field: SettingsTextField::CustomModelLabel,
-                                placeholder: "표시 이름 (선택)",
+                                placeholder:
+                                    lang.text("표시 이름 (선택)", "Display name (optional)"),
                                 masked: false,
                             },
                             palette,
@@ -4960,7 +5308,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_action_button(
                         "settings-custom-model-add",
-                        "추가",
+                        lang.text("추가", "Add"),
                         true,
                         palette,
                         |this, _, cx| this.submit_custom_model(cx),
@@ -4971,8 +5319,14 @@ impl SettingsPane {
 
         let mut hosts_card = Self::render_section_card(
             palette,
-            "허용된 외부 모델 주소(HTTPS)",
-            Some("외부 AI 모델 연결에 허용할 공개 도메인(호스트명)을 관리합니다."),
+            lang.text(
+                "허용된 외부 모델 주소(HTTPS)",
+                "Allowed external model addresses (HTTPS)",
+            ),
+            Some(lang.text(
+                "외부 AI 모델 연결에 허용할 공개 도메인(호스트명)을 관리합니다.",
+                "Manage the public domains (host names) allowed for external AI model connections.",
+            )),
         );
         if !self.settings.providers.http_endpoint_hosts.is_empty() {
             let mut host_chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
@@ -5004,7 +5358,8 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-http-host-input",
                                 field: SettingsTextField::HttpEndpointHost,
-                                placeholder: "예: api.example.com",
+                                placeholder:
+                                    lang.text("예: api.example.com", "e.g. api.example.com"),
                                 masked: false,
                             },
                             palette,
@@ -5015,7 +5370,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_action_button(
                         "settings-http-host-add",
-                        "호스트 추가",
+                        lang.text("호스트 추가", "Add host"),
                         true,
                         palette,
                         |this, _, cx| this.submit_http_endpoint_host(cx),
@@ -5034,13 +5389,14 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = render_section_stack();
 
         let mut autonomy_card = Self::render_section_card(
             palette,
-            "기본 실행 권한",
+            lang.text("기본 실행 권한", "Default run permission"),
             Some(
-                "사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+                lang.text("사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.", "Coding sessions a person opens can edit inside the worktree by default. Unattended schedules and external bots are protected separately."),
             ),
         );
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -5051,11 +5407,13 @@ impl SettingsPane {
             .flex_wrap()
             .gap(px(space::S2U));
         for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
+            let title = lang.text(title[0], title[1]);
+            let desc = lang.text(desc[0], desc[1]);
             let active = normalize_autonomy_level(Some(&self.settings.autonomy.default))
                 .unwrap_or("auto")
                 == *lvl;
             let is_full = *lvl == "full";
-            let (glyph, badge_label, badge_tone) = autonomy_badge_spec(lvl);
+            let (glyph, badge_label, badge_tone) = autonomy_badge_spec(lvl, lang);
             let lvl_owned = (*lvl).to_string();
             let card_bg = if active && is_full {
                 danger_bg
@@ -5113,7 +5471,7 @@ impl SettingsPane {
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(title_color)
-                                        .child(*title),
+                                        .child(title),
                                 )
                                 .child(status_pill(palette, glyph, badge_label, badge_tone)),
                         ),
@@ -5124,7 +5482,7 @@ impl SettingsPane {
                             .min_w_0()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child(*desc),
+                            .child(desc),
                     ),
             );
         }
@@ -5148,7 +5506,7 @@ impl SettingsPane {
                 .border_color(danger_border)
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(danger_fg)
-                .child("경고: 전체 허용(위험) 모드가 켜져 있습니다. 사람이 연 코딩 세션은 확인과 샌드박스 제한을 건너뛰며 실행됩니다. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한됩니다.")
+                .child(lang.text("경고: 전체 허용(위험) 모드가 켜져 있습니다. 사람이 연 코딩 세션은 확인과 샌드박스 제한을 건너뛰며 실행됩니다. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한됩니다.", "Warning: Full access (risky) is on. Coding sessions a person opens run without confirmation or sandbox limits. Unattended schedules and external bots are still limited by separate protection rules."))
         } else {
             well_surface(palette)
                 .w_full()
@@ -5157,7 +5515,7 @@ impl SettingsPane {
                 .py(px(space::legacy::PX9))
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
-                .child("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.")
+                .child(lang.text("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.", "The recommended mode only auto-allows edits inside the worktree. When you need it, you can turn on 'Full access (risky · skips all confirmations)' above in one click. Unattended schedules and external bots are protected separately."))
         };
         autonomy_card = autonomy_card.child(self.probe_children(
             "autonomy-guard-notice",
@@ -5167,15 +5525,15 @@ impl SettingsPane {
 
         let mut proj_card = Self::render_section_card(
             palette,
-            "프로젝트별 에이전트 환경 · 기본 모델",
-            Some("프로젝트마다 `CI=true` 환경 변수, 기본 모델 및 권한 모드를 설정합니다."),
+            lang.text("프로젝트별 에이전트 환경 · 기본 모델", "Agent environment and default model by project"),
+            Some(lang.text("프로젝트마다 `CI=true` 환경 변수, 기본 모델 및 권한 모드를 설정합니다.", "Set the `CI=true` environment variable, default model, and permission mode for each project.")),
         );
         if self.projects.is_empty() {
             proj_card = proj_card.child(
                 div()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
-                    .child("등록된 프로젝트가 없습니다."),
+                    .child(lang.text("등록된 프로젝트가 없습니다.", "No projects registered.")),
             );
         } else {
             if !self.grouped_navigation {
@@ -5224,21 +5582,21 @@ impl SettingsPane {
                 let current_model = proj
                     .default_model
                     .clone()
-                    .unwrap_or_else(|| "기본값".to_string());
+                    .unwrap_or_else(|| lang.text("기본값", "Default").to_string());
 
                 proj_card = proj_card
                     .child(Self::render_setting_row(
                         palette,
-                        "CI=true 환경으로 실행 (agentCiEnv)",
+                        lang.text("CI=true 환경으로 실행 (agentCiEnv)", "Run with CI=true (agentCiEnv)"),
                         Some(
-                            "설치/테스트 도구가 대화형 프롬프트에서 멈추지 않도록 합니다."
+                            lang.text("설치/테스트 도구가 대화형 프롬프트에서 멈추지 않도록 합니다.", "Keeps install and test tools from stopping at interactive prompts.")
                                 .to_string(),
                         ),
                         Self::render_toggle_button(
                             "settings-proj-ci-env",
                             ci_on,
-                            "CI=true 켜짐",
-                            "CI 끔",
+                            lang.text("CI=true 켜짐", "CI=true on"),
+                            lang.text("CI 끔", "CI off"),
                             palette,
                             move |this, _, cx| {
                                 let next = !ci_on;
@@ -5257,8 +5615,8 @@ impl SettingsPane {
                     ))
                     .child(Self::render_setting_row(
                         palette,
-                        "프로젝트 기본 권한 모드",
-                        Some(format!("현재: {}", autonomy_label_ko(&current_autonomy))),
+                        lang.text("프로젝트 기본 권한 모드", "Project default permission mode"),
+                        Some(lang_format!(lang, "현재: {}", "Current: {}", autonomy_label(&current_autonomy, lang))),
                         {
                             let mut apills = div()
                                 .w_full()
@@ -5268,11 +5626,12 @@ impl SettingsPane {
                                 .flex_wrap()
                                 .gap(px(space::S1U));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
+                                let title = lang.text(title[0], title[1]);
                                 let pid_au = proj.id.clone();
                                 let lvl_s = (*lvl).to_string();
                                 apills = apills.child(Self::render_pill_button(
                                     format!("settings-proj-autonomy-{lvl}"),
-                                    *title,
+                                    title,
                                     current_autonomy == *lvl,
                                     palette,
                                     move |this, _, _| {
@@ -5292,7 +5651,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_setting_row(
                         palette,
-                        "프로젝트 기본 프로바이더 · 모델",
+                        lang.text("프로젝트 기본 프로바이더 · 모델", "Project default provider and model"),
                         Some(format!("{current_prov} · {current_model}")),
                         div()
                             .flex()
@@ -5300,7 +5659,7 @@ impl SettingsPane {
                             .gap(px(space::S1_5U))
                             .child(Self::render_action_button(
                                 "settings-proj-cycle-provider",
-                                "기본 프로바이더 전환",
+                                lang.text("기본 프로바이더 전환", "Switch default provider"),
                                 false,
                                 palette,
                                 move |this, _, cx| {
@@ -5352,7 +5711,7 @@ impl SettingsPane {
                             ))
                             .child(Self::render_action_button(
                                 "settings-proj-open-wf",
-                                "작업 흐름 편집",
+                                lang.text("작업 흐름 편집", "Edit workflow"),
                                 false,
                                 palette,
                                 move |this, _, _| {
@@ -5367,17 +5726,22 @@ impl SettingsPane {
 
         let mut secrets_card = Self::render_section_card(
             palette,
-            "API 시크릿 금고 (Keychain / Secrets)",
-            Some("민감한 API 키는 서버에만 저장되며 값은 화면에 다시 표시되지 않습니다."),
+            lang.text("API 시크릿 금고 (Keychain / Secrets)", "API secret vault (Keychain / Secrets)"),
+            Some(lang.text("민감한 API 키는 서버에만 저장되며 값은 화면에 다시 표시되지 않습니다.", "Sensitive API keys are stored only on the server, and their values are never shown again.")),
         );
         let entries = self.secrets.all_entries();
         secrets_card = secrets_card.child(Self::render_setting_row(
             palette,
-            "등록된 시크릿 키",
-            Some(format!("총 {}개 등록됨", entries.len())),
+            lang.text("등록된 시크릿 키", "Registered secret keys"),
+            Some(lang_format!(
+                lang,
+                "총 {}개 등록됨",
+                "{} registered",
+                entries.len()
+            )),
             Self::render_action_button(
                 "settings-secrets-refresh",
-                "목록 새로고침",
+                lang.text("목록 새로고침", "Refresh list"),
                 false,
                 palette,
                 |this, _, _| (this.callbacks.on_refresh_secrets)(),
@@ -5385,7 +5749,8 @@ impl SettingsPane {
             ),
         ));
 
-        for (key, desc) in BUILTIN_SECRET_KEYS {
+        for (key, desc_ko, desc_en) in BUILTIN_SECRET_KEYS {
+            let desc = lang.text(desc_ko, desc_en);
             let configured = entries.iter().any(|e| e.key == *key && e.is_configured());
             let key_fill = (*key).to_string();
             let key_del = (*key).to_string();
@@ -5398,13 +5763,23 @@ impl SettingsPane {
                     .items_center()
                     .gap(px(space::S1_5U))
                     .child(if configured {
-                        status_pill(palette, "●", "등록됨", StatusTone::Done)
+                        status_pill(
+                            palette,
+                            "●",
+                            lang.text("등록됨", "Registered"),
+                            StatusTone::Done,
+                        )
                     } else {
-                        status_pill(palette, "○", "미등록", StatusTone::Idle)
+                        status_pill(
+                            palette,
+                            "○",
+                            lang.text("미등록", "Not registered"),
+                            StatusTone::Idle,
+                        )
                     })
                     .child(Self::render_action_button(
                         format!("settings-secret-pick-{key}"),
-                        "키 입력",
+                        lang.text("키 입력", "Enter key"),
                         false,
                         palette,
                         move |this, win, cx| {
@@ -5417,7 +5792,7 @@ impl SettingsPane {
                     .when(configured, |d| {
                         d.child(Self::render_action_button(
                             format!("settings-secret-del-{key}"),
-                            "삭제",
+                            lang.text("삭제", "Delete"),
                             false,
                             palette,
                             move |this, _, _| {
@@ -5431,7 +5806,7 @@ impl SettingsPane {
 
         let custom_secrets: Vec<_> = entries
             .iter()
-            .filter(|e| !BUILTIN_SECRET_KEYS.iter().any(|(bk, _)| *bk == e.key))
+            .filter(|e| !BUILTIN_SECRET_KEYS.iter().any(|(bk, _, _)| *bk == e.key))
             .cloned()
             .collect();
         if !custom_secrets.is_empty() {
@@ -5458,7 +5833,10 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-secret-key-input",
                                 field: SettingsTextField::SecretKey,
-                                placeholder: "시크릿 키 (예: provider.my.apiKey)",
+                                placeholder: lang.text(
+                                    "시크릿 키 (예: provider.my.apiKey)",
+                                    "Secret key (e.g. provider.my.apiKey)",
+                                ),
                                 masked: false,
                             },
                             palette,
@@ -5472,7 +5850,7 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-secret-value-input",
                                 field: SettingsTextField::SecretValue,
-                                placeholder: "API 키 값 입력",
+                                placeholder: lang.text("API 키 값 입력", "Enter API key value"),
                                 masked: true,
                             },
                             palette,
@@ -5483,7 +5861,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_action_button(
                         "settings-secret-save",
-                        "시크릿 저장",
+                        lang.text("시크릿 저장", "Save secret"),
                         true,
                         palette,
                         |this, _, cx| this.submit_secret_form(cx),
@@ -5494,38 +5872,62 @@ impl SettingsPane {
 
         let gh_connected = self.github_connection.as_ref().is_some_and(|g| g.connected);
         let gh_help = match &self.github_connection {
-            Some(gh) if gh.connected => format!(
+            Some(gh) if gh.connected => lang_format!(
+                lang,
                 "계정: {} ({})",
-                gh.effective_login().unwrap_or("로그인됨"),
+                "Account: {} ({})",
+                gh.effective_login()
+                    .unwrap_or(lang.text("로그인됨", "Signed in")),
                 gh.source.as_deref().unwrap_or("gh cli")
             ),
-            Some(gh) => gh
-                .message
-                .clone()
-                .unwrap_or_else(|| "GitHub CLI(gh) 연결이 감지되지 않았습니다.".to_string()),
-            None => "GitHub 연결 상태를 확인하려면 새로고침하세요.".to_string(),
+            Some(gh) => gh.message.clone().unwrap_or_else(|| {
+                lang.text(
+                    "GitHub CLI(gh) 연결이 감지되지 않았습니다.",
+                    "No GitHub CLI (gh) connection found.",
+                )
+                .to_string()
+            }),
+            None => lang
+                .text(
+                    "GitHub 연결 상태를 확인하려면 새로고침하세요.",
+                    "Refresh to check the GitHub connection.",
+                )
+                .to_string(),
         };
         let mut gh_card = Self::render_section_card(
             palette,
-            "GitHub 연동 상태",
-            Some("이슈·PR 동기화 및 작업 흐름에 사용하는 런타임 `gh` 로그인 상태입니다."),
+            lang.text("GitHub 연동 상태", "GitHub connection"),
+            Some(lang.text(
+                "이슈·PR 동기화 및 작업 흐름에 사용하는 런타임 `gh` 로그인 상태입니다.",
+                "Runtime `gh` sign-in used for issue and PR sync and workflows.",
+            )),
         );
         gh_card = gh_card.child(Self::render_setting_row(
             palette,
-            "GitHub CLI 연결",
+            lang.text("GitHub CLI 연결", "GitHub CLI connection"),
             Some(gh_help),
             div()
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
                 .child(if gh_connected {
-                    status_pill(palette, "●", "연결됨", StatusTone::Done)
+                    status_pill(
+                        palette,
+                        "●",
+                        lang.text("연결됨", "Connected"),
+                        StatusTone::Done,
+                    )
                 } else {
-                    status_pill(palette, "○", "미연결", StatusTone::Idle)
+                    status_pill(
+                        palette,
+                        "○",
+                        lang.text("미연결", "Not connected"),
+                        StatusTone::Idle,
+                    )
                 })
                 .child(Self::render_action_button(
                     "settings-github-refresh",
-                    "다시 확인",
+                    lang.text("다시 확인", "Check again"),
                     false,
                     palette,
                     |this, _, _| (this.callbacks.on_refresh_github)(),
@@ -5542,26 +5944,27 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = render_section_stack();
 
         let notif = self.settings.notifications.clone();
         let mut notif_card = Self::render_section_card(
             palette,
-            "알림 설정 (웹 전용)",
+            lang.text("알림 설정 (웹 전용)", "Notifications (web only)"),
             Some(
-                "웹 콘솔의 토스트, 시스템 알림, 경고음, 알림 카테고리를 설정합니다. Mac 앱에는 아직 적용되지 않으며 서버 설정에만 저장됩니다.",
+                lang.text("웹 콘솔의 토스트, 시스템 알림, 경고음, 알림 카테고리를 설정합니다. Mac 앱에는 아직 적용되지 않으며 서버 설정에만 저장됩니다.", "Set toasts, system notifications, sounds, and notification categories for the web console. They don't apply to the Mac app yet and are only saved in the server settings."),
             ),
         );
         notif_card = notif_card
             .child(Self::render_setting_row(
                 palette,
-                "인앱 토스트 알림",
+                lang.text("인앱 토스트 알림", "In-app toasts"),
                 None,
                 Self::render_toggle_button(
                     "settings-notif-toasts",
                     notif.toasts,
-                    "켜짐",
-                    "꺼짐",
+                    lang.text("켜짐", "On"),
+                    lang.text("꺼짐", "Off"),
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.notifications.toasts;
@@ -5576,13 +5979,16 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "시스템 알림 (창 비활성 시 · 웹 전용)",
+                lang.text(
+                    "시스템 알림 (창 비활성 시 · 웹 전용)",
+                    "System notifications (when the window is inactive · web only)",
+                ),
                 None,
                 Self::render_toggle_button(
                     "settings-notif-browser",
                     notif.browser,
-                    "켜짐",
-                    "꺼짐",
+                    lang.text("켜짐", "On"),
+                    lang.text("꺼짐", "Off"),
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.notifications.browser;
@@ -5597,13 +6003,13 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "알림음 (웹 전용)",
+                lang.text("알림음 (웹 전용)", "Notification sound (web only)"),
                 None,
                 Self::render_toggle_button(
                     "settings-notif-sound",
                     notif.sound,
-                    "켜짐",
-                    "꺼짐",
+                    lang.text("켜짐", "On"),
+                    lang.text("꺼짐", "Off"),
                     palette,
                     |this, _, cx| {
                         let next = !this.settings.notifications.sound;
@@ -5616,10 +6022,26 @@ impl SettingsPane {
             ));
         let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for (cat_id, cat_label, on) in [
-            ("needs_you", "승인 · 질문", notif.categories.needs_you),
-            ("failure", "실패 · 오류", notif.categories.failure),
-            ("factory", "팩토리 활동", notif.categories.factory),
-            ("automation", "자동화 실행", notif.categories.automation),
+            (
+                "needs_you",
+                lang.text("승인 · 질문", "Approvals and questions"),
+                notif.categories.needs_you,
+            ),
+            (
+                "failure",
+                lang.text("실패 · 오류", "Failures and errors"),
+                notif.categories.failure,
+            ),
+            (
+                "factory",
+                lang.text("팩토리 활동", "Factory activity"),
+                notif.categories.factory,
+            ),
+            (
+                "automation",
+                lang.text("자동화 실행", "Automation runs"),
+                notif.categories.automation,
+            ),
         ] {
             cat_row = cat_row.child(Self::render_toggle_button(
                 format!("settings-notif-cat-{cat_id}"),
@@ -5651,10 +6073,11 @@ impl SettingsPane {
         let ig = self.settings.image_generation.clone();
         let mut img_card = Self::render_section_card(
             palette,
-            "이미지 생성 엔진",
-            Some(
+            lang.text("이미지 생성 엔진", "Image generation engine"),
+            Some(lang.text(
                 "에이전트가 사용할 이미지 생성 엔진, 기본 해상도, 품질 및 일일 상한을 설정합니다.",
-            ),
+                "Set the image engine, default size, quality, and daily limit that agents use.",
+            )),
         );
         if let Some(resp) = &self.image_engines
             && !resp.engines.is_empty()
@@ -5689,11 +6112,26 @@ impl SettingsPane {
                                         .child(eng.label.clone()),
                                 )
                                 .child(if is_active {
-                                    status_pill(palette, "●", "활성", StatusTone::Done)
+                                    status_pill(
+                                        palette,
+                                        "●",
+                                        lang.text("활성", "Active"),
+                                        StatusTone::Done,
+                                    )
                                 } else if eng.available {
-                                    status_pill(palette, "●", "사용 가능", StatusTone::Running)
+                                    status_pill(
+                                        palette,
+                                        "●",
+                                        lang.text("사용 가능", "Available"),
+                                        StatusTone::Running,
+                                    )
                                 } else {
-                                    status_pill(palette, "○", "비활성", StatusTone::Idle)
+                                    status_pill(
+                                        palette,
+                                        "○",
+                                        lang.text("비활성", "Inactive"),
+                                        StatusTone::Idle,
+                                    )
                                 }),
                         )
                         .when_some(
@@ -5736,7 +6174,11 @@ impl SettingsPane {
                         .and_then(|r| r.engines.iter().find(|e| e.id == id))
                         .map(|e| e.label.as_str())
                         .unwrap_or(id);
-                    Some(format!("현재 활성 엔진: {label}"))
+                    Some(lang_format!(
+                        lang,
+                        "현재 활성 엔진: {label}",
+                        "Active engine: {label}"
+                    ))
                 } else {
                     a.reason.clone()
                 }
@@ -5744,16 +6186,16 @@ impl SettingsPane {
         img_card = img_card
             .child(Self::render_setting_row(
                 palette,
-                "기본 이미지 엔진",
+                lang.text("기본 이미지 엔진", "Default image engine"),
                 img_engine_help,
                 {
                     let mut epills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (eid, elabel) in [
-                        ("auto", "자동"),
+                        ("auto", lang.text("자동", "Auto")),
                         ("codex", "Codex"),
                         ("gemini", "Gemini"),
                         ("openai", "OpenAI"),
-                        ("none", "끄기"),
+                        ("none", lang.text("끄기", "Off")),
                     ] {
                         let eid_s = eid.to_string();
                         epills = epills.child(Self::render_pill_button(
@@ -5776,7 +6218,7 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "기본 크기 · 품질",
+                lang.text("기본 크기 · 품질", "Default size and quality"),
                 None,
                 div()
                     .flex()
@@ -5826,7 +6268,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_action_button(
                         "settings-img-quality-cycle",
-                        format!("품질: {}", ig.quality),
+                        lang_format!(lang, "품질: {}", "Quality: {}", ig.quality),
                         false,
                         palette,
                         |this, _, cx| {
@@ -5852,25 +6294,42 @@ impl SettingsPane {
                     self.capability_unavailable_text(CapabilityId::ImagesConnectionTest);
                 Self::render_setting_row(
                     palette,
-                    "일일 생성 한도 · 엔진 테스트",
+                    lang.text(
+                        "일일 생성 한도 · 엔진 테스트",
+                        "Daily limit and engine test",
+                    ),
                     Some(if img_test_avail {
-                        format!(
+                        lang_format!(
+                            lang,
                             "일일 상한: {}장{}",
+                            "Daily limit: {} images{}",
                             ig.daily_cap,
                             self.image_engines
                                 .as_ref()
                                 .and_then(|r| r.usage.as_ref())
-                                .map(|u| format!(" (오늘 {}장 사용)", u.total))
+                                .map(|u| lang_format!(
+                                    lang,
+                                    " (오늘 {}장 사용)",
+                                    " ({} used today)",
+                                    u.total
+                                ))
                                 .unwrap_or_default()
                         )
                     } else {
-                        format!(
+                        lang_format!(
+                            lang,
                             "일일 상한: {}장{} · 연결 테스트: {img_test_reason}",
+                            "Daily limit: {} images{} · Connection test: {img_test_reason}",
                             ig.daily_cap,
                             self.image_engines
                                 .as_ref()
                                 .and_then(|r| r.usage.as_ref())
-                                .map(|u| format!(" (오늘 {}장 사용)", u.total))
+                                .map(|u| lang_format!(
+                                    lang,
+                                    " (오늘 {}장 사용)",
+                                    " ({} used today)",
+                                    u.total
+                                ))
                                 .unwrap_or_default()
                         )
                     }),
@@ -5916,9 +6375,9 @@ impl SettingsPane {
                             controls = controls.child(Self::render_action_button(
                                 "settings-img-test-run",
                                 if self.image_test_busy {
-                                    "테스트 중..."
+                                    lang.text("테스트 중...", "Testing…")
                                 } else {
-                                    "이미지 테스트"
+                                    lang.text("이미지 테스트", "Test images")
                                 },
                                 true,
                                 palette,
@@ -5940,7 +6399,11 @@ impl SettingsPane {
                             controls = controls.child(status_pill(
                                 palette,
                                 "○",
-                                format!("테스트 {img_test_reason}"),
+                                lang_format!(
+                                    lang,
+                                    "테스트 {img_test_reason}",
+                                    "Test: {img_test_reason}"
+                                ),
                                 StatusTone::Idle,
                             ));
                         }
@@ -5950,8 +6413,10 @@ impl SettingsPane {
             });
         if let Some(res) = &self.image_test_result {
             let msg = if res.ok {
-                format!(
+                lang_format!(
+                    lang,
                     "테스트 성공{}",
+                    "Test succeeded{}",
                     res.engine
                         .as_deref()
                         .map(|e| format!(" ({e})"))
@@ -5960,8 +6425,11 @@ impl SettingsPane {
             } else {
                 res.error
                     .as_ref()
-                    .map(|e| format!("실패: {}", e.message))
-                    .unwrap_or_else(|| "이미지 테스트 실패".to_string())
+                    .map(|e| lang_format!(lang, "실패: {}", "Failed: {}", e.message))
+                    .unwrap_or_else(|| {
+                        lang.text("이미지 테스트 실패", "Image test failed")
+                            .to_string()
+                    })
             };
             img_card = img_card.child(
                 div()
@@ -5984,11 +6452,14 @@ impl SettingsPane {
         let voice_local_reason = self.capability_unavailable_text(CapabilityId::VoiceLocalStt);
         let mut voice_card = Self::render_section_card(
             palette,
-            "음성 받아쓰기 · 읽어주기",
+            lang.text("음성 받아쓰기 · 읽어주기", "Dictation and read aloud"),
             Some(if voice_any_avail {
-                "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다."
+                lang.text(
+                    "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다.",
+                    "Set the dictation engine, local models, and read-aloud options.",
+                )
             } else {
-                "서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다."
+                lang.text("서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다.", "The server voice engine is still off. The settings below are only saved, and server voice lookups are limited.")
             }),
         );
         let local_models_count = self
@@ -6000,17 +6471,17 @@ impl SettingsPane {
         voice_card = voice_card
             .child(Self::render_setting_row(
                 palette,
-                "받아쓰기 엔진",
+                lang.text("받아쓰기 엔진", "Dictation engine"),
                 Some(if voice_any_avail {
-                    format!("로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지")
+                    lang_format!(lang, "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지", "Found {local_models_count} local models and {cloud_voices_count} voices")
                 } else {
-                    format!("로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}")
+                    lang_format!(lang, "로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}", "Local recognition: {voice_local_reason} · Speech: {voice_speech_reason}")
                 }),
                 {
                     let mut vpills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (vid, vlabel) in [
-                        ("browser", "브라우저"),
-                        ("local", "로컬 Whisper"),
+                        ("browser", lang.text("브라우저", "Browser")),
+                        ("local", lang.text("로컬 Whisper", "Local Whisper")),
                         ("elevenlabs", "ElevenLabs"),
                         ("openai", "OpenAI"),
                     ] {
@@ -6033,7 +6504,7 @@ impl SettingsPane {
                     if voice_any_avail {
                         vpills.child(Self::render_action_button(
                             "settings-voice-refresh",
-                            "음성 목록 새로고침",
+                            lang.text("음성 목록 새로고침", "Refresh voices"),
                             false,
                             palette,
                             |this, _, _| {
@@ -6049,7 +6520,7 @@ impl SettingsPane {
                         vpills.child(status_pill(
                             palette,
                             "○",
-                            "서버 음성 기능 제한",
+                            lang.text("서버 음성 기능 제한", "Server voice features limited"),
                             StatusTone::Needs,
                         ))
                     }
@@ -6057,9 +6528,9 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "받아쓰기 언어 · 로컬 모델 (웹 전용)",
-                Some(format!(
-                    "Mac 받아쓰기는 로컬 도우미를 사용하며, 아래 언어·모델 값은 웹 콘솔·서버 설정에만 저장됩니다. 언어: {} · 모델: {}",
+                lang.text("받아쓰기 언어 · 로컬 모델 (웹 전용)", "Dictation language and local model (web only)"),
+                Some(lang_format!(lang,
+                    "Mac 받아쓰기는 로컬 도우미를 사용하며, 아래 언어·모델 값은 웹 콘솔·서버 설정에만 저장됩니다. 언어: {} · 모델: {}", "Mac dictation uses a local helper. The language and model below are only saved for the web console and server settings. Language: {} · Model: {}",
                     voice.dictation.language.as_deref().unwrap_or("auto"),
                     voice.dictation.local.model
                 )),
@@ -6069,8 +6540,8 @@ impl SettingsPane {
                     .gap(px(space::S1_5U))
                     .child(Self::render_action_button(
                         "settings-voice-lang-cycle",
-                        format!(
-                            "언어: {}",
+                        lang_format!(lang,
+                            "언어: {}", "Language: {}",
                             voice.dictation.language.as_deref().unwrap_or("auto")
                         ),
                         false,
@@ -6104,7 +6575,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_action_button(
                         "settings-voice-local-model-cycle",
-                        format!("로컬 모델: {}", voice.dictation.local.model),
+                        lang_format!(lang, "로컬 모델: {}", "Local model: {}", voice.dictation.local.model),
                         false,
                         palette,
                         |this, _, cx| {
@@ -6126,8 +6597,8 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "응답 읽어주기 (Read Aloud · 웹 전용)",
-                Some("Mac 앱은 음성 읽어주기를 지원하지 않습니다. 아래 설정은 웹 콘솔·서버에만 저장됩니다.".to_string()),
+                lang.text("응답 읽어주기 (Read Aloud · 웹 전용)", "Read responses aloud (web only)"),
+                Some(lang.text("Mac 앱은 음성 읽어주기를 지원하지 않습니다. 아래 설정은 웹 콘솔·서버에만 저장됩니다.", "The Mac app doesn't support reading aloud. The settings below are only saved for the web console and server.").to_string()),
                 div()
                     .flex()
                     .flex_wrap()
@@ -6135,8 +6606,8 @@ impl SettingsPane {
                     .child(Self::render_toggle_button(
                         "settings-voice-ra-enabled",
                         voice.read_aloud.enabled,
-                        "읽어주기 켜짐",
-                        "읽어주기 꺼짐",
+                        lang.text("읽어주기 켜짐", "Read aloud on"),
+                        lang.text("읽어주기 꺼짐", "Read aloud off"),
                         palette,
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.enabled;
@@ -6150,7 +6621,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_pill_button(
                         "settings-voice-ra-summary",
-                        "요약 읽기",
+                        lang.text("요약 읽기", "Read summary"),
                         voice.read_aloud.content == "summary",
                         palette,
                         |this, _, cx| {
@@ -6164,7 +6635,7 @@ impl SettingsPane {
                     ))
                     .child(Self::render_pill_button(
                         "settings-voice-ra-full",
-                        "전체 읽기",
+                        lang.text("전체 읽기", "Read everything"),
                         voice.read_aloud.content == "full",
                         palette,
                         |this, _, cx| {
@@ -6179,8 +6650,8 @@ impl SettingsPane {
                     .child(Self::render_toggle_button(
                         "settings-voice-ra-speaker",
                         voice.read_aloud.announce_speaker,
-                        "화자 안내 켜짐",
-                        "화자 안내 꺼짐",
+                        lang.text("화자 안내 켜짐", "Speaker cue on"),
+                        lang.text("화자 안내 꺼짐", "Speaker cue off"),
                         palette,
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.announce_speaker;
@@ -6195,8 +6666,8 @@ impl SettingsPane {
                     .child(Self::render_toggle_button(
                         "settings-voice-ra-unfocused",
                         voice.read_aloud.only_when_unfocused,
-                        "비활성 시만",
-                        "항상 읽기",
+                        lang.text("비활성 시만", "Only when inactive"),
+                        lang.text("항상 읽기", "Always read"),
                         palette,
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.only_when_unfocused;
@@ -6221,6 +6692,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = render_section_stack();
 
         let pane_for_check = cx.entity().clone();
@@ -6276,18 +6748,24 @@ impl SettingsPane {
                     .line_height(px(type_scale::LH_BODY))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.brand_amber))
-                    .child("앱 업데이트"),
+                    .child(lang.text("앱 업데이트", "App updates")),
             )
             .child(app_update_card)
             .child(Self::render_setting_row(
                 palette,
-                "새 버전 알림",
-                Some("새 버전이 나오면 설정 위에 표시합니다.".to_string()),
+                lang.text("새 버전 알림", "New version notice"),
+                Some(
+                    lang.text(
+                        "새 버전이 나오면 설정 위에 표시합니다.",
+                        "Shows a notice above Settings when a new version is out.",
+                    )
+                    .to_string(),
+                ),
                 Self::render_toggle_button(
                     "settings-app-update-notice-toggle",
                     notice_toggle_on,
-                    "켜짐",
-                    "꺼짐",
+                    lang.text("켜짐", "On"),
+                    lang.text("꺼짐", "Off"),
                     palette,
                     |this, _, cx| {
                         let next_on = this.settings.updates.effective_mode() == UpdateMode::Off;
@@ -6312,16 +6790,16 @@ impl SettingsPane {
 
         let cli_updates_entry = Self::render_section_card(
             palette,
-            "CLI 업데이트",
-            Some("공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다."),
+            lang.text("CLI 업데이트", "CLI updates"),
+            Some(lang.text("공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다.", "Manage official CLI versions and automatic updates together on the Models & Accounts screen.")),
         )
         .child(Self::render_setting_row(
             palette,
-            "도구별 CLI 업데이트",
-            Some("설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.".to_string()),
+            lang.text("도구별 CLI 업데이트", "CLI updates by tool"),
+            Some(lang.text("설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.", "Go straight to Settings → Models & Accounts → CLI updates.").to_string()),
             Self::render_action_button(
                 "settings-updates-open-cli-updates",
-                "도구별 버전 보기",
+                lang.text("도구별 버전 보기", "View tool versions"),
                 false,
                 palette,
                 |this, _, cx| {
@@ -6370,20 +6848,22 @@ impl SettingsPane {
             .and_then(|u| u.mode)
             .unwrap_or_else(|| self.settings.updates.effective_mode())
         {
-            UpdateMode::Off => "끄기",
-            UpdateMode::Notify => "알림",
-            UpdateMode::Auto => "버전 확인",
+            UpdateMode::Off => lang.text("끄기", "Off"),
+            UpdateMode::Notify => lang.text("알림", "Notify"),
+            UpdateMode::Auto => lang.text("버전 확인", "Auto-check"),
         };
         let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
-            Some("desktop") => "데스크톱 앱",
-            Some("packaged") => "패키지",
-            _ => "소스 빌드",
+            Some("desktop") => lang.text("데스크톱 앱", "Desktop app"),
+            Some("packaged") => lang.text("패키지", "Package"),
+            _ => lang.text("소스 빌드", "Source build"),
         };
         let upd_desc = if let Some(status) = self.updates.as_ref()
             && crate::app_updates::is_unconfigured_update_feed(status)
         {
-            format!(
+            lang_format!(
+                lang,
                 "모드: {upd_mode_label} · 출처: {upd_source_label} · {}",
+                "Mode: {upd_mode_label} · Source: {upd_source_label} · {}",
                 crate::app_updates::unconfigured_update_feed_notice(self.display_lang)
             )
         } else if let Some(err) = self
@@ -6393,14 +6873,20 @@ impl SettingsPane {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 안내: {err}")
+            lang_format!(
+                lang,
+                "모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 안내: {err}",
+                "Mode: {upd_mode_label} · Source: {upd_source_label} · Check note: {err}"
+            )
         } else if avail {
-            format!(
+            lang_format!(
+                lang,
                 "새 버전({})이 있습니다. (모드: {upd_mode_label} · 출처: {upd_source_label})",
+                "A new version ({}) is available. (Mode: {upd_mode_label} · Source: {upd_source_label})",
                 self.updates
                     .as_ref()
                     .and_then(|u| u.latest.as_deref())
-                    .unwrap_or("최신")
+                    .unwrap_or(lang.text("최신", "latest"))
             )
         } else if let Some(checked_at) = self
             .updates
@@ -6409,19 +6895,30 @@ impl SettingsPane {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 마지막 확인: {checked_at}")
+            lang_format!(
+                lang,
+                "모드: {upd_mode_label} · 출처: {upd_source_label} · 마지막 확인: {checked_at}",
+                "Mode: {upd_mode_label} · Source: {upd_source_label} · Last checked: {checked_at}"
+            )
         } else {
-            format!("모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 기록 없음")
+            lang_format!(
+                lang,
+                "모드: {upd_mode_label} · 출처: {upd_source_label} · 확인 기록 없음",
+                "Mode: {upd_mode_label} · Source: {upd_source_label} · Never checked"
+            )
         };
 
         let mut upd_card = Self::render_section_card(
             palette,
-            "Nara 업데이트 · 정보",
-            Some("실행 중인 서버 버전과 릴리스 노트를 확인합니다."),
+            lang.text("Nara 업데이트 · 정보", "Nara updates and info"),
+            Some(lang.text(
+                "실행 중인 서버 버전과 릴리스 노트를 확인합니다.",
+                "Check the running server version and release notes.",
+            )),
         );
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
-            format!("현재 버전 v{current_ver}"),
+            lang_format!(lang, "현재 버전 v{current_ver}", "Current version v{current_ver}"),
             Some(upd_desc),
             div()
                 .flex()
@@ -6430,7 +6927,7 @@ impl SettingsPane {
                 .gap(px(space::S1_5U))
                 .child(Self::render_action_button(
                     "settings-upd-check",
-                    "업데이트 확인",
+                    lang.text("업데이트 확인", "Check for updates"),
                     false,
                     palette,
                     |this, _, cx| {
@@ -6440,7 +6937,7 @@ impl SettingsPane {
                 ))
                 .child(Self::render_action_button(
                     "settings-upd-notes",
-                    "릴리스 노트",
+                    lang.text("릴리스 노트", "Release notes"),
                     false,
                     palette,
                     |this, _, _| (this.callbacks.on_fetch_update_notes)(None),
@@ -6450,16 +6947,17 @@ impl SettingsPane {
                     d.when(avail, |d| {
                         d.child(Self::render_action_button(
                             "settings-upd-install",
-                            "지금 업데이트",
+                            lang.text("지금 업데이트", "Update now"),
                             true,
                             palette,
                             |this, _, cx| {
                                 if let Some((client, _)) = this.backend_client_and_runtime() {
-                                    this.spawn_update_action(cx, async move {
+                                    let lang = this.display_lang;
+this.spawn_update_action(cx, async move {
                                         match client.install_update(None, None).await {
                                             Ok(_) => (
                                                 client.get_updates(false).await.ok(),
-                                                Ok("업데이트 설치를 요청했습니다.".to_string()),
+                                                Ok(lang.text("업데이트 설치를 요청했습니다.", "Requested the update install.").to_string()),
                                             ),
                                             Err(err) => (None, Err(err.to_string())),
                                         }
@@ -6474,16 +6972,17 @@ impl SettingsPane {
                     .when(can_restart, |d| {
                         d.child(Self::render_action_button(
                             "settings-upd-restart",
-                            "재시작",
+                            lang.text("재시작", "Restart"),
                             false,
                             palette,
                             |this, _, cx| {
                                 if let Some((client, _)) = this.backend_client_and_runtime() {
-                                    this.spawn_update_action(cx, async move {
+                                    let lang = this.display_lang;
+this.spawn_update_action(cx, async move {
                                         let res = client
                                             .restart_for_update()
                                             .await
-                                            .map(|_| "업데이트 재시작을 요청했습니다.".to_string())
+                                            .map(|_| lang.text("업데이트 재시작을 요청했습니다.", "Requested a restart for the update.").to_string())
                                             .map_err(|e| e.to_string());
                                         (None, res)
                                     });
@@ -6497,16 +6996,17 @@ impl SettingsPane {
                     .when(can_rollback, |d| {
                         d.child(Self::render_action_button(
                             "settings-upd-rollback",
-                            "이전 버전 롤백",
+                            lang.text("이전 버전 롤백", "Roll back to previous version"),
                             false,
                             palette,
                             |this, _, cx| {
                                 if let Some((client, _)) = this.backend_client_and_runtime() {
-                                    this.spawn_update_action(cx, async move {
+                                    let lang = this.display_lang;
+this.spawn_update_action(cx, async move {
                                         match client.rollback_update().await {
                                             Ok(_) => (
                                                 client.get_updates(false).await.ok(),
-                                                Ok("이전 버전으로 롤백을 요청했습니다."
+                                                Ok(lang.text("이전 버전으로 롤백을 요청했습니다.", "Requested a rollback to the previous version.")
                                                     .to_string()),
                                             ),
                                             Err(err) => (None, Err(err.to_string())),
@@ -6524,7 +7024,7 @@ impl SettingsPane {
                     d.child(status_pill(
                         palette,
                         "○",
-                        format!("자체 업데이트 {self_update_reason}"),
+                        lang_format!(lang, "자체 업데이트 {self_update_reason}", "Self-update: {self_update_reason}"),
                         StatusTone::Idle,
                     ))
                 }),
@@ -6549,7 +7049,11 @@ impl SettingsPane {
                     .text_size(px(type_scale::XS2))
                     .font_family(MONO_FONT_FAMILY)
                     .text_color(rgb(palette.fg3))
-                    .child(format!("수동 업데이트 명령: {cmd}")),
+                    .child(lang_format!(
+                        lang,
+                        "수동 업데이트 명령: {cmd}",
+                        "Manual update command: {cmd}"
+                    )),
             );
         }
         if let Some(notes) = &self.update_notes {
@@ -6560,9 +7064,18 @@ impl SettingsPane {
                 .map(|s| s.chars().take(240).collect::<String>())
                 .unwrap_or_else(|| {
                     if notes.notes.is_empty() {
-                        "표시할 릴리스 노트가 없습니다.".to_string()
+                        lang.text(
+                            "표시할 릴리스 노트가 없습니다.",
+                            "No release notes to show.",
+                        )
+                        .to_string()
                     } else {
-                        format!("{}개의 릴리스 항목", notes.notes.len())
+                        lang_format!(
+                            lang,
+                            "{}개의 릴리스 항목",
+                            "{} release entries",
+                            notes.notes.len()
+                        )
                     }
                 });
             upd_card = upd_card.child(
@@ -6586,23 +7099,33 @@ impl SettingsPane {
 
         let mut net_card = Self::render_section_card(
             palette,
-            "원격 접속 네트워크 · 비밀번호",
-            Some("원격 접속 허용 여부와 접속 비밀번호를 관리합니다."),
+            lang.text(
+                "원격 접속 네트워크 · 비밀번호",
+                "Remote access network and password",
+            ),
+            Some(lang.text(
+                "원격 접속 허용 여부와 접속 비밀번호를 관리합니다.",
+                "Manage whether remote access is allowed and its password.",
+            )),
         );
         net_card = net_card
             .child(Self::render_setting_row(
                 palette,
-                "원격 HTTP 접속 허용",
+                lang.text("원격 HTTP 접속 허용", "Allow remote HTTP access"),
                 Some(if net_port > 0 {
-                    format!("수신 포트: {net_port}")
+                    lang_format!(lang, "수신 포트: {net_port}", "Listening port: {net_port}")
                 } else {
-                    "로컬 서버 기본 포트 사용".to_string()
+                    lang.text(
+                        "로컬 서버 기본 포트 사용",
+                        "Uses the local server's default port",
+                    )
+                    .to_string()
                 }),
                 Self::render_toggle_button(
                     "settings-net-enabled",
                     net_enabled,
-                    "켜짐",
-                    "꺼짐",
+                    lang.text("켜짐", "On"),
+                    lang.text("꺼짐", "Off"),
                     palette,
                     move |this, _, _| {
                         (this.callbacks.on_update_network)(NetworkPutRequest {
@@ -6615,12 +7138,23 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "접속 비밀번호 상태",
-                Some("최소 8자 이상이며, 변경 시 원격 기기 세션이 재인증됩니다.".to_string()),
+                lang.text("접속 비밀번호 상태", "Access password"),
+                Some(
+                    lang.text(
+                        "최소 8자 이상이며, 변경 시 원격 기기 세션이 재인증됩니다.",
+                        "At least 8 characters. Changing it makes remote devices sign in again.",
+                    )
+                    .to_string(),
+                ),
                 if has_pw {
-                    status_pill(palette, "●", "설정됨", StatusTone::Done)
+                    status_pill(palette, "●", lang.text("설정됨", "Set"), StatusTone::Done)
                 } else {
-                    status_pill(palette, "○", "미설정", StatusTone::Idle)
+                    status_pill(
+                        palette,
+                        "○",
+                        lang.text("미설정", "Not set"),
+                        StatusTone::Idle,
+                    )
                 },
             ))
             .child(
@@ -6630,7 +7164,10 @@ impl SettingsPane {
                             SettingsInputSpec {
                                 id: "settings-network-password-input",
                                 field: SettingsTextField::NetworkPassword,
-                                placeholder: "새 비밀번호 (8자 이상)",
+                                placeholder: lang.text(
+                                    "새 비밀번호 (8자 이상)",
+                                    "New password (at least 8 characters)",
+                                ),
                                 masked: true,
                             },
                             palette,
@@ -6642,9 +7179,9 @@ impl SettingsPane {
                     .child(Self::render_action_button(
                         "settings-network-password-save",
                         if has_pw {
-                            "비밀번호 변경"
+                            lang.text("비밀번호 변경", "Change password")
                         } else {
-                            "비밀번호 설정"
+                            lang.text("비밀번호 설정", "Set password")
                         },
                         true,
                         palette,
@@ -6679,19 +7216,24 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let devices = self.effective_connected_devices();
         let count = devices.len();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let mut card = Self::render_section_card(
             palette,
-            "연결된 기기 · 권한 범위",
-            Some("모바일이나 원격에서 연결된 기기와 허용된 권한 범위를 확인하고 해제합니다."),
+            lang.text("연결된 기기 · 권한 범위", "Connected devices and permissions"),
+            Some(lang.text("모바일이나 원격에서 연결된 기기와 허용된 권한 범위를 확인하고 해제합니다.", "Check devices connected by phone or remotely and what they are allowed to do, or disconnect them.")),
         );
 
         let mut toolbar = render_wrap_row_between_clamped().child(status_pill(
             palette,
             if count > 0 { "●" } else { "○" },
-            SharedString::from(format!("연결 기기 {count}대")),
+            SharedString::from(lang_format!(
+                lang,
+                "연결 기기 {count}대",
+                "{count} connected devices"
+            )),
             if count > 0 {
                 StatusTone::Done
             } else {
@@ -6707,7 +7249,7 @@ impl SettingsPane {
             .gap(px(space::S1_5U))
             .child(Self::render_action_button(
                 "settings-net-devices-refresh",
-                "새로고침",
+                lang.text("새로고침", "Refresh"),
                 false,
                 palette,
                 |this, _, _| (this.callbacks.on_refresh_network_devices)(),
@@ -6733,7 +7275,7 @@ impl SettingsPane {
                     .on_click(cx.listener(|this, _, _, _| {
                         (this.callbacks.on_revoke_all_network_devices)();
                     }))
-                    .child("모두 해제"),
+                    .child(lang.text("모두 해제", "Disconnect all")),
             );
         }
         toolbar = toolbar.child(actions);
@@ -6753,7 +7295,7 @@ impl SettingsPane {
                     .text_size(px(type_scale::legacy::T11_5))
                     .line_height(px(type_scale::legacy::LH_17_5))
                     .text_color(rgb(palette.fg3))
-                    .child("연결된 원격 기기가 없습니다. 모바일 연결 화면에서 QR로 기기를 연결할 수 있습니다."),
+                    .child(lang.text("연결된 원격 기기가 없습니다. 모바일 연결 화면에서 QR로 기기를 연결할 수 있습니다.", "No remote devices connected. You can connect one with a QR code on the mobile connection screen.")),
             );
             return card;
         }
@@ -6765,8 +7307,8 @@ impl SettingsPane {
             .flex_col()
             .gap(px(space::S2U));
         for (ix, device) in devices.iter().enumerate() {
-            let display_name = format_remote_device_name(&device.label);
-            let scope_summary = device_scope_summary_ko(device.scope.as_deref());
+            let display_name = format_remote_device_name(&device.label, lang);
+            let scope_summary = device_scope_summary(device.scope.as_deref(), lang);
             let host_meta = device
                 .address
                 .as_deref()
@@ -6813,17 +7355,26 @@ impl SettingsPane {
                                         .text_color(rgb(palette.fg))
                                         .child(display_name),
                                 )
-                                .child(render_device_scope_pill(palette, device.scope.as_deref()))
+                                .child(render_device_scope_pill(
+                                    palette,
+                                    device.scope.as_deref(),
+                                    lang,
+                                ))
                                 .when(device.current, |r| {
                                     r.child(status_pill(
                                         palette,
                                         "●",
-                                        "현재 기기",
+                                        lang.text("현재 기기", "This device"),
                                         StatusTone::Done,
                                     ))
                                 })
                                 .when(device.biometric_key_registered, |r| {
-                                    r.child(status_pill(palette, "✓", "생체인증", StatusTone::Done))
+                                    r.child(status_pill(
+                                        palette,
+                                        "✓",
+                                        lang.text("생체인증", "Biometrics"),
+                                        StatusTone::Done,
+                                    ))
                                 }),
                         )
                         .child(
@@ -6854,7 +7405,7 @@ impl SettingsPane {
                         .on_click(cx.listener(move |this, _, _, _| {
                             (this.callbacks.on_revoke_network_device)(revoke_id.clone());
                         }))
-                        .child("연결 해제"),
+                        .child(lang.text("연결 해제", "Disconnect")),
                 );
             list = list.child(row);
         }
@@ -6866,6 +7417,7 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let mut col = render_section_stack();
 
         let header_card = div()
@@ -6889,14 +7441,21 @@ impl SettingsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("현재 운영체제: {ACTIVE_OS_SHORTCUT_LABEL}")),
+                            .child(lang_format!(
+                                lang,
+                                "현재 운영체제: {ACTIVE_OS_SHORTCUT_LABEL}",
+                                "Current operating system: {ACTIVE_OS_SHORTCUT_LABEL}"
+                            )),
                     )
                     .when(self.shortcuts_preview_mac != IS_MACOS, |d| {
                         d.child(
                             div()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
-                                .child("다른 운영체제 표기법을 미리 보고 있습니다."),
+                                .child(lang.text(
+                                    "다른 운영체제 표기법을 미리 보고 있습니다.",
+                                    "Previewing another operating system's notation.",
+                                )),
                         )
                     }),
             )
@@ -6954,7 +7513,7 @@ impl SettingsPane {
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
-                        .child(group.title_ko()),
+                        .child(group.title_ko(lang)),
                 );
             for entry in SHORTCUT_ENTRIES.iter().filter(|e| e.group == group) {
                 let formatted = if entry.binding_keystroke.is_none() {
@@ -6982,7 +7541,7 @@ impl SettingsPane {
                                 .min_w_0()
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_secondary))
-                                .child(entry.label_ko),
+                                .child(lang.text(entry.label_ko, entry.label_en)),
                         )
                         .child(kbd_chip(palette, formatted)),
                 );
@@ -7029,6 +7588,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let lang = self.display_lang;
         let mut tabs_bar = div()
             .w_full()
             .min_w_0()
@@ -7121,6 +7681,7 @@ impl SettingsPane {
                             this.close_app_update_guide(cx);
                         });
                     }),
+                    lang,
                 )
             })
         } else {
@@ -7148,7 +7709,9 @@ impl SettingsPane {
                             .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child("환경 및 상세 설정"),
+                            .child(
+                                lang.text("환경 및 상세 설정", "Environment and advanced settings"),
+                            ),
                     ),
                 ),
             )
@@ -7477,6 +8040,7 @@ impl Render for SettingsPane {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SettingsLayoutMeasurement {
+    pub lang: NaraDisplayLang,
     pub theme: ThemeMode,
     pub tab: SettingsTab,
     pub window_width: f32,
@@ -7615,7 +8179,7 @@ pub fn measure_settings_pane_layout_in_window(
                     id: "gemini".to_string(),
                     label: "Gemini".to_string(),
                     available: false,
-                    reason: Some("API 키 필요".to_string()),
+                    reason: Some("API key required".to_string()),
                     default_model: Some("imagen-3".to_string()),
                 },
             ],
@@ -7655,15 +8219,27 @@ pub fn measure_settings_pane_layout_in_window(
             active_sessions: Vec::new(),
             estop_active: false,
         });
-        p.computer_feedback = Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false));
         p.capabilities = Some(Capabilities {
             schema: desk_protocol::CAPABILITIES_SCHEMA,
-            items: BTreeMap::from([(
-                CapabilityId::AfParallelReview.id().to_string(),
-                CapabilityState::Available,
-            )]),
+            items: BTreeMap::from([
+                (
+                    CapabilityId::AfParallelReview.id().to_string(),
+                    CapabilityState::Available,
+                ),
+                (
+                    CapabilityId::VoiceSpeech.id().to_string(),
+                    CapabilityState::Unavailable {
+                        reason: desk_protocol::CapabilityUnavailableReason::NotBuilt,
+                    },
+                ),
+            ]),
             ..Default::default()
         });
+        p.connected_devices = vec![RemoteDevice {
+            id: "device-1".to_string(),
+            scope: Some("mobile:readonly".to_string()),
+            ..Default::default()
+        }];
         let mut review_models = HashMap::new();
         review_models.insert(
             "claude".to_string(),
@@ -7775,9 +8351,14 @@ pub fn measure_settings_pane_layout_in_window(
         (1280.0, 800.0),
         (1440.0, 900.0),
     ];
-    let themes = [ThemeMode::Dark, ThemeMode::Light];
+    let looks = [
+        (NaraDisplayLang::Ko, ThemeMode::Dark),
+        (NaraDisplayLang::Ko, ThemeMode::Light),
+        (NaraDisplayLang::En, ThemeMode::Dark),
+        (NaraDisplayLang::En, ThemeMode::Light),
+    ];
     let mut measurements =
-        Vec::with_capacity(themes.len() * SettingsTab::ALL.len() * viewports.len());
+        Vec::with_capacity(looks.len() * SettingsTab::ALL.len() * viewports.len());
     let bounds_overlap = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| -> bool {
         let al = f32::from(a.left());
         let ar = f32::from(a.right());
@@ -7790,17 +8371,27 @@ pub fn measure_settings_pane_layout_in_window(
         al < br - 0.5 && bl < ar - 0.5 && at < bb - 0.5 && bt < ab - 0.5
     };
 
-    for mode in themes {
+    for (lang, mode) in looks {
         for tab in SettingsTab::ALL {
             let variants: &[(&str, &str)] = match tab {
                 SettingsTab::General => &[("auto", "default"), ("auto", "custom")],
                 SettingsTab::Environment => &[("auto", "default"), ("full", "default")],
                 _ => &[("auto", "default")],
             };
+            factory_stop.update(cx, |ctrl, _| ctrl.display_lang = lang);
             for &(autonomy_default, style_preset) in variants {
                 pane.update(cx, |p, cx| {
+                    p.apply_display_lang(lang);
                     p.theme_mode = mode;
                     p.active_tab = tab;
+                    p.computer_feedback = Some((
+                        lang.text(
+                            "손쉬운 사용 설정 화면을 열었습니다.",
+                            "Opened the Accessibility settings.",
+                        )
+                        .to_string(),
+                        false,
+                    ));
                     p.settings.autonomy.default = autonomy_default.to_string();
                     p.settings.response_style.preset = style_preset.to_string();
                     p.response_style_ui.custom_editor_open = style_preset == "custom";
@@ -7853,7 +8444,31 @@ pub fn measure_settings_pane_layout_in_window(
                         AvailableSpace::Definite(px(container_w)),
                         AvailableSpace::Definite(px(win_h)),
                     );
+                    #[cfg(feature = "gallery-observe")]
+                    window.observe_begin();
                     root.prepaint_as_root(point(px(0.0), px(0.0)), available, window, cx);
+                    #[cfg(feature = "gallery-observe")]
+                    {
+                        let nodes = window.observe_take();
+                        let korean: Vec<&str> = nodes
+                            .iter()
+                            .filter_map(|node| node.text.as_ref().map(|text| text.text.as_str()))
+                            .filter(|text| {
+                                *text != UiCopyKey::SettingsLanguageKo.en()
+                                    && crate::ui_components::nara::has_hangul(text)
+                            })
+                            .collect();
+                        if nodes.is_empty()
+                            || (lang == NaraDisplayLang::En
+                                && style_preset == "default"
+                                && !korean.is_empty())
+                        {
+                            return Err(format!(
+                                "English {tab:?} at {win_w}x{win_h}: nodes={} korean={korean:?}",
+                                nodes.len()
+                            ));
+                        }
+                    }
                     pane.update(cx, |p, _| {
                         p.layout_probe = None;
                     });
@@ -7877,12 +8492,12 @@ pub fn measure_settings_pane_layout_in_window(
 
                     if root_width <= 0.0 || root_height <= 0.0 {
                         return Err(format!(
-                            "zero-size settings pane on {tab:?} at {win_w}x{win_h} ({mode:?}): {root_width}x{root_height}"
+                            "zero-size settings pane on {tab:?} at {win_w}x{win_h} ({lang:?}/{mode:?}): {root_width}x{root_height}"
                         ));
                     }
                     if root_left < outer_left - 0.5 || root_right > outer_right + 0.5 {
                         return Err(format!(
-                            "horizontal overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
+                            "horizontal overflow on {tab:?} at {win_w}x{win_h} ({lang:?}/{mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
                         ));
                     }
                     if let (Some(first_c), Some(last_c)) =
@@ -7893,7 +8508,7 @@ pub fn measure_settings_pane_layout_in_window(
                             f32::from(root_bounds.bottom()) - f32::from(last_c.bottom());
                         if (top_pad - bottom_pad).abs() > 1.5 {
                             return Err(format!(
-                                "asymmetric vertical padding on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): top={top_pad:.1} bottom={bottom_pad:.1}"
+                                "asymmetric vertical padding on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({lang:?}/{mode:?}): top={top_pad:.1} bottom={bottom_pad:.1}"
                             ));
                         }
                     }
@@ -7904,17 +8519,17 @@ pub fn measure_settings_pane_layout_in_window(
                         let c_h = f32::from(child_bounds.size.height);
                         if c_w <= 0.0 || c_h <= 0.0 {
                             return Err(format!(
-                                "zero-size child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w}x{c_h}"
+                                "zero-size child #{c_ix} on {tab:?} at {win_w}x{win_h} ({lang:?}/{mode:?}): {c_w}x{c_h}"
                             ));
                         }
                         if c_w < 28.0 && c_h > 44.0 {
                             return Err(format!(
-                                "vertical crush child #{c_ix} on {tab:?} at {win_w}x{win_h} ({mode:?}): {c_w:.1}x{c_h:.1}"
+                                "vertical crush child #{c_ix} on {tab:?} at {win_w}x{win_h} ({lang:?}/{mode:?}): {c_w:.1}x{c_h:.1}"
                             ));
                         }
                         if c_left < root_left - 0.5 || c_right > root_right + 0.5 {
                             return Err(format!(
-                                "child #{c_ix} overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): child=[{c_left}..{c_right}] root=[{root_left}..{root_right}]"
+                                "child #{c_ix} overflow on {tab:?} at {win_w}x{win_h} ({lang:?}/{mode:?}): child=[{c_left}..{c_right}] root=[{root_left}..{root_right}]"
                             ));
                         }
                     }
@@ -7932,7 +8547,7 @@ pub fn measure_settings_pane_layout_in_window(
                         ] {
                             if !probed.iter().any(|(tag, _)| tag.starts_with(req)) {
                                 return Err(format!(
-                                    "missing probe tag '{req}' on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "missing probe tag '{req}' on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                         }
@@ -7942,7 +8557,7 @@ pub fn measure_settings_pane_layout_in_window(
                                 .any(|(tag, _)| tag.starts_with("response-style-custom-row"))
                         {
                             return Err(format!(
-                                "missing probe tag 'response-style-custom-row' on General (custom) at {win_w}x{win_h} ({mode:?})"
+                                "missing probe tag 'response-style-custom-row' on General (custom) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                             ));
                         }
                         let card_b = probed
@@ -7951,7 +8566,7 @@ pub fn measure_settings_pane_layout_in_window(
                             .map(|(_, b)| *b)
                             .ok_or_else(|| {
                                 format!(
-                                    "missing response-style-card[0] on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "missing response-style-card[0] on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 )
                             })?;
                         let pills: Vec<Bounds<Pixels>> = probed
@@ -7961,30 +8576,34 @@ pub fn measure_settings_pane_layout_in_window(
                             .collect();
                         if pills.len() != RESPONSE_STYLE_PRESETS.len() {
                             return Err(format!(
-                                "expected {} response-style pills, got {} on General ({style_preset}) at {win_w}x{win_h} ({mode:?})",
+                                "expected {} response-style pills, got {} on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})",
                                 RESPONSE_STYLE_PRESETS.len(),
                                 pills.len()
                             ));
                         }
+                        let min_pill_w = match lang {
+                            NaraDisplayLang::Ko => 52.0,
+                            NaraDisplayLang::En => 36.0,
+                        };
                         for (i, pill) in pills.iter().enumerate() {
                             let pw = f32::from(pill.size.width);
                             let ph = f32::from(pill.size.height);
-                            if pw < 52.0 || !(16.0..=36.0).contains(&ph) {
+                            if pw < min_pill_w || !(16.0..=36.0).contains(&ph) {
                                 return Err(format!(
-                                    "response-style pill #{i} wrapped or crushed ({pw:.1}x{ph:.1}) on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "response-style pill #{i} wrapped or crushed ({pw:.1}x{ph:.1}) on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                             if f32::from(pill.left()) < f32::from(card_b.left()) - 0.5
                                 || f32::from(pill.right()) > f32::from(card_b.right()) + 0.5
                             {
                                 return Err(format!(
-                                    "response-style pill #{i} clipped outside card on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "response-style pill #{i} clipped outside card on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                             for (j, other) in pills.iter().enumerate().take(i) {
                                 if bounds_overlap(pill, other) {
                                     return Err(format!(
-                                        "response-style pills #{j} and #{i} overlap on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                        "response-style pills #{j} and #{i} overlap on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                     ));
                                 }
                             }
@@ -7995,7 +8614,7 @@ pub fn measure_settings_pane_layout_in_window(
                             .map(|(_, b)| *b)
                             .ok_or_else(|| {
                                 format!(
-                                    "missing response-style-desc[0] on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "missing response-style-desc[0] on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 )
                             })?;
                         if f32::from(desc_b.size.width) < 200.0
@@ -8004,14 +8623,14 @@ pub fn measure_settings_pane_layout_in_window(
                             || f32::from(desc_b.right()) > f32::from(card_b.right()) + 0.5
                         {
                             return Err(format!(
-                                "response-style-desc invalid bounds {:?} inside card {:?} at {win_w}x{win_h} ({mode:?})",
+                                "response-style-desc invalid bounds {:?} inside card {:?} at {win_w}x{win_h} ({lang:?}/{mode:?})",
                                 desc_b, card_b
                             ));
                         }
                         for (i, pill) in pills.iter().enumerate() {
                             if bounds_overlap(pill, &desc_b) {
                                 return Err(format!(
-                                    "response-style pill #{i} overlaps description on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    "response-style pill #{i} overlaps description on General ({style_preset}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                         }
@@ -8033,7 +8652,7 @@ pub fn measure_settings_pane_layout_in_window(
                                 .collect();
                             if custom_items.len() != 2 {
                                 return Err(format!(
-                                    "expected 2 items in response-style-custom-row, got {} at {win_w}x{win_h} ({mode:?})",
+                                    "expected 2 items in response-style-custom-row, got {} at {win_w}x{win_h} ({lang:?}/{mode:?})",
                                     custom_items.len()
                                 ));
                             }
@@ -8052,7 +8671,7 @@ pub fn measure_settings_pane_layout_in_window(
                                 || f32::from(btn.right()) > f32::from(card_b.right()) + 0.5
                             {
                                 return Err(format!(
-                                    "response-style-custom-row invalid inp={iw:.1}x{ih:.1} btn={bw:.1}x{bh:.1} at {win_w}x{win_h} ({mode:?})"
+                                    "response-style-custom-row invalid inp={iw:.1}x{ih:.1} btn={bw:.1}x{bh:.1} at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                             let meta_items: Vec<Bounds<Pixels>> = probed
@@ -8067,12 +8686,12 @@ pub fn measure_settings_pane_layout_in_window(
                                 || !(12.0..=28.0).contains(&f32::from(meta_items[1].size.height))
                             {
                                 return Err(format!(
-                                    "response-style-custom-meta invalid {:?} at {win_w}x{win_h} ({mode:?})",
+                                    "response-style-custom-meta invalid {:?} at {win_w}x{win_h} ({lang:?}/{mode:?})",
                                     meta_items
                                 ));
                             }
                             println!(
-                                "response_style_layout {style_preset}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1} input={iw:.1}x{ih:.1} apply={bw:.1}x{bh:.1} counter={:.1}x{:.1}",
+                                "response_style_layout {style_preset}/{lang:?}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1} input={iw:.1}x{ih:.1} apply={bw:.1}x{bh:.1} counter={:.1}x{:.1}",
                                 f32::from(card_b.size.width),
                                 f32::from(card_b.size.height),
                                 pill_summary.join(", "),
@@ -8083,7 +8702,7 @@ pub fn measure_settings_pane_layout_in_window(
                             );
                         } else {
                             println!(
-                                "response_style_layout {style_preset}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1}",
+                                "response_style_layout {style_preset}/{lang:?}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1}",
                                 f32::from(card_b.size.width),
                                 f32::from(card_b.size.height),
                                 pill_summary.join(", "),
@@ -8099,7 +8718,7 @@ pub fn measure_settings_pane_layout_in_window(
                             .count();
                         if failover_toggle_count != 0 {
                             return Err(format!(
-                                "expected 0 legacy account-failover-toggles on Models, got {failover_toggle_count} at {win_w}x{win_h} ({mode:?})"
+                                "expected 0 legacy account-failover-toggles on Models, got {failover_toggle_count} at {win_w}x{win_h} ({lang:?}/{mode:?})"
                             ));
                         }
                     }
@@ -8112,7 +8731,7 @@ pub fn measure_settings_pane_layout_in_window(
                         ] {
                             if !probed.iter().any(|(tag, _)| tag.starts_with(req)) {
                                 return Err(format!(
-                                    "missing probe tag '{req}' on Environment ({autonomy_default}) at {win_w}x{win_h} ({mode:?})"
+                                    "missing probe tag '{req}' on Environment ({autonomy_default}) at {win_w}x{win_h} ({lang:?}/{mode:?})"
                                 ));
                             }
                         }
@@ -8124,23 +8743,24 @@ pub fn measure_settings_pane_layout_in_window(
                         let pr = f32::from(pb.right());
                         if pw <= 0.0 || ph <= 0.0 {
                             return Err(format!(
-                                "zero-size probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): {pw}x{ph}"
+                                "zero-size probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({lang:?}/{mode:?}): {pw}x{ph}"
                             ));
                         }
                         if pw < 28.0 && ph > 44.0 {
                             return Err(format!(
-                                "vertical crush probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): {pw:.1}x{ph:.1}"
+                                "vertical crush probe {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({lang:?}/{mode:?}): {pw:.1}x{ph:.1}"
                             ));
                         }
                         if pl < root_left - 0.5 || pr > root_right + 0.5 {
                             return Err(format!(
-                                "probe overflow {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): [{pl:.1}..{pr:.1}] outside [{root_left:.1}..{root_right:.1}]"
+                                "probe overflow {tag} on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({lang:?}/{mode:?}): [{pl:.1}..{pr:.1}] outside [{root_left:.1}..{root_right:.1}]"
                             ));
                         }
                     }
 
                     if autonomy_default == "auto" && style_preset == "default" {
                         measurements.push(SettingsLayoutMeasurement {
+                            lang,
                             theme: mode,
                             tab,
                             window_width: win_w,
@@ -8429,39 +9049,48 @@ mod tests {
     #[test]
     fn computer_control_badges_and_feedback_sanitization() {
         assert_eq!(
-            computer_permission_badge(true),
+            computer_permission_badge(true, crate::ui_components::nara::NaraDisplayLang::Ko),
             ("✓", "허용됨", StatusTone::Done)
         );
         assert_eq!(
-            computer_permission_badge(false),
+            computer_permission_badge(false, crate::ui_components::nara::NaraDisplayLang::Ko),
             ("◉", "권한 필요", StatusTone::Needs)
         );
         assert_eq!(
-            computer_helper_badge(true),
+            computer_helper_badge(true, crate::ui_components::nara::NaraDisplayLang::Ko),
             ("✓", "준비됨", StatusTone::Done)
         );
         assert_eq!(
-            computer_helper_badge(false),
+            computer_helper_badge(false, crate::ui_components::nara::NaraDisplayLang::Ko),
             ("⊘", "설치 필요", StatusTone::Failed)
         );
 
-        let (ok_msg, ok_err) =
-            sanitize_computer_feedback_ko(Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()));
+        let (ok_msg, ok_err) = sanitize_computer_feedback(
+            Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert!(!ok_err);
         assert_eq!(ok_msg, "손쉬운 사용 설정 화면을 열었습니다.");
 
-        let (raw_ok, raw_ok_err) = sanitize_computer_feedback_ko(Ok("{\"ok\":true}".to_string()));
+        let (raw_ok, raw_ok_err) = sanitize_computer_feedback(
+            Ok("{\"ok\":true}".to_string()),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert!(!raw_ok_err);
         assert_eq!(raw_ok, "요청을 처리했습니다.");
 
-        let (raw_err, is_err) =
-            sanitize_computer_feedback_ko(Err("HTTP 500 Internal Server Error".to_string()));
+        let (raw_err, is_err) = sanitize_computer_feedback(
+            Err("HTTP 500 Internal Server Error".to_string()),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert!(is_err);
         assert!(!raw_err.contains("HTTP"));
         assert!(raw_err.contains("컴퓨터 제어"));
 
-        let (ko_err, ko_is_err) =
-            sanitize_computer_feedback_ko(Err("권한 초기화에 실패했습니다.".to_string()));
+        let (ko_err, ko_is_err) = sanitize_computer_feedback(
+            Err("권한 초기화에 실패했습니다.".to_string()),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert!(ko_is_err);
         assert_eq!(ko_err, "권한 초기화에 실패했습니다.");
     }
@@ -8486,21 +9115,40 @@ mod tests {
         );
         assert_eq!(buf.text(), "서버에서 온 다른 값");
 
-        assert!(validate_response_style_custom_text("   ").is_err());
+        assert!(
+            validate_response_style_custom_text(
+                "   ",
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_err()
+        );
         assert_eq!(
-            validate_response_style_custom_text("  짧게 설명해 주세요. ").unwrap(),
+            validate_response_style_custom_text(
+                "  짧게 설명해 주세요. ",
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .unwrap(),
             "짧게 설명해 주세요."
         );
         let at_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS);
         assert_eq!(
-            validate_response_style_custom_text(&at_limit)
-                .unwrap()
-                .chars()
-                .count(),
+            validate_response_style_custom_text(
+                &at_limit,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .unwrap()
+            .chars()
+            .count(),
             MAX_RESPONSE_STYLE_CUSTOM_CHARS
         );
         let over_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS + 1);
-        assert!(validate_response_style_custom_text(&over_limit).is_err());
+        assert!(
+            validate_response_style_custom_text(
+                &over_limit,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8725,7 +9373,11 @@ mod tests {
             None
         );
         assert_eq!(
-            pane_capability_unavailable_text(None, CapabilityId::AppSelfUpdate),
+            pane_capability_unavailable_text(
+                None,
+                CapabilityId::AppSelfUpdate,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             "서버 기능 확인 중"
         );
         assert!(!should_refresh_voice_inventory(None));
@@ -8763,12 +9415,17 @@ mod tests {
         assert_eq!(
             pane_capability_unavailable_text(
                 Some(&unavailable_caps),
-                CapabilityId::ImagesConnectionTest
+                CapabilityId::ImagesConnectionTest,
+                crate::ui_components::nara::NaraDisplayLang::Ko
             ),
             "미지원 기능"
         );
         assert_eq!(
-            pane_capability_unavailable_text(Some(&unavailable_caps), CapabilityId::AppSelfUpdate),
+            pane_capability_unavailable_text(
+                Some(&unavailable_caps),
+                CapabilityId::AppSelfUpdate,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             "비활성화됨"
         );
         assert!(!should_refresh_voice_inventory(Some(&unavailable_caps)));

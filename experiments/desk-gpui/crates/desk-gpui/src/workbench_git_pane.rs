@@ -2,6 +2,7 @@ use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column, render_fill_column_compact, render_mono_caption, render_wrap_row_tight,
 };
+use desk_ui_kit::lang_format;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -79,10 +80,10 @@ pub enum WorkbenchSectionTab {
 impl WorkbenchSectionTab {
     pub const ALL: [Self; 2] = [Self::GitAndGithub, Self::Terminal];
 
-    pub fn label_ko(self) -> &'static str {
+    pub fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
             Self::GitAndGithub => "Git · GitHub",
-            Self::Terminal => "터미널",
+            Self::Terminal => lang.text("터미널", "Terminal"),
         }
     }
 }
@@ -469,20 +470,27 @@ pub fn keystroke_to_pty_input(key: &str, key_char: Option<&str>, ctrl: bool) -> 
 }
 
 /// Maps a GitHub PR state or review decision to a Korean label and [`StatusTone`].
-pub fn github_pr_badge(state: &str, review_decision: &str) -> (&'static str, StatusTone) {
+pub fn github_pr_badge(
+    state: &str,
+    review_decision: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
     if state.eq_ignore_ascii_case("merged") {
-        return ("병합됨", StatusTone::Merged);
+        return (lang.text("병합됨", "Merged"), StatusTone::Merged);
     }
     if state.eq_ignore_ascii_case("closed") {
-        return ("닫힘", StatusTone::Idle);
+        return (lang.text("닫힘", "Closed"), StatusTone::Idle);
     }
     if state.eq_ignore_ascii_case("draft") {
-        return ("초안", StatusTone::Idle);
+        return (lang.text("초안", "Draft"), StatusTone::Idle);
     }
     match review_decision.trim().to_ascii_uppercase().as_str() {
-        "APPROVED" => ("승인됨", StatusTone::Done),
-        "CHANGES_REQUESTED" => ("수정 요청", StatusTone::Failed),
-        _ => ("열림", StatusTone::Running),
+        "APPROVED" => (lang.text("승인됨", "Approved"), StatusTone::Done),
+        "CHANGES_REQUESTED" => (
+            lang.text("수정 요청", "Changes requested"),
+            StatusTone::Failed,
+        ),
+        _ => (lang.text("열림", "Open"), StatusTone::Running),
     }
 }
 
@@ -495,6 +503,7 @@ pub struct WorkbenchGitCallbacks {
 /// Native GPUI Workbench pane for Git Commit/Push, GitHub Issues/PRs, and `/ws/pty` Terminal.
 pub struct WorkbenchGitPane {
     pub focus_handle: FocusHandle,
+    pub display_lang: NaraDisplayLang,
     theme_mode: ThemeMode,
     runtime: Arc<Runtime>,
     client: Option<DeskClient>,
@@ -545,6 +554,7 @@ impl WorkbenchGitPane {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            display_lang: NaraDisplayLang::Ko,
             theme_mode: ThemeMode::Dark,
             runtime,
             client: None,
@@ -814,22 +824,35 @@ impl WorkbenchGitPane {
     }
 
     fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let Some(sid) = self.session_id.clone() else {
-            self.error_message = Some("활성 세션이 없습니다.".to_string());
+            self.error_message = Some(
+                lang.text("활성 세션이 없습니다.", "There is no active session.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
         let message = self.commit_composer.text().trim().to_string();
         if message.is_empty() {
-            self.error_message = Some("커밋 메시지를 입력해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text("커밋 메시지를 입력해 주세요.", "Enter a commit message.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -870,7 +893,11 @@ impl WorkbenchGitPane {
                         Ok(r) => {
                             let short: String = r.sha.chars().take(7).collect();
                             set_composer(&mut pane.commit_composer, "");
-                            pane.status_message = Some(format!("커밋 완료 ({short})"));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "커밋 완료 ({short})",
+                                "Committed ({short})"
+                            ));
                             if let Some(cb) = &pane.callbacks.on_git_mutated {
                                 cb();
                             }
@@ -894,7 +921,14 @@ impl WorkbenchGitPane {
                     }
                     pane.busy = false;
                     if apply {
-                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                        pane.error_message = Some(
+                            pane.display_lang
+                                .text(
+                                    "요청 결과를 받지 못했습니다.",
+                                    "No result was received for the request.",
+                                )
+                                .to_string(),
+                        );
                     }
                     cx.notify();
                 });
@@ -904,16 +938,26 @@ impl WorkbenchGitPane {
     }
 
     fn git_push(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let Some(sid) = self.session_id.clone() else {
-            self.error_message = Some("활성 세션이 없습니다.".to_string());
+            self.error_message = Some(
+                lang.text("활성 세션이 없습니다.", "There is no active session.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -953,8 +997,10 @@ impl WorkbenchGitPane {
                     }
                     match res {
                         Ok(r) => {
-                            pane.status_message = Some(format!(
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
                                 "푸시 완료 ({}{})",
+                                "Pushed ({}{})",
                                 r.remote,
                                 r.branch
                                     .as_deref()
@@ -984,7 +1030,14 @@ impl WorkbenchGitPane {
                     }
                     pane.busy = false;
                     if apply {
-                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                        pane.error_message = Some(
+                            pane.display_lang
+                                .text(
+                                    "요청 결과를 받지 못했습니다.",
+                                    "No result was received for the request.",
+                                )
+                                .to_string(),
+                        );
                     }
                     cx.notify();
                 });
@@ -994,16 +1047,26 @@ impl WorkbenchGitPane {
     }
 
     fn sync_github(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let Some(pid) = self.project_id.clone() else {
-            self.error_message = Some("프로젝트를 먼저 선택해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text("프로젝트를 먼저 선택해 주세요.", "Select a project first.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1038,7 +1101,14 @@ impl WorkbenchGitPane {
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
-                            pane.status_message = Some("GitHub 이슈/PR 동기화 완료".to_string());
+                            pane.status_message = Some(
+                                pane.display_lang
+                                    .text(
+                                        "GitHub 이슈/PR 동기화 완료",
+                                        "GitHub issues and PRs synced",
+                                    )
+                                    .to_string(),
+                            );
                             pane.reload_github(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -1060,7 +1130,14 @@ impl WorkbenchGitPane {
                     }
                     pane.busy = false;
                     if apply {
-                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                        pane.error_message = Some(
+                            pane.display_lang
+                                .text(
+                                    "요청 결과를 받지 못했습니다.",
+                                    "No result was received for the request.",
+                                )
+                                .to_string(),
+                        );
                     }
                     cx.notify();
                 });
@@ -1070,22 +1147,35 @@ impl WorkbenchGitPane {
     }
 
     fn create_issue(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let Some(pid) = self.project_id.clone() else {
-            self.error_message = Some("프로젝트를 먼저 선택해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text("프로젝트를 먼저 선택해 주세요.", "Select a project first.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
         let title = self.issue_title_composer.text().trim().to_string();
         if title.is_empty() {
-            self.error_message = Some("이슈 제목을 입력해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text("이슈 제목을 입력해 주세요.", "Enter an issue title.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1127,7 +1217,12 @@ impl WorkbenchGitPane {
                         Ok(issue) => {
                             pane.error_message = None;
                             set_composer(&mut pane.issue_title_composer, "");
-                            pane.status_message = Some(format!("이슈 생성됨 (#{})", issue.number));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "이슈 생성됨 (#{})",
+                                "Issue created (#{})",
+                                issue.number
+                            ));
                             pane.reload_github(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -1149,7 +1244,14 @@ impl WorkbenchGitPane {
                     }
                     pane.busy = false;
                     if apply {
-                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                        pane.error_message = Some(
+                            pane.display_lang
+                                .text(
+                                    "요청 결과를 받지 못했습니다.",
+                                    "No result was received for the request.",
+                                )
+                                .to_string(),
+                        );
                     }
                     cx.notify();
                 });
@@ -1159,11 +1261,18 @@ impl WorkbenchGitPane {
     }
 
     fn merge_pr(&mut self, number: i64, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if self.busy {
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1204,7 +1313,11 @@ impl WorkbenchGitPane {
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
-                            pane.status_message = Some(format!("PR #{number} 병합 완료"));
+                            pane.status_message = Some(lang_format!(
+                                pane.display_lang,
+                                "PR #{number} 병합 완료",
+                                "PR #{number} merged"
+                            ));
                             pane.reload_github(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -1226,7 +1339,14 @@ impl WorkbenchGitPane {
                     }
                     pane.busy = false;
                     if apply {
-                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                        pane.error_message = Some(
+                            pane.display_lang
+                                .text(
+                                    "요청 결과를 받지 못했습니다.",
+                                    "No result was received for the request.",
+                                )
+                                .to_string(),
+                        );
                     }
                     cx.notify();
                 });
@@ -1250,8 +1370,15 @@ impl WorkbenchGitPane {
     }
 
     fn open_or_attach_pty(&mut self, force_new: bool, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            self.error_message = Some(
+                lang.text(
+                    "Nara 서버에 연결되지 않았습니다.",
+                    "Not connected to the Nara server.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1298,9 +1425,12 @@ impl WorkbenchGitPane {
                                 pane.pty_pid = Some(info.pid);
                                 pane.pty_connected = true;
                                 pane.pty_client = Some(pty);
-                                pane.status_message = Some(format!(
+                                pane.status_message = Some(lang_format!(
+                                    pane.display_lang,
                                     "터미널 연결됨 ({}, pid {})",
-                                    info.pty_id, info.pid
+                                    "Terminal connected ({}, pid {})",
+                                    info.pty_id,
+                                    info.pid
                                 ));
                                 cx.notify();
                                 true
@@ -1338,6 +1468,7 @@ impl WorkbenchGitPane {
     }
 
     fn apply_pty_event(&mut self, ev: PtyEvent) {
+        let lang = self.display_lang;
         match ev {
             PtyEvent::Opened { pty_id, pid, .. } => {
                 self.pty_id = Some(pty_id);
@@ -1350,8 +1481,10 @@ impl WorkbenchGitPane {
             PtyEvent::Exited { exit_code, .. } => {
                 self.pty_connected = false;
                 self.pty_client = None;
-                self.terminal_buf.push_output(&format!(
+                self.terminal_buf.push_output(&lang_format!(
+                    lang,
                     "\r\n[프로세스 종료: {}]\r\n",
+                    "\r\n[Process exited: {}]\r\n",
                     exit_code
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "unknown".to_string())
@@ -1369,19 +1502,30 @@ impl WorkbenchGitPane {
     }
 
     fn detach_pty(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
         self.pty_client = None;
         self.pty_connected = false;
-        self.status_message = Some("터미널 연결을 분리했습니다 (세션 유지).".to_string());
+        self.status_message = Some(
+            lang.text(
+                "터미널 연결을 분리했습니다 (세션 유지).",
+                "Terminal detached (session kept).",
+            )
+            .to_string(),
+        );
         cx.notify();
     }
 
     fn kill_pty(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         if let Some(pty) = &self.pty_client {
             if let Err(err) = pty.kill() {
                 self.error_message = Some(err.to_string());
             } else {
-                self.status_message = Some("터미널 프로세스를 종료했습니다.".to_string());
+                self.status_message = Some(
+                    lang.text("터미널 프로세스를 종료했습니다.", "Terminal process ended.")
+                        .to_string(),
+                );
             }
         }
         self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
@@ -1393,9 +1537,13 @@ impl WorkbenchGitPane {
     }
 
     fn send_terminal_command_line(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
         let cmd = self.terminal_line_composer.text().to_string();
         let Some(pty) = &self.pty_client else {
-            self.error_message = Some("먼저 터미널을 연결해 주세요.".to_string());
+            self.error_message = Some(
+                lang.text("먼저 터미널을 연결해 주세요.", "Connect a terminal first.")
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -1538,6 +1686,7 @@ impl WorkbenchGitPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let branch = self
             .git_status
             .as_ref()
@@ -1595,11 +1744,11 @@ impl WorkbenchGitPane {
                                                 .truncate()
                                                 .child(branch.to_string()),
                                         )
-                                        .child(
-                                            render_mono_caption(palette).child(format!(
-                                                "↑{ahead} ↓{behind} · 변경 {changed}"
-                                            )),
-                                        ),
+                                        .child(render_mono_caption(palette).child(lang_format!(
+                                            lang,
+                                            "↑{ahead} ↓{behind} · 변경 {changed}",
+                                            "↑{ahead} ↓{behind} · {changed} changed"
+                                        ))),
                                 )
                                 .child(
                                     div()
@@ -1628,7 +1777,10 @@ impl WorkbenchGitPane {
                                             cx.notify();
                                         }))
                                         .child(if self.force_with_lease {
-                                            "force-with-lease: 켜짐"
+                                            lang.text(
+                                                "force-with-lease: 켜짐",
+                                                "force-with-lease: on",
+                                            )
                                         } else {
                                             "force-with-lease"
                                         }),
@@ -1638,7 +1790,7 @@ impl WorkbenchGitPane {
                     .child(self.render_input_box(
                         "wb-commit-msg",
                         WbField::CommitMsg,
-                        "커밋 메시지 입력",
+                        lang.text("커밋 메시지 입력", "Commit message"),
                         window,
                         palette,
                         cx,
@@ -1670,7 +1822,7 @@ impl WorkbenchGitPane {
                                         }
                                         this.git_commit(cx);
                                     }))
-                                    .child("커밋 (Stage All)"),
+                                    .child(lang.text("커밋 (Stage All)", "Commit (Stage All)")),
                             )
                             .child(
                                 div()
@@ -1695,7 +1847,7 @@ impl WorkbenchGitPane {
                                         }
                                         this.git_push(cx);
                                     }))
-                                    .child("원격 푸시"),
+                                    .child(lang.text("원격 푸시", "Push")),
                             ),
                     ),
             );
@@ -1724,16 +1876,16 @@ impl WorkbenchGitPane {
                                 .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
-                                .child("GitHub 저장소"),
+                                .child(lang.text("GitHub 저장소", "GitHub repository")),
                         )
                         .child(
                             status_pill(
                                 palette,
                                 "•",
                                 if gh_connected {
-                                    "연결됨"
+                                    lang.text("연결됨", "Connected")
                                 } else {
-                                    "오프라인·로컬"
+                                    lang.text("오프라인·로컬", "Offline · local")
                                 },
                                 if gh_connected {
                                     StatusTone::Done
@@ -1772,7 +1924,7 @@ impl WorkbenchGitPane {
                             11.5,
                             Hsla::from(rgb(palette.fg2)),
                         ))
-                        .child("동기화"),
+                        .child(lang.text("동기화", "Sync")),
                 ),
         );
 
@@ -1795,7 +1947,11 @@ impl WorkbenchGitPane {
                         .as_ref()
                         .and_then(|s| s.last_sync_at.as_deref()),
                     |d, ts| {
-                        d.child(render_mono_caption(palette).child(format!("최근 동기화: {ts}")))
+                        d.child(render_mono_caption(palette).child(lang_format!(
+                            lang,
+                            "최근 동기화: {ts}",
+                            "Last synced: {ts}"
+                        )))
                     },
                 ),
         );
@@ -1804,7 +1960,11 @@ impl WorkbenchGitPane {
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.needs))
-                    .child(format!("PR 조회 오류: {err}")),
+                    .child(lang_format!(
+                        lang,
+                        "PR 조회 오류: {err}",
+                        "Couldn't load PRs: {err}"
+                    )),
             );
         }
         if self.prs.is_empty() {
@@ -1818,11 +1978,11 @@ impl WorkbenchGitPane {
                     .border_color(rgba(palette.border_subtle))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child("열려 있는 PR이 없습니다."),
+                    .child(lang.text("열려 있는 PR이 없습니다.", "No open PRs.")),
             );
         } else {
             for (ix, pr) in self.prs.iter().enumerate() {
-                let (label, tone) = github_pr_badge(&pr.state, &pr.review_decision);
+                let (label, tone) = github_pr_badge(&pr.state, &pr.review_decision, lang);
                 let num = pr.number;
                 let can_merge = pr.state.eq_ignore_ascii_case("open");
                 col = col.child(
@@ -1890,7 +2050,7 @@ impl WorkbenchGitPane {
                                         }
                                         this.merge_pr(num, cx);
                                     }))
-                                    .child("병합"),
+                                    .child(lang.text("병합", "Merge")),
                             )
                         }),
                 );
@@ -1910,16 +2070,23 @@ impl WorkbenchGitPane {
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
-                            .child(format!("이슈 ({})", self.issues.len())),
+                            .child(lang_format!(
+                                lang,
+                                "이슈 ({})",
+                                "Issues ({})",
+                                self.issues.len()
+                            )),
                     )
                     .when_some(
                         self.issues_sync
                             .as_ref()
                             .and_then(|s| s.last_sync_at.as_deref()),
                         |d, ts| {
-                            d.child(
-                                render_mono_caption(palette).child(format!("최근 동기화: {ts}")),
-                            )
+                            d.child(render_mono_caption(palette).child(lang_format!(
+                                lang,
+                                "최근 동기화: {ts}",
+                                "Last synced: {ts}"
+                            )))
                         },
                     ),
             )
@@ -1928,7 +2095,11 @@ impl WorkbenchGitPane {
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.needs))
-                        .child(format!("이슈 조회 오류: {err}")),
+                        .child(lang_format!(
+                            lang,
+                            "이슈 조회 오류: {err}",
+                            "Couldn't load issues: {err}"
+                        )),
                 )
             })
             .child(
@@ -1937,7 +2108,7 @@ impl WorkbenchGitPane {
                         self.render_input_box(
                             "wb-issue-title",
                             WbField::IssueTitle,
-                            "새 이슈 제목 입력",
+                            lang.text("새 이슈 제목 입력", "New issue title"),
                             window,
                             palette,
                             cx,
@@ -1963,7 +2134,7 @@ impl WorkbenchGitPane {
                                 }
                                 this.create_issue(cx);
                             }))
-                            .child("+ 이슈 등록"),
+                            .child(lang.text("+ 이슈 등록", "+ Create issue")),
                     ),
             );
 
@@ -1986,7 +2157,11 @@ impl WorkbenchGitPane {
                         status_pill(
                             palette,
                             "•",
-                            if open { "열림" } else { "닫힘" },
+                            if open {
+                                lang.text("열림", "Open")
+                            } else {
+                                lang.text("닫힘", "Closed")
+                            },
                             if open {
                                 StatusTone::Done
                             } else {
@@ -2016,6 +2191,7 @@ impl WorkbenchGitPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let visible_lines = self.terminal_buf.visible_styled_lines(120);
@@ -2071,9 +2247,9 @@ impl WorkbenchGitPane {
                                     palette,
                                     "●",
                                     if self.pty_connected {
-                                        "PTY 연결됨"
+                                        lang.text("PTY 연결됨", "PTY connected")
                                     } else {
-                                        "대기 중"
+                                        lang.text("대기 중", "Waiting")
                                     },
                                     if self.pty_connected {
                                         StatusTone::Running
@@ -2122,7 +2298,7 @@ impl WorkbenchGitPane {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_or_attach_pty(true, cx);
                                         }))
-                                        .child("+ 새 터미널"),
+                                        .child(lang.text("+ 새 터미널", "+ New terminal")),
                                 )
                                 .child(
                                     div()
@@ -2142,7 +2318,7 @@ impl WorkbenchGitPane {
                                             this.terminal_buf.clear();
                                             cx.notify();
                                         }))
-                                        .child("지우기"),
+                                        .child(lang.text("지우기", "Clear")),
                                 )
                                 .when(self.pty_id.is_some() && !self.pty_connected, |d| {
                                     d.child(
@@ -2162,7 +2338,7 @@ impl WorkbenchGitPane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.open_or_attach_pty(false, cx);
                                             }))
-                                            .child("다시 연결"),
+                                            .child(lang.text("다시 연결", "Reconnect")),
                                     )
                                 })
                                 .when(self.pty_connected, |d| {
@@ -2183,7 +2359,7 @@ impl WorkbenchGitPane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.detach_pty(cx);
                                             }))
-                                            .child("분리"),
+                                            .child(lang.text("분리", "Detach")),
                                     )
                                     .child(
                                         div()
@@ -2202,7 +2378,7 @@ impl WorkbenchGitPane {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.kill_pty(cx);
                                             }))
-                                            .child("종료"),
+                                            .child(lang.text("종료", "End")),
                                     )
                                 }),
                         ),
@@ -2210,13 +2386,13 @@ impl WorkbenchGitPane {
             )
             .child(
                 nara_view_with_slots(
-                    "터미널 출력".to_string(),
+                    lang.text("터미널 출력", "Terminal output").to_string(),
                     if self.pty_connected {
                         PartState::Running
                     } else {
                         PartState::Idle
                     },
-                    NaraDisplayLang::Ko,
+                    lang,
                     self.pty_direct_focus,
                     None,
                     div()
@@ -2264,7 +2440,7 @@ impl WorkbenchGitPane {
                         self.render_input_box(
                             "wb-pty-cmd-input",
                             WbField::TerminalLine,
-                            "명령어 입력 후 Enter (또는 위 터미널 클릭해 직접 키 입력)",
+                            lang.text("명령어 입력 후 Enter (또는 위 터미널 클릭해 직접 키 입력)", "Type a command and press Enter (or click the terminal above to type directly)"),
                             window,
                             palette,
                             cx,
@@ -2286,7 +2462,7 @@ impl WorkbenchGitPane {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.send_terminal_command_line(cx);
                             }))
-                            .child("전송"),
+                            .child(lang.text("전송", "Send")),
                     ),
             )
     }
@@ -2402,6 +2578,7 @@ impl EntityInputHandler for WorkbenchGitPane {
 
 impl Render for WorkbenchGitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.display_lang;
         if self.github_dirty
             && self.active_tab == WorkbenchSectionTab::GitAndGithub
             && !self.github_loading
@@ -2455,7 +2632,7 @@ impl Render for WorkbenchGitPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_tab(tab, cx);
                     }))
-                    .child(tab.label_ko()),
+                    .child(tab.label(lang)),
             );
         }
 
@@ -3073,11 +3250,20 @@ mod tests {
 
     #[test]
     fn github_pr_badge_reflects_state_and_review_decision() {
-        assert_eq!(github_pr_badge("merged", "").1, StatusTone::Merged);
-        assert_eq!(github_pr_badge("draft", "").1, StatusTone::Idle);
-        assert_eq!(github_pr_badge("open", "APPROVED").1, StatusTone::Done);
         assert_eq!(
-            github_pr_badge("open", "CHANGES_REQUESTED").1,
+            github_pr_badge("merged", "", NaraDisplayLang::Ko).1,
+            StatusTone::Merged
+        );
+        assert_eq!(
+            github_pr_badge("draft", "", NaraDisplayLang::Ko).1,
+            StatusTone::Idle
+        );
+        assert_eq!(
+            github_pr_badge("open", "APPROVED", NaraDisplayLang::Ko).1,
+            StatusTone::Done
+        );
+        assert_eq!(
+            github_pr_badge("open", "CHANGES_REQUESTED", NaraDisplayLang::Ko).1,
             StatusTone::Failed
         );
     }

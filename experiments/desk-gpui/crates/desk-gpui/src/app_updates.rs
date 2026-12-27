@@ -1,3 +1,4 @@
+use desk_ui_kit::lang_format;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,10 +23,19 @@ const MAX_INFO_PLIST_BYTES: u64 = 65_536;
 const OFFICIAL_RELEASES_PREFIX: &str = "https://github.com/chonamdoo/agentflow-desk/releases";
 const DESKTOP_UPDATE_SOURCE: &str = "desktop";
 
-pub const MAC_INSTALL_STEPS: [&str; 3] = [
-    "공식 배포 페이지에서 이 Mac에 맞는 설치 파일을 받으세요.",
-    "작업이 끝나면 앱을 종료하고 새 버전을 설치하세요.",
-    "앱을 다시 열고 설정에서 버전을 확인하세요.",
+pub const MAC_INSTALL_STEPS: [[&str; 2]; 3] = [
+    [
+        "공식 배포 페이지에서 이 Mac에 맞는 설치 파일을 받으세요.",
+        "Download the installer for this Mac from the official release page.",
+    ],
+    [
+        "작업이 끝나면 앱을 종료하고 새 버전을 설치하세요.",
+        "When your work is done, quit the app and install the new version.",
+    ],
+    [
+        "앱을 다시 열고 설정에서 버전을 확인하세요.",
+        "Open the app again and check the version in Settings.",
+    ],
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +61,10 @@ impl InstalledMacAppBuild {
         }
     }
 
-    pub fn source_badge(&self) -> &'static str {
+    pub fn source_badge(&self, lang: NaraDisplayLang) -> &'static str {
         match self.source {
-            InstalledBuildSource::MacAppBundle => "설치된 Mac 앱",
-            InstalledBuildSource::CargoPackage => "로컬 빌드",
+            InstalledBuildSource::MacAppBundle => lang.text("설치된 Mac 앱", "Installed Mac app"),
+            InstalledBuildSource::CargoPackage => lang.text("로컬 빌드", "Local build"),
         }
     }
 }
@@ -696,8 +706,9 @@ fn release_notice_button(
     version: &str,
     palette: &'static ThemePalette,
     on_open: impl Fn() + Send + Sync + 'static,
+    lang: NaraDisplayLang,
 ) -> Stateful<Div> {
-    let label = format!("새 버전 {version}");
+    let label = lang_format!(lang, "새 버전 {version}", "New version {version}");
     release_button_control("sidebar-update-notice", palette)
         .w_full()
         .min_h(px(button_min_height()))
@@ -742,6 +753,7 @@ pub fn render_sidebar_update_notice(
     palette: &'static ThemePalette,
     probe: Option<AppUpdateLayoutProbe>,
     on_open: impl Fn() + Send + Sync + 'static,
+    lang: NaraDisplayLang,
 ) -> Div {
     div()
         .w_full()
@@ -758,7 +770,7 @@ pub fn render_sidebar_update_notice(
                 }
             })
         })
-        .child(release_notice_button(version, palette, on_open))
+        .child(release_notice_button(version, palette, on_open, lang))
 }
 
 pub struct MacUpdateCardCallbacks {
@@ -785,14 +797,46 @@ struct MacUpdateCardCopy {
     shows_retry: bool,
 }
 
+fn update_reason_copy(reason: &str, lang: NaraDisplayLang) -> String {
+    if lang == NaraDisplayLang::Ko {
+        return reason.to_string();
+    }
+    if let Some((latest, installed)) = reason
+        .strip_prefix("배포 버전 형식(")
+        .and_then(|rest| rest.strip_suffix(")를 비교할 수 없습니다."))
+        .and_then(|rest| rest.split_once(") 또는 설치된 빌드("))
+    {
+        return format!(
+            "Can't compare the released version ({latest}) with the installed build ({installed})."
+        );
+    }
+    match reason {
+        "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다." => {
+            "Update checks are off, so this version wasn't compared with the latest one."
+        }
+        "공식 Mac 앱 배포 피드가 연결되지 않아 서버 정보로 설치 버전을 판정하지 않습니다." => {
+            "The official Mac app feed isn't connected, so the installed version wasn't checked."
+        }
+        "공식 Mac 앱 최신 버전 정보가 비어 있습니다." => {
+            "The official Mac app's latest version info is empty."
+        }
+        "업데이트 확인 요청에 실패했습니다." => "The update check request failed.",
+        "아직 공식 Mac 앱 배포 정보를 확인하지 못했습니다." => {
+            "The official Mac app release info hasn't been checked yet."
+        }
+        other => other,
+    }
+    .to_string()
+}
+
 fn build_mac_update_card_copy(
     phase: &MacAppUpdatePhase,
     lang: NaraDisplayLang,
 ) -> MacUpdateCardCopy {
     match phase {
         MacAppUpdatePhase::Checking => MacUpdateCardCopy {
-            title: "새 버전을 확인하고 있어요",
-            note: "잠시만 기다려 주세요.".to_string(),
+            title: lang.text("새 버전을 확인하고 있어요", "Checking for a new version"),
+            note: lang.text("잠시만 기다려 주세요.", "Please wait a moment.").to_string(),
             icon: IconName::Download,
             tone: MacUpdateMarkTone::Accent,
             available_latest: None,
@@ -812,18 +856,19 @@ fn build_mac_update_card_copy(
             shows_retry: false,
         },
         MacAppUpdatePhase::Error { reason } => MacUpdateCardCopy {
-            title: "버전을 확인하지 못했어요",
-            note: format!("현재 버전을 계속 사용할 수 있어요. {reason}"),
+            title: lang.text("버전을 확인하지 못했어요", "Couldn't check the version"),
+            note: lang_format!(lang, "현재 버전을 계속 사용할 수 있어요. {}", "You can keep using the current version. {}",
+update_reason_copy(reason, lang)),
             icon: IconName::Alert,
             tone: MacUpdateMarkTone::Error,
             available_latest: None,
             shows_retry: true,
         },
         MacAppUpdatePhase::Current { checked_at } => MacUpdateCardCopy {
-            title: "최신 버전입니다",
+            title: lang.text("최신 버전입니다", "You're up to date"),
             note: match checked_at.as_deref() {
-                Some(ts) => format!("마지막 확인: {ts}"),
-                None => "방금 확인했어요.".to_string(),
+                Some(ts) => lang_format!(lang, "마지막 확인: {ts}", "Last checked: {ts}"),
+                None => lang.text("방금 확인했어요.", "Checked just now.").to_string(),
             },
             icon: IconName::Check,
             tone: MacUpdateMarkTone::Accent,
@@ -831,10 +876,10 @@ fn build_mac_update_card_copy(
             shows_retry: false,
         },
         MacAppUpdatePhase::Available { latest, checked_at } => MacUpdateCardCopy {
-            title: "새 버전이 있습니다",
+            title: lang.text("새 버전이 있습니다", "A new version is available"),
             note: match checked_at.as_deref() {
-                Some(ts) => format!("설치된 Mac 앱보다 새 배포가 있습니다. (확인: {ts})"),
-                None => "설치된 Mac 앱보다 새 배포가 있습니다.".to_string(),
+                Some(ts) => lang_format!(lang, "설치된 Mac 앱보다 새 배포가 있습니다. (확인: {ts})", "A release newer than the installed Mac app is available. (Checked: {ts})"),
+                None => lang.text("설치된 Mac 앱보다 새 배포가 있습니다.", "A release newer than the installed Mac app is available.").to_string(),
             },
             icon: IconName::Download,
             tone: MacUpdateMarkTone::Accent,
@@ -875,7 +920,12 @@ pub fn render_mac_app_update_card(
         .text_size(px(type_scale::BODY))
         .line_height(px(type_scale::LH_BODY))
         .text_color(rgb(palette.text_tertiary))
-        .child(format!("현재 {}", state.installed.display_label()));
+        .child(lang_format!(
+            lang,
+            "현재 {}",
+            "Current {}",
+            state.installed.display_label()
+        ));
 
     if let Some(latest) = available_latest.as_deref() {
         version_row = version_row.child("→").child(
@@ -930,7 +980,7 @@ pub fn render_mac_app_update_card(
                 .line_height(px(type_scale::LH_UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.text_tertiary))
-                .child(state.installed.source_badge()),
+                .child(state.installed.source_badge(lang)),
         );
 
     let body_row = div()
@@ -1033,7 +1083,7 @@ pub fn render_mac_app_update_card(
                     cx.stop_propagation();
                 })
                 .on_click(move |_, _, cx| on_toggle_notes(cx))
-                .child("변경 내용")
+                .child(lang.text("변경 내용", "What's new"))
                 .child(icon_svg(
                     chevron,
                     space::S5U,
@@ -1055,8 +1105,10 @@ pub fn render_mac_app_update_card(
                 .line_height(px(type_scale::LH_BODY))
                 .text_color(rgb(palette.text_tertiary));
             if note_items.is_empty() {
-                list =
-                    list.child("• 이 버전의 변경 내용을 불러오지 않았거나 기록된 항목이 없습니다.");
+                list = list.child(lang.text(
+                    "• 이 버전의 변경 내용을 불러오지 않았거나 기록된 항목이 없습니다.",
+                    "• The changes in this version haven't loaded or have no entries.",
+                ));
             } else {
                 for item in note_items {
                     list = list.child(format!("• {item}"));
@@ -1092,7 +1144,7 @@ pub fn render_mac_app_update_card(
                 })
                 .child(render_release_button(
                     "mac-update-guide-btn",
-                    "설치 방법 보기",
+                    lang.text("설치 방법 보기", "How to install"),
                     true,
                     palette,
                     move |_, _, cx| on_open_guide(cx),
@@ -1100,9 +1152,9 @@ pub fn render_mac_app_update_card(
                 .child(render_release_button(
                     "mac-update-later-btn",
                     if deferred {
-                        "알림 숨기기 취소"
+                        lang.text("알림 숨기기 취소", "Show notice again")
                     } else {
-                        "나중에"
+                        lang.text("나중에", "Later")
                     },
                     false,
                     palette,
@@ -1119,7 +1171,7 @@ pub fn render_mac_app_update_card(
                 .text_size(px(type_scale::BODY))
                 .line_height(px(type_scale::LH_BODY))
                 .text_color(rgb(palette.text_tertiary))
-                .child("확인 중…"),
+                .child(lang.text("확인 중…", "Checking…")),
         ),
         MacAppUpdatePhase::Current { .. } => {
             let on_check = callbacks.on_check.clone();
@@ -1140,7 +1192,7 @@ pub fn render_mac_app_update_card(
                 })
                 .child(render_release_button(
                     "mac-update-check-btn",
-                    "업데이트 확인",
+                    lang.text("업데이트 확인", "Check for updates"),
                     true,
                     palette,
                     move |_, _, cx| on_check(cx),
@@ -1166,7 +1218,7 @@ pub fn render_mac_app_update_card(
                 })
                 .child(render_release_button(
                     "mac-update-retry-btn",
-                    "다시 시도",
+                    lang.text("다시 시도", "Try again"),
                     true,
                     palette,
                     move |_, _, cx| on_check(cx),
@@ -1186,7 +1238,10 @@ pub fn render_mac_app_update_card(
                 .text_size(px(type_scale::BODY))
                 .line_height(px(type_scale::LH_BODY))
                 .text_color(rgb(palette.text_tertiary))
-                .child("이번에 앱을 사용하는 동안 알림을 숨겼어요."),
+                .child(lang.text(
+                    "이번에 앱을 사용하는 동안 알림을 숨겼어요.",
+                    "The notice is hidden while you use the app this time.",
+                )),
         );
     }
 
@@ -1205,7 +1260,11 @@ pub fn render_mac_app_update_card(
                 .text_size(px(type_scale::UI))
                 .line_height(px(type_scale::LH_UI))
                 .text_color(rgb(palette.text_tertiary))
-                .child(format!("마지막 성공 확인: {ts}")),
+                .child(lang_format!(
+                    lang,
+                    "마지막 성공 확인: {ts}",
+                    "Last successful check: {ts}"
+                )),
         );
     }
 
@@ -1229,6 +1288,7 @@ pub fn render_mac_manual_install_guide_modal(
     palette: &'static ThemePalette,
     probe: Option<AppUpdateLayoutProbe>,
     on_close: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
+    lang: NaraDisplayLang,
 ) -> AnyElement {
     let close_top = on_close.clone();
     let close_scrim = on_close.clone();
@@ -1247,6 +1307,7 @@ pub fn render_mac_manual_install_guide_modal(
         .text_color(rgb(palette.text_tertiary));
 
     for (idx, step) in MAC_INSTALL_STEPS.iter().enumerate() {
+        let step = lang.text(step[0], step[1]);
         let num = idx + 1;
         steps_col = steps_col.child(format!("{num}. {step}"));
     }
@@ -1285,7 +1346,7 @@ pub fn render_mac_manual_install_guide_modal(
                         .line_height(px(type_scale::LH_H2))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child("Mac 앱 설치"),
+                        .child(lang.text("Mac 앱 설치", "Install the Mac app")),
                 )
                 .child(
                     release_button_control("mac-update-guide-close", palette)
@@ -1315,7 +1376,7 @@ pub fn render_mac_manual_install_guide_modal(
                         .line_height(px(type_scale::LH_BODY))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child(format!("Mac 앱 · {target_version}")),
+                        .child(lang_format!(lang, "Mac 앱 · {target_version}", "Mac app · {target_version}")),
                 )
                 .child(steps_col)
                 .when_some(safe_url, |el, url| {
@@ -1326,7 +1387,7 @@ pub fn render_mac_manual_install_guide_modal(
                             .text_size(px(type_scale::UI))
                             .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.ring))
-                            .child(format!("공식 배포 페이지: {url}")),
+                            .child(lang_format!(lang, "공식 배포 페이지: {url}", "Official release page: {url}")),
                     )
                 })
                 .child(
@@ -1339,14 +1400,14 @@ pub fn render_mac_manual_install_guide_modal(
                         .line_height(px(type_scale::LH_BODY))
                         .text_color(rgb(palette.text_tertiary))
                         .child(
-                            "이 안내에서는 자동 다운로드·설치·재시작을 실행하지 않습니다. 새 버전을 설치한 뒤 앱을 다시 실행하면 설치된 빌드를 다시 확인합니다.",
+                            lang.text("이 안내에서는 자동 다운로드·설치·재시작을 실행하지 않습니다. 새 버전을 설치한 뒤 앱을 다시 실행하면 설치된 빌드를 다시 확인합니다.", "This guide doesn't download, install, or restart anything for you. After you install the new version, open the app again and it will check the installed build."),
                         ),
                 ),
         )
         .child(
             render_release_button(
                 "mac-update-guide-confirm",
-                "확인",
+                lang.text("확인", "OK"),
                 true,
                 palette,
                 move |_, _, cx| close_confirm(cx),

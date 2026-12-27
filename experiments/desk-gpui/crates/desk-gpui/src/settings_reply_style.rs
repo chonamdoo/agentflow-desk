@@ -1,5 +1,6 @@
 use super::*;
 use desk_protocol::personal_assist::{EXAMPLE_CHARS, EXAMPLE_LIMIT, PersonalStyle, valid_example};
+use desk_ui_kit::lang_format;
 
 #[path = "settings_personal_draft.rs"]
 mod settings_personal_draft;
@@ -608,6 +609,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
+        let lang = self.display_lang;
         if !self.personal_available()
             || !self
                 .backend_client_and_runtime()
@@ -619,12 +621,15 @@ impl SettingsPane {
             return Some(
                 Self::render_section_card(
                     palette,
-                    "개인 말투 예문",
-                    Some("처리 결과를 확인하지 못했어요. 저장 상태를 다시 확인하세요."),
+                    lang.text("개인 말투 예문", "Personal style examples"),
+                    Some(lang.text(
+                        "처리 결과를 확인하지 못했어요. 저장 상태를 다시 확인하세요.",
+                        "Couldn't confirm the result. Check the saved state again.",
+                    )),
                 )
                 .child(Self::render_action_button(
                     "personal-reload",
-                    "다시 확인",
+                    lang.text("다시 확인", "Check again"),
                     false,
                     palette,
                     |this, _, cx| this.run_personal_action(Action::Load, cx),
@@ -635,19 +640,23 @@ impl SettingsPane {
         let count = self.personal.style.as_ref()?.count();
         let mut card = Self::render_section_card(
             palette,
-            "개인 말투 예문",
+            lang.text("개인 말투 예문", "Personal style examples"),
             Some(
-                "저장한 예문은 이 계정에 연결된 모든 기기에 적용돼요. 철회하면 예문을 모두 삭제해요.",
+                lang.text("저장한 예문은 이 계정에 연결된 모든 기기에 적용돼요. 철회하면 예문을 모두 삭제해요.", "Saved examples apply to every device linked to this account. Withdrawing deletes all of them."),
             ),
         );
         if self.personal.busy || self.personal.pending_reload {
-            card = card.child("처리 중…");
+            card = card.child(lang.text("처리 중…", "Working…"));
         }
         card = card.child(
             div()
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
-                .child(format!("저장한 예문 {count} / {EXAMPLE_LIMIT}개")),
+                .child(lang_format!(
+                    lang,
+                    "저장한 예문 {count} / {EXAMPLE_LIMIT}개",
+                    "Saved examples {count} / {EXAMPLE_LIMIT}"
+                )),
         );
         let mut row = render_wrap_row();
         if self.personal.confirming_revoke {
@@ -656,7 +665,7 @@ impl SettingsPane {
             row = row
                 .child(Self::render_action_button(
                     "personal-revoke-cancel",
-                    "취소",
+                    lang.text("취소", "Cancel"),
                     false,
                     palette,
                     move |this, _, cx| {
@@ -672,7 +681,7 @@ impl SettingsPane {
                 ))
                 .child(Self::render_action_button(
                     "personal-revoke-confirm",
-                    "모든 예문 삭제",
+                    lang.text("모든 예문 삭제", "Delete all examples"),
                     true,
                     palette,
                     move |this, _, cx| {
@@ -683,7 +692,7 @@ impl SettingsPane {
                     cx,
                 ));
             return Some(
-                card.child("이 계정의 모든 기기에서 저장한 예문을 삭제할까요? 되돌릴 수 없어요.")
+                card.child(lang.text("이 계정의 모든 기기에서 저장한 예문을 삭제할까요? 되돌릴 수 없어요.", "Delete the saved examples from every device on this account? You can't undo this."))
                     .child(row),
             );
         }
@@ -692,7 +701,10 @@ impl SettingsPane {
                 SettingsInputSpec {
                     id: "personal-example",
                     field: SettingsTextField::PersonalExample,
-                    placeholder: "내 말투로 작성한 예문을 입력하세요.",
+                    placeholder: lang.text(
+                        "내 말투로 작성한 예문을 입력하세요.",
+                        "Enter an example written in your own style.",
+                    ),
                     masked: false,
                 },
                 palette,
@@ -706,13 +718,17 @@ impl SettingsPane {
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
-                    .child(format!("{len} / {EXAMPLE_CHARS}자")),
+                    .child(lang_format!(
+                        lang,
+                        "{len} / {EXAMPLE_CHARS}자",
+                        "{len} / {EXAMPLE_CHARS} characters"
+                    )),
             );
             if !self.personal.busy && !self.personal.pending_reload && valid_example(text) {
                 let current = self.personal.generation.clone();
                 row = row.child(Self::render_action_button(
                     "personal-save",
-                    "예문 저장",
+                    lang.text("예문 저장", "Save example"),
                     true,
                     palette,
                     move |this, _, cx| {
@@ -728,7 +744,7 @@ impl SettingsPane {
             let current = self.personal.generation.clone();
             row = row.child(Self::render_action_button(
                 "personal-revoke",
-                "모든 예문 철회",
+                lang.text("모든 예문 철회", "Withdraw all examples"),
                 false,
                 palette,
                 move |this, _, cx| {

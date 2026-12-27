@@ -1,3 +1,4 @@
+use crate::ui_components::nara::NaraDisplayLang;
 use desk_protocol::live_surface::{
     CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE, ControlInput, LIVE_SURFACE_ERROR_CONTROL_NOT_HELD,
     LIVE_SURFACE_ERROR_DEVICE_LOCKED, LIVE_SURFACE_ERROR_FORBIDDEN,
@@ -5,7 +6,7 @@ use desk_protocol::live_surface::{
     LIVE_SURFACE_MAX_TEXT_BYTES, LiveSurfaceActionCapabilities, LiveSurfaceControlOwnerKind,
     LiveSurfaceInputAction, LiveSurfaceKey, LiveSurfaceKind, LiveSurfaceListResponse,
     LiveSurfaceNormalizedPoint, LiveSurfaceServerMessage, LiveSurfaceState, LiveSurfaceSummary,
-    live_surface_error_message_ko,
+    live_surface_error_message_en, live_surface_error_message_ko,
 };
 use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityState, DeskError};
 
@@ -26,6 +27,7 @@ pub struct ServerEventEffect {
 
 #[derive(Debug, Clone)]
 pub struct LiveSurfaceViewState {
+    pub display_lang: NaraDisplayLang,
     pub session_id: Option<String>,
     pub connection_generation: u64,
     pub capabilities: Option<Capabilities>,
@@ -53,6 +55,7 @@ pub struct LiveSurfaceViewState {
 impl Default for LiveSurfaceViewState {
     fn default() -> Self {
         Self {
+            display_lang: NaraDisplayLang::Ko,
             session_id: None,
             connection_generation: 0,
             capabilities: None,
@@ -340,10 +343,14 @@ impl LiveSurfaceViewState {
     }
 
     pub fn apply_api_error(&mut self, err: &DeskError) {
-        self.error_message = Some(live_surface_error_message_ko(err));
+        self.error_message = Some(match self.display_lang {
+            NaraDisplayLang::Ko => live_surface_error_message_ko(err),
+            NaraDisplayLang::En => live_surface_error_message_en(err),
+        });
     }
 
     pub fn apply_server_event(&mut self, event: LiveSurfaceServerMessage) -> ServerEventEffect {
+        let lang = self.display_lang;
         let mut effect = ServerEventEffect::default();
         match event {
             LiveSurfaceServerMessage::Ready(ev) => {
@@ -405,7 +412,10 @@ impl LiveSurfaceViewState {
                 if ev.accepted {
                     self.text_notice = None;
                 } else {
-                    self.text_notice = Some("입력이 적용되지 않았어요.".to_owned());
+                    self.text_notice = Some(
+                        lang.text("입력이 적용되지 않았어요.", "The input was not applied.")
+                            .to_owned(),
+                    );
                 }
             }
             LiveSurfaceServerMessage::Error(ev) => {
@@ -418,8 +428,13 @@ impl LiveSurfaceViewState {
                     LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH | LIVE_SURFACE_ERROR_CONTROL_NOT_HELD
                 ) {
                     self.holds_local_control_lease = false;
-                    self.error_message =
-                        Some("제어권이 변경되었어요. 다시 넘겨받은 뒤 조작해 주세요.".to_owned());
+                    self.error_message = Some(
+                        lang.text(
+                            "제어권이 변경되었어요. 다시 넘겨받은 뒤 조작해 주세요.",
+                            "Control changed hands. Take control again to continue.",
+                        )
+                        .to_owned(),
+                    );
                 } else if ev.code == LIVE_SURFACE_ERROR_FORBIDDEN
                     || ev.code == "unauthorized"
                     || ev.code == "session_revoked"
@@ -428,18 +443,28 @@ impl LiveSurfaceViewState {
                     self.can_control = false;
                     self.holds_local_control_lease = false;
                     self.state = LiveSurfaceState::Ended;
-                    self.error_message =
-                        Some("이 세션에서는 실시간 실행 화면을 조작할 권한이 없어요.".to_owned());
+                    self.error_message = Some(
+                        lang.text(
+                            "이 세션에서는 실시간 실행 화면을 조작할 권한이 없어요.",
+                            "This session isn't allowed to control the live screen.",
+                        )
+                        .to_owned(),
+                    );
                     effect.discard_frame = true;
                     effect.disconnect = true;
                 } else if is_blocked_reason_code(Some(&ev.code)) {
                     self.reason_code = Some(ev.code);
                     self.error_message =
-                        Some(blocked_reason_message_ko(self.reason_code.as_deref()).to_owned());
+                        Some(blocked_reason_message(self.reason_code.as_deref(), lang).to_owned());
                     effect.discard_frame = true;
                 } else {
-                    self.error_message =
-                        Some("실행 화면 오류가 발생했어요. 다시 연결해 주세요.".to_owned());
+                    self.error_message = Some(
+                        lang.text(
+                            "실행 화면 오류가 발생했어요. 다시 연결해 주세요.",
+                            "The live screen had an error. Reconnect.",
+                        )
+                        .to_owned(),
+                    );
                     effect.discard_frame = true;
                 }
             }
@@ -544,20 +569,30 @@ impl LiveSurfaceViewState {
         is_composing: bool,
         input_id: String,
     ) -> Result<ControlInput, &'static str> {
+        let lang = self.display_lang;
         if !self.can_send_input() {
-            return Err("제어권을 먼저 넘겨받아 주세요.");
+            return Err(lang.text("제어권을 먼저 넘겨받아 주세요.", "Take control first."));
         }
         if !self.actions.unicode_text {
-            return Err("이 실행 화면은 텍스트 입력을 지원하지 않아요.");
+            return Err(lang.text(
+                "이 실행 화면은 텍스트 입력을 지원하지 않아요.",
+                "This live screen doesn't support text input.",
+            ));
         }
         if is_composing {
-            return Err("한글 조합 중에는 입력을 보낼 수 없어요.");
+            return Err(lang.text(
+                "한글 조합 중에는 입력을 보낼 수 없어요.",
+                "Input can't be sent while a character is still being composed.",
+            ));
         }
         if text.is_empty() {
-            return Err("보낼 글자를 입력해 주세요.");
+            return Err(lang.text("보낼 글자를 입력해 주세요.", "Enter text to send."));
         }
         if text.len() > LIVE_SURFACE_MAX_TEXT_BYTES {
-            return Err("한 번에 최대 4096바이트까지만 보낼 수 있어요.");
+            return Err(lang.text(
+                "한 번에 최대 4096바이트까지만 보낼 수 있어요.",
+                "Up to 4,096 bytes can be sent at a time.",
+            ));
         }
         let input = ControlInput {
             input_id,
@@ -568,7 +603,9 @@ impl LiveSurfaceViewState {
                 composing: Some(false),
             },
         };
-        input.validate().map_err(|_| "입력 값이 올바르지 않아요.")?;
+        input
+            .validate()
+            .map_err(|_| lang.text("입력 값이 올바르지 않아요.", "The input is not valid."))?;
         Ok(input)
     }
 
@@ -593,18 +630,34 @@ impl LiveSurfaceViewState {
         input.validate().ok().map(|()| input)
     }
 
-    pub fn placeholder_text_ko(&self) -> &'static str {
+    pub fn placeholder_text(&self) -> &'static str {
+        let lang = self.display_lang;
         if self.is_blocked_display() {
-            return blocked_reason_message_ko(self.reason_code.as_deref());
+            return blocked_reason_message(self.reason_code.as_deref(), lang);
         }
         match self.state {
-            LiveSurfaceState::Starting => "실행 화면을 여는 중이에요...",
-            LiveSurfaceState::Live => "첫 프레임을 기다리는 중이에요...",
-            LiveSurfaceState::Paused => "일시정지된 상태예요.",
-            LiveSurfaceState::Reconnecting => "다시 연결하는 중이에요...",
-            LiveSurfaceState::Ended => "실행 화면이 종료되었어요.",
-            LiveSurfaceState::Error => "실행 화면 연결에 문제가 있어요.",
-            LiveSurfaceState::Unknown => "지원하지 않는 실행 화면 상태예요.",
+            LiveSurfaceState::Starting => {
+                lang.text("실행 화면을 여는 중이에요...", "Opening the live screen…")
+            }
+            LiveSurfaceState::Live => lang.text(
+                "첫 프레임을 기다리는 중이에요...",
+                "Waiting for the first frame…",
+            ),
+            LiveSurfaceState::Paused => lang.text("일시정지된 상태예요.", "Paused."),
+            LiveSurfaceState::Reconnecting => {
+                lang.text("다시 연결하는 중이에요...", "Reconnecting…")
+            }
+            LiveSurfaceState::Ended => {
+                lang.text("실행 화면이 종료되었어요.", "The live screen ended.")
+            }
+            LiveSurfaceState::Error => lang.text(
+                "실행 화면 연결에 문제가 있어요.",
+                "The live screen connection has a problem.",
+            ),
+            LiveSurfaceState::Unknown => lang.text(
+                "지원하지 않는 실행 화면 상태예요.",
+                "This live screen state is not supported.",
+            ),
         }
     }
 }
@@ -632,33 +685,37 @@ pub fn is_blocked_reason_code(reason: Option<&str>) -> bool {
     )
 }
 
-pub fn blocked_reason_message_ko(reason: Option<&str>) -> &'static str {
+pub fn blocked_reason_message(reason: Option<&str>, lang: NaraDisplayLang) -> &'static str {
     match reason {
-        Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED | "devicelocked") => {
-            "기기가 잠겨 있어 화면을 가렸어요."
-        }
-        _ => "민감한 화면이 감지되어 미러링을 잠시 멈췄어요.",
+        Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED | "devicelocked") => lang.text(
+            "기기가 잠겨 있어 화면을 가렸어요.",
+            "The device is locked, so the screen is hidden.",
+        ),
+        _ => lang.text(
+            "민감한 화면이 감지되어 미러링을 잠시 멈췄어요.",
+            "A sensitive screen was detected, so mirroring is paused.",
+        ),
     }
 }
 
-pub fn surface_kind_label_ko(kind: LiveSurfaceKind) -> &'static str {
+pub fn surface_kind_label(kind: LiveSurfaceKind, lang: NaraDisplayLang) -> &'static str {
     match kind {
         LiveSurfaceKind::Android => "Android",
         LiveSurfaceKind::Ios => "iOS",
         LiveSurfaceKind::Chrome => "Chrome",
-        LiveSurfaceKind::Unknown => "실행 화면",
+        LiveSurfaceKind::Unknown => lang.text("실행 화면", "Live screen"),
     }
 }
 
-pub fn surface_state_label_ko(state: LiveSurfaceState) -> &'static str {
+pub fn surface_state_label(state: LiveSurfaceState, lang: NaraDisplayLang) -> &'static str {
     match state {
-        LiveSurfaceState::Starting => "연결 중",
-        LiveSurfaceState::Live => "실시간",
-        LiveSurfaceState::Paused => "일시정지",
-        LiveSurfaceState::Reconnecting => "재연결",
-        LiveSurfaceState::Ended => "종료",
-        LiveSurfaceState::Error => "오류",
-        LiveSurfaceState::Unknown => "알 수 없음",
+        LiveSurfaceState::Starting => lang.text("연결 중", "Connecting"),
+        LiveSurfaceState::Live => lang.text("실시간", "Live"),
+        LiveSurfaceState::Paused => lang.text("일시정지", "Paused"),
+        LiveSurfaceState::Reconnecting => lang.text("재연결", "Reconnecting"),
+        LiveSurfaceState::Ended => lang.text("종료", "Ended"),
+        LiveSurfaceState::Error => lang.text("오류", "Error"),
+        LiveSurfaceState::Unknown => lang.text("알 수 없음", "Unknown"),
     }
 }
 

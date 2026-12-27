@@ -7,6 +7,7 @@ use serde_json::json;
 use super::{gallery_entries, rt, sv};
 use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks, AutomationsTab};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["automations_pane.rs"];
 const LONG_NAME: &str = "매우긴자동화규칙이름-배포전회귀검증및보안감사정기실행파이프라인-20261208";
@@ -17,6 +18,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AutomationsPane, SOURCES;
     "typical", Typical, typical, || sv(&["자동화 관리", "아침 PR 요약"]), None;
     "empty", Empty, empty, || sv(&["자동화 관리", "등록된 자동화가 없습니다."]), None;
     "dense", Dense, dense, || sv(&["자동화 관리", "아침 PR 요약", "야간 회귀 점검"]), None;
+    "english", Dense, english, || sv(&["Manage automations", "아침 PR 요약", "!text:자동화 관리"]), None;
     "long-text", LongText, long_text, || sv(&["자동화 관리", LONG_NAME]), None;
     "edit-kept-values", LongText, edit_kept_values, || sv(&["자동화 수정", "아래 값은 이 화면에서 고칠 수 없습니다. 저장해도 그대로 남습니다."]), None;
 );
@@ -67,6 +69,17 @@ fn build_pane(
     runs: Vec<AutomationRunRecord>,
     settings: Option<ProjectAutomationSettings>,
 ) -> GalleryView {
+    build_pane_in(fx, NaraDisplayLang::Ko, tab, autos, runs, settings)
+}
+
+fn build_pane_in(
+    fx: &mut FixtureCx,
+    lang: NaraDisplayLang,
+    tab: AutomationsTab,
+    autos: Vec<AutomationRecord>,
+    runs: Vec<AutomationRunRecord>,
+    settings: Option<ProjectAutomationSettings>,
+) -> GalleryView {
     let theme = fx.theme;
     let runtime = rt();
     let entity = fx.app.new(|cx| {
@@ -78,6 +91,7 @@ fn build_pane(
                 on_open_session: Arc::new(|_| {}),
             },
         );
+        pane.display_lang = lang;
         pane.set_theme(theme, cx);
         pane.sync_project_context(
             Some("proj-1".to_string()),
@@ -112,8 +126,17 @@ fn empty(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
-    build_pane(
+    dense_in(fx, NaraDisplayLang::Ko)
+}
+
+fn english(fx: &mut FixtureCx) -> GalleryView {
+    dense_in(fx, NaraDisplayLang::En)
+}
+
+fn dense_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
+    build_pane_in(
         fx,
+        lang,
         AutomationsTab::List,
         vec![
             sample_automation(

@@ -1,6 +1,7 @@
 use super::{DiffPane, FileFilterHook, InspectorTab};
 use crate::composer::ComposerBuffer;
 use crate::theme::{ThemePalette, dim, primary_action_style, radius, space, type_scale};
+use crate::ui_components::nara::NaraDisplayLang;
 use desk_protocol::lsp::{
     ApprovalOrigin, HeldDocument, InstallActionRequest, InstallActionResponse,
     InstallPreviewResponse, InstallState, LSP_ACTION_APPROVE, LSP_ACTION_CANCEL,
@@ -9,6 +10,7 @@ use desk_protocol::lsp::{
 };
 use desk_protocol::types::SessionFileContentResponse;
 use desk_protocol::{DeskClient, DeskError};
+use desk_ui_kit::lang_format;
 use gpui::{
     ClipboardItem, Context, FontWeight, InteractiveElement, ParentElement, ScrollStrategy, Styled,
     Window, div, prelude::*, px, rgb, rgba,
@@ -945,6 +947,145 @@ fn unverified(error: DeskError) -> &'static str {
     }
 }
 
+fn analysis_copy(lang: NaraDisplayLang, message: &str) -> &str {
+    if lang == NaraDisplayLang::Ko {
+        return message;
+    }
+    match message {
+        LINE_BREAK => {
+            "This line contains a line break. Remove it or discard the change, then try again."
+        }
+        CHANGED => "The project or file changed. Open the file again.",
+        INTERRUPTED => "The analysis was interrupted. Try again.",
+        UNCONFIRMED => "The diagnostics for this preview can't be confirmed. Try again.",
+        MISMATCH => {
+            "The preview differs from what the server analyzed, so it can't be opened. Open that file and analyze it again."
+        }
+        UNPROVEN => {
+            "What the server analyzed is unknown, so it can't be opened. Open that file and run diagnostics."
+        }
+        UNVERIFIABLE => {
+            "The server's current text can't be confirmed, so it can't be opened. Open it from the file list."
+        }
+        NO_SERVER => "There is no language server. You can keep editing without installing it.",
+        "설치 제안이 현재 프로젝트나 언어와 일치하지 않습니다." => {
+            "The install proposal doesn't match the current project or language."
+        }
+        "설치를 마쳤습니다. 다시 진단할 수 있습니다." => {
+            "Installed. You can run diagnostics again."
+        }
+        "설치 결과를 확인하지 못했습니다. 다시 확인해 주세요." => {
+            "Couldn't confirm the install result. Check again."
+        }
+        "설치를 취소했습니다. 설치 없이 편집을 계속할 수 있습니다." => {
+            "The install was canceled. You can keep editing without it."
+        }
+        "코드 분석이 꺼져 있습니다." => "Code analysis is off.",
+        "언어 서버를 찾았습니다. 이제 코드 분석을 사용할 수 있습니다." => {
+            "The language server was found. Code analysis is ready to use."
+        }
+        "데스크톱 소유자가 직접 승인한 경우에만 설치할 수 있습니다." => {
+            "It can be installed only when the desktop owner approves it."
+        }
+        "신뢰할 수 없거나 만료된 설치 카드입니다. 다시 확인해 주세요." => {
+            "This install card is untrusted or expired. Check again."
+        }
+        "승인 제안이 만료되었거나 이미 사용됐습니다. 다시 확인해 주세요." => {
+            "The approval proposal expired or was already used. Check again."
+        }
+        "승인 제안을 찾을 수 없습니다. 다시 확인해 주세요." => {
+            "The approval proposal was not found. Check again."
+        }
+        "승인 제안 내용이 바뀌었습니다. 다시 확인해 주세요." => {
+            "The approval proposal changed. Check again."
+        }
+        "프로젝트나 설정이 바뀌어 이 제안을 사용할 수 없습니다." => {
+            "The project or settings changed, so this proposal can't be used."
+        }
+        "이미 설치가 진행 중입니다. 잠시 후 다시 확인해 주세요." => {
+            "An install is already in progress. Check again shortly."
+        }
+        "이 도구는 안내된 명령으로 직접 설치해야 합니다." => {
+            "Install this tool yourself with the command shown."
+        }
+        "도구를 내려받지 못했습니다. 네트워크 상태를 확인하고 다시 시도하세요." => {
+            "The tool could not be downloaded. Check the network and try again."
+        }
+        "다운로드 연결을 사용할 수 없습니다. 네트워크나 설정을 확인한 뒤 다시 시도하세요." => {
+            "The download connection isn't available. Check the network or settings and try again."
+        }
+        "내려받은 설치 파일을 찾지 못했습니다. 다시 확인해 주세요." => {
+            "The downloaded installer was not found. Check again."
+        }
+        "직접 내려받기가 설정되어 있지 않습니다. 안내된 명령으로 직접 설치하세요." => {
+            "Direct download isn't set up. Install it yourself with the command shown."
+        }
+        "이 기기에서는 코드 분석 도구를 설치할 권한이 없습니다." => {
+            "This device isn't allowed to install code analysis tools."
+        }
+        "설치 요청이 현재 상태와 맞지 않습니다. 다시 확인해 주세요." => {
+            "The install request doesn't match the current state. Check again."
+        }
+        "이 운영체제에서는 해당 언어 서버 설치를 지원하지 않습니다." => {
+            "Installing this language server isn't supported on this operating system."
+        }
+        "지금은 언어 서버를 설치할 수 없습니다. 잠시 후 다시 시도하세요." => {
+            "The language server can't be installed right now. Try again shortly."
+        }
+        "요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요." => {
+            "The request could not be processed. Try again shortly."
+        }
+        "이 운영체제에서는 해당 언어 서버를 지원하지 않습니다." => {
+            "This language server isn't supported on this operating system."
+        }
+        "전역 안전 스위치로 코드 분석이 꺼져 있습니다." => {
+            "Code analysis is off because of the global safety switch."
+        }
+        "서버 설정으로 코드 분석이 꺼져 있습니다." => {
+            "Code analysis is off in the server settings."
+        }
+        "설정에서 코드 분석이 꺼져 있습니다." => "Code analysis is off in Settings.",
+        "필요한 실행 환경이 설치되어 있지 않습니다." => {
+            "The required runtime isn't installed."
+        }
+        "필수 실행 환경이 설치되어 있지 않습니다." => {
+            "A required runtime isn't installed."
+        }
+        "언어 서버가 아직 설치되어 있지 않습니다." => {
+            "The language server isn't installed yet."
+        }
+        "설치된 언어 서버 버전이 호환되지 않습니다." => {
+            "The installed language server version isn't compatible."
+        }
+        "직접 내려받기가 꺼져 있어 직접 설치가 필요합니다." => {
+            "Direct download is off, so you need to install it yourself."
+        }
+        "이 기기에서는 코드를 분석할 권한이 없습니다." => {
+            "This device isn't allowed to analyze code."
+        }
+        "언어 서버를 지금 사용할 수 없습니다." => {
+            "The language server isn't available right now."
+        }
+        "분석할 수 없습니다. 파일을 다시 열고 시도하세요." => {
+            "The file can't be analyzed. Open it again and retry."
+        }
+        "설치 승인을 기다리고 있습니다. 편집을 계속할 수 있습니다." => {
+            "Waiting for install approval. You can keep editing."
+        }
+        "언어 서버를 설치하고 있습니다. 잠시 후 다시 시도하세요." => {
+            "The language server is being installed. Try again shortly."
+        }
+        "언어 서버를 실행할 수 없습니다. 설치 상태를 확인하세요." => {
+            "The language server can't run. Check the installation."
+        }
+        "설치에 실패했습니다. 설치 없이 편집을 계속할 수 있습니다." => {
+            "The install failed. You can keep editing without it."
+        }
+        "설치 명령을 복사했습니다." => "Install command copied.",
+        other => other,
+    }
+}
+
 fn is_install_notice_headline(message: &str) -> bool {
     matches!(
         message,
@@ -1668,24 +1809,40 @@ impl DiffPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let lang = self.display_lang;
         let availability = state.status.availability();
         let install_mode = availability.install_mode;
         let server_name = state.status.display_name().to_owned();
         let (badge_label, badge_color) = match state.phase {
-            InstallApprovalPhase::Loading => ("처리 중…", palette.running),
-            InstallApprovalPhase::Installed => ("설치 완료", palette.done),
-            InstallApprovalPhase::Denied => ("설치 취소됨", palette.fg3),
-            InstallApprovalPhase::Deferred => ("나중에 확인", palette.fg3),
-            InstallApprovalPhase::Error => ("오류", palette.failed),
+            InstallApprovalPhase::Loading => (lang.text("처리 중…", "Working…"), palette.running),
+            InstallApprovalPhase::Installed => (lang.text("설치 완료", "Installed"), palette.done),
+            InstallApprovalPhase::Denied => {
+                (lang.text("설치 취소됨", "Install canceled"), palette.fg3)
+            }
+            InstallApprovalPhase::Deferred => {
+                (lang.text("나중에 확인", "Check later"), palette.fg3)
+            }
+            InstallApprovalPhase::Error => (lang.text("오류", "Error"), palette.failed),
             InstallApprovalPhase::Idle => match install_mode {
-                LspInstallMode::Unsupported => ("지원 안 함", palette.fg3),
-                LspInstallMode::Disabled => ("비활성화됨", palette.fg3),
+                LspInstallMode::Unsupported => {
+                    (lang.text("지원 안 함", "Not supported"), palette.fg3)
+                }
+                LspInstallMode::Disabled => (lang.text("비활성화됨", "Turned off"), palette.fg3),
                 _ => match state.status.install_state {
-                    InstallState::PendingApproval => ("승인 대기", palette.needs),
-                    InstallState::Installing => ("설치 중…", palette.running),
-                    InstallState::Cancelled => ("설치 취소됨", palette.fg3),
-                    InstallState::Installed => ("설치 완료", palette.done),
-                    InstallState::NotInstalled => ("설치 필요", palette.needs),
+                    InstallState::PendingApproval => (
+                        lang.text("승인 대기", "Waiting for approval"),
+                        palette.needs,
+                    ),
+                    InstallState::Installing => {
+                        (lang.text("설치 중…", "Installing…"), palette.running)
+                    }
+                    InstallState::Cancelled => {
+                        (lang.text("설치 취소됨", "Install canceled"), palette.fg3)
+                    }
+                    InstallState::Installed => (lang.text("설치 완료", "Installed"), palette.done),
+                    InstallState::NotInstalled => {
+                        (lang.text("설치 필요", "Install needed"), palette.needs)
+                    }
                 },
             },
         };
@@ -1695,15 +1852,19 @@ impl DiffPane {
             .as_ref()
             .map(|g| g.reason.trim())
             .filter(|r| !r.is_empty());
-        let code_reason = availability
-            .unavailable_code
-            .map(|code| unavailable_code_text(code, state.status.required_runtime.as_deref()));
+        let code_reason = availability.unavailable_code.map(|code| {
+            analysis_copy(
+                lang,
+                unavailable_code_text(code, state.status.required_runtime.as_deref()),
+            )
+        });
         let reason_text = if let Some(err) = state
             .status
             .last_install_error
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(|s| analysis_copy(lang, s))
         {
             match guide_reason {
                 Some(guide) if !err.contains(guide) => format!("{err} {guide}"),
@@ -1725,7 +1886,7 @@ impl DiffPane {
                 (Some(code), Some(guide)) if !code.contains(guide) => format!("{code} {guide}"),
                 (Some(code), _) => code.to_owned(),
                 (None, Some(guide)) => guide.to_owned(),
-                (None, None) => unavailable_message(&state.status).to_owned(),
+                (None, None) => analysis_copy(lang, unavailable_message(&state.status)).to_owned(),
             }
         };
 
@@ -1755,7 +1916,11 @@ impl DiffPane {
                             .min_w(px(dim::legacy::D80))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("{server_name} 설치 안내")),
+                            .child(lang_format!(
+                                lang,
+                                "{server_name} 설치 안내",
+                                "Install {server_name}"
+                            )),
                     )
                     .child(
                         div()
@@ -1772,23 +1937,32 @@ impl DiffPane {
                             .child(badge_label),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .child(format!("대상 프로젝트 · {}", state.root)),
-            )
+            .child(div().w_full().child(lang_format!(
+                lang,
+                "대상 프로젝트 · {}",
+                "Target project · {}",
+                state.root
+            )))
             .child(div().w_full().child(reason_text));
 
         if let Some(runtime) = state.status.required_runtime.as_deref() {
             let runtime_state = if state.status.runtime_available {
-                "있음"
+                lang.text("있음", "available")
             } else {
-                "없음"
+                lang.text("없음", "missing")
             };
-            card = card.child(div().child(format!("실행 환경 · {runtime} ({runtime_state})")));
+            card = card.child(div().child(lang_format!(
+                lang,
+                "실행 환경 · {runtime} ({runtime_state})",
+                "Runtime · {runtime} ({runtime_state})"
+            )));
         }
         if let Some(version) = state.status.detected_version.as_deref() {
-            card = card.child(div().child(format!("감지된 버전 · {version}")));
+            card = card.child(div().child(lang_format!(
+                lang,
+                "감지된 버전 · {version}",
+                "Detected version · {version}"
+            )));
         }
 
         if let Some(preview) = &state.proposal {
@@ -1807,22 +1981,22 @@ impl DiffPane {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(format!("설치 제안 · {} {}", info.server_name, info.version)),
+                            .child(lang_format!(lang, "설치 제안 · {} {}", "Install proposal · {} {}", info.server_name, info.version)),
                     )
-                    .child(div().child(format!(
-                        "출처 · {} ({})",
+                    .child(div().child(lang_format!(lang,
+                        "출처 · {} ({})", "Source · {} ({})",
                         info.source.official_provider,
                         format_bytes(info.source.size_bytes)
                     )))
-                    .child(div().child(format!("검증값 · {}", short_sha256(&info.source.sha256))))
-                    .child(div().child(format!(
-                        "연결 도메인 · {}",
+                    .child(div().child(lang_format!(lang, "검증값 · {}", "Checksum · {}", short_sha256(&info.source.sha256))))
+                    .child(div().child(lang_format!(lang,
+                        "연결 도메인 · {}", "Domain · {}",
                         info.required_permissions.outbound_domain
                     )))
-                    .child(div().child(format!("설치 경로 · {}", info.target_path)))
+                    .child(div().child(lang_format!(lang, "설치 경로 · {}", "Install path · {}", info.target_path)))
                     .child(
                         div().text_color(rgb(palette.fg3)).child(
-                            "직접 승인한 경우에만 공식 경로에서 내려받아 검증 후 설치합니다.",
+                            lang.text("직접 승인한 경우에만 공식 경로에서 내려받아 검증 후 설치합니다.", "It is downloaded from the official source, verified, and installed only after you approve it."),
                         ),
                     ),
             );
@@ -1830,7 +2004,7 @@ impl DiffPane {
             card = card.child(
                 div()
                     .text_color(rgb(palette.fg3))
-                    .child("직접 내려받기가 허용되어 있습니다. 검증된 설치 제안이 발급되면 이 화면에서 승인하거나 거부할 수 있습니다."),
+                    .child(lang.text("직접 내려받기가 허용되어 있습니다. 검증된 설치 제안이 발급되면 이 화면에서 승인하거나 거부할 수 있습니다.", "Direct download is allowed. Once a verified install proposal arrives, you can approve or decline it here.")),
             );
         }
 
@@ -1851,7 +2025,11 @@ impl DiffPane {
                 .bg(rgb(palette.s1))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .child(div().text_color(rgb(palette.fg3)).child("수동 설치 명령"))
+                .child(
+                    div()
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text("수동 설치 명령", "Manual install command")),
+                )
                 .child(
                     div()
                         .flex()
@@ -1894,7 +2072,7 @@ impl DiffPane {
                                             cx.notify();
                                         }))
                                 })
-                                .child("복사"),
+                                .child(lang.text("복사", "Copy")),
                         ),
                 );
             if guide.official_url.starts_with("https://") {
@@ -1908,11 +2086,10 @@ impl DiffPane {
         }
 
         if self.session_read_only {
-            card = card.child(
-                div()
-                    .text_color(rgb(palette.fg3))
-                    .child("읽기 전용 세션에서는 설치를 승인하거나 변경할 수 없습니다."),
-            );
+            card = card.child(div().text_color(rgb(palette.fg3)).child(lang.text(
+                "읽기 전용 세션에서는 설치를 승인하거나 변경할 수 없습니다.",
+                "A read-only session can't approve or change an install.",
+            )));
         }
 
         if let Some(msg) = &state.message {
@@ -1921,7 +2098,11 @@ impl DiffPane {
                 InstallApprovalPhase::Installed => palette.done,
                 _ => palette.fg2,
             };
-            card = card.child(div().text_color(rgb(color)).child(msg.clone()));
+            card = card.child(
+                div()
+                    .text_color(rgb(color))
+                    .child(analysis_copy(self.display_lang, msg).to_owned()),
+            );
         }
 
         let is_loading = state.phase == InstallApprovalPhase::Loading;
@@ -1947,9 +2128,9 @@ impl DiffPane {
                     }))
                 })
                 .child(if is_loading {
-                    "설치 중…"
+                    lang.text("설치 중…", "Installing…")
                 } else {
-                    "승인 및 설치"
+                    lang.text("승인 및 설치", "Approve and install")
                 });
             let deny_btn = div()
                 .id("lsp-install-deny")
@@ -1969,7 +2150,7 @@ impl DiffPane {
                             pane.dispatch_install_action(LSP_ACTION_CANCEL, cx);
                         }))
                 })
-                .child("거부");
+                .child(lang.text("거부", "Decline"));
             actions = actions.child(approve_btn).child(deny_btn);
         }
         if matches!(
@@ -1997,9 +2178,9 @@ impl DiffPane {
                             }))
                     })
                     .child(if is_loading {
-                        "확인 중…"
+                        lang.text("확인 중…", "Checking…")
                     } else {
-                        "다시 확인"
+                        lang.text("다시 확인", "Check again")
                     }),
             );
         }
@@ -2034,7 +2215,7 @@ impl DiffPane {
                                 cx.notify();
                             }))
                     })
-                    .child("나중에"),
+                    .child(lang.text("나중에", "Later")),
             )
             .child(
                 div()
@@ -2066,7 +2247,7 @@ impl DiffPane {
                                 cx.notify();
                             }))
                     })
-                    .child("설치 없이 계속"),
+                    .child(lang.text("설치 없이 계속", "Continue without it")),
             );
         card.child(actions)
     }
@@ -2077,6 +2258,7 @@ impl DiffPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let lang = self.display_lang;
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -2098,12 +2280,19 @@ impl DiffPane {
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg2));
         let (Some(draft), Some(file)) = (&self.analysis.draft, &self.loaded_file) else {
-            return panel.child(button("lsp-open", "코드 분석 · 줄을 선택하세요").on_click(
-                cx.listener(|pane, _, window, cx| {
+            return panel.child(
+                button(
+                    "lsp-open",
+                    lang.text(
+                        "코드 분석 · 줄을 선택하세요",
+                        "Code analysis · select a line",
+                    ),
+                )
+                .on_click(cx.listener(|pane, _, window, cx| {
                     pane.select_analysis_line(0, 0);
                     pane.focus_filter(window, cx);
-                }),
-            ));
+                })),
+            );
         };
         let line = self.analysis.line;
         let column = draft.text()[..draft.cursor_utf8()].chars().count() + 1;
@@ -2115,12 +2304,18 @@ impl DiffPane {
                 div()
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(format!("변경 전 · {original}")),
+                    .child(lang_format!(
+                        lang,
+                        "변경 전 · {original}",
+                        "Before · {original}"
+                    )),
             );
         }
         panel = panel
-            .child(format!(
+            .child(lang_format!(
+                lang,
                 "{}행 {column}열 · 변경 미리보기 · 파일에 저장하지 않음",
+                "Line {}, column {column} · change preview · not saved to the file",
                 line + 1
             ))
             .child(
@@ -2134,7 +2329,10 @@ impl DiffPane {
                     .child(FileFilterHook {
                         pane: cx.entity(),
                         palette,
-                        placeholder: "이 줄에 변경할 내용을 입력하세요",
+                        placeholder: lang.text(
+                            "이 줄에 변경할 내용을 입력하세요",
+                            "Type the new text for this line",
+                        ),
                         text: draft.text().to_string(),
                         selected: draft.selected_range(),
                         marked: draft.marked_range(),
@@ -2144,19 +2342,31 @@ impl DiffPane {
             );
         let mut actions = div().flex().flex_wrap().gap(px(space::S1U));
         if self.analysis.pending {
-            actions = actions
-                .child("분석 중…")
-                .child(button("lsp-cancel", "조회 취소").on_click(cx.listener(
+            actions = actions.child(lang.text("분석 중…", "Analyzing…")).child(
+                button("lsp-cancel", lang.text("조회 취소", "Cancel")).on_click(cx.listener(
                     |pane, _, _, cx| {
                         pane.analysis.invalidate();
                         cx.notify();
                     },
-                )));
+                )),
+            );
         } else {
             for (id, label, operation) in [
-                ("lsp-diagnostics", "진단", Operation::Diagnostics),
-                ("lsp-definition", "정의", Operation::Definition),
-                ("lsp-references", "참조", Operation::References),
+                (
+                    "lsp-diagnostics",
+                    lang.text("진단", "Diagnostics"),
+                    Operation::Diagnostics,
+                ),
+                (
+                    "lsp-definition",
+                    lang.text("정의", "Definition"),
+                    Operation::Definition,
+                ),
+                (
+                    "lsp-references",
+                    lang.text("참조", "References"),
+                    Operation::References,
+                ),
             ] {
                 actions = actions.child(button(id, label).on_click(
                     cx.listener(move |pane, _, _, cx| pane.start_analysis(operation, cx)),
@@ -2164,23 +2374,27 @@ impl DiffPane {
             }
         }
         if self.analysis.discardable(file) {
-            actions = actions.child(button("lsp-discard", "이 파일 변경 버리기").on_click(
-                cx.listener(|pane, _, _, cx| {
+            actions = actions.child(
+                button(
+                    "lsp-discard",
+                    lang.text("이 파일 변경 버리기", "Discard changes to this file"),
+                )
+                .on_click(cx.listener(|pane, _, _, cx| {
                     pane.discard_analysis_draft();
                     cx.notify();
-                }),
-            ));
+                })),
+            );
         }
-        panel = panel.child(
-            actions.child(
-                button("lsp-close", "닫기").on_click(cx.listener(|pane, _, _, cx| {
+        panel = panel.child(actions.child(
+            button("lsp-close", lang.text("닫기", "Close")).on_click(cx.listener(
+                |pane, _, _, cx| {
                     if pane.commit_analysis_draft() {
                         pane.reset_analysis();
                     }
                     cx.notify();
-                })),
-            ),
-        );
+                },
+            )),
+        ));
         let report = match &self.analysis.outcome {
             None => {
                 if let Some(state) = self
@@ -2206,7 +2420,7 @@ impl DiffPane {
                     ) && is_install_notice_headline(message)
                 });
                 if !hide_stale_headline {
-                    panel = panel.child(*message);
+                    panel = panel.child(analysis_copy(self.display_lang, message));
                 }
                 if let Some(state) = card
                     && (hide_stale_headline
@@ -2228,15 +2442,18 @@ impl DiffPane {
                 {
                     return panel.child(self.render_install_approval_card(state, palette, cx));
                 }
-                return panel.child(*message);
+                return panel.child(analysis_copy(self.display_lang, message));
             }
             Some(Ok(report)) if !report.reply.supported => {
-                return panel.child("이 언어 서버가 지원하지 않는 조회입니다.");
+                return panel.child(lang.text(
+                    "이 언어 서버가 지원하지 않는 조회입니다.",
+                    "This language server doesn't support this query.",
+                ));
             }
             Some(Ok(report)) => report,
         };
         if report.total == 0 {
-            return panel.child("표시할 조회 결과가 없습니다.");
+            return panel.child(lang.text("표시할 조회 결과가 없습니다.", "No results to show."));
         }
         let serial = self.analysis.serial;
         let mut rows = div()
@@ -2247,9 +2464,16 @@ impl DiffPane {
             let (path, line, byte) = (row.path.clone(), row.line, row.byte);
             let proof = row.proof.clone();
             let place = match proof {
-                Ok(_) => format!("{}열", row.column),
-                Err(UNPROVEN) => "이동 불가(서버 분석 내용 미확인)".to_owned(),
-                Err(_) => "이동 불가(미리보기 불일치)".to_owned(),
+                Ok(_) => lang_format!(lang, "{}열", "column {}", row.column),
+                Err(UNPROVEN) => lang
+                    .text(
+                        "이동 불가(서버 분석 내용 미확인)",
+                        "can't open (server analysis not confirmed)",
+                    )
+                    .to_owned(),
+                Err(_) => lang
+                    .text("이동 불가(미리보기 불일치)", "can't open (preview differs)")
+                    .to_owned(),
             };
             rows = rows.child(
                 div()
@@ -2262,8 +2486,10 @@ impl DiffPane {
                             pane.follow_location(path.clone(), line, byte, proof.clone(), cx);
                         }
                     }))
-                    .child(format!(
+                    .child(lang_format!(
+                        lang,
                         "{} · {}행 {place} {}",
+                        "{} · line {}, {place} {}",
                         row.path,
                         line + 1,
                         row.message
@@ -2271,7 +2497,12 @@ impl DiffPane {
             );
         }
         panel
-            .child(format!("{}건 · 최대 {MAX_ROWS}건 표시", report.total))
+            .child(lang_format!(
+                lang,
+                "{}건 · 최대 {MAX_ROWS}건 표시",
+                "{} results · showing up to {MAX_ROWS}",
+                report.total
+            ))
             .child(rows)
     }
 }

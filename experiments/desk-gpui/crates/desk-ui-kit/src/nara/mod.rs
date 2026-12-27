@@ -197,6 +197,16 @@ impl NaraDisplayLang {
     }
 }
 
+#[macro_export]
+macro_rules! lang_format {
+    ($lang:expr, $ko:literal, $en:literal $(, $($arg:tt)*)?) => {
+        match $lang {
+            $crate::nara::NaraDisplayLang::Ko => format!($ko $(, $($arg)*)?),
+            $crate::nara::NaraDisplayLang::En => format!($en $(, $($arg)*)?),
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PartState {
     Empty,

@@ -1,9 +1,11 @@
 use crate::theme::dim;
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_tight,
 };
 use desk_protocol::provider_accounts::{SubscriptionEntry, SubscriptionSummary};
+use desk_ui_kit::lang_format;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -29,8 +31,8 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::{
-    quota_measured_at_label_ko, quota_period_name, quota_reading, quota_reset_countdown_ko,
-    quota_reset_label, quota_reset_passed,
+    quota_measured_at_label, quota_period_label, quota_period_name, quota_reading,
+    quota_reset_countdown, quota_reset_label, quota_reset_passed,
 };
 
 type AccountWindows<'a> = BTreeMap<(&'a str, Cow<'a, str>), Vec<&'a RateLimitWindow>>;
@@ -38,12 +40,12 @@ type AccountWindows<'a> = BTreeMap<(&'a str, Cow<'a, str>), Vec<&'a RateLimitWin
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusBarQuotaWindow {
     pub window_id: String,
-    pub window_label_ko: String,
+    pub window_label: String,
     pub remaining_percent: Option<u8>,
     pub resets_at_short: Option<String>,
-    pub resets_countdown_ko: Option<String>,
-    pub measured_at_ko: Option<String>,
-    pub severity_label_ko: Option<String>,
+    pub resets_countdown: Option<String>,
+    pub measured_at: Option<String>,
+    pub severity_label: Option<String>,
     pub is_warning: bool,
     pub is_limited: bool,
 }
@@ -54,7 +56,7 @@ pub struct StatusBarQuotaMeter {
     pub provider_kind: String,
     pub label: String,
     pub remaining_percent: Option<u8>,
-    pub status_label_ko: Option<String>,
+    pub status_label: Option<String>,
     pub is_warning: bool,
     pub is_limited: bool,
     pub primary_window: Option<StatusBarQuotaWindow>,
@@ -161,18 +163,36 @@ pub struct AccountImpactDialogState {
 
 pub const OWNER_AUTO_ROTATE_TERMS_NOTICE: &str =
     "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다";
+pub const OWNER_AUTO_ROTATE_TERMS_NOTICE_EN: &str =
+    "Switches automatically only between accounts you own, within the subscription terms";
 pub const BILLING_INACTIVE_BADGE_LABEL: &str = "결제 중단";
+pub const BILLING_INACTIVE_BADGE_LABEL_EN: &str = "Billing stopped";
 pub const BILLING_INACTIVE_DETAIL_ON: &str = "자동 전환에서 제외됨 · 남은 계정으로 실행";
+pub const BILLING_INACTIVE_DETAIL_ON_EN: &str =
+    "Left out of automatic switching · running on the remaining accounts";
 pub const BILLING_INACTIVE_DETAIL_OFF: &str = "자동 전환 꺼짐 · 다른 계정을 직접 선택하세요";
+pub const BILLING_INACTIVE_DETAIL_OFF_EN: &str =
+    "Automatic switching is off · choose another account yourself";
 pub const BILLING_INACTIVE_DETAIL_ZERO: &str = "자동 전환에서 제외됨 · 사용 가능한 계정 없음";
+pub const BILLING_INACTIVE_DETAIL_ZERO_EN: &str =
+    "Left out of automatic switching · no usable accounts";
 pub const LIMIT_EXHAUSTED_DETAIL_ON: &str = "한도 도달 시 남은 계정으로 자동 전환됩니다";
+pub const LIMIT_EXHAUSTED_DETAIL_ON_EN: &str =
+    "Switches to a remaining account when the limit is reached";
 pub const LIMIT_EXHAUSTED_DETAIL_OFF: &str =
     "다른 계정으로 자동 전환하지 않습니다. 초기화 뒤 같은 계정으로 다시 시도하세요.";
+pub const LIMIT_EXHAUSTED_DETAIL_OFF_EN: &str =
+    "It doesn't switch to another account. Try again with the same account after the reset.";
 pub const OWNER_AUTO_ROTATE_DISABLED_BY_B_OFF: &str =
     "Class B 비활성화 상태로 자동 순환을 사용할 수 없습니다";
+pub const OWNER_AUTO_ROTATE_DISABLED_BY_B_OFF_EN: &str =
+    "Automatic rotation isn't available because Class B is turned off";
 pub const OWNER_AUTO_ROTATE_UNSUPPORTED_PROVIDER: &str =
     "이 제공자는 공식 격리 다중 프로필·신원 확인을 아직 지원하지 않습니다";
+pub const OWNER_AUTO_ROTATE_UNSUPPORTED_PROVIDER_EN: &str =
+    "This provider doesn't support official isolated profiles and identity checks yet";
 pub const NO_USABLE_ACCOUNTS_LABEL: &str = "사용 가능한 계정 없음";
+pub const NO_USABLE_ACCOUNTS_LABEL_EN: &str = "No usable accounts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerAutoRotateSupport {
@@ -255,6 +275,30 @@ pub fn effective_account_display_name(
     default_account_number_label(item, same_provider_items)
 }
 
+fn localized_account_name(
+    item: &ProviderAccountWithStatus,
+    same_provider_items: &[&ProviderAccountWithStatus],
+    lang: NaraDisplayLang,
+) -> String {
+    let name = effective_account_display_name(item, same_provider_items);
+    if lang == NaraDisplayLang::En && is_reserved_account_number(&name) {
+        return name.replacen("계정", "Account", 1);
+    }
+    name
+}
+
+pub fn localized_provider_name(
+    registry: &ProviderRegistry,
+    kind: &str,
+    lang: NaraDisplayLang,
+) -> String {
+    let name = display_provider_name(registry, kind);
+    if lang == NaraDisplayLang::En {
+        return name.replacen("호환", "compatible", 1);
+    }
+    name
+}
+
 fn is_valid_alias_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '.' | '-')
 }
@@ -311,6 +355,7 @@ pub fn validate_account_alias(
     raw_input: &str,
     target: Option<&ProviderAccountWithStatus>,
     same_provider_items: &[&ProviderAccountWithStatus],
+    lang: NaraDisplayLang,
 ) -> Result<(Option<String>, String), String> {
     let base_num = match target {
         Some(item) => default_account_number(item, same_provider_items),
@@ -324,16 +369,37 @@ pub fn validate_account_alias(
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+    let collapsed = match collapsed.strip_prefix("Account ") {
+        Some(number) if lang == NaraDisplayLang::En => {
+            let default_name = format!("계정 {number}");
+            if is_reserved_account_number(&default_name) {
+                default_name
+            } else {
+                collapsed
+            }
+        }
+        _ => collapsed,
+    };
     if collapsed.is_empty() || collapsed == base_label {
         return Ok((None, base_label));
     }
     if collapsed.chars().count() > ACCOUNT_ALIAS_MAX_CHARS
         || !collapsed.chars().all(is_valid_alias_char)
     {
-        return Err("글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력하세요.".to_string());
+        return Err(lang
+            .text(
+                "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력하세요.",
+                "Use up to 14 letters, numbers, spaces, periods, underscores, or hyphens.",
+            )
+            .to_string());
     }
     if is_reserved_account_number(&collapsed) && collapsed != base_label {
-        return Err("이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.".to_string());
+        return Err(lang
+            .text(
+                "이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.",
+                "Enter an alias that no other account in this service uses.",
+            )
+            .to_string());
     }
     let has_conflict = same_provider_items.iter().any(|other| {
         if let Some(t) = target
@@ -348,7 +414,12 @@ pub fn validate_account_alias(
         other_display == collapsed || other_base == collapsed
     });
     if has_conflict {
-        return Err("이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.".to_string());
+        return Err(lang
+            .text(
+                "이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.",
+                "Enter an alias that no other account in this service uses.",
+            )
+            .to_string());
     }
     Ok((Some(collapsed.clone()), collapsed))
 }
@@ -360,8 +431,9 @@ pub fn classify_account_recovery(
     account_marked_expired: bool,
     owner_auto_rotate: bool,
     usable_account_count: usize,
+    lang: NaraDisplayLang,
 ) -> Option<ProviderAccountRecoveryGuide> {
-    let display = effective_account_display_name(item, same_provider_items);
+    let display = localized_account_name(item, same_provider_items, lang);
     let full_label = format!("{provider_display_name} · {display}");
     let auth_gen = item
         .status
@@ -372,16 +444,24 @@ pub fn classify_account_recovery(
     match item.status.failure_class.as_deref() {
         Some(fc) if is_billing_inactive_failure_class(Some(fc)) => {
             let detail = if usable_account_count == 0 {
-                BILLING_INACTIVE_DETAIL_ZERO
+                lang.text(
+                    BILLING_INACTIVE_DETAIL_ZERO,
+                    BILLING_INACTIVE_DETAIL_ZERO_EN,
+                )
             } else if owner_auto_rotate {
-                BILLING_INACTIVE_DETAIL_ON
+                lang.text(BILLING_INACTIVE_DETAIL_ON, BILLING_INACTIVE_DETAIL_ON_EN)
             } else {
-                BILLING_INACTIVE_DETAIL_OFF
+                lang.text(BILLING_INACTIVE_DETAIL_OFF, BILLING_INACTIVE_DETAIL_OFF_EN)
             };
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::BillingInactive,
                 dedupe_key,
-                title: BILLING_INACTIVE_BADGE_LABEL.to_string(),
+                title: lang
+                    .text(
+                        BILLING_INACTIVE_BADGE_LABEL,
+                        BILLING_INACTIVE_BADGE_LABEL_EN,
+                    )
+                    .to_string(),
                 detail: detail.to_string(),
                 allow_cli_relogin: false,
             });
@@ -390,8 +470,18 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::DeviceRevoked,
                 dedupe_key,
-                title: "이 기기의 연결이 해제됐어요".to_string(),
-                detail: "기기 연결 설정에서 다시 페어링하세요.".to_string(),
+                title: lang
+                    .text(
+                        "이 기기의 연결이 해제됐어요",
+                        "This device was disconnected",
+                    )
+                    .to_string(),
+                detail: lang
+                    .text(
+                        "기기 연결 설정에서 다시 페어링하세요.",
+                        "Pair it again in the device connection settings.",
+                    )
+                    .to_string(),
                 allow_cli_relogin: false,
             });
         }
@@ -399,8 +489,17 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::AccountMismatch,
                 dedupe_key,
-                title: "이 대화와 연결된 계정이 달라요".to_string(),
-                detail: format!("{full_label} 계정을 확인할 때까지 전송을 멈춥니다."),
+                title: lang
+                    .text(
+                        "이 대화와 연결된 계정이 달라요",
+                        "The account linked to this chat is different",
+                    )
+                    .to_string(),
+                detail: lang_format!(
+                    lang,
+                    "{full_label} 계정을 확인할 때까지 전송을 멈춥니다.",
+                    "Sending is paused until the {full_label} account is confirmed."
+                ),
                 allow_cli_relogin: false,
             });
         }
@@ -408,8 +507,17 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::PermissionDenied,
                 dedupe_key,
-                title: "이 계정에는 요청한 작업 권한이 없어요".to_string(),
-                detail: format!("{full_label}의 권한을 확인하세요."),
+                title: lang
+                    .text(
+                        "이 계정에는 요청한 작업 권한이 없어요",
+                        "This account doesn't have permission for the requested work",
+                    )
+                    .to_string(),
+                detail: lang_format!(
+                    lang,
+                    "{full_label}의 권한을 확인하세요.",
+                    "Check the permissions of {full_label}."
+                ),
                 allow_cli_relogin: false,
             });
         }
@@ -417,8 +525,17 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::LoginExpired,
                 dedupe_key,
-                title: format!("{full_label}에 다시 로그인하세요"),
-                detail: "다른 계정과 작성 중인 초안은 유지됩니다.".to_string(),
+                title: lang_format!(
+                    lang,
+                    "{full_label}에 다시 로그인하세요",
+                    "Sign in to {full_label} again"
+                ),
+                detail: lang
+                    .text(
+                        "다른 계정과 작성 중인 초안은 유지됩니다.",
+                        "Other accounts and your draft are kept.",
+                    )
+                    .to_string(),
                 allow_cli_relogin: true,
             });
         }
@@ -426,21 +543,35 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::Transient,
                 dedupe_key,
-                title: "연결을 다시 확인하고 있어요".to_string(),
-                detail: "화면을 유지합니다. 확인이 끝날 때까지 전송하지 않습니다.".to_string(),
+                title: lang
+                    .text(
+                        "연결을 다시 확인하고 있어요",
+                        "Checking the connection again",
+                    )
+                    .to_string(),
+                detail: lang
+                    .text(
+                        "화면을 유지합니다. 확인이 끝날 때까지 전송하지 않습니다.",
+                        "This screen stays as is. Nothing is sent until the check finishes.",
+                    )
+                    .to_string(),
                 allow_cli_relogin: false,
             });
         }
         Some("subscription_limit_exhausted") => {
             let detail = if owner_auto_rotate && usable_account_count > 0 {
-                LIMIT_EXHAUSTED_DETAIL_ON
+                lang.text(LIMIT_EXHAUSTED_DETAIL_ON, LIMIT_EXHAUSTED_DETAIL_ON_EN)
             } else {
-                LIMIT_EXHAUSTED_DETAIL_OFF
+                lang.text(LIMIT_EXHAUSTED_DETAIL_OFF, LIMIT_EXHAUSTED_DETAIL_OFF_EN)
             };
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::LimitExhausted,
                 dedupe_key,
-                title: format!("{full_label} 구독 한도에 도달했어요"),
+                title: lang_format!(
+                    lang,
+                    "{full_label} 구독 한도에 도달했어요",
+                    "{full_label} reached its subscription limit"
+                ),
                 detail: detail.to_string(),
                 allow_cli_relogin: false,
             });
@@ -449,15 +580,23 @@ pub fn classify_account_recovery(
             return Some(ProviderAccountRecoveryGuide {
                 kind: ProviderAccountRecoveryKind::UsageFailed,
                 dedupe_key,
-                title: "지금은 사용량을 확인할 수 없어요".to_string(),
+                title: lang
+                    .text(
+                        "지금은 사용량을 확인할 수 없어요",
+                        "Usage can't be checked right now",
+                    )
+                    .to_string(),
                 detail: item
                     .status
                     .usage
                     .as_ref()
                     .and_then(|u| u.fetched_at.as_deref())
                     .or(item.status.last_checked_at.as_deref())
-                    .map(|ts| format!("마지막 확인 시각: {ts}"))
-                    .unwrap_or_else(|| "마지막 확인 시각 미제공".to_string()),
+                    .map(|ts| lang_format!(lang, "마지막 확인 시각: {ts}", "Last checked: {ts}"))
+                    .unwrap_or_else(|| {
+                        lang.text("마지막 확인 시각 미제공", "No last check time provided")
+                            .to_string()
+                    }),
                 allow_cli_relogin: false,
             });
         }
@@ -470,8 +609,17 @@ pub fn classify_account_recovery(
         return Some(ProviderAccountRecoveryGuide {
             kind: ProviderAccountRecoveryKind::LoginExpired,
             dedupe_key,
-            title: format!("{full_label}에 다시 로그인하세요"),
-            detail: "다른 계정과 작성 중인 초안은 유지됩니다.".to_string(),
+            title: lang_format!(
+                lang,
+                "{full_label}에 다시 로그인하세요",
+                "Sign in to {full_label} again"
+            ),
+            detail: lang
+                .text(
+                    "다른 계정과 작성 중인 초안은 유지됩니다.",
+                    "Other accounts and your draft are kept.",
+                )
+                .to_string(),
             allow_cli_relogin: true,
         });
     }
@@ -479,8 +627,18 @@ pub fn classify_account_recovery(
         return Some(ProviderAccountRecoveryGuide {
             kind: ProviderAccountRecoveryKind::Unsupported,
             dedupe_key,
-            title: "다중 프로필 격리를 확인할 수 없어요".to_string(),
-            detail: "이 환경에서는 공식 단일 호스트 로그인만 지원합니다.".to_string(),
+            title: lang
+                .text(
+                    "다중 프로필 격리를 확인할 수 없어요",
+                    "Profile isolation couldn't be confirmed",
+                )
+                .to_string(),
+            detail: lang
+                .text(
+                    "이 환경에서는 공식 단일 호스트 로그인만 지원합니다.",
+                    "This environment only supports the official single host sign-in.",
+                )
+                .to_string(),
             allow_cli_relogin: false,
         });
     }
@@ -604,6 +762,7 @@ pub enum ProviderSettingsAction {
 
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
+    pub display_lang: NaraDisplayLang,
     pub accounts_collapsed: bool,
     pub registry: ProviderRegistry,
     pub installed_providers: Vec<ProviderInfo>,
@@ -648,6 +807,7 @@ pub struct ProviderAccountsViewState {
 impl Default for ProviderAccountsViewState {
     fn default() -> Self {
         Self {
+            display_lang: NaraDisplayLang::Ko,
             accounts_collapsed: false,
             registry: ProviderRegistry::default(),
             installed_providers: Vec::new(),
@@ -1152,6 +1312,7 @@ impl ProviderAccountsViewState {
     }
 
     pub fn account_matches_query(&self, item: &ProviderAccountWithStatus, query: &str) -> bool {
+        let lang = self.display_lang;
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return true;
@@ -1161,13 +1322,13 @@ impl ProviderAccountsViewState {
         let provider_norm = self.registry.normalize_or_raw(&acct.provider_kind);
         let provider_display = display_provider_name(&self.registry, &acct.provider_kind);
         let provider_norm_display = display_provider_name(&self.registry, &provider_norm);
-        let (auth_ko, _) = auth_state_badge(status.auth_state);
+        let (auth_ko, _) = auth_state_badge(status.auth_state, lang);
         let auth_wire = auth_state_search_key(status.auth_state);
-        let auth_mode_ko = auth_mode_text(acct.auth_mode);
+        let auth_mode_ko = auth_mode_text(acct.auth_mode, lang);
         let enabled_text = if acct.enabled {
-            "활성 사용중"
+            lang.text("활성 사용중", "enabled in use")
         } else {
-            "비활성"
+            lang.text("비활성", "disabled")
         };
 
         let haystack = [
@@ -1281,6 +1442,7 @@ impl ProviderAccountsViewState {
     }
 
     pub(crate) fn append_subscription_windows(&self, meter: &mut StatusBarQuotaMeter) {
+        let lang = self.display_lang;
         if meter.primary_window.is_none() {
             return;
         }
@@ -1295,19 +1457,20 @@ impl ProviderAccountsViewState {
             {
                 meter
                     .windows
-                    .push(build_status_bar_window(window, now, None));
+                    .push(build_status_bar_window(window, now, None, lang));
             }
         }
     }
 
     pub(crate) fn empty_subscription_label(&self) -> &'static str {
+        let lang = self.display_lang;
         if self.usage_failed || self.account_list_loaded == Some(false) {
-            return "조회 실패";
+            return lang.text("조회 실패", "Lookup failed");
         }
         if self.account_list_loaded.is_none()
             || self.usage_refresh_at.is_none() && self.subscription_summary.is_none()
         {
-            return "구독 미확인";
+            return lang.text("구독 미확인", "Subscription unknown");
         }
         let mut accounts = self
             .accounts
@@ -1321,13 +1484,13 @@ impl ProviderAccountsViewState {
             })
             .peekable();
         if accounts.peek().is_none() {
-            return "등록 구독 없음";
+            return lang.text("등록 구독 없음", "No subscriptions registered");
         }
         if accounts
             .clone()
             .any(|item| item.status.auth_state == AccountAuthState::Error)
         {
-            return "조회 실패";
+            return lang.text("조회 실패", "Lookup failed");
         }
         if accounts.all(|item| {
             matches!(
@@ -1335,9 +1498,9 @@ impl ProviderAccountsViewState {
                 AccountAuthState::NotConnected | AccountAuthState::NeedsLogin
             )
         }) {
-            "구독 미연결"
+            lang.text("구독 미연결", "Subscription not connected")
         } else {
-            "구독 미확인"
+            lang.text("구독 미확인", "Subscription unknown")
         }
     }
 
@@ -1350,6 +1513,7 @@ impl ProviderAccountsViewState {
         now: i64,
         offset: Option<chrono::FixedOffset>,
     ) -> Vec<StatusBarQuotaMeter> {
+        let lang = self.display_lang;
         let mut by_account = self.account_windows(now);
         let mut meters = Vec::new();
         for item in &self.accounts {
@@ -1393,16 +1557,16 @@ impl ProviderAccountsViewState {
             if !connected && !custom && !raw.iter().any(|w| !window_expired(w, now)) {
                 continue;
             }
-            let (status, warning) = status_bar_auth_copy(item.status.auth_state);
+            let (status, warning) = status_bar_auth_copy(item.status.auth_state, lang);
             let fallback = if self.usage_failed && connected && subscribed {
-                "한도 조회 실패"
+                lang.text("한도 조회 실패", "Limit lookup failed")
             } else if self.subscription_summary.is_some() && subscribed {
-                "한도 미확인"
+                lang.text("한도 미확인", "Limit unknown")
             } else if is_manual_refresh_only_provider(&self.registry, &a.provider_kind) && connected
             {
-                "수동 새로고침"
+                lang.text("수동 새로고침", "Manual refresh")
             } else if connected && subscribed {
-                "주간 한도 미확인"
+                lang.text("주간 한도 미확인", "Weekly limit unknown")
             } else {
                 status
             };
@@ -1412,12 +1576,13 @@ impl ProviderAccountsViewState {
                     id: &a.id,
                     provider: &a.provider_kind,
                     label: &a.label,
+                    auth_warning: warning,
                 },
                 &raw,
                 now,
                 offset,
                 fallback,
-                warning,
+                lang,
             ));
         }
         if let Some(summary) = &self.subscription_summary {
@@ -1441,7 +1606,7 @@ impl ProviderAccountsViewState {
                         continue;
                     }
                 }
-                let mut meter = subscription_meter(entry, self.usage_failed, now, offset);
+                let mut meter = subscription_meter(entry, self.usage_failed, now, offset, lang);
                 if let Some(item) = account
                     && matches!(
                         item.status.auth_state,
@@ -1454,11 +1619,11 @@ impl ProviderAccountsViewState {
                     meter.windows.clear();
                     meter.remaining_percent = None;
                     meter.is_limited = false;
-                    meter.status_label_ko = Some(
+                    meter.status_label = Some(
                         if item.status.auth_state == AccountAuthState::Error {
-                            "연결 확인 실패"
+                            lang.text("연결 확인 실패", "Connection check failed")
                         } else {
-                            "구독 미연결"
+                            lang.text("구독 미연결", "Subscription not connected")
                         }
                         .into(),
                     );
@@ -1485,12 +1650,13 @@ impl ProviderAccountsViewState {
                         id: &account,
                         provider,
                         label,
+                        auth_warning: false,
                     },
                     &raw,
                     now,
                     offset,
-                    "한도 미확인",
-                    false,
+                    lang.text("한도 미확인", "Limit unknown"),
+                    lang,
                 ));
             }
         }
@@ -1539,6 +1705,7 @@ fn subscription_meter(
     failed: bool,
     now: i64,
     offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
 ) -> StatusBarQuotaMeter {
     let name = entry.display_name.trim();
     let name = if name.is_empty() {
@@ -1566,21 +1733,26 @@ fn subscription_meter(
     let primary_window = remaining_percent.map(|p| {
         let window_id = entry.window_id.clone().unwrap_or_else(|| "account".into());
         StatusBarQuotaWindow {
-            window_label_ko: format!("{} 남음", quota_period_name(&window_id).1),
+            window_label: lang_format!(
+                lang,
+                "{} 남음",
+                "{} left",
+                quota_period_label(&window_id, lang)
+            ),
             window_id,
             remaining_percent: Some(p),
             resets_at_short: entry
                 .resets_at
                 .as_deref()
                 .and_then(|raw| quota_reset_label(raw, offset)),
-            resets_countdown_ko: entry
+            resets_countdown: entry
                 .resets_at
                 .as_deref()
-                .and_then(|raw| quota_reset_countdown_ko(raw, now)),
-            measured_at_ko: entry
+                .and_then(|raw| quota_reset_countdown(raw, now, lang)),
+            measured_at: entry
                 .observed_at
                 .as_deref()
-                .and_then(|raw| quota_measured_at_label_ko(raw, offset)),
+                .and_then(|raw| quota_measured_at_label(raw, offset, lang)),
             is_limited,
             ..Default::default()
         }
@@ -1590,13 +1762,13 @@ fn subscription_meter(
         provider_kind: entry.provider.clone(),
         label,
         remaining_percent,
-        status_label_ko: remaining_percent.is_none().then(|| {
+        status_label: remaining_percent.is_none().then(|| {
             match state {
-                "unmetered" => "한도 미적용",
-                "expired" => "초기화 후 미확인",
-                "stale" => "이전 관측값",
-                "failed" => "한도 조회 실패",
-                _ => "한도 미확인",
+                "unmetered" => lang.text("한도 미적용", "No limit applies"),
+                "expired" => lang.text("초기화 후 미확인", "Unknown after reset"),
+                "stale" => lang.text("이전 관측값", "Earlier reading"),
+                "failed" => lang.text("한도 조회 실패", "Limit lookup failed"),
+                _ => lang.text("한도 미확인", "Limit unknown"),
             }
             .to_owned()
         }),
@@ -1642,25 +1814,27 @@ fn build_status_bar_window(
     w: &RateLimitWindow,
     now: i64,
     offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
 ) -> StatusBarQuotaWindow {
     let (remaining_percent, state, tone) = quota_reading(
         if w.stale { "stale" } else { &w.status },
         w.used_percent,
         window_expired(w, now),
         80.0,
+        lang,
     );
-    let (_, period) = quota_period_name(&w.window_id);
-    let severity_label_ko = match (remaining_percent, tone) {
+    let period = quota_period_label(&w.window_id, lang);
+    let severity_label = match (remaining_percent, tone) {
         (None, _) => Some(state.to_string()),
-        (Some(0), StatusTone::Failed) => Some("없음".to_string()),
+        (Some(0), StatusTone::Failed) => Some(lang.text("없음", "None left").to_string()),
         (Some(_), StatusTone::Failed) => Some(state.to_string()),
-        (Some(_), StatusTone::Needs) => Some("적음".to_string()),
+        (Some(_), StatusTone::Needs) => Some(lang.text("적음", "Low").to_string()),
         _ => None,
     };
     StatusBarQuotaWindow {
         window_id: w.window_id.clone(),
-        window_label_ko: if remaining_percent.is_some() {
-            format!("{period} 남음")
+        window_label: if remaining_percent.is_some() {
+            lang_format!(lang, "{period} 남음", "{period} left")
         } else {
             period.to_string()
         },
@@ -1669,12 +1843,12 @@ fn build_status_bar_window(
             .resets_at
             .as_deref()
             .and_then(|t| quota_reset_label(t, offset)),
-        resets_countdown_ko: w
+        resets_countdown: w
             .resets_at
             .as_deref()
-            .and_then(|t| quota_reset_countdown_ko(t, now)),
-        measured_at_ko: quota_measured_at_label_ko(&w.observed_at, offset),
-        severity_label_ko,
+            .and_then(|t| quota_reset_countdown(t, now, lang)),
+        measured_at: quota_measured_at_label(&w.observed_at, offset, lang),
+        severity_label,
         is_limited: tone == StatusTone::Failed,
         is_warning: tone == StatusTone::Needs,
     }
@@ -1684,6 +1858,7 @@ struct MeterAccount<'a> {
     id: &'a str,
     provider: &'a str,
     label: &'a str,
+    auth_warning: bool,
 }
 
 fn build_account_meter(
@@ -1693,12 +1868,12 @@ fn build_account_meter(
     now: i64,
     offset: Option<chrono::FixedOffset>,
     fallback: &str,
-    auth_warning: bool,
+    lang: NaraDisplayLang,
 ) -> StatusBarQuotaMeter {
     let mut windows: Vec<_> = raw
         .iter()
         .filter(|w| !window_expired(w, now) || quota_period_name(&w.window_id).0 == 0)
-        .map(|w| build_status_bar_window(w, now, offset))
+        .map(|w| build_status_bar_window(w, now, offset, lang))
         .collect();
     windows.sort_by(|a, b| quota_period_name(&a.window_id).cmp(&quota_period_name(&b.window_id)));
     let primary_window = windows
@@ -1711,7 +1886,7 @@ fn build_account_meter(
             )
         })
         .cloned();
-    let name = display_provider_name(registry, account.provider);
+    let name = localized_provider_name(registry, account.provider, lang);
     let label = account.label.trim();
     let label = if label.is_empty() || label.eq_ignore_ascii_case(&name) {
         name
@@ -1725,15 +1900,15 @@ fn build_account_meter(
         provider_kind: account.provider.to_string(),
         label,
         remaining_percent: primary_window.as_ref().and_then(|w| w.remaining_percent),
-        status_label_ko: (primary_window.is_none()
-            || (fallback == "주간 한도 미확인"
+        status_label: (primary_window.is_none()
+            || (fallback == lang.text("주간 한도 미확인", "Weekly limit unknown")
                 && !windows
                     .iter()
                     .any(|w| quota_period_name(&w.window_id).0 == 0)))
         .then(|| fallback.to_string()),
         is_warning: primary_window
             .as_ref()
-            .map_or(auth_warning, |w| w.is_warning),
+            .map_or(account.auth_warning, |w| w.is_warning),
         is_limited: primary_window.as_ref().is_some_and(|w| w.is_limited),
         primary_window,
         windows,
@@ -1742,7 +1917,13 @@ fn build_account_meter(
 
 #[cfg(test)]
 fn account_quota_detail(raw: &[&RateLimitWindow], subscribed: bool, now: i64) -> String {
-    account_quota_detail_with_mode(raw, subscribed, false, now)
+    account_quota_detail_with_mode(
+        raw,
+        subscribed,
+        false,
+        now,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+    )
 }
 
 pub(crate) fn account_quota_detail_with_mode(
@@ -1750,6 +1931,7 @@ pub(crate) fn account_quota_detail_with_mode(
     subscribed: bool,
     manual_refresh_only: bool,
     now: i64,
+    lang: NaraDisplayLang,
 ) -> String {
     let mut rows: Vec<_> = raw
         .iter()
@@ -1757,58 +1939,75 @@ pub(crate) fn account_quota_detail_with_mode(
         .collect();
     rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if manual_refresh_only && rows.is_empty() {
-        return "자동 조회 안 함 · 새로고침을 눌러 사용량 확인".to_string();
+        return lang
+            .text(
+                "자동 조회 안 함 · 새로고침을 눌러 사용량 확인",
+                "Not checked automatically · select Refresh to check usage",
+            )
+            .to_string();
     }
     let mut parts = Vec::new();
     if subscribed && !manual_refresh_only && rows.first().is_none_or(|((rank, _), _)| *rank != 0) {
-        parts.push("주간 한도 미확인".to_string());
+        parts.push(
+            lang.text("주간 한도 미확인", "Weekly limit unknown")
+                .to_string(),
+        );
     }
-    for ((_, period), w) in rows {
+    for (_, w) in rows {
+        let period = quota_period_label(&w.window_id, lang);
         let (pct, state, tone) = quota_reading(
             if w.stale { "stale" } else { &w.status },
             w.used_percent,
             window_expired(w, now),
             80.0,
+            lang,
         );
         let mut text = match pct {
             Some(pct) if tone == StatusTone::Failed && pct > 0 => {
-                format!("{period} {pct}% 남음 · {state}")
+                lang_format!(
+                    lang,
+                    "{period} {pct}% 남음 · {state}",
+                    "{period} {pct}% left · {state}"
+                )
             }
-            Some(pct) => format!("{period} {pct}% 남음"),
+            Some(pct) => lang_format!(lang, "{period} {pct}% 남음", "{period} {pct}% left"),
             None => format!("{period} {state}"),
         };
-        if let Some(reset) = w
-            .resets_at
-            .as_deref()
-            .and_then(|t| quota_reset_countdown_ko(t, now).or_else(|| quota_reset_label(t, None)))
-        {
-            let suffix = if reset.starts_with("초기화까지 ") {
+        if let Some(reset) = w.resets_at.as_deref().and_then(|t| {
+            quota_reset_countdown(t, now, lang).or_else(|| quota_reset_label(t, None))
+        }) {
+            let suffix = if reset.starts_with(lang.text("초기화까지 ", "Resets in ")) {
                 reset
             } else {
-                format!("{reset} 초기화")
+                lang_format!(lang, "{reset} 초기화", "Resets {reset}")
             };
             text.push_str(&format!(" ({suffix})"));
         }
-        if let Some(measured) = quota_measured_at_label_ko(&w.observed_at, None) {
+        if let Some(measured) = quota_measured_at_label(&w.observed_at, None, lang) {
             text.push_str(&format!(" · {measured}"));
         }
         parts.push(text);
     }
     if parts.is_empty() {
-        "한도 미확인".to_string()
+        lang.text("한도 미확인", "Limit unknown").to_string()
     } else if manual_refresh_only {
-        format!("{} · 수동 새로고침 전용", parts.join(" · "))
+        lang_format!(
+            lang,
+            "{} · 수동 새로고침 전용",
+            "{} · manual refresh only",
+            parts.join(" · ")
+        )
     } else {
         parts.join(" · ")
     }
 }
 
-fn status_bar_auth_copy(state: AccountAuthState) -> (&'static str, bool) {
+fn status_bar_auth_copy(state: AccountAuthState, lang: NaraDisplayLang) -> (&'static str, bool) {
     match state {
-        AccountAuthState::NeedsLogin => ("로그아웃됨", true),
-        AccountAuthState::MissingKey => ("키 없음", true),
-        AccountAuthState::Error => ("오류", true),
-        AccountAuthState::NotConnected => ("연결 안 함", false),
+        AccountAuthState::NeedsLogin => (lang.text("로그아웃됨", "Signed out"), true),
+        AccountAuthState::MissingKey => (lang.text("키 없음", "No key"), true),
+        AccountAuthState::Error => (lang.text("오류", "Error"), true),
+        AccountAuthState::NotConnected => (lang.text("연결 안 함", "Not connected"), false),
         AccountAuthState::Ready | AccountAuthState::Expiring | AccountAuthState::Unknown => {
             ("—", false)
         }
@@ -1827,23 +2026,28 @@ fn auth_state_search_key(state: AccountAuthState) -> &'static str {
     }
 }
 
-fn auth_state_badge(state: AccountAuthState) -> (&'static str, StatusTone) {
+fn auth_state_badge(state: AccountAuthState, lang: NaraDisplayLang) -> (&'static str, StatusTone) {
     match state {
-        AccountAuthState::Ready => ("준비됨", StatusTone::Done),
-        AccountAuthState::NotConnected => ("연결 안 함", StatusTone::Idle),
-        AccountAuthState::NeedsLogin => ("로그인 필요", StatusTone::Needs),
-        AccountAuthState::MissingKey => ("키 없음", StatusTone::Needs),
-        AccountAuthState::Expiring => ("만료 임박", StatusTone::Needs),
-        AccountAuthState::Error => ("오류", StatusTone::Failed),
-        AccountAuthState::Unknown => ("확인 필요", StatusTone::Idle),
+        AccountAuthState::Ready => (lang.text("준비됨", "Ready"), StatusTone::Done),
+        AccountAuthState::NotConnected => {
+            (lang.text("연결 안 함", "Not connected"), StatusTone::Idle)
+        }
+        AccountAuthState::NeedsLogin => (
+            lang.text("로그인 필요", "Sign-in needed"),
+            StatusTone::Needs,
+        ),
+        AccountAuthState::MissingKey => (lang.text("키 없음", "No key"), StatusTone::Needs),
+        AccountAuthState::Expiring => (lang.text("만료 임박", "Expiring soon"), StatusTone::Needs),
+        AccountAuthState::Error => (lang.text("오류", "Error"), StatusTone::Failed),
+        AccountAuthState::Unknown => (lang.text("확인 필요", "Check needed"), StatusTone::Idle),
     }
 }
 
-fn auth_mode_text(mode: ProviderAccountAuthMode) -> &'static str {
+fn auth_mode_text(mode: ProviderAccountAuthMode, lang: NaraDisplayLang) -> &'static str {
     match mode {
-        ProviderAccountAuthMode::SubscriptionCli => "CLI 로그인",
-        ProviderAccountAuthMode::ApiKey => "API 키",
-        ProviderAccountAuthMode::LocalNone => "로컬",
+        ProviderAccountAuthMode::SubscriptionCli => lang.text("CLI 로그인", "CLI sign-in"),
+        ProviderAccountAuthMode::ApiKey => lang.text("API 키", "API key"),
+        ProviderAccountAuthMode::LocalNone => lang.text("로컬", "Local"),
     }
 }
 
@@ -1911,6 +2115,7 @@ fn render_provider_accounts_settings_observed_internal(
     on_search: SearchCallback,
     probe: Option<crate::bots_pane::LayoutProbe>,
 ) -> Div {
+    let lang = state.display_lang;
     let (action_bg, action_fg) = primary_action_style(palette, true);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let is_filtering = !search_query.trim().is_empty();
@@ -1934,16 +2139,22 @@ fn render_provider_accounts_settings_observed_internal(
                             .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
-                            .child("프로바이더 및 계정"),
+                            .child(lang.text("프로바이더 및 계정", "Providers and accounts")),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.text_tertiary))
                             .child(if state.host_kind == HostDeploymentKind::CloudVm {
-                                "클라우드 호스트에서는 API 키 계정을 우선 권장합니다."
+                                lang.text(
+                                    "클라우드 호스트에서는 API 키 계정을 우선 권장합니다.",
+                                    "On a cloud host, API key accounts are recommended.",
+                                )
                             } else {
-                                "계정마다 격리된 프로필 폴더와 별도 한도를 사용합니다."
+                                lang.text(
+                                    "계정마다 격리된 프로필 폴더와 별도 한도를 사용합니다.",
+                                    "Each account uses its own isolated profile folder and limits.",
+                                )
                             }),
                     ),
             )
@@ -1962,13 +2173,13 @@ fn render_provider_accounts_settings_observed_internal(
                             div()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child("동기화 중…"),
+                                .child(lang.text("동기화 중…", "Syncing…")),
                         )
                     })
                     .child(small_btn(
                         palette,
                         "settings-open-cli-setup",
-                        "CLI 초기 설정",
+                        lang.text("CLI 초기 설정", "CLI setup"),
                         move || setup_cb(ProviderSettingsAction::OpenSetup),
                     ))
                     .child(
@@ -1985,7 +2196,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .text_color(action_fg)
                             .cursor_pointer()
                             .on_click(move |_, _, _| cb(ProviderSettingsAction::OpenAddAccount))
-                            .child("+ 계정 추가"),
+                            .child(lang.text("+ 계정 추가", "+ Add account")),
                     )
             }),
     );
@@ -2007,9 +2218,15 @@ fn render_provider_accounts_settings_observed_internal(
 
     if !state.accounts.is_empty() && (on_search.is_some() || is_filtering) {
         let count_text = if is_filtering {
-            format!("{}/{}개", filtered_accounts.len(), state.accounts.len())
+            lang_format!(
+                lang,
+                "{}/{}개",
+                "{}/{}",
+                filtered_accounts.len(),
+                state.accounts.len()
+            )
         } else {
-            format!("{}개", state.accounts.len())
+            lang_format!(lang, "{}개", "{}", state.accounts.len())
         };
         let search_click = on_search.clone();
         let mut search_bar = div()
@@ -2062,7 +2279,11 @@ fn render_provider_accounts_settings_observed_internal(
                             .child(if is_filtering {
                                 search_query.to_string()
                             } else {
-                                "계정 이름, 프로바이더, 이메일 또는 상태 검색…".to_string()
+                                lang.text(
+                                    "계정 이름, 프로바이더, 이메일 또는 상태 검색…",
+                                    "Search by account name, provider, email, or status…",
+                                )
+                                .to_string()
                             }),
                     ),
             );
@@ -2089,7 +2310,7 @@ fn render_provider_accounts_settings_observed_internal(
             search_meta = search_meta.child(small_btn(
                 palette,
                 "provider-accounts-search-clear",
-                "초기화",
+                lang.text("초기화", "Reset"),
                 move || clear_cb(ProviderAccountSearchAction::ClearQuery),
             ));
         }
@@ -2103,7 +2324,10 @@ fn render_provider_accounts_settings_observed_internal(
             div()
                 .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.text_tertiary))
-                .child("등록된 프로바이더 계정이 없습니다."),
+                .child(lang.text(
+                    "등록된 프로바이더 계정이 없습니다.",
+                    "No provider accounts registered.",
+                )),
         );
     } else if filtered_accounts.is_empty() {
         let mut empty_row = div()
@@ -2125,13 +2349,16 @@ fn render_provider_accounts_settings_observed_internal(
                     .flex_1()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
-                    .child("검색 조건에 맞는 계정이 없습니다."),
+                    .child(lang.text(
+                        "검색 조건에 맞는 계정이 없습니다.",
+                        "No accounts match your search.",
+                    )),
             );
         if let Some(clear_cb) = on_search.clone() {
             empty_row = empty_row.child(small_btn(
                 palette,
                 "provider-accounts-search-empty-clear",
-                "검색 초기화",
+                lang.text("검색 초기화", "Clear search"),
                 move || clear_cb(ProviderAccountSearchAction::ClearQuery),
             ));
         }
@@ -2148,9 +2375,15 @@ fn render_provider_accounts_settings_observed_internal(
             let is_billing_inactive =
                 is_billing_inactive_failure_class(status.failure_class.as_deref());
             let (badge_label, badge_tone) = if is_billing_inactive {
-                (BILLING_INACTIVE_BADGE_LABEL, StatusTone::Idle)
+                (
+                    lang.text(
+                        BILLING_INACTIVE_BADGE_LABEL,
+                        BILLING_INACTIVE_BADGE_LABEL_EN,
+                    ),
+                    StatusTone::Idle,
+                )
             } else {
-                auth_state_badge(status.auth_state)
+                auth_state_badge(status.auth_state, lang)
             };
             let windows =
                 quota_windows.get(&(acct.provider_kind.as_str(), Cow::Borrowed(acct.id.as_str())));
@@ -2159,6 +2392,7 @@ fn render_provider_accounts_settings_observed_internal(
                 acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli,
                 is_manual_only,
                 now,
+                lang,
             );
             let mut row = div()
                 .when(visible_pos == 0, |el| {
@@ -2218,7 +2452,7 @@ fn render_provider_accounts_settings_observed_internal(
                                         .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
-                                        .child(effective_account_display_name(
+                                        .child(localized_account_name(
                                             item,
                                             &state
                                                 .accounts
@@ -2228,6 +2462,7 @@ fn render_provider_accounts_settings_observed_internal(
                                                         == acct.provider_kind
                                                 })
                                                 .collect::<Vec<_>>(),
+                                            lang,
                                         )),
                                 )
                                 .child(
@@ -2242,11 +2477,12 @@ fn render_provider_accounts_settings_observed_internal(
                                         .text_color(rgb(palette.text_secondary))
                                         .child(format!(
                                             "{} · {}",
-                                            display_provider_name(
+                                            localized_provider_name(
                                                 &state.registry,
-                                                &acct.provider_kind
+                                                &acct.provider_kind,
+                                                lang
                                             ),
-                                            auth_mode_text(acct.auth_mode)
+                                            auth_mode_text(acct.auth_mode, lang)
                                         )),
                                 )
                                 .child(status_pill(palette, "●", badge_label, badge_tone))
@@ -2254,7 +2490,7 @@ fn render_provider_accounts_settings_observed_internal(
                                     badges.child(status_pill(
                                         palette,
                                         "↻",
-                                        "수동 새로고침",
+                                        lang.text("수동 새로고침", "Manual refresh"),
                                         StatusTone::Idle,
                                     ))
                                 })
@@ -2262,7 +2498,7 @@ fn render_provider_accounts_settings_observed_internal(
                                     badges.child(status_pill(
                                         palette,
                                         "★",
-                                        "사용 중",
+                                        lang.text("사용 중", "In use"),
                                         StatusTone::Running,
                                     ))
                                 }),
@@ -2294,7 +2530,11 @@ fn render_provider_accounts_settings_observed_internal(
                         .when_some(
                             classify_account_recovery(
                                 item,
-                                &display_provider_name(&state.registry, &acct.provider_kind),
+                                &localized_provider_name(
+                                    &state.registry,
+                                    &acct.provider_kind,
+                                    lang,
+                                ),
                                 &state
                                     .accounts
                                     .iter()
@@ -2305,6 +2545,7 @@ fn render_provider_accounts_settings_observed_internal(
                                 state.is_account_auth_expired(&acct.id),
                                 state.effective_owner_auto_rotate_for(&acct.provider_kind),
                                 state.usable_account_count_for_provider(&acct.provider_kind),
+                                lang,
                             ),
                             |col, guide| {
                                 let tone_color = match guide.kind {
@@ -2392,9 +2633,9 @@ fn render_provider_accounts_settings_observed_internal(
                     || status.verification_state == Some(AccountVerificationState::NeedsLogin)
                     || status.auth_state == AccountAuthState::NeedsLogin;
                 let login_txt = if expired {
-                    "다시 로그인"
+                    lang.text("다시 로그인", "Sign in again")
                 } else {
-                    "로그인"
+                    lang.text("로그인", "Sign in")
                 };
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -2407,7 +2648,7 @@ fn render_provider_accounts_settings_observed_internal(
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-logout", idx),
-                    "로그아웃",
+                    lang.text("로그아웃", "Sign out"),
                     move || {
                         logout_cb(ProviderSettingsAction::RequestAccountImpact {
                             account_id: logout_id.clone(),
@@ -2421,10 +2662,10 @@ fn render_provider_accounts_settings_observed_internal(
                 let id = acct.id.clone();
                 let probing = state.probing_account_id.as_deref() == Some(acct.id.as_str());
                 let probe_txt = match (is_manual_only, probing) {
-                    (true, true) => "새로고침 중",
-                    (true, false) => "새로고침",
-                    (false, true) => "확인 중",
-                    (false, false) => "점검",
+                    (true, true) => lang.text("새로고침 중", "Refreshing"),
+                    (true, false) => lang.text("새로고침", "Refresh"),
+                    (false, true) => lang.text("확인 중", "Checking"),
+                    (false, false) => lang.text("점검", "Check"),
                 };
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -2441,7 +2682,11 @@ fn render_provider_accounts_settings_observed_internal(
                 let cb = on_action.clone();
                 let id = acct.id.clone();
                 let next_enabled = !acct.enabled;
-                let toggle_label = if acct.enabled { "활성" } else { "비활성" };
+                let toggle_label = if acct.enabled {
+                    lang.text("활성", "On")
+                } else {
+                    lang.text("비활성", "Off")
+                };
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-toggle", idx),
@@ -2460,7 +2705,7 @@ fn render_provider_accounts_settings_observed_internal(
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-alias-rename", idx),
-                    "별칭 바꾸기",
+                    lang.text("별칭 바꾸기", "Change alias"),
                     move || {
                         rename_cb(ProviderSettingsAction::OpenRenameAlias {
                             account_id: rename_id.clone(),
@@ -2479,7 +2724,7 @@ fn render_provider_accounts_settings_observed_internal(
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-alias-reset", idx),
-                    "기본 이름으로",
+                    lang.text("기본 이름으로", "Use default name"),
                     move || {
                         reset_cb(ProviderSettingsAction::RenameAccountAlias {
                             account_id: reset_id.clone(),
@@ -2503,9 +2748,9 @@ fn render_provider_accounts_settings_observed_internal(
                 let def_provider = acct.provider_kind.clone();
                 let def_account = (!is_proj_default).then(|| acct.id.clone());
                 let def_label = if is_proj_default {
-                    "프로젝트 기본값 해제"
+                    lang.text("프로젝트 기본값 해제", "Clear project default")
                 } else {
-                    "프로젝트 기본값"
+                    lang.text("프로젝트 기본값", "Project default")
                 };
                 actions_row = actions_row.child(small_btn(
                     palette,
@@ -2526,7 +2771,7 @@ fn render_provider_accounts_settings_observed_internal(
                 actions_row = actions_row.child(small_btn(
                     palette,
                     ("acct-del", idx),
-                    "연결 해제",
+                    lang.text("연결 해제", "Disconnect"),
                     move || {
                         cb(ProviderSettingsAction::RequestAccountImpact {
                             account_id: id.clone(),
@@ -2547,8 +2792,14 @@ fn render_provider_accounts_settings_observed_internal(
         let mode = impact_state.mode;
         let target_id = impact_state.account_id.clone();
         let heading = match mode {
-            AccountImpactActionMode::Logout => "이 계정만 공식 로그아웃할까요?",
-            AccountImpactActionMode::Disconnect => "이 앱에서 계정 연결을 해제할까요?",
+            AccountImpactActionMode::Logout => lang.text(
+                "이 계정만 공식 로그아웃할까요?",
+                "Sign out of only this account officially?",
+            ),
+            AccountImpactActionMode::Disconnect => lang.text(
+                "이 앱에서 계정 연결을 해제할까요?",
+                "Disconnect this account from the app?",
+            ),
         };
         let mut impact_box = div()
             .id("account-impact-preview-box")
@@ -2574,12 +2825,15 @@ fn render_provider_accounts_settings_observed_internal(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.text_tertiary))
-                        .child("영향 범위를 확인하는 중입니다…"),
+                        .child(lang.text(
+                            "영향 범위를 확인하는 중입니다…",
+                            "Checking what this affects…",
+                        )),
                 )
                 .child(render_wrap_row_tight().child(small_btn(
                     palette,
                     "account-impact-cancel-loading",
-                    "취소",
+                    lang.text("취소", "Cancel"),
                     move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
                 )));
         } else if let Some(err) = &impact_state.error {
@@ -2593,12 +2847,12 @@ fn render_provider_accounts_settings_observed_internal(
                 .child(render_wrap_row_tight().child(small_btn(
                     palette,
                     "account-impact-cancel-error",
-                    "취소",
+                    lang.text("취소", "Cancel"),
                     move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
                 )));
         } else if let Some(impact) = &impact_state.impact {
             let projects_text = if impact.affected_projects.is_empty() {
-                "없음 (0개)".to_string()
+                lang.text("없음 (0개)", "None (0)").to_string()
             } else {
                 impact
                     .affected_projects
@@ -2608,7 +2862,7 @@ fn render_provider_accounts_settings_observed_internal(
                     .join(", ")
             };
             let jobs_text = if impact.affected_scheduled_jobs.is_empty() {
-                "없음 (0개)".to_string()
+                lang.text("없음 (0개)", "None (0)").to_string()
             } else {
                 impact
                     .affected_scheduled_jobs
@@ -2618,7 +2872,7 @@ fn render_provider_accounts_settings_observed_internal(
                     .join(", ")
             };
             let automations_text = if impact.affected_automations.is_empty() {
-                "없음 (0개)".to_string()
+                lang.text("없음 (0개)", "None (0)").to_string()
             } else {
                 impact
                     .affected_automations
@@ -2628,27 +2882,43 @@ fn render_provider_accounts_settings_observed_internal(
                     .join(", ")
             };
             let usage_text = match impact.preserved_records.usage_record_count {
-                Some(count) => format!("{count}건 보존"),
-                None if impact.preserved_records.usage_records_preserved => "보존됨".to_string(),
-                None => "기록 없음".to_string(),
+                Some(count) => lang_format!(lang, "{count}건 보존", "{count} kept"),
+                None if impact.preserved_records.usage_records_preserved => {
+                    lang.text("보존됨", "Kept").to_string()
+                }
+                None => lang.text("기록 없음", "No records").to_string(),
             };
             let rows = [
-                ("영향받는 프로젝트", projects_text),
-                ("예약 작업", jobs_text),
-                ("자동화 · 워크플로", automations_text),
                 (
-                    "실행 중인 작업",
-                    format!("{}건", impact.blocking_work.running_turns),
+                    lang.text("영향받는 프로젝트", "Affected projects"),
+                    projects_text,
+                ),
+                (lang.text("예약 작업", "Scheduled tasks"), jobs_text),
+                (
+                    lang.text("자동화 · 워크플로", "Automations and workflows"),
+                    automations_text,
                 ),
                 (
-                    "승인 대기",
-                    format!("{}건", impact.blocking_work.pending_approvals),
+                    lang.text("실행 중인 작업", "Running work"),
+                    lang_format!(lang, "{}건", "{}", impact.blocking_work.running_turns),
                 ),
                 (
-                    "보존되는 대화",
-                    format!("{}건 유지", impact.preserved_records.session_count),
+                    lang.text("승인 대기", "Waiting for approval"),
+                    lang_format!(lang, "{}건", "{}", impact.blocking_work.pending_approvals),
                 ),
-                ("보존되는 사용량 기록", usage_text),
+                (
+                    lang.text("보존되는 대화", "Chats kept"),
+                    lang_format!(
+                        lang,
+                        "{}건 유지",
+                        "{} kept",
+                        impact.preserved_records.session_count
+                    ),
+                ),
+                (
+                    lang.text("보존되는 사용량 기록", "Usage records kept"),
+                    usage_text,
+                ),
             ];
             for (label, value) in rows {
                 impact_box = impact_box.child(
@@ -2677,10 +2947,10 @@ fn render_provider_accounts_settings_observed_internal(
             if unsupported {
                 let unsupported_msg = match mode {
                     AccountImpactActionMode::Logout => {
-                        "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않습니다."
+                        lang.text("이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않습니다.", "This service doesn't support signing out of one account. It won't sign out of everything instead.")
                     }
                     AccountImpactActionMode::Disconnect => {
-                        "이 계정은 앱 연결 해제를 지원하지 않습니다."
+                        lang.text("이 계정은 앱 연결 해제를 지원하지 않습니다.", "This account doesn't support disconnecting from the app.")
                     }
                 };
                 impact_box = impact_box.child(
@@ -2694,14 +2964,17 @@ fn render_provider_accounts_settings_observed_internal(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.needs))
-                        .child("실행 중인 작업이나 승인 대기가 끝난 뒤 다시 시도하세요."),
+                        .child(lang.text(
+                            "실행 중인 작업이나 승인 대기가 끝난 뒤 다시 시도하세요.",
+                            "Try again after running work and pending approvals finish.",
+                        )),
                 );
             }
             let submitting = impact_state.submitting;
             let mut btn_row = render_wrap_row_tight().child(small_btn(
                 palette,
                 "account-impact-cancel",
-                "취소",
+                lang.text("취소", "Cancel"),
                 move || {
                     if !submitting {
                         cancel_cb(ProviderSettingsAction::DismissImpactDialog);
@@ -2710,9 +2983,13 @@ fn render_provider_accounts_settings_observed_internal(
             ));
             if !busy && !unsupported {
                 let confirm_label = match (mode, submitting) {
-                    (_, true) => "처리 중…",
-                    (AccountImpactActionMode::Logout, false) => "이 계정 로그아웃",
-                    (AccountImpactActionMode::Disconnect, false) => "앱 연결 해제",
+                    (_, true) => lang.text("처리 중…", "Working…"),
+                    (AccountImpactActionMode::Logout, false) => {
+                        lang.text("이 계정 로그아웃", "Sign out of this account")
+                    }
+                    (AccountImpactActionMode::Disconnect, false) => {
+                        lang.text("앱 연결 해제", "Disconnect from app")
+                    }
                 };
                 let expected_impact = impact.clone();
                 btn_row = btn_row.child(small_btn(
@@ -2745,7 +3022,7 @@ fn render_provider_accounts_settings_observed_internal(
             impact_box = impact_box.child(small_btn(
                 palette,
                 "account-impact-close",
-                "닫기",
+                lang.text("닫기", "Close"),
                 move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
             ));
         }
@@ -2820,7 +3097,10 @@ fn render_provider_accounts_settings_observed_internal(
                             .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
-                            .child("격리 프로필 로그인 명령"),
+                            .child(lang.text(
+                                "격리 프로필 로그인 명령",
+                                "Isolated profile sign-in command",
+                            )),
                     )
                     .child(
                         div()
@@ -2833,7 +3113,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .child(small_btn(
                                 palette,
                                 "acct-login-copy",
-                                "명령 복사",
+                                lang.text("명령 복사", "Copy command"),
                                 move || {
                                     copy_cb(ProviderSettingsAction::CopyLoginCommand(
                                         copy_payload.clone(),
@@ -2843,7 +3123,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .child(small_btn(
                                 palette,
                                 "acct-login-terminal",
-                                "터미널에서 열기",
+                                lang.text("터미널에서 열기", "Open in terminal"),
                                 move || {
                                     term_cb(ProviderSettingsAction::OpenLoginCommandInTerminal(
                                         term_cmd.clone(),
@@ -2854,9 +3134,9 @@ fn render_provider_accounts_settings_observed_internal(
                                 palette,
                                 "acct-login-recheck",
                                 if is_probing {
-                                    "확인 중…"
+                                    lang.text("확인 중…", "Checking…")
                                 } else {
-                                    "다시 확인"
+                                    lang.text("다시 확인", "Check again")
                                 },
                                 move || {
                                     if !is_probing {
@@ -2869,7 +3149,7 @@ fn render_provider_accounts_settings_observed_internal(
                             .child(small_btn(
                                 palette,
                                 "acct-login-close",
-                                "닫기",
+                                lang.text("닫기", "Close"),
                                 move || close_cb(ProviderSettingsAction::DismissLoginCommand),
                             )),
                     ),
@@ -2922,7 +3202,7 @@ fn render_provider_accounts_settings_observed_internal(
                         .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text_tertiary))
-                        .child("격리 환경 변수"),
+                        .child(lang.text("격리 환경 변수", "Isolated environment variables")),
                 );
             for (key, value) in env_entries {
                 let text = match value {
@@ -3001,21 +3281,26 @@ fn render_provider_accounts_settings_observed_internal(
         .flex_shrink_0()
         .pt(px(crate::theme::SHELL_METRICS.settings.section_inset()))
         .child(crate::ui_components::render_settings_section(
-            "설치된 프로바이더",
+            lang.text("설치된 프로바이더", "Installed providers"),
             palette,
         ));
 
     for (idx, item) in state.provider_toggle_rows().into_iter().enumerate() {
         let availability = if item.is_disabled {
-            "꺼짐"
+            lang.text("꺼짐", "Off")
         } else if item.needs_login {
-            "재로그인 필요"
+            lang.text("재로그인 필요", "Sign-in needed")
         } else {
-            "사용 가능"
+            lang.text("사용 가능", "Available")
         };
         let cli_status = visible_provider_cli_update(state, &item.id);
         let hint = if item.model_count > 0 {
-            format!("모델 {}개 · {availability}", item.model_count)
+            lang_format!(
+                lang,
+                "모델 {}개 · {availability}",
+                "{} models · {availability}",
+                item.model_count
+            )
         } else if cli_status.is_some() {
             format!("CLI · {availability}")
         } else {
@@ -3039,7 +3324,7 @@ fn render_provider_accounts_settings_observed_internal(
             row = row.child(small_btn(
                 palette,
                 ("provider-relogin-btn", idx),
-                "다시 로그인",
+                lang.text("다시 로그인", "Sign in again"),
                 move || {
                     if let Some(ref acct_id) = account_id {
                         cb(ProviderSettingsAction::ShowLoginCommand(acct_id.clone()));
@@ -3064,14 +3349,16 @@ fn render_provider_accounts_settings_observed_internal(
             row = row.child(
                 crate::ui_components::render_secondary_button(
                     ("provider-cli-update-btn", idx),
-                    "CLI 업데이트",
+                    lang.text("CLI 업데이트", "CLI update"),
                     palette,
                 )
                 .tab_index(0)
                 .focus(|style| style.border_color(palette.active_border()))
                 .tooltip(crate::ui_components::build_room_hint_tooltip(
-                    format!(
+                    lang_format!(
+                        lang,
                         "현재 {} · 최신 {}",
+                        "Current {} · Latest {}",
                         status.current_version.as_deref().unwrap_or_default(),
                         status.latest_version.as_deref().unwrap_or_default()
                     ),
@@ -3091,9 +3378,15 @@ fn render_provider_accounts_settings_observed_internal(
             row = row.child(
                 crate::ui_components::render_settings_switch(
                     ("provider-toggle-btn", idx),
-                    &format!("{} · 새 작업과 자동 선택에 사용", item.display_name),
+                    &lang_format!(
+                        lang,
+                        "{} · 새 작업과 자동 선택에 사용",
+                        "{} · use for new work and automatic choice",
+                        item.display_name
+                    ),
                     !item.is_disabled,
                     palette,
+                    lang,
                 )
                 .on_click(move |_, _, _| {
                     cb(ProviderSettingsAction::ToggleProviderEnabled {
@@ -3117,7 +3410,7 @@ fn render_provider_accounts_settings_observed_internal(
                     .border_color(danger_border)
                     .text_size(px(type_scale::XS2))
                     .text_color(danger_fg)
-                    .child(NO_USABLE_ACCOUNTS_LABEL),
+                    .child(lang.text(NO_USABLE_ACCOUNTS_LABEL, NO_USABLE_ACCOUNTS_LABEL_EN)),
             );
         }
         let rotate_support = state.owner_auto_rotate_support(&item.id);
@@ -3151,7 +3444,10 @@ fn render_provider_accounts_settings_observed_internal(
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
-                                    .child("소유자 본인 계정 자동 순환"),
+                                    .child(lang.text(
+                                        "소유자 본인 계정 자동 순환",
+                                        "Rotate your own accounts automatically",
+                                    )),
                             )
                             .child(
                                 div()
@@ -3159,15 +3455,18 @@ fn render_provider_accounts_settings_observed_internal(
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .child(match rotate_support {
-                                        OwnerAutoRotateSupport::Supported => {
-                                            OWNER_AUTO_ROTATE_TERMS_NOTICE
-                                        }
-                                        OwnerAutoRotateSupport::DisabledByKillSwitch => {
-                                            OWNER_AUTO_ROTATE_DISABLED_BY_B_OFF
-                                        }
-                                        OwnerAutoRotateSupport::Unsupported => {
-                                            OWNER_AUTO_ROTATE_UNSUPPORTED_PROVIDER
-                                        }
+                                        OwnerAutoRotateSupport::Supported => lang.text(
+                                            OWNER_AUTO_ROTATE_TERMS_NOTICE,
+                                            OWNER_AUTO_ROTATE_TERMS_NOTICE_EN,
+                                        ),
+                                        OwnerAutoRotateSupport::DisabledByKillSwitch => lang.text(
+                                            OWNER_AUTO_ROTATE_DISABLED_BY_B_OFF,
+                                            OWNER_AUTO_ROTATE_DISABLED_BY_B_OFF_EN,
+                                        ),
+                                        OwnerAutoRotateSupport::Unsupported => lang.text(
+                                            OWNER_AUTO_ROTATE_UNSUPPORTED_PROVIDER,
+                                            OWNER_AUTO_ROTATE_UNSUPPORTED_PROVIDER_EN,
+                                        ),
                                     }),
                             ),
                     )
@@ -3175,9 +3474,15 @@ fn render_provider_accounts_settings_observed_internal(
                         row.child(
                             crate::ui_components::render_settings_switch(
                                 ("provider-owner-rotate-toggle", idx),
-                                &format!("{} · 소유자 본인 계정 자동 순환", item.display_name),
+                                &lang_format!(
+                                    lang,
+                                    "{} · 소유자 본인 계정 자동 순환",
+                                    "{} · rotate your own accounts automatically",
+                                    item.display_name
+                                ),
                                 owner_rotate_enabled,
                                 palette,
+                                lang,
                             )
                             .on_click(move |_, _, _| {
                                 rotate_cb(ProviderSettingsAction::SetOwnerAutoRotate {
@@ -3193,7 +3498,7 @@ fn render_provider_accounts_settings_observed_internal(
                 div()
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
-                    .child("전환 시점"),
+                    .child(lang.text("전환 시점", "When to switch")),
             );
             for &preset in PROACTIVE_SWITCH_PRESET_PCTS {
                 let selected = proactive_pct == preset;
@@ -3205,8 +3510,8 @@ fn render_provider_accounts_settings_observed_internal(
                     Some(_) => "provider-owner-rotate-pct-other",
                 };
                 let label = match preset {
-                    None => "0% 도달 시".to_string(),
-                    Some(v) => format!("{v}% 남음"),
+                    None => lang.text("0% 도달 시", "When 0% is reached").to_string(),
+                    Some(v) => lang_format!(lang, "{v}% 남음", "{v}% left"),
                 };
                 let pct_cb = on_action.clone();
                 let pct_pid = item.id.clone();
@@ -3271,9 +3576,9 @@ fn render_provider_accounts_settings_observed_internal(
             palette,
             "provider-tab-accounts",
             if state.active_tab == ProviderSettingsTab::Accounts {
-                "✓ 연결 계정"
+                lang.text("✓ 연결 계정", "✓ Connected accounts")
             } else {
-                "연결 계정"
+                lang.text("연결 계정", "Connected accounts")
             },
             move || {
                 tab_accounts_cb(ProviderSettingsAction::SelectTab(
@@ -3285,9 +3590,9 @@ fn render_provider_accounts_settings_observed_internal(
             palette,
             "provider-tab-cli-updates",
             if state.active_tab == ProviderSettingsTab::CliUpdates {
-                "✓ CLI 업데이트"
+                lang.text("✓ CLI 업데이트", "✓ CLI updates")
             } else {
-                "CLI 업데이트"
+                lang.text("CLI 업데이트", "CLI updates")
             },
             move || {
                 tab_updates_cb(ProviderSettingsAction::SelectTab(
@@ -3363,6 +3668,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::ui_components::nara::has_hangul;
 
     fn mk_acct(
         id: &str,
@@ -3479,7 +3785,7 @@ mod tests {
         assert_eq!(groups[0].accounts.len(), 2);
         let work = &groups[0].accounts[0];
         assert_eq!(work.account_key, "work");
-        assert_eq!(work.status_label_ko.as_deref(), Some("한도 미확인"));
+        assert_eq!(work.status_label.as_deref(), Some("한도 미확인"));
         assert!(work.windows.is_empty());
         assert!(groups[0].display_window(&state).is_none());
         assert_eq!(groups[0].accounts[1].remaining_percent, Some(42));
@@ -3490,7 +3796,7 @@ mod tests {
         assert!(
             failed_meters
                 .iter()
-                .all(|m| m.status_label_ko.as_deref() == Some("한도 조회 실패")
+                .all(|m| m.status_label.as_deref() == Some("한도 조회 실패")
                     && m.remaining_percent.is_none())
         );
         state.accounts.clear();
@@ -3558,7 +3864,7 @@ mod tests {
         state.apply_limits(Ok(response(json!([{"provider":"agy","accountId":"test","displayName":"Antigravity","source":"account","state":"available","remainingPercent":52}]))), Instant::now());
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 1);
-        assert_eq!(meters[0].status_label_ko.as_deref(), Some("구독 미연결"));
+        assert_eq!(meters[0].status_label.as_deref(), Some("구독 미연결"));
         assert!(meters[0].windows.is_empty());
         assert_eq!(meters[0].remaining_percent, None);
         state.accounts[0].account.enabled = false;
@@ -3568,6 +3874,31 @@ mod tests {
         state.account_list_loaded = Some(true);
         state.apply_limits(Err("offline".into()), Instant::now());
         assert_eq!(state.empty_subscription_label(), "조회 실패");
+    }
+
+    #[test]
+    fn english_status_bar_meters_carry_no_korean_labels() {
+        let mut state = ProviderAccountsViewState {
+            display_lang: NaraDisplayLang::En,
+            ..Default::default()
+        };
+        let limits = serde_json::from_value(json!({
+            "windows": [
+                {"provider":"future","accountId":"metered","windowId":"5h","observedAt":"2026-12-17T00:00:00Z","status":"ok","usedPercent":95,"resetsAt":"2026-12-17T03:00:00Z"}
+            ],
+            "summary":{"refreshAfterSeconds": 90, "entries":[
+                {"provider":"future","accountId":"metered","displayName":"Future Tool","source":"account","state":"available","remainingPercent":5,"windowId":"5h"},
+                {"provider":"future","accountId":"unknown","displayName":"Future Tool","source":"account","state":"unknown"},
+                {"provider":"future","accountId":"failed","displayName":"Future Tool","source":"account","state":"failed"}
+            ]}
+        }))
+        .unwrap();
+        state.apply_limits(Ok(limits), Instant::now());
+        let meters = state.status_bar_meters();
+        assert_eq!(meters.len(), 3);
+        assert!(meters.iter().any(|meter| !meter.windows.is_empty()));
+        let rendered = format!("{meters:?} {}", state.empty_subscription_label());
+        assert!(!has_hangul(&rendered), "{rendered}");
     }
 
     #[test]
@@ -3605,11 +3936,11 @@ mod tests {
         );
         assert_eq!(accounts[1].label, "Future Tool · 업무");
         assert!(accounts[1].windows.is_empty());
-        assert_eq!(accounts[1].status_label_ko.as_deref(), Some("한도 미확인"));
+        assert_eq!(accounts[1].status_label.as_deref(), Some("한도 미확인"));
         state.apply_limits(Err("offline".into()), now);
         let failed = state.status_bar_meters();
         assert_eq!(failed[0].remaining_percent, None);
-        assert_eq!(failed[0].status_label_ko.as_deref(), Some("한도 조회 실패"));
+        assert_eq!(failed[0].status_label.as_deref(), Some("한도 조회 실패"));
         let legacy = serde_json::from_value(json!({"windows":[]})).unwrap();
         state.apply_limits(Ok(legacy), now);
         assert!(state.status_bar_meters().is_empty());
@@ -3625,11 +3956,25 @@ mod tests {
             .unwrap()
             .timestamp();
         assert_eq!(
-            subscription_meter(&entry, false, reset - 1, None).remaining_percent,
+            subscription_meter(
+                &entry,
+                false,
+                reset - 1,
+                None,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .remaining_percent,
             Some(34)
         );
         assert_eq!(
-            subscription_meter(&entry, false, reset, None).remaining_percent,
+            subscription_meter(
+                &entry,
+                false,
+                reset,
+                None,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .remaining_percent,
             None
         );
         for (state, caption) in [
@@ -3638,8 +3983,14 @@ mod tests {
             ("expired", "초기화 후 미확인"),
         ] {
             entry.state = state.to_string();
-            let meter = subscription_meter(&entry, false, reset - 1, None);
-            assert_eq!(meter.status_label_ko.as_deref(), Some(caption));
+            let meter = subscription_meter(
+                &entry,
+                false,
+                reset - 1,
+                None,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            );
+            assert_eq!(meter.status_label.as_deref(), Some(caption));
             assert_eq!(meter.remaining_percent, None);
         }
     }
@@ -3755,24 +4106,18 @@ mod tests {
         assert_eq!(meters[0].provider_kind, "claude");
         assert_eq!(meters[0].label, "Claude 개인");
         assert_eq!(meters[0].remaining_percent, Some(0));
-        assert_eq!(
-            meters[0].status_label_ko.as_deref(),
-            Some("주간 한도 미확인")
-        );
+        assert_eq!(meters[0].status_label.as_deref(), Some("주간 한도 미확인"));
         assert!(meters[0].is_limited);
         assert_eq!(meters[1].account_key, "a2");
         assert_eq!(meters[1].provider_kind, "claude");
         assert_eq!(meters[1].label, "Claude 회사");
         assert_eq!(meters[1].remaining_percent, Some(85));
-        assert_eq!(meters[1].status_label_ko, None);
+        assert_eq!(meters[1].status_label, None);
         assert_eq!(meters[2].account_key, "a3");
         assert_eq!(meters[2].provider_kind, "codex");
         assert_eq!(meters[2].label, "Codex #1");
         assert_eq!(meters[2].remaining_percent, None);
-        assert_eq!(
-            meters[2].status_label_ko.as_deref(),
-            Some("주간 한도 미확인")
-        );
+        assert_eq!(meters[2].status_label.as_deref(), Some("주간 한도 미확인"));
         assert!(!meters[2].is_warning);
         assert!(!meters[2].is_limited);
 
@@ -3850,10 +4195,10 @@ mod tests {
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 3);
         assert_eq!(meters[0].label, "Codex API");
-        assert_eq!(meters[0].status_label_ko.as_deref(), Some("키 없음"));
+        assert_eq!(meters[0].status_label.as_deref(), Some("키 없음"));
         assert!(meters[0].is_warning);
         assert_eq!(meters[1].label, "Antigravity · AGY");
-        assert_eq!(meters[1].status_label_ko.as_deref(), Some("오류"));
+        assert_eq!(meters[1].status_label.as_deref(), Some("오류"));
         assert!(meters[1].is_warning);
         assert_eq!(meters[2].label, "Grok (기본)");
         assert_eq!(meters[2].remaining_percent, Some(18));
@@ -3949,10 +4294,7 @@ mod tests {
         assert_eq!(meters[0].remaining_percent, Some(28));
         assert_eq!(meters[1].account_key, "default:codex");
         assert_eq!(meters[1].label, "Codex (기본)");
-        assert_eq!(
-            meters[1].status_label_ko.as_deref(),
-            Some("주간 한도 미확인")
-        );
+        assert_eq!(meters[1].status_label.as_deref(), Some("주간 한도 미확인"));
         assert_eq!(meters[2].account_key, "acct-api-err");
 
         let single_claude_state = ProviderAccountsViewState {
@@ -3994,11 +4336,17 @@ mod tests {
         assert!(!active.contains_key("grok"));
 
         assert_eq!(
-            auth_state_badge(AccountAuthState::NotConnected),
+            auth_state_badge(
+                AccountAuthState::NotConnected,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             ("연결 안 함", StatusTone::Idle)
         );
         assert_eq!(
-            status_bar_auth_copy(AccountAuthState::NotConnected),
+            status_bar_auth_copy(
+                AccountAuthState::NotConnected,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             ("연결 안 함", false)
         );
     }
@@ -4210,9 +4558,16 @@ mod tests {
             .iter()
             .filter(|item| item.account.provider_kind == "claude")
             .collect();
-        let guide =
-            classify_account_recovery(&state.accounts[0], "Claude", &claude_items, false, false, 1)
-                .unwrap();
+        let guide = classify_account_recovery(
+            &state.accounts[0],
+            "Claude",
+            &claude_items,
+            false,
+            false,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .unwrap();
         assert_eq!(guide.kind, ProviderAccountRecoveryKind::LimitExhausted);
         assert!(
             guide
@@ -4241,7 +4596,7 @@ mod tests {
         assert_eq!(updated_meters[1].remaining_percent, None);
         assert!(!updated_meters[1].is_limited);
         assert_eq!(
-            updated_meters[1].status_label_ko.as_deref(),
+            updated_meters[1].status_label.as_deref(),
             Some("주간 한도 미확인")
         );
 
@@ -4642,40 +4997,37 @@ mod tests {
         assert_eq!(meters[0].windows.len(), 1);
         let claude_p = meters[0].primary_window.as_ref().expect("claude primary");
         assert_eq!(claude_p.window_id, "seven_day");
-        assert_eq!(claude_p.window_label_ko, "주간 남음");
+        assert_eq!(claude_p.window_label, "주간 남음");
         assert_eq!(claude_p.remaining_percent, Some(0));
-        assert_eq!(claude_p.severity_label_ko.as_deref(), Some("없음"));
+        assert_eq!(claude_p.severity_label.as_deref(), Some("없음"));
         assert_eq!(claude_p.resets_at_short.as_deref(), Some("12/1 13:00"));
         assert!(claude_p.is_limited);
         assert!(!claude_p.is_warning);
 
         assert_eq!(meters[1].label, "Codex");
         let codex_p = meters[1].primary_window.as_ref().expect("codex primary");
-        assert_eq!(codex_p.window_label_ko, "주간 남음");
+        assert_eq!(codex_p.window_label, "주간 남음");
         assert_eq!(codex_p.remaining_percent, Some(45));
-        assert_eq!(codex_p.severity_label_ko, None);
+        assert_eq!(codex_p.severity_label, None);
         assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52"));
 
         assert_eq!(meters[2].label, "Gemini");
         assert_eq!(meters[2].windows.len(), 2);
-        assert_eq!(meters[2].windows[0].window_label_ko, "주간 남음");
+        assert_eq!(meters[2].windows[0].window_label, "주간 남음");
         assert_eq!(meters[2].windows[0].remaining_percent, Some(21));
-        assert_eq!(
-            meters[2].windows[0].severity_label_ko.as_deref(),
-            Some("적음")
-        );
+        assert_eq!(meters[2].windows[0].severity_label.as_deref(), Some("적음"));
         assert_eq!(
             meters[2].windows[0].resets_at_short.as_deref(),
             Some("12/3 00:00")
         );
         assert!(meters[2].windows[0].is_warning);
-        assert_eq!(meters[2].windows[1].window_label_ko, "5시간 남음");
+        assert_eq!(meters[2].windows[1].window_label, "5시간 남음");
         assert_eq!(meters[2].windows[1].remaining_percent, Some(74));
         assert_eq!(
             meters[2].windows[1].resets_at_short.as_deref(),
             Some("11/30 13:30")
         );
-        assert_eq!(meters[2].windows[1].severity_label_ko, None);
+        assert_eq!(meters[2].windows[1].severity_label, None);
 
         let gemini_p = meters[2].primary_window.as_ref().expect("gemini primary");
         assert_eq!(gemini_p.remaining_percent, Some(21));
@@ -4772,14 +5124,17 @@ mod tests {
         let meters = state.status_bar_meters();
         assert_eq!(meters.len(), 2);
         assert_eq!(meters[0].account_key, "default:agy");
-        assert_eq!(meters[0].status_label_ko.as_deref(), Some("수동 새로고침"));
+        assert_eq!(meters[0].status_label.as_deref(), Some("수동 새로고침"));
         assert_eq!(meters[1].account_key, "default:codex");
-        assert_eq!(
-            meters[1].status_label_ko.as_deref(),
-            Some("주간 한도 미확인")
-        );
+        assert_eq!(meters[1].status_label.as_deref(), Some("주간 한도 미확인"));
 
-        let empty_detail = account_quota_detail_with_mode(&[], true, true, 0);
+        let empty_detail = account_quota_detail_with_mode(
+            &[],
+            true,
+            true,
+            0,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert_eq!(
             empty_detail,
             "자동 조회 안 함 · 새로고침을 눌러 사용량 확인"
@@ -4797,7 +5152,13 @@ mod tests {
             label: "5h".to_string(),
             stale: false,
         };
-        let with_win_detail = account_quota_detail_with_mode(&[&sample_win], true, true, 0);
+        let with_win_detail = account_quota_detail_with_mode(
+            &[&sample_win],
+            true,
+            true,
+            0,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         assert!(with_win_detail.contains("80% 남음"));
         assert!(with_win_detail.contains("수동 새로고침 전용"));
     }
@@ -5378,21 +5739,57 @@ exit 1
         let claude_items = vec![&cl1];
 
         assert_eq!(
-            validate_account_alias("   ", Some(&cx2), &codex_items),
+            validate_account_alias(
+                "   ",
+                Some(&cx2),
+                &codex_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             Ok((None, "계정 2".to_string()))
         );
         assert_eq!(
-            validate_account_alias("  아침   작업  ", Some(&cx2), &codex_items),
+            validate_account_alias(
+                "  아침   작업  ",
+                Some(&cx2),
+                &codex_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             Ok((Some("아침 작업".to_string()), "아침 작업".to_string()))
         );
-        assert!(validate_account_alias("노을", Some(&cx2), &codex_items).is_err());
-        assert!(validate_account_alias("계정 1", Some(&cx2), &codex_items).is_err());
         assert!(
-            validate_account_alias("가나다라마바사아자차카타파하호", Some(&cx2), &codex_items)
-                .is_err()
+            validate_account_alias(
+                "노을",
+                Some(&cx2),
+                &codex_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_err()
+        );
+        assert!(
+            validate_account_alias(
+                "계정 1",
+                Some(&cx2),
+                &codex_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_err()
+        );
+        assert!(
+            validate_account_alias(
+                "가나다라마바사아자차카타파하호",
+                Some(&cx2),
+                &codex_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_err()
         );
         assert_eq!(
-            validate_account_alias("노을", Some(&cl1), &claude_items),
+            validate_account_alias(
+                "노을",
+                Some(&cl1),
+                &claude_items,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             Ok((Some("노을".to_string()), "노을".to_string()))
         );
         assert_eq!(effective_account_display_name(&cx1, &codex_items), "노을");
@@ -5410,30 +5807,62 @@ exit 1
         );
         expired.account.display_alias = Some("노을".to_string());
         expired.status.failure_class = Some("cli_auth_expired".to_string());
-        let g1 =
-            classify_account_recovery(&expired, "Claude", &[&expired], false, false, 1).unwrap();
+        let g1 = classify_account_recovery(
+            &expired,
+            "Claude",
+            &[&expired],
+            false,
+            false,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .unwrap();
         assert_eq!(g1.kind, ProviderAccountRecoveryKind::LoginExpired);
         assert!(g1.allow_cli_relogin);
         assert!(g1.title.contains("노을"));
 
         let mut transient = mk_acct("cl-1", "claude", "계정 1", AccountAuthState::Ready, true);
         transient.status.failure_class = Some("auth_check_delayed".to_string());
-        let g2 = classify_account_recovery(&transient, "Claude", &[&transient], false, false, 1)
-            .unwrap();
+        let g2 = classify_account_recovery(
+            &transient,
+            "Claude",
+            &[&transient],
+            false,
+            false,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .unwrap();
         assert_eq!(g2.kind, ProviderAccountRecoveryKind::Transient);
         assert!(!g2.allow_cli_relogin);
 
         let mut mismatch = mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true);
         mismatch.status.failure_class = Some("account_org_mismatch".to_string());
-        let g3 =
-            classify_account_recovery(&mismatch, "Codex", &[&mismatch], false, false, 1).unwrap();
+        let g3 = classify_account_recovery(
+            &mismatch,
+            "Codex",
+            &[&mismatch],
+            false,
+            false,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .unwrap();
         assert_eq!(g3.kind, ProviderAccountRecoveryKind::AccountMismatch);
         assert!(!g3.allow_cli_relogin);
 
         let mut unsupported = mk_acct("ag-2", "agy", "계정 2", AccountAuthState::Ready, true);
         unsupported.status.verification_state = Some(AccountVerificationState::Unsupported);
-        let g4 = classify_account_recovery(&unsupported, "AGY", &[&unsupported], false, false, 1)
-            .unwrap();
+        let g4 = classify_account_recovery(
+            &unsupported,
+            "AGY",
+            &[&unsupported],
+            false,
+            false,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .unwrap();
         assert_eq!(g4.kind, ProviderAccountRecoveryKind::Unsupported);
         assert!(!g4.allow_cli_relogin);
     }
@@ -5497,9 +5926,16 @@ exit 1
             true,
         );
 
-        let g_on =
-            classify_account_recovery(&billing, "Fourth CLI", &[&billing, &usable], false, true, 1)
-                .expect("billing guide on");
+        let g_on = classify_account_recovery(
+            &billing,
+            "Fourth CLI",
+            &[&billing, &usable],
+            false,
+            true,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .expect("billing guide on");
         assert_eq!(g_on.kind, ProviderAccountRecoveryKind::BillingInactive);
         assert!(g_on.detail.contains("남은 계정으로 실행"));
         assert!(!g_on.allow_cli_relogin);
@@ -5511,12 +5947,21 @@ exit 1
             false,
             false,
             1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         )
         .expect("billing guide off");
         assert!(g_off.detail.contains("직접 선택하세요"));
 
-        let g_zero = classify_account_recovery(&billing, "Fourth CLI", &[&billing], false, true, 0)
-            .expect("billing guide zero");
+        let g_zero = classify_account_recovery(
+            &billing,
+            "Fourth CLI",
+            &[&billing],
+            false,
+            true,
+            0,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .expect("billing guide zero");
         assert!(g_zero.detail.contains("사용 가능한 계정 없음"));
         assert!(!g_zero.detail.contains("남은 계정으로 실행"));
 
@@ -5528,9 +5973,16 @@ exit 1
             true,
         );
         limited.status.failure_class = Some("subscription_limit_exhausted".to_string());
-        let lim_on =
-            classify_account_recovery(&limited, "Fourth CLI", &[&limited, &usable], false, true, 1)
-                .expect("limit guide on");
+        let lim_on = classify_account_recovery(
+            &limited,
+            "Fourth CLI",
+            &[&limited, &usable],
+            false,
+            true,
+            1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .expect("limit guide on");
         assert!(lim_on.detail.contains("남은 계정으로 자동 전환됩니다"));
         let lim_off = classify_account_recovery(
             &limited,
@@ -5539,6 +5991,7 @@ exit 1
             false,
             false,
             1,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
         )
         .expect("limit guide off");
         assert!(
@@ -5546,9 +5999,16 @@ exit 1
                 .detail
                 .contains("다른 계정으로 자동 전환하지 않습니다")
         );
-        let lim_zero =
-            classify_account_recovery(&limited, "Fourth CLI", &[&limited], false, true, 0)
-                .expect("limit guide zero");
+        let lim_zero = classify_account_recovery(
+            &limited,
+            "Fourth CLI",
+            &[&limited],
+            false,
+            true,
+            0,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .expect("limit guide zero");
         assert!(
             lim_zero
                 .detail

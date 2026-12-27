@@ -13,8 +13,8 @@ use serde_json::json;
 use tokio::runtime::Runtime;
 
 use crate::factory_incidents_pane::{
-    FACTORY_WORKER_DETACHED_KO, FactoryIncidentsPane, FactoryIncidentsTab,
-    factory_control_success_ko, factory_worker_status_line_ko,
+    FACTORY_WORKER_DETACHED_KO, FactoryIncidentsPane, FactoryIncidentsTab, factory_control_success,
+    factory_worker_status_line,
 };
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
 use crate::ui_components::factory_stop::FactoryStopControl;
@@ -92,14 +92,24 @@ fn protocol_checks(failures: &mut Vec<String>) {
     if detached.worker.as_ref() != Some(&expected) {
         failures.push(format!("worker field not parsed: {:?}", detached.worker));
     }
-    if factory_worker_status_line_ko(detached.worker.as_ref()) != Some(FACTORY_WORKER_DETACHED_KO) {
+    if factory_worker_status_line(
+        detached.worker.as_ref(),
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+    ) != Some(FACTORY_WORKER_DETACHED_KO)
+    {
         failures.push("detached worker did not map to the not-attached line".to_string());
     }
 
     let legacy: FactoryProjectState =
         serde_json::from_value(json!({ "projectId": "p1", "items": [] }))
             .expect("parse factory state without worker");
-    if legacy.worker.is_some() || factory_worker_status_line_ko(legacy.worker.as_ref()).is_some() {
+    if legacy.worker.is_some()
+        || factory_worker_status_line(
+            legacy.worker.as_ref(),
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        )
+        .is_some()
+    {
         failures.push("missing worker field must not show the not-attached line".to_string());
     }
 
@@ -107,7 +117,12 @@ fn protocol_checks(failures: &mut Vec<String>) {
         attached: true,
         reason: String::new(),
     };
-    if factory_worker_status_line_ko(Some(&attached)).is_some() {
+    if factory_worker_status_line(
+        Some(&attached),
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+    )
+    .is_some()
+    {
         failures.push("attached worker must not show the not-attached line".to_string());
     }
 }
@@ -129,7 +144,7 @@ fn layout_checks(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) 
         .expect("factory response");
         pane.update(cx, |p, _| p.seed_fixtures(Some(state), None, "", None));
         assert_eq!(
-            pane.read(cx).spend_today_summary_ko().as_deref(),
+            pane.read(cx).spend_today_summary().as_deref(),
             Some("오늘 사용 · 비용 미확인")
         );
         assert_eq!(pane.read(cx).spend_today_usd(), None);
@@ -317,7 +332,11 @@ fn control_message_checks(failures: &mut Vec<String>) {
     for (action, body, expected) in cases {
         let record: FactoryLoopRecord =
             serde_json::from_value(body).expect("parse factory control response");
-        let message = factory_control_success_ko(action, &record);
+        let message = factory_control_success(
+            action,
+            &record,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
         if message != expected {
             failures.push(format!(
                 "{action} control message {message:?} != {expected:?}"

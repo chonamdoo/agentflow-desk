@@ -162,7 +162,12 @@ fn review_outcomes(fx: &mut FixtureCx) -> GalleryView {
             "gallery-review-outcomes",
             &scroll,
             theme,
-            crate::review_outcomes::review_stats(palette, &stats, &rows),
+            crate::review_outcomes::review_stats(
+                palette,
+                &stats,
+                &rows,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ),
         )
     })
 }

@@ -4,12 +4,14 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, StatusBarQuotaWindow,
 };
 use crate::theme::{ThemePalette, border, component_size, dim, radius, space, type_scale};
+use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     build_room_hint_tooltip, format_provider_display_name, quota_is_exhausted,
-    quota_meter_color_hex, quota_period_name, render_quota_meter, render_row_between,
-    render_secondary_button, render_wrap_row_between_fit, usage_ring,
+    quota_meter_color_hex, quota_period_label, quota_period_name, render_quota_meter,
+    render_row_between, render_secondary_button, render_wrap_row_between_fit, usage_ring,
 };
 use desk_protocol::ProviderAccountAuthMode;
+use desk_ui_kit::lang_format;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 use std::collections::HashMap;
 
@@ -197,33 +199,41 @@ fn percentage(value: Option<u8>) -> String {
     value.map_or_else(|| "—".to_owned(), |p| format!("{p}%"))
 }
 
+pub(super) fn window_period(window: &StatusBarQuotaWindow) -> &str {
+    window
+        .window_label
+        .trim_end_matches(" 남음")
+        .trim_end_matches(" left")
+}
+
 pub(super) fn compact_meter(
     index: usize,
     meter: &StatusBarQuotaMeter,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> impl IntoElement {
     let amount = percentage(meter.remaining_percent);
     let note = meter
         .primary_window
         .as_ref()
         .map(|w| {
-            let period = w.window_label_ko.trim_end_matches(" 남음");
+            let period = window_period(w);
             let mut parts = vec![if w.remaining_percent.is_some() {
-                format!("{period} {amount} 남음")
+                lang_format!(lang, "{period} {amount} 남음", "{period} {amount} left")
             } else {
                 format!("{period} {amount}")
             }];
-            if let Some(reset) = w.resets_countdown_ko.as_deref() {
+            if let Some(reset) = w.resets_countdown.as_deref() {
                 parts.push(reset.to_string());
             } else if let Some(reset) = w.resets_at_short.as_deref() {
-                parts.push(format!("{reset} 초기화"));
+                parts.push(lang_format!(lang, "{reset} 초기화", "Resets {reset}"));
             }
-            if let Some(measured) = w.measured_at_ko.as_deref() {
+            if let Some(measured) = w.measured_at.as_deref() {
                 parts.push(measured.to_string());
             }
             parts.join(" · ")
         })
-        .or_else(|| meter.status_label_ko.clone())
+        .or_else(|| meter.status_label.clone())
         .unwrap_or_default();
     div()
         .id(("status-quota-meter", index))
@@ -252,11 +262,12 @@ fn account_view(
     account: &StatusBarQuotaMeter,
     refresh_button: Option<gpui::AnyElement>,
     palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
 ) -> Div {
     let badge = if service.active.as_ref() == Some(&account.account_key) {
-        Some("사용 중")
+        Some(lang.text("사용 중", "In use"))
     } else if service.default.as_ref() == Some(&account.account_key) {
-        Some("기본")
+        Some(lang.text("기본", "Default"))
     } else {
         None
     };
@@ -280,7 +291,7 @@ fn account_view(
                     .child(text),
             )
         })
-        .when_some(account.status_label_ko.clone(), |d, label| {
+        .when_some(account.status_label.clone(), |d, label| {
             d.child(
                 div()
                     .text_size(px(type_scale::XS2))
@@ -309,17 +320,17 @@ fn account_view(
         .gap_x(px(space::S4U))
         .gap_y(px(space::S2U));
     for window in &account.windows {
-        let period = quota_period_name(&window.window_id).1;
+        let period = quota_period_label(&window.window_id, lang);
         let value = window
             .remaining_percent
-            .map(|v| format!("{v}% 남음"))
-            .unwrap_or_else(|| "미제공".into());
+            .map(|v| lang_format!(lang, "{v}% 남음", "{v}% left"))
+            .unwrap_or_else(|| lang.text("미제공", "Not provided").into());
         let color = quota_meter_color_hex(window.remaining_percent, window.is_limited, palette);
-        let reset_text = window.resets_countdown_ko.clone().or_else(|| {
+        let reset_text = window.resets_countdown.clone().or_else(|| {
             window
                 .resets_at_short
                 .as_ref()
-                .map(|r| format!("{r} 초기화"))
+                .map(|r| lang_format!(lang, "{r} 초기화", "Resets {r}"))
         });
         limits = limits.child(
             div()
@@ -331,19 +342,19 @@ fn account_view(
                 .gap(px(space::S1U))
                 .child(
                     render_wrap_row_between_fit()
-                        .child(format!("{period} 한도"))
+                        .child(lang_format!(lang, "{period} 한도", "{period} limit"))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(value)),
                 )
                 .when_some(window.remaining_percent, |d, p| {
                     d.child(render_quota_meter(p, color, palette).h(px(space::legacy::PX5)))
                 })
-                .when_some(window.severity_label_ko.clone(), |d, note| {
+                .when_some(window.severity_label.clone(), |d, note| {
                     d.child(div().text_color(rgb(color)).child(note))
                 })
                 .when_some(reset_text, |d, reset| {
                     d.child(div().text_color(rgb(palette.fg3)).child(reset))
                 })
-                .when_some(window.measured_at_ko.clone(), |d, measured| {
+                .when_some(window.measured_at.clone(), |d, measured| {
                     d.child(div().text_color(rgb(palette.fg4)).child(measured))
                 }),
         );
@@ -351,18 +362,21 @@ fn account_view(
     block.when(!account.windows.is_empty(), |d| d.child(limits))
 }
 
-fn summary_account(services: &[Service]) -> Option<(&StatusBarQuotaMeter, &'static str)> {
+fn summary_account(
+    services: &[Service],
+    lang: NaraDisplayLang,
+) -> Option<(&StatusBarQuotaMeter, &'static str)> {
     services
         .iter()
         .flat_map(|service| {
             service.accounts.iter().map(move |meter| {
                 let key = Some(meter.account_key.as_str());
                 let (priority, description) = if service.active.as_deref() == key {
-                    (0, "현재 대화에서 사용 중")
+                    (0, lang.text("현재 대화에서 사용 중", "In use in this chat"))
                 } else if service.default.as_deref() == key {
-                    (1, "기본 계정")
+                    (1, lang.text("기본 계정", "Default account"))
                 } else {
-                    (2, "구독 계정")
+                    (2, lang.text("구독 계정", "Subscription account"))
                 };
                 (priority, meter, description)
             })
@@ -412,6 +426,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let button = |id, title| crate::ui_components::render_settings_button(id, title, palette);
         let row = |title, hint: String| {
             crate::ui_components::render_settings_detail_row(title, hint, palette)
@@ -423,14 +438,20 @@ impl DeskApp {
             .flex()
             .items_center()
             .gap(px(space::S1U))
-            .child("계정 관리");
+            .child(lang.text("계정 관리", "Manage accounts"));
         let title = if state.account_feedback_visible() {
             title.into_any_element()
         } else {
             let (icon, hint) = if details {
-                (crate::icons::IconName::ChevronDown, "계정 목록 접기")
+                (
+                    crate::icons::IconName::ChevronDown,
+                    lang.text("계정 목록 접기", "Collapse account list"),
+                )
             } else {
-                (crate::icons::IconName::ChevronRight, "계정 목록 펼치기")
+                (
+                    crate::icons::IconName::ChevronRight,
+                    lang.text("계정 목록 펼치기", "Expand account list"),
+                )
             };
             title
                 .id("account-list-toggle")
@@ -463,41 +484,60 @@ impl DeskApp {
             .flex_col()
             .w_full()
             .child(
-                row("이미지와 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
-                    button("settings-image-model", "모델 설정").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.choose_settings_page(
-                                super::SettingsPage::Native(
-                                    crate::settings_pane::SettingsTab::Media,
-                                ),
-                                cx,
-                            )
-                        },
-                    )),
+                row(
+                    lang.text("이미지와 보조 모델", "Image and utility models"),
+                    lang.text(
+                        "생성 및 요약에 사용할 모델",
+                        "Models used for images and summaries",
+                    )
+                    .into(),
+                )
+                .child(
+                    button(
+                        "settings-image-model",
+                        lang.text("모델 설정", "Model settings"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choose_settings_page(
+                            super::SettingsPage::Native(crate::settings_pane::SettingsTab::Media),
+                            cx,
+                        )
+                    })),
                 ),
             )
             .child(
                 crate::ui_components::render_settings_detail_with_title(
                     title,
-                    format!("계정 {}개 · 수동 선택, 별칭과 사용량", state.accounts.len()),
+                    lang_format!(
+                        lang,
+                        "계정 {}개 · 수동 선택, 별칭과 사용량",
+                        "{} accounts · manual choice, aliases, and usage",
+                        state.accounts.len()
+                    ),
                     palette,
                 )
                 .child(
                     render_wrap_row_between_fit()
                         .justify_end()
-                        .child(button("account-usage", "내 사용량").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.switch_session_submode(CenterMode::Reports, window, cx);
-                            },
-                        )))
+                        .child(
+                            button("account-usage", lang.text("내 사용량", "My usage")).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Reports, window, cx);
+                                }),
+                            ),
+                        )
                         .when(!details, |d| {
-                            d.child(button("settings-add-account-btn", "+ 계정 추가").on_click(
-                                move |_, _, _| {
+                            d.child(
+                                button(
+                                    "settings-add-account-btn",
+                                    lang.text("+ 계정 추가", "+ Add account"),
+                                )
+                                .on_click(move |_, _, _| {
                                     let _ = tx.try_send(
                                         crate::backend::BackendMsg::OpenAddAccountModal(generation),
                                     );
-                                },
-                            ))
+                                }),
+                            )
                         }),
                 ),
             )
@@ -508,6 +548,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let lang = self.display_lang;
         let state = &self.provider_accounts_state;
         if state.is_b_off {
             return None;
@@ -539,7 +580,8 @@ impl DeskApp {
             .focus(|s| s.bg(rgb(palette.s3)))
             .hover(|style| style.bg(rgb(palette.s2)))
             .tooltip(build_room_hint_tooltip(
-                "전체 구독 보기".to_string(),
+                lang.text("전체 구독 보기", "View all subscriptions")
+                    .to_string(),
                 palette,
             ))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -602,26 +644,29 @@ impl DeskApp {
                 .flex()
                 .flex_shrink_0()
                 .flex_col()
-                .when_some(summary_account(&services), |d, (meter, description)| {
-                    d.child(
-                        crate::ui_components::render_settings_detail_row(
-                            meter.label.clone(),
-                            description,
-                            palette,
+                .when_some(
+                    summary_account(&services, lang),
+                    |d, (meter, description)| {
+                        d.child(
+                            crate::ui_components::render_settings_detail_row(
+                                meter.label.clone(),
+                                description,
+                                palette,
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(radius::SM))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(lang.text("구독", "Subscriptions")),
+                            ),
                         )
-                        .child(
-                            div()
-                                .rounded(px(radius::SM))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .px(px(space::S2U))
-                                .py(px(space::S1U))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.text_secondary))
-                                .child("구독"),
-                        ),
-                    )
-                })
+                    },
+                )
                 .child(
                     div()
                         .flex()
@@ -640,6 +685,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> SubscriptionFooter {
+        let lang = self.display_lang;
         self.subscription_focus
             .rail
             .retain(|key, _| !key.selected(groups, visible).is_empty());
@@ -648,7 +694,7 @@ impl DeskApp {
             return SubscriptionFooter::Inline(
                 crate::ui_components::render_settings_button(
                     "subscription-empty-usage",
-                    "내 사용량",
+                    lang.text("내 사용량", "My usage"),
                     palette,
                 )
                 .px(px(space::S1U))
@@ -713,20 +759,35 @@ impl DeskApp {
             let percent = current.and_then(|w| w.remaining_percent);
             let rest = current
                 .filter(|w| w.is_limited && percent.is_none())
-                .map(|w| format!("{} 한도 도달", quota_period_name(&w.window_id).1))
+                .map(|w| {
+                    lang_format!(
+                        lang,
+                        "{} 한도 도달",
+                        "{} limit reached",
+                        quota_period_label(&w.window_id, lang)
+                    )
+                })
                 .or_else(|| {
-                    current
-                        .zip(percent)
-                        .map(|(w, p)| format!("{} {}% 남음", quota_period_name(&w.window_id).1, p))
+                    current.zip(percent).map(|(w, p)| {
+                        lang_format!(
+                            lang,
+                            "{} {}% 남음",
+                            "{} {}% left",
+                            quota_period_label(&w.window_id, lang),
+                            p
+                        )
+                    })
                 })
                 .unwrap_or_else(|| {
                     meter
-                        .status_label_ko
+                        .status_label
                         .clone()
-                        .unwrap_or_else(|| "한도 미제공".into())
+                        .unwrap_or_else(|| lang.text("한도 미제공", "Limit not provided").into())
                 });
-            let label = format!(
+            let label = lang_format!(
+                lang,
                 "{} · {rest} · 구독 계정 {}개",
+                "{} · {rest} · {} subscription accounts",
                 meter.label,
                 group.accounts.len()
             );
@@ -748,9 +809,16 @@ impl DeskApp {
         if groups.len() > visible {
             let n = groups.len() - visible;
             row = row.child(
-                button(Selection::Overflow, format!("다른 구독 서비스 {n}개 보기"))
-                    .text_size(px(type_scale::UI))
-                    .child(format!("+{n}")),
+                button(
+                    Selection::Overflow,
+                    lang_format!(
+                        lang,
+                        "다른 구독 서비스 {n}개 보기",
+                        "View {n} more subscription services"
+                    ),
+                )
+                .text_size(px(type_scale::UI))
+                .child(format!("+{n}")),
             );
         }
         SubscriptionFooter::Services(div().child(row).flex_shrink_0())
@@ -764,6 +832,7 @@ impl DeskApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let lang = self.display_lang;
         let all = self.open_subscription == Some(Selection::All);
         let anchor = self.subscription_anchor.get().filter(|_| all);
         let (top, bottom, height) = popup_position(
@@ -788,8 +857,10 @@ impl DeskApp {
                         .flex_shrink_0()
                         .py(px(space::S2U))
                         .text_color(rgb(palette.fg3))
-                        .child(format!(
+                        .child(lang_format!(
+                            lang,
                             "{} · 구독 계정 {}개",
+                            "{} · {} subscription accounts",
                             service.title,
                             service.accounts.len()
                         )),
@@ -812,9 +883,9 @@ impl DeskApp {
                     render_secondary_button(
                         button_id,
                         if probing {
-                            "새로고침 중"
+                            lang.text("새로고침 중", "Refreshing")
                         } else {
-                            "새로고침"
+                            lang.text("새로고침", "Refresh")
                         },
                         palette,
                     )
@@ -836,7 +907,7 @@ impl DeskApp {
                     }))
                     .into_any_element()
                 });
-                details = details.child(account_view(service, m, refresh_button, palette));
+                details = details.child(account_view(service, m, refresh_button, palette, lang));
             }
         }
         let nav = |id: &'static str, label: &'static str, handle: &FocusHandle| {
@@ -920,9 +991,14 @@ impl DeskApp {
                                             if single {
                                                 groups[0].title.clone()
                                             } else if all {
-                                                "구독 서비스별 남은 한도".to_string()
+                                                lang.text(
+                                                    "구독 서비스별 남은 한도",
+                                                    "Limit left by subscription service",
+                                                )
+                                                .to_string()
                                             } else {
-                                                "다른 구독".to_string()
+                                                lang.text("다른 구독", "Other subscriptions")
+                                                    .to_string()
                                             },
                                         ),
                                     )
@@ -930,18 +1006,26 @@ impl DeskApp {
                                         div()
                                             .text_color(rgb(palette.fg3))
                                             .text_size(px(type_scale::legacy::T12))
-                                            .child(format!("구독 계정 {total}개")),
+                                            .child(lang_format!(
+                                                lang,
+                                                "구독 계정 {total}개",
+                                                "{total} subscription accounts"
+                                            )),
                                     ),
                             ),
                     )
                     .child(
-                        render_secondary_button("subscription-close", "닫기", palette)
-                            .track_focus(&self.subscription_focus.close)
-                            .focus(|s| s.border_color(palette.active_border()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dismiss_subscription(window);
-                                cx.notify();
-                            })),
+                        render_secondary_button(
+                            "subscription-close",
+                            lang.text("닫기", "Close"),
+                            palette,
+                        )
+                        .track_focus(&self.subscription_focus.close)
+                        .focus(|s| s.border_color(palette.active_border()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dismiss_subscription(window);
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -961,7 +1045,7 @@ impl DeskApp {
                     .child(
                         nav(
                             "subscription-report",
-                            "전체 사용량 리포트",
+                            lang.text("전체 사용량 리포트", "Full usage report"),
                             &self.subscription_focus.report,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -972,7 +1056,7 @@ impl DeskApp {
                     .child(
                         nav(
                             "subscription-manage",
-                            "계정 관리",
+                            lang.text("계정 관리", "Manage accounts"),
                             &self.subscription_focus.manage,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1005,11 +1089,15 @@ mod tests {
             ..Default::default()
         };
         let mut services = [service("empty"), service("first"), service("second")];
-        assert!(summary_account(&services).is_none());
+        assert!(
+            summary_account(&services, crate::ui_components::nara::NaraDisplayLang::Ko).is_none()
+        );
         services[1].accounts.push(meter("fallback"));
         services[2].accounts = vec![meter("other"), meter("active"), meter("default")];
-        let chosen =
-            |groups: &[Service]| summary_account(groups).map(|(m, d)| (m.account_key.clone(), d));
+        let chosen = |groups: &[Service]| {
+            summary_account(groups, crate::ui_components::nara::NaraDisplayLang::Ko)
+                .map(|(m, d)| (m.account_key.clone(), d))
+        };
         assert_eq!(chosen(&services), Some(("fallback".into(), "구독 계정")));
         services[2].default = Some("default".into());
         assert_eq!(chosen(&services), Some(("default".into(), "기본 계정")));
