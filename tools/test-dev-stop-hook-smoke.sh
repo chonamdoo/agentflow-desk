@@ -58,9 +58,36 @@ const deny = settings?.permissions?.deny;
 if (!Array.isArray(deny) || deny.length === 0) {
   fail(".claude/settings.json permissions.deny must be a non-empty array");
 }
-for (const envRule of ["Read(./.env)", "Read(./.env.*)", "Read(./**/.env)", "Read(./**/.env.*)"]) {
+const requiredEnvRules = [
+  "Read(./.env)",
+  "Read(./.env.*)",
+  "Read(./**/.env)",
+  "Read(./**/.env.*)",
+  "Edit(./.env)",
+  "Edit(./.env.*)",
+  "Edit(./**/.env)",
+  "Edit(./**/.env.*)",
+  "Write(./.env)",
+  "Write(./.env.*)",
+  "Write(./**/.env)",
+  "Write(./**/.env.*)",
+];
+for (const envRule of requiredEnvRules) {
   if (!deny.includes(envRule)) {
     fail(".claude/settings.json permissions.deny missing env secret rule: " + envRule);
+  }
+}
+
+const requiredDestructiveBashRules = [
+  "Bash(git push --force*)",
+  "Bash(git push -f*)",
+  "Bash(git reset --hard*)",
+  "Bash(rm -rf /)",
+  "Bash(rm -rf / *)",
+];
+for (const bashRule of requiredDestructiveBashRules) {
+  if (!deny.includes(bashRule)) {
+    fail(".claude/settings.json permissions.deny missing destructive bash rule: " + bashRule);
   }
 }
 
@@ -87,12 +114,7 @@ const globToRegex = (glob) => {
   return new RegExp(re + "$");
 };
 
-const allowedDestructiveBashDenies = new Set([
-  "Bash(git push --force*)",
-  "Bash(git push -f*)",
-  "Bash(git reset --hard*)",
-  "Bash(rm -rf /*)",
-]);
+const allowedDestructiveBashDenies = new Set(requiredDestructiveBashRules);
 
 for (const rule of deny) {
   if (allowedDestructiveBashDenies.has(String(rule))) {
@@ -285,6 +307,45 @@ fs.writeFileSync(p, JSON.stringify(data, null, 2));
 ' "$REPO_TMP/.claude/settings.json"
 if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
   echo "FAIL: broad Bash(git push*) deny passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.permissions.deny.push("Bash(rm -rf /*)");
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.claude/settings.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: overbroad Bash(rm -rf /*) deny passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.permissions.deny = data.permissions.deny.filter((r) => r !== "Edit(./.env)");
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.claude/settings.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: removing Edit(./.env) deny passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.permissions.deny = data.permissions.deny.filter((r) => r !== "Bash(rm -rf /)");
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.claude/settings.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: removing Bash(rm -rf /) deny passed unexpectedly" >&2
   exit 1
 fi
 cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
