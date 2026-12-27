@@ -6,6 +6,8 @@ import com.agentflow.mobile.core.model.MobileScope
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -181,10 +183,33 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         assertFalse(subSessionClaudeOverride.any { it.name == "root-check" })
         assertFalse(subSessionClaudeOverride.any { it.name == "codex-user-skill" })
 
+        val claudeSessionCodexOverride = runBlocking {
+            owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Session(claudeSessionId), skills = true, provider = "codex").getOrThrow()
+        }
+        assertTrue(claudeSessionCodexOverride.any { it.name == "codex-user-skill" && it.isSkill })
+        assertFalse(claudeSessionCodexOverride.any { it.name == "ops:project-check" })
+        assertFalse(claudeSessionCodexOverride.any { it.name == "root-check" })
+
         val unsupported = runBlocking {
             owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Home, skills = true, provider = "unregistered-provider")
         }
         assertTrue(unsupported.isFailure)
+
+        val unsupportedSession = runBlocking {
+            owner.usage.composerDirectoryItems(owner.host, ComposerDirectoryTarget.Session(subSessionId), skills = true, provider = "unregistered-provider")
+        }
+        assertTrue(unsupportedSession.isFailure)
+
+        val ownerToken = scopedToken(MobileScope.MOBILE_STANDARD)
+        val rawHttp = OkHttpClient()
+        val unsupportedStatus = rawHttp.newCall(
+            Request.Builder()
+                .url("${desks.first().baseUrl.trimEnd('/')}/api/sessions/$subSessionId/commands?provider=unregistered-provider")
+                .header("Authorization", "Bearer $ownerToken")
+                .get()
+                .build(),
+        ).execute().use { it.code }
+        assertEquals(400, unsupportedStatus)
 
         val restricted = Device(scopedToken(MobileScope.MOBILE_STANDARD, projectId), MobileScope.MOBILE_STANDARD.wire)
         val restrictedProject = runBlocking {
@@ -194,7 +219,17 @@ class SlashCommandsParityServerTest : WiringServerCase() {
         assertFalse(restrictedProject.any { it.name == "claude-user-skill" })
         assertFalse(restrictedProject.any { it.name == "home-cmd" })
 
-        val readonly = Device(scopedToken(MobileScope.MOBILE_READONLY, projectId), MobileScope.MOBILE_READONLY.wire)
+        val readonlyToken = scopedToken(MobileScope.MOBILE_READONLY, projectId)
+        val readonlyDirectStatus = rawHttp.newCall(
+            Request.Builder()
+                .url("${desks.first().baseUrl.trimEnd('/')}/api/projects/$projectId/commands?provider=claude")
+                .header("Authorization", "Bearer $readonlyToken")
+                .get()
+                .build(),
+        ).execute().use { it.code }
+        assertEquals(200, readonlyDirectStatus)
+
+        val readonly = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
         val readonlyResult = runBlocking {
             readonly.usage.composerDirectoryItems(readonly.host, ComposerDirectoryTarget.Project(projectId), skills = true, provider = "claude")
         }
