@@ -765,6 +765,11 @@ impl DeskDb {
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 )?;
+                crate::limit_resume::close_project_limit_resumes_on_conn(
+                    tx,
+                    &pid,
+                    crate::limit_resume::LimitResumeReason::Stopped,
+                )?;
                 let payload = json!({ "projectId": pid, "archivedAt": now });
                 let _ = append_event_on_conn(tx, None, "project.archived", &payload)?;
                 let _ = append_event_on_conn(tx, None, "project.removed", &payload)?;

@@ -20,7 +20,7 @@ use af_desk_server::features::af_cli::cli::{
     AfSupervisedSpawn, scope_exec_argv, spawn_af_supervised,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
-use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_attach_config};
+use af_desk_server::server::{RunningServer, spawn_server_with_attach_config};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -235,6 +235,7 @@ fn temp_root(tag: &str) -> PathBuf {
 }
 
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
+const STALL_LIMIT: Duration = Duration::from_secs(10);
 
 fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT_LIMIT;
@@ -248,6 +249,33 @@ async fn wait_until_async(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT_LIMIT;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_until_progress(
+    af: &FakeAf,
+    progress_verb: (&str, &str),
+    what: &str,
+    mut check: impl FnMut() -> bool,
+) {
+    let hard_deadline = Instant::now() + WAIT_LIMIT;
+    let mut last_count = af.calls_of(progress_verb).len();
+    let mut stall_deadline = Instant::now() + STALL_LIMIT;
+    while !check() {
+        let count = af.calls_of(progress_verb).len();
+        if count != last_count {
+            last_count = count;
+            stall_deadline = Instant::now() + STALL_LIMIT;
+        }
+        let now = Instant::now();
+        assert!(
+            now < stall_deadline,
+            "stalled waiting for {what} (no af {} {} activity for {STALL_LIMIT:?}, count={last_count})",
+            progress_verb.0,
+            progress_verb.1
+        );
+        assert!(now < hard_deadline, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -281,7 +309,7 @@ impl ServerFixture {
             json!({ "schema": 1, "af": { "path": af.bin.display().to_string() } }).to_string(),
         )
         .expect("write tools.lock.json");
-        let server = spawn_server(
+        let server = spawn_server_with_attach_config(
             Config {
                 port: 0,
                 host: "127.0.0.1".to_string(),
@@ -301,6 +329,7 @@ impl ServerFixture {
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },
+            None,
             None,
         )
         .await
@@ -2044,13 +2073,18 @@ async fn attach_delegation_done_only_via_attach() {
         .expect("run id")
         .to_string();
 
-    wait_until_async("t6 with attach loop reaches DONE_VERIFIED", || {
-        fx_on
-            .open_db()
-            .get_af_delegation(&del_on)
-            .map(|r| r.status == "DONE_VERIFIED")
-            .unwrap_or(false)
-    })
+    wait_until_progress(
+        &fx_on.af,
+        ("scope", "exec"),
+        "t6 with attach loop reaches DONE_VERIFIED",
+        || {
+            fx_on
+                .open_db()
+                .get_af_delegation(&del_on)
+                .map(|r| r.status == "DONE_VERIFIED")
+                .unwrap_or(false)
+        },
+    )
     .await;
     assert_eq!(fx_on.af.board_run(&run_on)["turns"], 2);
     assert_eq!(fx_on.af.calls_of(("scope", "exec")).len(), 2);
@@ -2071,9 +2105,12 @@ async fn attach_delegation_done_only_via_attach() {
         .expect("run id")
         .to_string();
 
-    wait_until_async("t6 twin poller runs at least twice", || {
-        fx_off.af.calls_of(("status", "")).len() >= 2
-    })
+    wait_until_progress(
+        &fx_off.af,
+        ("status", ""),
+        "t6 twin poller runs at least twice",
+        || fx_off.af.calls_of(("status", "")).len() >= 2,
+    )
     .await;
     assert_eq!(fx_off.af.board_run(&run_off)["turns"], 0);
     assert!(fx_off.af.calls_of(("scope", "exec")).is_empty());
@@ -3002,16 +3039,21 @@ async fn attach_host_preset_resolves_bot_autonomy_into_af_start_exec_args() {
 
     let attach = fx.server().af_attach().expect("attach supervisor");
     attach.notify_start(None, None);
-    wait_until_async("both owner-configured bot delegations finish", || {
-        let db = fx.open_db();
-        db.get_af_delegation(&claude_del_id)
-            .map(|r| r.status == "DONE_VERIFIED")
-            .unwrap_or(false)
-            && db
-                .get_af_delegation(&codex_del_id)
+    wait_until_progress(
+        &fx.af,
+        ("scope", "exec"),
+        "both owner-configured bot delegations finish",
+        || {
+            let db = fx.open_db();
+            db.get_af_delegation(&claude_del_id)
                 .map(|r| r.status == "DONE_VERIFIED")
                 .unwrap_or(false)
-    })
+                && db
+                    .get_af_delegation(&codex_del_id)
+                    .map(|r| r.status == "DONE_VERIFIED")
+                    .unwrap_or(false)
+        },
+    )
     .await;
     assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 2);
     fx.shutdown_server().await;

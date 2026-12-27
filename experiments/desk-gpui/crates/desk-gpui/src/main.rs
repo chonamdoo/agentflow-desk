@@ -2792,6 +2792,7 @@ pub struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     provider_registry: desk_protocol::ProviderRegistry,
+    live_todo_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     live_subagent_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>>,
     refreshing_usage: bool,
@@ -2987,6 +2988,10 @@ pub struct DeskApp {
 pub(crate) struct QaPaneObservation {
     pub(crate) selected_request_id: Option<String>,
     pub(crate) selected_commit_sha: Option<String>,
+    pub(crate) selected_request_node_online: Option<bool>,
+    pub(crate) node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) effective_node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) has_qa_verifier_bot: bool,
     pub(crate) rendered_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
     pub(crate) artifact_preview_summary: Option<String>,
     pub(crate) error_message: Option<String>,
@@ -3822,6 +3827,13 @@ impl DeskApp {
         QaPaneObservation {
             selected_request_id: pane.selected_request_id.clone(),
             selected_commit_sha: selected_req.map(|req| req.commit_sha.clone()),
+            selected_request_node_online: selected_req.map(|req| req.node_online),
+            node_status: pane.node_status,
+            effective_node_status: crate::features::qa::state::effective_qa_node_status(
+                pane.node_status,
+                pane.active_request(),
+            ),
+            has_qa_verifier_bot: pane.has_qa_verifier_bot,
             rendered_bounds: pane.rendered_bounds_snapshot(),
             artifact_preview_summary: pane.artifact_preview_summary(),
             error_message: pane.error_message.clone(),
@@ -6179,6 +6191,7 @@ impl DeskApp {
             picker_catalog_loaded: false,
             settings_providers: serde_json::Value::Null,
             provider_registry: Default::default(),
+            live_todo_support: HashMap::new(),
             live_subagent_support: HashMap::new(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
@@ -9424,6 +9437,13 @@ impl DeskApp {
         });
         self.bots_pane
             .update(cx, |pane, cx| pane.set_english(english, cx));
+        if self.swarm_batches_state.set_display_lang(if english {
+            crate::ui_components::nara::NaraDisplayLang::En
+        } else {
+            crate::ui_components::nara::NaraDisplayLang::Ko
+        }) {
+            cx.notify();
+        }
     }
 
     fn optimistically_remove_bot_approval(&mut self, card_id: &str, cx: &mut Context<Self>) {
@@ -10009,9 +10029,19 @@ impl DeskApp {
             self.status_bar_last_session_usage_fetch = None;
             self.active_session_usage_sync.clear();
             self.bots_last_usage_fetch = None;
+            self.live_todo_support.clear();
             self.live_subagent_support.clear();
+            self.hydration.qa_dirty = true;
+            self.qa_pane.update(cx, |pane, cx| {
+                pane.set_nodes_error(cx);
+                pane.set_has_qa_verifier_bot(false, cx);
+            });
             self.thread_pane.update(cx, |pane, cx| {
                 pane.reset_subagents();
+                pane.set_live_stream_support(
+                    desk_protocol::LiveStreamSupport::Unknown,
+                    desk_protocol::LiveStreamSupport::Unknown,
+                );
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -10856,11 +10886,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::QaNodesLoaded(res) => {
-                if let Ok(resp) = res {
-                    self.qa_pane.update(cx, |pane, cx| {
-                        pane.set_nodes(resp, cx);
-                    });
-                }
+                self.qa_pane.update(cx, |pane, cx| match res {
+                    Ok(resp) => pane.set_nodes(resp, cx),
+                    Err(_) => pane.set_nodes_error(cx),
+                });
             }
             BackendMsg::ResumableSessionsLoaded(sessions) => {
                 self.resumable_sessions = sessions;
@@ -12696,6 +12725,7 @@ impl DeskApp {
                             &self.project_autonomies,
                             self.default_autonomy,
                         );
+                        let todo_support = self.live_todo_support_for(&payload_provider);
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
@@ -12728,6 +12758,7 @@ impl DeskApp {
                                 }
                                 pane.session_id = Some(session_id.clone());
                                 pane.set_session_provider(Some(payload_provider.clone()));
+                                pane.set_live_stream_support(todo_support, subagent_support);
                                 pane.set_session_autonomy(resolved_autonomy);
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
@@ -14557,6 +14588,14 @@ impl DeskApp {
                     .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
                     .collect();
                 let mention_candidates: Vec<_> = views.iter().map(bot_mention_candidate).collect();
+                let has_qa_verifier_bot = views.iter().any(|bot| {
+                    bot.slug
+                        .trim()
+                        .eq_ignore_ascii_case(add_bot_modal::QA_VERIFIER_SLUG)
+                });
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.set_has_qa_verifier_bot(has_qa_verifier_bot, cx);
+                });
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
@@ -15016,7 +15055,7 @@ impl DeskApp {
                 patch_gen,
                 message,
             } => {
-                let matched = {
+                let (matched, restored_provider) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
                         .lock()
@@ -15025,18 +15064,37 @@ impl DeskApp {
                         .session_providers_slot
                         .lock()
                         .expect("session_providers");
-                    apply_session_model_patch_failed(
+                    let matched = apply_session_model_patch_failed(
                         &self.provider_registry,
                         &mut pending_guard,
                         &self.sessions_meta,
                         &mut providers_guard,
                         &session_id,
                         patch_gen,
-                    )
+                    );
+                    let restored_provider = matched
+                        .then(|| providers_guard.get(&session_id).cloned())
+                        .flatten();
+                    (matched, restored_provider)
                 };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let (todo_support, subagent_support) = match restored_provider.as_deref() {
+                        Some(provider) => (
+                            self.live_todo_support_for(provider),
+                            self.live_subagent_support_for(provider),
+                        ),
+                        None => (
+                            desk_protocol::LiveStreamSupport::Unknown,
+                            desk_protocol::LiveStreamSupport::Unknown,
+                        ),
+                    };
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_live_stream_support(todo_support, subagent_support);
+                        pane.refresh_subagent_support(&session_id, subagent_support);
+                        cx.notify();
+                    });
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
@@ -17855,6 +17913,16 @@ impl DeskApp {
         }
     }
 
+    fn live_todo_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
+        let key = provider.trim();
+        let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
+        self.live_todo_support
+            .get(&canonical.to_ascii_lowercase())
+            .or_else(|| self.live_todo_support.get(&key.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(desk_protocol::LiveStreamSupport::Unknown)
+    }
+
     fn live_subagent_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
         let key = provider.trim();
         let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
@@ -17908,6 +17976,12 @@ impl DeskApp {
         if let Some(snap) = &state.snapshot {
             let registry = snap.provider_registry();
             self.provider_registry = registry.clone();
+            self.live_todo_support = snap
+                .runner
+                .providers
+                .iter()
+                .map(|p| (p.id.to_ascii_lowercase(), p.live_todo_support()))
+                .collect();
             self.live_subagent_support = snap
                 .runner
                 .providers
@@ -19059,9 +19133,23 @@ impl DeskApp {
                 self.sessions_meta.contains_key(sid) || pending_override_sids.contains(sid)
             });
         }
+        let current_thread_sid = self.thread_pane.read(cx).session_id.clone();
+        if let Some(sid) = current_thread_sid.as_deref()
+            && let Some(provider) = session_providers.get(sid)
+        {
+            let todo_support = self.live_todo_support_for(provider);
+            let subagent_support = self.live_subagent_support_for(provider);
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.set_live_stream_support(todo_support, subagent_support);
+                pane.refresh_subagent_support(sid, subagent_support);
+                cx.notify();
+            });
+        }
         if let Some(coord) = self.thread_pane.read(cx).subagent_coordinator() {
             let sid = coord.projection().session_id.clone();
-            if let Some(provider) = session_providers.get(&sid) {
+            if current_thread_sid.as_deref() != Some(sid.as_str())
+                && let Some(provider) = session_providers.get(&sid)
+            {
                 let support = self.live_subagent_support_for(provider);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.refresh_subagent_support(&sid, support);

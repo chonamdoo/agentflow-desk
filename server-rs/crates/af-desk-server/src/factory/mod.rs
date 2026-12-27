@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use af_desk_db::DbError;
 use af_desk_db::factory::{
-    FactoryPassOutcome, FactoryRevertScan, SpotCheckFilingReservation,
+    FactoryPassOutcome, FactoryRevertScan, FactoryTuningPatch, SpotCheckFilingReservation,
     normalize_factory_autonomy_mode,
 };
 use af_desk_db::post_merge_watch::LimitsWriter;
@@ -32,6 +32,7 @@ use af_factory_core::{
 };
 use af_protocol::factory::{
     AUTO_MERGE_UNAVAILABLE_MESSAGE, FactorySpotCheckRequest, KNOWN_FACTORY_LIMIT_KEYS,
+    KNOWN_FACTORY_TUNING_KEYS,
 };
 use bytes::Bytes;
 use chrono::DateTime;
@@ -232,7 +233,7 @@ fn validate_factory_limits_json(
 pub fn validate_factory_settings_write(
     limits: Option<&Value>,
     tuning: Option<&Value>,
-) -> Result<Option<Option<u8>>, (StatusCode, &'static str, String)> {
+) -> Result<FactoryTuningPatch, (StatusCode, &'static str, String)> {
     if let Some(lim) = limits {
         if let Err(err) = validate_factory_limits_json(lim) {
             let status = match err {
@@ -246,10 +247,13 @@ pub fn validate_factory_settings_write(
         }
     }
     let Some(tuning_val) = tuning else {
-        return Ok(None);
+        return Ok(FactoryTuningPatch::default());
     };
     if tuning_val.is_null() {
-        return Ok(Some(None));
+        return Ok(FactoryTuningPatch {
+            spot_check_percent: Some(None),
+            learn_from_reviews: Some(None),
+        });
     }
     let Some(tuning_obj) = tuning_val.as_object() else {
         return Err((
@@ -259,7 +263,7 @@ pub fn validate_factory_settings_write(
         ));
     };
     for key in tuning_obj.keys() {
-        if key != "spotCheckPercent" {
+        if !KNOWN_FACTORY_TUNING_KEYS.contains(&key.as_str()) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -267,18 +271,36 @@ pub fn validate_factory_settings_write(
             ));
         }
     }
-    match tuning_obj.get("spotCheckPercent") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
+    let spot_check_percent = match tuning_obj.get("spotCheckPercent") {
+        None => None,
+        Some(Value::Null) => Some(None),
         Some(value) => match value.as_u64().filter(|n| *n <= 100) {
-            Some(n) => Ok(Some(Some(n as u8))),
-            None => Err((
+            Some(n) => Some(Some(n as u8)),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "tuning.spotCheckPercent must be an integer from 0 to 100 or null".to_string(),
+                ));
+            }
+        },
+    };
+    let learn_from_reviews = match tuning_obj.get("learnFromReviews") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(enabled)) => Some(Some(*enabled)),
+        Some(_) => {
+            return Err((
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
-                "tuning.spotCheckPercent must be an integer from 0 to 100 or null".to_string(),
-            )),
-        },
-    }
+                "tuning.learnFromReviews must be a boolean or null".to_string(),
+            ));
+        }
+    };
+    Ok(FactoryTuningPatch {
+        spot_check_percent,
+        learn_from_reviews,
+    })
 }
 
 fn resolve_effective_limits(
@@ -668,11 +690,10 @@ async fn handle_project_autonomy_put(
     {
         return ctx.err(status, code, &msg);
     }
-    let spot_check_percent =
-        match validate_factory_settings_write(limits.as_ref(), body.get("tuning")) {
-            Ok(percent) => percent,
-            Err((status, code, msg)) => return ctx.err(status, code, &msg),
-        };
+    let tuning_patch = match validate_factory_settings_write(limits.as_ref(), body.get("tuning")) {
+        Ok(patch) => patch,
+        Err((status, code, msg)) => return ctx.err(status, code, &msg),
+    };
     let requires_autonomous_gate = matches!(mode, "software_factory" | "dark_factory");
     if requires_autonomous_gate {
         let flags = match read_global_factory_flags(ctx.data_dir) {
@@ -773,11 +794,11 @@ async fn handle_project_autonomy_put(
         _ => None,
     };
     let res = run_db(ctx.db, move |db| {
-        db.set_project_factory_mode_and_sampling_at(
+        db.set_project_factory_mode_with_tuning_at(
             &project_id,
             mode,
             limits.as_ref(),
-            spot_check_percent,
+            tuning_patch,
             enabled_at_ts,
             limits_writer,
         )

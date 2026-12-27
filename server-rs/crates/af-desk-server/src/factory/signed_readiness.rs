@@ -250,6 +250,12 @@ const MAX_FINDING_LINE_CHARS: usize = 400;
 const MAX_FINDINGS_TOTAL_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LessonFinding {
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewRejectionSummary {
     pub round: u8,
     pub outcome: &'static str,
@@ -257,6 +263,7 @@ pub(super) struct ReviewRejectionSummary {
     pub base_sha: String,
     pub manifest_sha256: String,
     pub findings: Vec<String>,
+    pub lesson_findings: Vec<LessonFinding>,
 }
 
 pub(super) struct Observation {
@@ -995,6 +1002,29 @@ fn extract_redacted_findings(round: &HistoryRound) -> Vec<String> {
     out
 }
 
+fn extract_lesson_findings(round: &HistoryRound) -> Vec<LessonFinding> {
+    let mut out = Vec::new();
+    for slot in 0..round.reviewers.len() {
+        let Ok(Some(attempt)) = current_response_for_slot(round, slot) else {
+            continue;
+        };
+        let Some(findings) = attempt.findings.as_ref() else {
+            continue;
+        };
+        for finding in findings {
+            let safe_msg = sanitize_finding_fragment(&finding.message);
+            if safe_msg.trim().is_empty() {
+                continue;
+            }
+            out.push(LessonFinding {
+                severity: finding.severity.clone(),
+                message: safe_msg,
+            });
+        }
+    }
+    out
+}
+
 struct V2VerifyArgs<'a> {
     policy: &'a Policy,
     project: &'a str,
@@ -1100,6 +1130,7 @@ impl Observation {
             return Err("stale_review_rejection");
         }
         let findings = extract_redacted_findings(last);
+        let lesson_findings = extract_lesson_findings(last);
         if read_bounded(
             &policy_path,
             MAX_POLICY_BYTES,
@@ -1146,6 +1177,7 @@ impl Observation {
             base_sha: last.merge_base.clone(),
             manifest_sha256: last.manifest.clone(),
             findings,
+            lesson_findings,
         }))
     }
 

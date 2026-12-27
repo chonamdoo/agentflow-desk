@@ -904,6 +904,7 @@ impl BotsDb<'_> {
                             continue;
                         }
                         let mut sanitized = obj.clone();
+                        sanitized.retain(|k, _| !k.starts_with("precheck"));
                         sanitized.insert("paused".to_string(), json!(true));
                         crate::write_bots::create_bot_routine_on_tx(
                             tx,
