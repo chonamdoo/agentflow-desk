@@ -147,35 +147,47 @@ impl BotSubagentEdit {
                 .enumerate()
                 .map(|(ix, (spec, raw))| (ix, spec, raw))
                 .collect();
+            let mut assigned: Vec<Option<Value>> = vec![None; sub_agents.len()];
+            for (slot_ix, slot) in sub_agents.iter().enumerate() {
+                if let Some(pos) = remaining
+                    .iter()
+                    .position(|(ix, prev, _)| *ix == slot_ix && prev == slot)
+                {
+                    assigned[slot_ix] = Some(remaining.remove(pos).2);
+                }
+            }
+            for (slot_ix, slot) in sub_agents.iter().enumerate() {
+                if assigned[slot_ix].is_some() {
+                    continue;
+                }
+                if let Some(pos) = remaining.iter().position(|(_, prev, _)| prev == slot) {
+                    assigned[slot_ix] = Some(remaining.remove(pos).2);
+                }
+            }
+            for (slot_ix, slot) in sub_agents.iter().enumerate() {
+                if assigned[slot_ix].is_some() {
+                    continue;
+                }
+                if let Some(pos) = remaining
+                    .iter()
+                    .position(|(_, prev, _)| prev.harness == slot.harness)
+                {
+                    let (_, prev, mut raw_slot) = remaining.remove(pos);
+                    patch_raw_slot(&mut raw_slot, &prev, slot, false);
+                    assigned[slot_ix] = Some(raw_slot);
+                }
+            }
             let patched_slots: Vec<Value> = sub_agents
                 .iter()
                 .enumerate()
                 .map(|(slot_ix, slot)| {
-                    if let Some(pos) = remaining.iter().position(|(_, prev, _)| prev == slot) {
-                        remaining.remove(pos).2
-                    } else if let Some(pos) = remaining
-                        .iter()
-                        .position(|(_, prev, _)| prev.harness == slot.harness)
-                    {
-                        let (_, prev, mut raw_slot) = remaining.remove(pos);
-                        if let Some(map) = raw_slot.as_object_mut() {
-                            patch_opt_field(map, "model", &prev.model, &slot.model);
-                            patch_opt_field(map, "effort", &prev.effort, &slot.effort);
-                            patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
-                            patch_opt_field(map, "role", &prev.role, &slot.role);
-                        }
-                        raw_slot
+                    if let Some(existing) = assigned[slot_ix].take() {
+                        existing
                     } else if same_count
                         && let Some(pos) = remaining.iter().position(|(ix, _, _)| *ix == slot_ix)
                     {
                         let (_, prev, mut raw_slot) = remaining.remove(pos);
-                        if let Some(map) = raw_slot.as_object_mut() {
-                            map.insert("harness".to_string(), json!(slot.harness));
-                            patch_opt_field(map, "model", &prev.model, &slot.model);
-                            patch_opt_field(map, "effort", &prev.effort, &slot.effort);
-                            patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
-                            patch_opt_field(map, "role", &prev.role, &slot.role);
-                        }
+                        patch_raw_slot(&mut raw_slot, &prev, slot, true);
                         raw_slot
                     } else {
                         serde_json::to_value(slot).unwrap_or_else(|_| json!({}))
@@ -197,6 +209,23 @@ impl BotSubagentEdit {
                 .clone()
                 .unwrap_or_else(|| latest.sub_agents.clone()),
         }
+    }
+}
+
+fn patch_raw_slot(
+    raw_slot: &mut Value,
+    prev: &BotSubagentSpec,
+    slot: &BotSubagentSpec,
+    update_harness: bool,
+) {
+    if let Some(map) = raw_slot.as_object_mut() {
+        if update_harness {
+            map.insert("harness".to_string(), json!(slot.harness));
+        }
+        patch_opt_field(map, "model", &prev.model, &slot.model);
+        patch_opt_field(map, "effort", &prev.effort, &slot.effort);
+        patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
+        patch_opt_field(map, "role", &prev.role, &slot.role);
     }
 }
 
@@ -485,5 +514,53 @@ mod tests {
         assert_eq!(patched["subAgents"][0]["harness"], "claude");
         assert_eq!(patched["subAgents"][0]["vendorMeta"], json!({"kept": true}));
         assert!(patched["subAgents"][0].get("effort").is_none());
+    }
+
+    #[test]
+    fn multi_slot_reorder_and_duplicate_harness_keep_exact_match_metadata() {
+        let seen = config(vec![slot("A", None), slot("B", None)]);
+        let edited = config(vec![slot("C", None), slot("A", None)]);
+        let edit = BotSubagentEdit::new(Some(&seen), &seen, edited).expect("room for slots");
+        let raw = json!({
+            "mode": "auto",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "subAgents": [
+                { "harness": "A", "vendorMeta": { "owner": "a" } },
+                { "harness": "B", "vendorMeta": { "owner": "b" } }
+            ]
+        });
+        let patched = edit.apply_to_raw(&raw).expect("no conflict");
+        assert_eq!(patched["subAgents"][0]["harness"], "C");
+        assert_eq!(patched["subAgents"][1]["harness"], "A");
+        assert_eq!(
+            patched["subAgents"][1]["vendorMeta"],
+            json!({ "owner": "a" })
+        );
+
+        let seen_dup = config(vec![slot("codex", None), slot("claude", None)]);
+        let edited_dup = config(vec![slot("claude", None), slot("claude", None)]);
+        let edit_dup =
+            BotSubagentEdit::new(Some(&seen_dup), &seen_dup, edited_dup).expect("room for slots");
+        let raw_dup = json!({
+            "mode": "auto",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "subAgents": [
+                { "harness": "codex", "vendorMeta": { "owner": "codex" } },
+                { "harness": "claude", "vendorMeta": { "owner": "claude" } }
+            ]
+        });
+        let patched_dup = edit_dup.apply_to_raw(&raw_dup).expect("no conflict");
+        assert_eq!(patched_dup["subAgents"][0]["harness"], "claude");
+        assert_eq!(
+            patched_dup["subAgents"][0]["vendorMeta"],
+            json!({ "owner": "codex" })
+        );
+        assert_eq!(patched_dup["subAgents"][1]["harness"], "claude");
+        assert_eq!(
+            patched_dup["subAgents"][1]["vendorMeta"],
+            json!({ "owner": "claude" })
+        );
     }
 }
