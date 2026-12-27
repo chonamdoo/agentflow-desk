@@ -577,8 +577,9 @@ public enum A2UiSurfaceValidator {
             guard Set(form.fields.map(\.label)).count == controls.count else { return invalid }
             return relabel(form, title: title, submitLabel: label)
         }
-        guard controls.count == 1, let picker = controls.first, picker.component == "ChoicePicker",
-              case .array(let raw)? = picker.props["options"], !raw.isEmpty else { return invalid }
+        guard controls.count == 1, let picker = controls.first, picker.component == "ChoicePicker" else { return invalid }
+        guard !A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) else { return nil }
+        guard case .array(let raw)? = picker.props["options"], !raw.isEmpty else { return invalid }
         var options: [GenUiOption] = []
         var ids = Set<String>()
         var titles = Set<String>()
@@ -647,6 +648,7 @@ public enum A2UiSurfaceValidator {
                     if itemTitle.isEmpty { itemTitle = nodeText(rc, model: surface.dataModel) }
                     else if itemSub.isEmpty { itemSub = nodeText(rc, model: surface.dataModel) }
                 case "ChoicePicker":
+                    guard !A2UiCardDocument.isMultipleChoice(rc, model: surface.dataModel) else { return nil }
                     sawPicker = true
                     let resolved = A2UiJsonPointer.resolveBound(rc.props["value"] ?? rc.props["selected"], dataModel: surface.dataModel)
                     let optId = boundStr(rc.props["optionId"] ?? rc.props["optionValue"], model: surface.dataModel)

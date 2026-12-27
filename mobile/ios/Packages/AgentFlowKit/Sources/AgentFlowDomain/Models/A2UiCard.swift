@@ -212,9 +212,7 @@ public enum A2UiCardDocument {
                     if !optionId.isEmpty { options.append(A2UiCardChoice(id: optionId, label: label.isEmpty ? optionId : label)) }
                 }
             }
-            var multiple = text("variant").lowercased().hasPrefix("multiple")
-            if case .array? = A2UiExpression.evaluate(node.props["value"], model: model) { multiple = true }
-            return input(.choice(options: options, multiple: multiple))
+            return input(.choice(options: options, multiple: isMultipleChoice(node, model: model)))
         case "DateTimeInput":
             let date = A2UiExpression.flag(node.props["enableDate"], model: model) ?? true
             let time = A2UiExpression.flag(node.props["enableTime"], model: model) ?? false
@@ -237,6 +235,11 @@ public enum A2UiCardDocument {
         default:
             return nil
         }
+    }
+
+    static func isMultipleChoice(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
+        if case .array? = A2UiExpression.evaluate(node.props["value"] ?? node.props["selected"], model: model) { return true }
+        return A2UiExpression.text(node.props["variant"], model: model).lowercased().hasPrefix("multiple")
     }
 
     static func buttonTexts(_ node: A2UiComponentNode, nodes: [String: A2UiComponentNode], model: [String: A2UiValue]) -> [String] {

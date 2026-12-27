@@ -251,6 +251,66 @@ final class A2uiComposableCardTests: XCTestCase {
         XCTAssertEqual(A2UiCardDocument.reply(button: button, elements: edited), "보내기\n환경: 카나리\n시각: 지금")
     }
 
+    func testALoneMultipleChoicePickerStaysACardAndSendsEverySelectedOption() throws {
+        func surface(_ variant: String, _ selected: String) -> String {
+            #"""
+            {"version":"1.0","surfaceId":"express-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[
+            {"id":"root","component":"Card","child":"col"},
+            {"id":"col","component":"Column","children":["title","pick","send"]},
+            {"id":"title","component":"Text","text":"배포 대상"},
+            {"id":"pick","component":"ChoicePicker","label":"대상"\#(variant),"value":{"@path":"/selected"},
+            "options":[{"id":"web","label":"웹"},{"id":"ios","label":"iOS"},{"id":"android","label":"Android"}]},
+            {"id":"send","component":"Button","child":"sendText","enabled":{"@call":"required","args":{"value":{"@path":"/selected"}}},
+            "action":{"event":{"name":"choice.submit","context":{"selected":{"@path":"/selected"}}}}},
+            {"id":"sendText","component":"Text","text":"계속"}],"dataModel":{"selected":\#(selected)}}
+            """#
+        }
+        func core(_ block: String) throws -> CoreGenUiBlock {
+            try XCTUnwrap(GenUiActivityMapper.blocks(
+                fromCoreGenuiBlocksJson: #"[{"fenceIndex":0,"blockId":"turn:0","block":\#(block)}]"#, agentName: "어시스턴트"
+            ).first)
+        }
+        let single = surface("", #""""#)
+        for block in [single, #"{"a2ui":\#(single)}"#] {
+            XCTAssertTrue(try core(block).isSelectable, block)
+        }
+        for multiple in [surface(#","variant":"multipleSelection""#, #""""#), surface("", "[]")] {
+            XCTAssertFalse(try core(#"{"a2ui":\#(multiple)}"#).isSelectable, multiple)
+            let core = try core(multiple)
+            XCTAssertEqual(core.block.rawKind, GenUiBlock.cardKind, multiple)
+            XCTAssertFalse(core.isSelectable, multiple)
+            XCTAssertTrue(core.canSubmitCard, multiple)
+            let card = try XCTUnwrap(core.block.card, multiple)
+            let input = try XCTUnwrap(A2UiCardDocument.elements(of: card).flatMap(\.inputs).first, multiple)
+            guard case .choice(let options, true) = input.kind else { return XCTFail(multiple) }
+            XCTAssertEqual(options.map(\.id), ["web", "ios", "android"], multiple)
+            XCTAssertNil(A2UiCardDocument.reply(buttonId: "send", surface: card, edits: [:]), multiple)
+            let edits: [String: A2UiValue] = [input.key: .array([.string("web"), .string("android")])]
+            XCTAssertEqual(
+                A2UiCardDocument.reply(buttonId: "send", surface: card, edits: edits), "계속\n대상: 웹, Android", multiple
+            )
+        }
+    }
+
+    func testAListOfMultipleChoiceRowsIsNeverReducedToASingleChoice() {
+        func kind(_ props: [String: A2UiValue], _ selected: A2UiValue) -> String? {
+            let surface = A2UiSurface(surfaceId: "rows", root: "root", components: [
+                A2UiComponentNode(id: "root", component: "Card", children: ["list"]),
+                A2UiComponentNode(id: "list", component: "List", children: ["web"]),
+                A2UiComponentNode(id: "web", component: "Row", children: ["label", "pick"]),
+                A2UiComponentNode(id: "label", component: "Text", props: ["text": .string("웹")]),
+                A2UiComponentNode(id: "pick", component: "ChoicePicker", props: props.merging([
+                    "optionId": .string("web"), "value": .object(["@path": .string("/selected")])
+                ]) { current, _ in current })
+            ], dataModel: ["selected": selected])
+            guard case .valid(let block) = A2UiSurfaceValidator.validate(surface, agentName: "어시스턴트") else { return nil }
+            return block.rawKind
+        }
+        XCTAssertEqual(kind([:], .string("")), GenUiAllowedKind.choiceList.rawValue)
+        XCTAssertNil(kind(["variant": .string("multipleSelection")], .string("")))
+        XCTAssertNil(kind([:], .array([])))
+    }
+
     func testLongIntroductionBeforeAQuestionIsFoldedWithWhatItHides() {
         let video = A2UiCardElement.media(id: "v", A2UiCardMedia(kind: .video, url: "https://example.com/v", title: ""))
         let input = A2UiCardElement.input(A2UiCardInput(
