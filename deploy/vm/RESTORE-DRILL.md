@@ -109,6 +109,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
      ```bash
      af-desk-host host resume
      ```
+     While `afdesk-server.service` is running in `boot-hold`, this calls `POST /api/host/resume`, which executes the unit's `--resume-cmd` (`/usr/bin/sudo -n /usr/local/sbin/afdesk-hostctl resume`) and restarts the server into `normal`. If the server is stopped, run `sudo -n /usr/local/sbin/afdesk-hostctl resume` directly (or let `af-desk-host host resume` invoke it).
    - Confirm server restarts into `normal` mode (personal scheduled reads remain `restore_paused` until owner explicitly confirms).
    - Explicitly confirm and resume only selected read-only scheduled jobs:
      ```bash
