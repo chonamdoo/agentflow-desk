@@ -731,6 +731,8 @@ pub struct CompactionSettings {
 pub struct MobileSettings {
     #[serde(default)]
     pub allow_conversation_account_switch: bool,
+    #[serde(default)]
+    pub allow_account_management: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2155,5 +2157,38 @@ mod tests {
         .expect("SettingsDocument should accept explicit null factory/selfImprovement");
         assert_eq!(doc.factory, FactorySettings::default());
         assert_eq!(doc.self_improvement, SelfImprovementSettings::default());
+    }
+
+    #[test]
+    fn mobile_settings_allow_account_management_defaults_and_roundtrips() {
+        let defaults = SettingsDocument::default();
+        assert!(!defaults.mobile.allow_account_management);
+
+        let omitted = SettingsDocument::from_snapshot_value(&json!({
+            "mobile": {}
+        }));
+        assert!(!omitted.mobile.allow_account_management);
+
+        let enabled = SettingsDocument::from_snapshot_value(&json!({
+            "mobile": {
+                "allowAccountManagement": true
+            }
+        }));
+        assert!(enabled.mobile.allow_account_management);
+        let serialized_enabled = serde_json::to_value(&enabled).expect("serialize enabled");
+        assert_eq!(
+            serialized_enabled["mobile"]["allowAccountManagement"],
+            json!(true)
+        );
+        let roundtripped_enabled: SettingsDocument =
+            serde_json::from_value(serialized_enabled).expect("deserialize enabled");
+        assert!(roundtripped_enabled.mobile.allow_account_management);
+
+        let disabled = SettingsDocument::from_snapshot_value(&json!({
+            "mobile": {
+                "allowAccountManagement": false
+            }
+        }));
+        assert!(!disabled.mobile.allow_account_management);
     }
 }
