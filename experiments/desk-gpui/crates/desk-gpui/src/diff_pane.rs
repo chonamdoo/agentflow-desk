@@ -185,6 +185,88 @@ pub struct TreeRow {
     pub size_bytes: Option<u64>,
 }
 
+struct TreeCache {
+    rev: u64,
+    query: String,
+    only_changed: bool,
+    expanded: HashSet<String>,
+    rows: Arc<Vec<TreeRow>>,
+}
+
+impl TreeCache {
+    fn matches(
+        &self,
+        rev: u64,
+        query: &str,
+        only_changed: bool,
+        expanded: &HashSet<String>,
+    ) -> bool {
+        self.rev == rev
+            && self.only_changed == only_changed
+            && self.query == query
+            && self.expanded == *expanded
+    }
+}
+
+fn cached_tree_rows_with(
+    cache: &mut Option<TreeCache>,
+    rev: u64,
+    entries: &[SessionFileEntry],
+    changed: &[ChangedFileSummary],
+    expanded_dirs: &HashSet<String>,
+    query: &str,
+    only_changed: bool,
+) -> Arc<Vec<TreeRow>> {
+    if let Some(hit) = cache.as_ref()
+        && hit.matches(rev, query, only_changed, expanded_dirs)
+    {
+        return Arc::clone(&hit.rows);
+    }
+    let rows = Arc::new(build_tree_rows(
+        entries,
+        changed,
+        expanded_dirs,
+        query,
+        only_changed,
+    ));
+    *cache = Some(TreeCache {
+        rev,
+        query: query.to_string(),
+        only_changed,
+        expanded: expanded_dirs.clone(),
+        rows: Arc::clone(&rows),
+    });
+    rows
+}
+
+struct ViewerLinesCache {
+    rev: u64,
+    lines: Arc<Vec<SharedString>>,
+}
+
+fn cached_viewer_lines_with(
+    cache: &mut Option<ViewerLinesCache>,
+    rev: u64,
+    content: &str,
+) -> Arc<Vec<SharedString>> {
+    if let Some(hit) = cache.as_ref()
+        && hit.rev == rev
+    {
+        return Arc::clone(&hit.lines);
+    }
+    let lines = Arc::new(
+        content
+            .lines()
+            .map(|line| SharedString::from(line.to_string()))
+            .collect(),
+    );
+    *cache = Some(ViewerLinesCache {
+        rev,
+        lines: Arc::clone(&lines),
+    });
+    lines
+}
+
 pub type DiffReloadHandler = Arc<dyn Fn(DiffScopeChoice, Option<String>) + Send + Sync>;
 pub type DiffRefreshAllHandler = Arc<dyn Fn(DiffScopeChoice, Option<String>) + Send + Sync>;
 pub type DiffReadFileHandler = Arc<dyn Fn(String, String) + Send + Sync>;
@@ -238,6 +320,10 @@ pub struct DiffPane {
     pub only_changed: bool,
     pub follow_changes: bool,
     pub expanded_dirs: HashSet<String>,
+    tree_cache: Option<TreeCache>,
+    tree_rev: u64,
+    viewer_lines_cache: Option<ViewerLinesCache>,
+    viewer_lines_rev: u64,
     seen_root_dirs: HashSet<String>,
     known_changed_paths: HashSet<String>,
     highlighted_changed_paths: HashSet<String>,
@@ -385,6 +471,10 @@ impl DiffPane {
             only_changed: false,
             follow_changes: true,
             expanded_dirs: HashSet::new(),
+            tree_cache: None,
+            tree_rev: 0,
+            viewer_lines_cache: None,
+            viewer_lines_rev: 0,
             seen_root_dirs: HashSet::new(),
             known_changed_paths: HashSet::new(),
             highlighted_changed_paths: HashSet::new(),
@@ -486,6 +576,8 @@ impl DiffPane {
             self.file_error = None;
             self.md_preview = true;
             self.expanded_dirs.clear();
+            self.invalidate_tree_cache();
+            self.invalidate_viewer_lines_cache();
             self.seen_root_dirs.clear();
             self.known_changed_paths.clear();
             self.highlighted_changed_paths.clear();
@@ -617,6 +709,8 @@ impl DiffPane {
         self.file_error = None;
         self.md_preview = true;
         self.expanded_dirs.clear();
+        self.invalidate_tree_cache();
+        self.invalidate_viewer_lines_cache();
         self.seen_root_dirs.clear();
         self.known_changed_paths.clear();
         self.highlighted_changed_paths.clear();
@@ -670,12 +764,14 @@ impl DiffPane {
         self.file_list = Some(list);
         self.files_loading = false;
         self.files_error = None;
+        self.invalidate_tree_cache();
     }
 
     pub fn apply_git_status(&mut self, status: SessionGitStatusResponse) {
         self.git_status = Some(status);
         self.git_status_error = None;
         self.workbench_git_dirty = true;
+        self.invalidate_tree_cache();
         self.reconcile_follow_changes();
     }
 
@@ -685,6 +781,7 @@ impl DiffPane {
         }
         if self.loaded_file.as_ref() != Some(&content) {
             self.reset_analysis();
+            self.invalidate_viewer_lines_cache();
         }
         self.loaded_file = Some(content);
         self.file_loading = false;
@@ -739,6 +836,7 @@ impl DiffPane {
                 first_row_index: first_row_by_file.get(ix).copied().unwrap_or(0),
             })
             .collect();
+        self.invalidate_tree_cache();
         self.turns = result.turns;
         self.rows = rows;
         self.split_rows = split_rows;
@@ -792,24 +890,40 @@ impl DiffPane {
         merge_changed_files(&self.files, git_files)
     }
 
-    pub fn tree_rows(&self) -> Vec<TreeRow> {
-        let changed = self.changed_files();
-        self.tree_rows_for_changed(&changed)
+    fn invalidate_tree_cache(&mut self) {
+        self.tree_rev = self.tree_rev.wrapping_add(1);
+        self.tree_cache = None;
     }
 
-    fn tree_rows_for_changed(&self, changed: &[ChangedFileSummary]) -> Vec<TreeRow> {
+    fn invalidate_viewer_lines_cache(&mut self) {
+        self.viewer_lines_rev = self.viewer_lines_rev.wrapping_add(1);
+        self.viewer_lines_cache = None;
+    }
+
+    fn cached_tree_rows(&mut self, changed: &[ChangedFileSummary]) -> Arc<Vec<TreeRow>> {
         let entries = self
             .file_list
             .as_ref()
             .map(|l| l.entries.as_slice())
             .unwrap_or(&[]);
-        build_tree_rows(
+        cached_tree_rows_with(
+            &mut self.tree_cache,
+            self.tree_rev,
             entries,
             changed,
             &self.expanded_dirs,
             self.filter_composer.text(),
             self.only_changed,
         )
+    }
+
+    fn cached_viewer_lines(&mut self) -> Arc<Vec<SharedString>> {
+        let content = self
+            .loaded_file
+            .as_ref()
+            .map(|file| file.content.as_str())
+            .unwrap_or("");
+        cached_viewer_lines_with(&mut self.viewer_lines_cache, self.viewer_lines_rev, content)
     }
 
     fn scroll_to_selected_file(&self, file_ix: usize) {
@@ -860,6 +974,7 @@ impl DiffPane {
         self.set_tab(InspectorTab::Files, cx);
         self.selected_file_path = Some(norm.clone());
         self.loaded_file = None;
+        self.invalidate_viewer_lines_cache();
         self.file_loading = true;
         self.file_error = None;
         self.md_preview = is_markdown_path(&norm);
@@ -878,6 +993,7 @@ impl DiffPane {
         self.reset_analysis();
         self.selected_file_path = None;
         self.loaded_file = None;
+        self.invalidate_viewer_lines_cache();
         self.file_loading = false;
         self.file_error = None;
         self.viewer_md_scroll.set_offset(Point::default());
@@ -1549,7 +1665,7 @@ impl DiffPane {
                             .scroll_to_item_strict(file.first_row_index, ScrollStrategy::Top);
                     }
                 }
-                let rows = self.tree_rows();
+                let rows = self.cached_tree_rows(&current);
                 if let Some(tree_ix) = rows.iter().position(|r| !r.is_dir && r.path == *first_new) {
                     self.tree_scroll
                         .scroll_to_item_strict(tree_ix, ScrollStrategy::Center);
@@ -2911,9 +3027,9 @@ impl Render for DiffPane {
 
         let show_status_strip =
             matches!(self.active_tab, InspectorTab::Files | InspectorTab::Changes);
-        let tree_rows = (self.active_tab == InspectorTab::Files)
-            .then(|| self.tree_rows_for_changed(&changed_files));
-        let tree_count = tree_rows.as_ref().map_or(0, Vec::len);
+        let tree_rows =
+            (self.active_tab == InspectorTab::Files).then(|| self.cached_tree_rows(&changed_files));
+        let tree_count = tree_rows.as_ref().map_or(0, |rows| rows.len());
 
         workspace_body = match self.active_tab {
             InspectorTab::Files => {
@@ -4057,7 +4173,7 @@ impl DiffPane {
         window: &mut Window,
         palette: &'static ThemePalette,
         changed_files: &[ChangedFileSummary],
-        tree_rows: Vec<TreeRow>,
+        tree_rows: Arc<Vec<TreeRow>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let lang = self.display_lang;
@@ -4466,14 +4582,14 @@ impl DiffPane {
     }
 
     fn render_file_viewer(
-        &self,
+        &mut self,
         window: &Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let lang = self.display_lang;
-        let selected_path = self.selected_file_path.as_deref().unwrap_or("");
-        let is_md = is_markdown_path(selected_path);
+        let selected_path = self.selected_file_path.clone().unwrap_or_default();
+        let is_md = is_markdown_path(&selected_path);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let back_button = div()
@@ -4594,32 +4710,38 @@ impl DiffPane {
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
-        } else if let Some(file) = &self.loaded_file {
-            if file.binary {
-                viewer_body = viewer_body.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(space::S1_5U))
-                        .px(px(space::S6U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg2))
-                                .child(lang.text("바이너리 파일", "Binary file")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg3))
-                                .child(format!("{} ({} bytes)", file.path, file.size_bytes)),
-                        ),
-                );
-            } else if file.content.is_empty() {
+        } else if let Some((is_binary, is_empty, is_truncated)) = self
+            .loaded_file
+            .as_ref()
+            .map(|file| (file.binary, file.content.is_empty(), file.truncated))
+        {
+            if is_binary {
+                if let Some(file) = &self.loaded_file {
+                    viewer_body = viewer_body.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(space::S1_5U))
+                            .px(px(space::S6U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg2))
+                                    .child(lang.text("바이너리 파일", "Binary file")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("{} ({} bytes)", file.path, file.size_bytes)),
+                            ),
+                    );
+                }
+            } else if is_empty {
                 viewer_body = viewer_body.child(
                     div()
                         .flex_1()
@@ -4632,7 +4754,7 @@ impl DiffPane {
                         .child(lang.text("빈 파일입니다", "This file is empty")),
                 );
             } else {
-                if file.truncated {
+                if is_truncated {
                     viewer_body = viewer_body.child(
                         div()
                             .px(px(space::S3U))
@@ -4649,13 +4771,15 @@ impl DiffPane {
                     );
                 }
                 if is_md && self.md_preview {
-                    let preview =
-                        render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
-                    viewer_body = viewer_body.child(wrap_scroll_fade(
-                        preview,
-                        &self.viewer_md_scroll,
-                        palette,
-                    ));
+                    if let Some(file) = &self.loaded_file {
+                        let preview =
+                            render_markdown_preview(&file.content, palette, &self.viewer_md_scroll);
+                        viewer_body = viewer_body.child(wrap_scroll_fade(
+                            preview,
+                            &self.viewer_md_scroll,
+                            palette,
+                        ));
+                    }
                 } else {
                     let analysis_enabled = self
                         .is_capability_available(desk_protocol::CapabilityId::LspManager)
@@ -4676,43 +4800,44 @@ impl DiffPane {
                                 .child(self.render_analysis(palette, window, cx)),
                         );
                     }
-                    let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
+                    let lines = self.cached_viewer_lines();
                     let line_count = lines.len();
                     let viewer_scroll_base =
                         self.viewer_lines_scroll.0.borrow().base_handle.clone();
-                    let lines_area = div().flex_1().min_h_0().w_full().child(
-                        uniform_list(
-                            "file-viewer-lines",
-                            line_count,
-                            cx.processor(
-                                move |_this: &mut Self, range: Range<usize>, _window, cx| {
-                                    let mut out = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(line) = lines.get(ix) else {
-                                            continue;
-                                        };
-                                        out.push(render_code_line_row(ix, line, palette).when(
-                                            analysis_enabled,
-                                            |row| {
-                                                row.cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(palette.s2)))
-                                                    .on_click(cx.listener(
-                                                        move |pane, _, window, cx| {
-                                                            pane.select_analysis_row(ix);
-                                                            pane.focus_filter(window, cx);
-                                                        },
-                                                    ))
-                                            },
-                                        ));
-                                    }
-                                    out
-                                },
-                            ),
-                        )
-                        .track_scroll(self.viewer_lines_scroll.clone())
-                        .pb(px(space::legacy::PX36))
-                        .size_full(),
-                    );
+                    let lines_area =
+                        div().flex_1().min_h_0().w_full().child(
+                            uniform_list(
+                                "file-viewer-lines",
+                                line_count,
+                                cx.processor(
+                                    move |_this: &mut Self, range: Range<usize>, _window, cx| {
+                                        let mut out = Vec::with_capacity(range.len());
+                                        for ix in range {
+                                            let Some(line) = lines.get(ix) else {
+                                                continue;
+                                            };
+                                            out.push(
+                                                render_code_line_row(ix, line.clone(), palette)
+                                                    .when(analysis_enabled, |row| {
+                                                        row.cursor_pointer()
+                                                            .hover(|s| s.bg(rgb(palette.s2)))
+                                                            .on_click(cx.listener(
+                                                                move |pane, _, window, cx| {
+                                                                    pane.select_analysis_row(ix);
+                                                                    pane.focus_filter(window, cx);
+                                                                },
+                                                            ))
+                                                    }),
+                                            );
+                                        }
+                                        out
+                                    },
+                                ),
+                            )
+                            .track_scroll(self.viewer_lines_scroll.clone())
+                            .pb(px(space::legacy::PX36))
+                            .size_full(),
+                        );
                     viewer_body = viewer_body.child(wrap_scroll_fade(
                         lines_area,
                         &viewer_scroll_base,
@@ -4724,7 +4849,7 @@ impl DiffPane {
 
         render_fill_column_clip().child(
             nara_view_with_slots(
-                selected_path.to_string(),
+                selected_path,
                 view_state,
                 self.display_lang,
                 false,
@@ -5524,7 +5649,7 @@ fn render_tree_row(
 
 fn render_code_line_row(
     ix: usize,
-    line: &str,
+    line: SharedString,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -5558,7 +5683,7 @@ fn render_code_line_row(
                 .pr(px(space::S2U))
                 .text_color(rgb(palette.fg2))
                 .whitespace_nowrap()
-                .child(line.to_string()),
+                .child(line),
         )
 }
 
@@ -7099,5 +7224,256 @@ mod tests {
                 (DiffScopeChoice::Session, None),
             ]
         );
+    }
+
+    #[test]
+    fn tree_cache_matches_uncached_across_all_mutations() {
+        let mut cache: Option<TreeCache> = None;
+        let mut rev = 0u64;
+        let mut entries = sample_entries();
+        let mut diff_files = vec![DiffFileEntry {
+            path: "src/main.rs".to_string(),
+            previous_path: None,
+            change: DiffChange::Modify,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+            first_row_index: 0,
+        }];
+        let mut git_files: Vec<SessionGitStatusFile> = Vec::new();
+        let mut expanded = HashSet::from(["src".to_string()]);
+        let mut query = "";
+        let mut only_changed = false;
+
+        let check = |cache: &mut Option<TreeCache>,
+                     rev: u64,
+                     entries: &[SessionFileEntry],
+                     diff_files: &[DiffFileEntry],
+                     git_files: &[SessionGitStatusFile],
+                     expanded: &HashSet<String>,
+                     query: &str,
+                     only_changed: bool| {
+            let changed = merge_changed_files(diff_files, git_files);
+            let expected = build_tree_rows(entries, &changed, expanded, query, only_changed);
+            let actual =
+                cached_tree_rows_with(cache, rev, entries, &changed, expanded, query, only_changed);
+            assert_eq!(actual.as_slice(), expected.as_slice());
+            actual
+        };
+
+        let first = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        let hit = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        diff_files.push(DiffFileEntry {
+            path: "README.md".to_string(),
+            previous_path: None,
+            change: DiffChange::Modify,
+            additions: 3,
+            deletions: 1,
+            binary: false,
+            first_row_index: 1,
+        });
+        rev = rev.wrapping_add(1);
+        let after_diff = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&hit, &after_diff));
+        assert!(after_diff.iter().any(|r| r.path == "README.md" && r.dirty));
+
+        git_files.push(SessionGitStatusFile {
+            path: "src/ui/panel.rs".to_string(),
+            status: "??".to_string(),
+        });
+        rev = rev.wrapping_add(1);
+        let after_git = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_diff, &after_git));
+        assert!(after_git.iter().any(|r| r.path == "src/ui" && r.dirty));
+
+        entries.push(SessionFileEntry {
+            path: "src/extra.rs".to_string(),
+            kind: "file".to_string(),
+            size_bytes: Some(42),
+        });
+        rev = rev.wrapping_add(1);
+        let after_files = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_git, &after_files));
+        assert!(after_files.iter().any(|r| r.path == "src/extra.rs"));
+
+        query = "panel";
+        let after_query = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_files, &after_query));
+        assert!(after_query.iter().any(|r| r.path == "src/ui/panel.rs"));
+
+        query = "";
+        only_changed = true;
+        let after_only_changed = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_query, &after_only_changed));
+        assert!(after_only_changed.iter().all(|r| r.dirty));
+
+        only_changed = false;
+        expanded.insert("src/ui".to_string());
+        let after_expand = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_only_changed, &after_expand));
+        assert!(after_expand.iter().any(|r| r.path == "src/ui/panel.rs"));
+
+        expanded.remove("src");
+        let after_collapse = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(!Arc::ptr_eq(&after_expand, &after_collapse));
+        assert!(!after_collapse.iter().any(|r| r.path == "src/main.rs"));
+
+        entries.clear();
+        diff_files.clear();
+        git_files.clear();
+        expanded.clear();
+        rev = rev.wrapping_add(1);
+        cache = None;
+        let after_clear = check(
+            &mut cache,
+            rev,
+            &entries,
+            &diff_files,
+            &git_files,
+            &expanded,
+            query,
+            only_changed,
+        );
+        assert!(after_clear.is_empty());
+    }
+
+    #[test]
+    fn viewer_lines_cache_matches_uncached_and_invalidates_on_rev() {
+        let mut cache: Option<ViewerLinesCache> = None;
+        let first_text = "alpha\nbeta\ngamma\n";
+        let first = cached_viewer_lines_with(&mut cache, 1, first_text);
+        let hit = cached_viewer_lines_with(&mut cache, 1, first_text);
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(
+            first.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
+            first_text.lines().collect::<Vec<_>>()
+        );
+
+        let updated_text = "one\ntwo\nthree\nfour";
+        let updated = cached_viewer_lines_with(&mut cache, 2, updated_text);
+        assert!(!Arc::ptr_eq(&hit, &updated));
+        assert_eq!(
+            updated.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
+            updated_text.lines().collect::<Vec<_>>()
+        );
+
+        cache = None;
+        let cleared = cached_viewer_lines_with(&mut cache, 3, "");
+        assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn cache_hits_return_same_arc_for_tree_and_viewer_lines() {
+        let entries = sample_entries();
+        let changed = vec![ChangedFileSummary {
+            path: "src/ui/panel.rs".to_string(),
+            change: DiffChange::Modify,
+            additions: 4,
+            deletions: 2,
+            stats_measured: true,
+        }];
+        let expanded = HashSet::from(["src".to_string(), "src/ui".to_string()]);
+        let expected = build_tree_rows(&entries, &changed, &expanded, "", false);
+
+        let mut tree_cache: Option<TreeCache> = None;
+        let first =
+            cached_tree_rows_with(&mut tree_cache, 1, &entries, &changed, &expanded, "", false);
+        let hit =
+            cached_tree_rows_with(&mut tree_cache, 1, &entries, &changed, &expanded, "", false);
+        assert_eq!(first.as_slice(), expected.as_slice());
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        let content = "alpha\nbeta\ngamma\n";
+        let mut viewer_cache: Option<ViewerLinesCache> = None;
+        let v_first = cached_viewer_lines_with(&mut viewer_cache, 1, content);
+        let v_hit = cached_viewer_lines_with(&mut viewer_cache, 1, content);
+        assert_eq!(
+            v_first.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
+            content.lines().collect::<Vec<_>>()
+        );
+        assert!(Arc::ptr_eq(&v_first, &v_hit));
     }
 }
