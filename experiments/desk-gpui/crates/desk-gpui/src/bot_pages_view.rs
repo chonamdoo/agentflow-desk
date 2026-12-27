@@ -153,6 +153,24 @@ impl BotsPane {
         self.page_viewer.is_some()
     }
 
+    pub(crate) fn viewing_page_library_for(&self, bot: &str) -> bool {
+        self.selected_bot_id() == Some(bot)
+            && self.active_room_id().is_none()
+            && !self.scope_is_unverified()
+            && self.connected
+            && self
+                .page_viewer
+                .as_ref()
+                .is_some_and(|v| v.page_id.is_none())
+    }
+
+    pub(crate) fn begin_memory_refresh_for_bot(&mut self, bot: &str) -> Option<u64> {
+        if !self.viewing_page_library_for(bot) {
+            return None;
+        }
+        self.memory_panel.begin_realtime_reload(bot)
+    }
+
     #[cfg(all(feature = "test-support", unix))]
     pub(crate) fn page_state(&self) -> Option<(u64, Option<&PageView>)> {
         self.page_viewer

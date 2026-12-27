@@ -139,6 +139,16 @@ path = "tests/entrypoints/run_room_composer_layout.rs"
 harness = false
 
 [[test]]
+name = "room_name_edit_real_server_journey"
+path = "tests/entrypoints/run_room_name_edit_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "kept_folder_real_server_journey"
+path = "tests/entrypoints/run_kept_folder_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "room_status_meta_real_server_journey"
 path = "tests/entrypoints/run_room_status_meta_real_server_journey.rs"
 harness = false
@@ -151,6 +161,16 @@ harness = false
 [[test]]
 name = "composer_real_server_journey"
 path = "tests/entrypoints/run_composer_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "connection_status_real_server_journey"
+path = "tests/entrypoints/run_connection_status_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "previous_problem_real_server_journey"
+path = "tests/entrypoints/run_previous_problem_real_server_journey.rs"
 harness = false
 
 [[test]]
@@ -262,6 +282,11 @@ harness = false
 [[test]]
 name = "starter_issues_real_server_journey"
 path = "tests/entrypoints/run_starter_issues_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "factory_live_real_server_journey"
+path = "tests/entrypoints/run_factory_live_real_server_journey.rs"
 harness = false
 
 [[test]]

@@ -151,12 +151,20 @@ pub struct ProjectAutomationSettings {
     pub enabled: bool,
 }
 
-/// Export bundle returned by `GET /api/automations/export`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AutomationExportBundle {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub automations: Vec<AutomationRecord>,
+pub struct AutomationExportFile {
+    pub file_name: String,
+    pub count: usize,
+    pub zip_base64: String,
+    #[serde(default)]
+    pub skipped: Vec<SkippedAutomation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedAutomation {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Deserialize)]
@@ -1332,7 +1340,7 @@ impl DeskClient {
     }
 
     /// Exports all automations via `GET /api/automations/export`.
-    pub async fn export_automations(&self) -> Result<AutomationExportBundle, DeskError> {
+    pub async fn export_automations(&self) -> Result<AutomationExportFile, DeskError> {
         let url = self.config().http_url("api/automations/export")?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await

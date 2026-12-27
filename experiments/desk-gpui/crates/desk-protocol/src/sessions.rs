@@ -7,8 +7,12 @@ use crate::types::Session;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ImageAttachmentSource {
-    Base64 { data: String },
-    Path { path: String },
+    Base64 {
+        data: String,
+    },
+    Path {
+        path: String,
+    },
     Artifact {
         #[serde(rename = "artifactId")]
         artifact_id: String,
@@ -19,7 +23,9 @@ pub enum ImageAttachmentSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FileAttachmentSource {
-    Base64 { data: String },
+    Base64 {
+        data: String,
+    },
     Artifact {
         #[serde(rename = "artifactId")]
         artifact_id: String,
@@ -141,7 +147,11 @@ struct StartSessionWire<'a> {
 }
 
 impl StartSessionRequest {
-    pub(crate) fn wire<'a>(&'a self, text: Option<&'a str>, attachments: &'a [MessageAttachment]) -> impl Serialize + 'a {
+    pub(crate) fn wire<'a>(
+        &'a self,
+        text: Option<&'a str>,
+        attachments: &'a [MessageAttachment],
+    ) -> impl Serialize + 'a {
         let project_id = self
             .project_id
             .as_deref()
@@ -186,13 +196,9 @@ impl StartSessionRequest {
         } else {
             None
         };
-        let mode = self.create_worktree.map(|wt| {
-            if wt {
-                "worktree"
-            } else {
-                "repo_root"
-            }
-        });
+        let mode = self
+            .create_worktree
+            .map(|wt| if wt { "worktree" } else { "repo_root" });
 
         StartSessionWire {
             project_id,
@@ -210,7 +216,8 @@ impl StartSessionRequest {
 
 impl Serialize for StartSessionRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.wire(self.text.as_deref(), &self.attachments).serialize(serializer)
+        self.wire(self.text.as_deref(), &self.attachments)
+            .serialize(serializer)
     }
 }
 
@@ -278,6 +285,7 @@ pub struct ArchiveSessionRequest {
 pub enum WorktreeCleanupStatus {
     Removed,
     KeptChanges,
+    SkippedExternal,
     None,
     Failed,
     #[serde(other)]
@@ -289,6 +297,8 @@ pub enum WorktreeCleanupStatus {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeCleanupOutcome {
     pub status: WorktreeCleanupStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]

@@ -246,6 +246,15 @@ fn should_apply_admit_response(
     current_generation == request_generation && active_project_id == Some(request_project_id)
 }
 
+fn should_apply_autonomy_mutation_response(
+    current_generation: u64,
+    request_generation: u64,
+    active_project_id: Option<&str>,
+    request_project_id: &str,
+) -> bool {
+    current_generation == request_generation && active_project_id == Some(request_project_id)
+}
+
 fn resolve_factory_item_title(item: &Value, work_key: &str) -> String {
     item.get("title")
         .and_then(Value::as_str)
@@ -1358,6 +1367,42 @@ pub(crate) fn is_project_vision_save_in_flight(
     vision_saving || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
 }
 
+fn takes_server_vision(preserve_vision: bool, shown: &str, saved: &str, incoming: &str) -> bool {
+    !preserve_vision || (shown == saved && incoming != saved)
+}
+
+struct VisionReloadCheck<'a> {
+    preserve_vision: bool,
+    started_while_vision_saving: bool,
+    vision_saving: bool,
+    is_composing: bool,
+    captured_save_gen: u64,
+    current_save_gen: u64,
+    shown: &'a str,
+    saved: &'a str,
+    incoming: &'a str,
+}
+
+fn should_apply_vision_response(check: VisionReloadCheck<'_>) -> bool {
+    !check.started_while_vision_saving
+        && !check.vision_saving
+        && !check.is_composing
+        && check.captured_save_gen == check.current_save_gen
+        && takes_server_vision(
+            check.preserve_vision,
+            check.shown,
+            check.saved,
+            check.incoming,
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadKind {
+    Full,
+    PreserveVision,
+    Event,
+}
+
 pub(crate) fn can_start_vision_save(
     loading: bool,
     busy: bool,
@@ -1365,6 +1410,13 @@ pub(crate) fn can_start_vision_save(
     is_composing: bool,
 ) -> bool {
     !loading && !busy && !vision_saving && !is_composing
+}
+
+fn should_reload_after_stale_vision_save(
+    active_project_id: Option<&str>,
+    saved_project_id: &str,
+) -> bool {
+    active_project_id == Some(saved_project_id)
 }
 
 pub(crate) fn reconcile_vision_save_success(
@@ -1770,11 +1822,14 @@ pub struct FactoryIncidentsPane {
     factory_limits: Option<Value>,
     has_snapshot_limits: bool,
     read_generation: u64,
+    connection_epoch: u64,
     vision_save_generation: u64,
     autonomy_mutation_generation: u64,
     admit_mutation_generation: u64,
     spot_check_generation: u64,
     loading: bool,
+    event_loading: bool,
+    reload_again: bool,
     busy: bool,
     vision_saving: bool,
     in_flight_vision_saves: HashSet<String>,
@@ -1865,11 +1920,14 @@ impl FactoryIncidentsPane {
             factory_limits: None,
             has_snapshot_limits: false,
             read_generation: 0,
+            connection_epoch: 0,
             vision_save_generation: 0,
             autonomy_mutation_generation: 0,
             admit_mutation_generation: 0,
             spot_check_generation: 0,
             loading: false,
+            event_loading: false,
+            reload_again: false,
             busy: false,
             vision_saving: false,
             in_flight_vision_saves: HashSet::new(),
@@ -2039,6 +2097,78 @@ impl FactoryIncidentsPane {
         self.focus_field(FiField::VisionText, window, cx);
     }
 
+    fn clear_project_state(&mut self) {
+        self.vision_raw.clear();
+        self.vision_editor.clear();
+        self.vision_saving = false;
+        self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
+        self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
+        self.busy = false;
+        self.factory_limits = None;
+        self.has_snapshot_limits = false;
+        self.daily_budget_input.clear();
+        self.confirm_delete_lesson_id = None;
+        self.lesson_deleting = false;
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        self.clear_draft_detail();
+        self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+        self.daily_budget_dirty = false;
+        self.clear_spot_check_note();
+        self.spot_check_notice = None;
+        self.active_field = None;
+        self.error_message = None;
+        self.status_message = None;
+        self.factory_state = None;
+        self.scorecard = None;
+    }
+
+    fn invalidate_client_state(&mut self) {
+        self.client = None;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
+        self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+        self.draft_detail_gen = self.draft_detail_gen.wrapping_add(1);
+        self.loading = false;
+        self.event_loading = false;
+        self.reload_again = false;
+        self.busy = false;
+        self.vision_saving = false;
+        self.lesson_deleting = false;
+        self.draft_detail_loading = false;
+        self.in_flight_vision_saves.clear();
+    }
+
+    pub fn invalidate_connection(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_client_state();
+        cx.notify();
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_client_state();
+        self.incidents_store = None;
+        self.selected_incident_id = None;
+        self.autonomy_mode = None;
+        self.clear_project_state();
+        cx.notify();
+    }
+
+    pub fn set_client(&mut self, client: Option<DeskClient>, reload: bool, cx: &mut Context<Self>) {
+        let was_missing = self.client.is_none();
+        self.client = client;
+        if reload && self.client.is_some() && was_missing {
+            self.reload_preserving_vision(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn set_context(
         &mut self,
         client: Option<DeskClient>,
@@ -2048,36 +2178,16 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) {
         if self.active_project_id != project_id {
-            self.vision_raw.clear();
-            self.vision_editor.clear();
-            self.vision_saving = false;
-            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
-            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
-            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
-            self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
-            self.busy = false;
-            self.factory_limits = None;
-            self.has_snapshot_limits = false;
-            self.daily_budget_input.clear();
-            self.confirm_delete_lesson_id = None;
-            self.lesson_deleting = false;
-            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
-            self.clear_draft_detail();
-            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
-            self.daily_budget_dirty = false;
-            self.clear_spot_check_note();
-            self.spot_check_notice = None;
-            self.active_field = None;
-            self.error_message = None;
-            self.status_message = None;
+            self.clear_project_state();
+        } else {
+            self.factory_state = None;
+            self.scorecard = None;
         }
         let server_changed = self.client.as_ref().map(|c| c.config().base_url())
             != client.as_ref().map(|c| c.config().base_url());
         if self.client.is_some() && server_changed {
             self.clear_incident_connection_state();
         }
-        self.factory_state = None;
-        self.scorecard = None;
         self.autonomy_mode = autonomy_mode.map(str::to_owned);
         self.client = client;
         self.active_project_id = project_id;
@@ -2097,30 +2207,7 @@ impl FactoryIncidentsPane {
             return;
         }
         if project_changed {
-            self.vision_raw.clear();
-            self.vision_editor.clear();
-            self.vision_saving = false;
-            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
-            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
-            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
-            self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
-            self.busy = false;
-            self.factory_limits = None;
-            self.has_snapshot_limits = false;
-            self.daily_budget_input.clear();
-            self.confirm_delete_lesson_id = None;
-            self.lesson_deleting = false;
-            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
-            self.clear_draft_detail();
-            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
-            self.daily_budget_dirty = false;
-            self.clear_spot_check_note();
-            self.spot_check_notice = None;
-            self.active_field = None;
-            self.error_message = None;
-            self.status_message = None;
-            self.factory_state = None;
-            self.scorecard = None;
+            self.clear_project_state();
         }
         self.active_project_id = project_id;
         self.active_project_name = project_name;
@@ -2560,16 +2647,81 @@ impl FactoryIncidentsPane {
         section
     }
 
+    pub(crate) fn reload_for_change(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if self.active_project_id.as_deref() != Some(project_id) {
+            return;
+        }
+        if self.loading || self.event_loading {
+            self.reload_again = true;
+        } else {
+            self.load(ReloadKind::Event, cx);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_work_keys(&self) -> Option<Vec<String>> {
+        let state = self.factory_state.as_ref()?;
+        Some(
+            state
+                .items
+                .iter()
+                .chain(&state.held)
+                .map(|row| row.work_key.clone())
+                .collect(),
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_item_stage(&self, work_key: &str) -> Option<String> {
+        let state = self.factory_state.as_ref()?;
+        state
+            .items
+            .iter()
+            .chain(&state.held)
+            .find(|row| row.work_key == work_key)
+            .map(|row| row.stage.clone())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn factory_loop_state(&self) -> Option<String> {
+        self.factory_state
+            .as_ref()?
+            .loop_state
+            .as_ref()
+            .map(|record| record.state.clone())
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load(ReloadKind::Full, cx);
+    }
+
+    pub fn reload_preserving_vision(&mut self, cx: &mut Context<Self>) {
+        self.load(ReloadKind::PreserveVision, cx);
+    }
+
+    fn load(&mut self, kind: ReloadKind, cx: &mut Context<Self>) {
+        let from_event = kind == ReloadKind::Event;
+        let preserve_vision = kind != ReloadKind::Full;
         self.read_generation = self.read_generation.wrapping_add(1);
         let generation = self.read_generation;
+        self.reload_again = false;
         let Some(client) = self.client.clone() else {
             self.loading = false;
+            self.event_loading = false;
             return;
         };
         let pid = self.active_project_id.clone();
-        self.loading = true;
-        self.error_message = None;
+        let conn_epoch = self.connection_epoch;
+        let vision_save_gen = self.vision_save_generation;
+        let started_while_vision_saving = self.is_active_project_vision_saving();
+        if from_event {
+            self.loading = false;
+            self.event_loading = true;
+        } else {
+            self.loading = true;
+            self.event_loading = false;
+            self.error_message = None;
+        }
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let (incidents, project_bundle) = tokio::join!(client.get_incidents_store(), async {
@@ -2590,10 +2742,11 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((incidents, project_bundle)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.read_generation != generation {
+                    if pane.connection_epoch != conn_epoch || pane.read_generation != generation {
                         return;
                     }
                     pane.loading = false;
+                    pane.event_loading = false;
                     match incidents {
                         Ok(store) => {
                             let merged = store.merged_records();
@@ -2607,7 +2760,11 @@ impl FactoryIncidentsPane {
                             pane.incidents_store = Some(store);
                             pane.refresh_draft_detail(cx);
                         }
-                        Err(err) => pane.record_error(&err.to_string(), cx),
+                        Err(err) => {
+                            if !from_event {
+                                pane.record_error(&err.to_string(), cx);
+                            }
+                        }
                     }
                     if let Some((factory_res, sc_res, vision_res)) = project_bundle {
                         match factory_res {
@@ -2632,27 +2789,45 @@ impl FactoryIncidentsPane {
                                     }
                                 }
                             }
-                            Ok(_) => pane.factory_state = None,
+                            Ok(_) => {
+                                if !from_event {
+                                    pane.factory_state = None;
+                                }
+                            }
                             Err(err) => {
-                                pane.factory_state = None;
-                                pane.record_error(&err.to_string(), cx);
+                                if !from_event {
+                                    pane.factory_state = None;
+                                    pane.record_error(&err.to_string(), cx);
+                                }
                             }
                         }
                         if let Ok(sc) = sc_res {
                             pane.scorecard = Some(sc);
                         }
-                        if !pane.vision_saving
-                            && !pane.vision_editor.is_composing()
-                            && let Ok(vis) = vision_res
-                        {
+                        if let Ok(vis) = vision_res {
                             let text = ProjectVisionResponse::vision_text(&vis);
-                            let unchanged =
-                                pane.vision_raw == text && pane.vision_editor.text() == text;
-                            pane.vision_raw = text.clone();
-                            if !unchanged {
-                                pane.vision_editor.reset(&text);
+                            if should_apply_vision_response(VisionReloadCheck {
+                                preserve_vision,
+                                started_while_vision_saving,
+                                vision_saving: pane.is_active_project_vision_saving(),
+                                is_composing: pane.vision_editor.is_composing(),
+                                captured_save_gen: vision_save_gen,
+                                current_save_gen: pane.vision_save_generation,
+                                shown: pane.vision_editor.text(),
+                                saved: &pane.vision_raw,
+                                incoming: &text,
+                            }) {
+                                let unchanged =
+                                    pane.vision_raw == text && pane.vision_editor.text() == text;
+                                pane.vision_raw = text.clone();
+                                if !unchanged {
+                                    pane.vision_editor.reset(&text);
+                                }
                             }
                         }
+                    }
+                    if std::mem::take(&mut pane.reload_again) {
+                        pane.load(ReloadKind::Event, cx);
                     }
                     cx.notify();
                 });
@@ -2796,9 +2971,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -2860,9 +3038,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -2940,9 +3121,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.autonomy_mutation_generation != mutation_gen
-                        || pane.active_project_id.as_deref() != Some(pid.as_str())
-                    {
+                    if !should_apply_autonomy_mutation_response(
+                        pane.autonomy_mutation_generation,
+                        mutation_gen,
+                        pane.active_project_id.as_deref(),
+                        &pid,
+                    ) {
                         return;
                     }
                     pane.busy = false;
@@ -3319,6 +3503,7 @@ impl FactoryIncidentsPane {
         let req_text = submitted_text.clone();
         self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
+        let conn_epoch = self.connection_epoch;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
         let save_gen = self.vision_save_generation;
         self.error_message = None;
@@ -3334,9 +3519,19 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.connection_epoch != conn_epoch {
+                        return;
+                    }
                     pane.in_flight_vision_saves.remove(&submitted_pid);
                     if pane.vision_save_generation != save_gen {
-                        cx.notify();
+                        if should_reload_after_stale_vision_save(
+                            pane.active_project_id.as_deref(),
+                            &submitted_pid,
+                        ) {
+                            pane.reload_preserving_vision(cx);
+                        } else {
+                            cx.notify();
+                        }
                         return;
                     }
                     pane.vision_saving = false;
@@ -3355,11 +3550,15 @@ impl FactoryIncidentsPane {
                                 pane.error_message = None;
                                 pane.status_message = Some(msg.to_string());
                             }
+                            pane.vision_save_generation =
+                                pane.vision_save_generation.wrapping_add(1);
                         }
                         Err(err) => {
                             if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
                                 pane.record_error(&err, cx);
                             }
+                            pane.vision_save_generation =
+                                pane.vision_save_generation.wrapping_add(1);
                         }
                     }
                     cx.notify();
@@ -6714,6 +6913,180 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_vision_save_reloads_only_when_back_on_same_project_and_keeps_new_drafts() {
+        use super::{
+            VisionReloadCheck, should_apply_vision_response, should_reload_after_stale_vision_save,
+        };
+        assert!(should_reload_after_stale_vision_save(
+            Some("proj-a"),
+            "proj-a"
+        ));
+        assert!(!should_reload_after_stale_vision_save(
+            Some("proj-b"),
+            "proj-a"
+        ));
+        assert!(!should_reload_after_stale_vision_save(None, "proj-a"));
+
+        assert!(should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 3,
+            current_save_gen: 3,
+            shown: "",
+            saved: "",
+            incoming: "A 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 3,
+            current_save_gen: 3,
+            shown: "복귀 후 새 초안",
+            saved: "",
+            incoming: "A 저장본",
+        }));
+    }
+
+    #[test]
+    fn reconnect_reload_preserves_unsaved_vision_draft_and_reloads_empty_or_clean_state() {
+        use super::takes_server_vision;
+        assert!(!takes_server_vision(
+            true,
+            "미저장 초안",
+            "기존 저장본",
+            "서버 최신본"
+        ));
+        assert!(takes_server_vision(
+            true,
+            "기존 저장본",
+            "기존 저장본",
+            "서버 최신본"
+        ));
+        assert!(takes_server_vision(true, "", "", "서버 최신본"));
+    }
+
+    #[test]
+    fn stale_budget_mutation_after_connection_invalidation_cannot_trigger_full_reload() {
+        use super::{should_apply_autonomy_mutation_response, takes_server_vision};
+        let gen_before_disconnect = 4_u64;
+        let gen_after_invalidation = gen_before_disconnect.wrapping_add(1);
+        assert!(!should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_before_disconnect,
+            Some("proj-a"),
+            "proj-a",
+        ));
+        assert!(should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_after_invalidation,
+            Some("proj-a"),
+            "proj-a",
+        ));
+        assert!(!should_apply_autonomy_mutation_response(
+            gen_after_invalidation,
+            gen_after_invalidation,
+            Some("proj-b"),
+            "proj-a",
+        ));
+        assert!(!takes_server_vision(
+            true,
+            "미저장 비전 초안",
+            "기존 저장본",
+            "서버 최신본",
+        ));
+    }
+
+    #[test]
+    fn an_event_reload_keeps_unsaved_vision_text_and_active_composition() {
+        use super::{VisionReloadCheck, should_apply_vision_response, takes_server_vision};
+        assert!(takes_server_vision(false, "초안", "저장본", "새 저장본"));
+        assert!(takes_server_vision(true, "저장본", "저장본", "새 저장본"));
+        assert!(!takes_server_vision(true, "초안", "저장본", "새 저장본"));
+        assert!(!takes_server_vision(true, "저장본", "저장본", "저장본"));
+        assert!(should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "저장본",
+            saved: "저장본",
+            incoming: "새 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: true,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: false,
+            started_while_vision_saving: true,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: true,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "저장본",
+            saved: "저장본",
+            incoming: "새 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: true,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "저장본",
+            saved: "저장본",
+            incoming: "새 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 3,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: false,
+            started_while_vision_saving: false,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 3,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+    }
+
     #[test]
     fn spot_check_note_single_line_scroll_keeps_caret_and_last_glyph_visible() {
         use gpui::{Pixels, px};
