@@ -11,15 +11,17 @@ export function isLoginSessionSupported(
   return loginSessionSupported ?? hostKind !== "cloud_vm";
 }
 
-function termsKey(): string {
-  const host = useConnectionStore.getState().hostInstanceId?.trim() || window.location.host;
-  return `${TERMS_KEY_PREFIX}${host}`;
+function termsKey(): { readonly key: string; readonly persistent: boolean } {
+  const hostId = useConnectionStore.getState().hostInstanceId?.trim();
+  const pageHost = typeof window !== "undefined" ? window.location.host : "local";
+  return { key: `${TERMS_KEY_PREFIX}${hostId || pageHost}`, persistent: Boolean(hostId) };
 }
 
 export function needsRemoteLoginTerms(hostKind: HostDeploymentKind): boolean {
   if (hostKind !== "cloud_vm") return false;
-  const key = termsKey();
+  const { key, persistent } = termsKey();
   if (acceptedThisPage.has(key)) return false;
+  if (!persistent) return true;
   try {
     return window.localStorage.getItem(key) !== "1";
   } catch {
@@ -28,10 +30,12 @@ export function needsRemoteLoginTerms(hostKind: HostDeploymentKind): boolean {
 }
 
 export function acceptRemoteLoginTerms(): void {
-  const key = termsKey();
+  const { key, persistent } = termsKey();
+  acceptedThisPage.add(key);
+  if (!persistent) return;
   try {
     window.localStorage.setItem(key, "1");
   } catch {
-    acceptedThisPage.add(key);
+    return;
   }
 }

@@ -874,6 +874,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.impactFailed": "영향 범위를 불러오지 못했습니다.",
   "providers.logoutFailed": "계정 로그아웃을 완료하지 못했습니다.",
   "providers.disconnectFailed": "계정 연결을 해제하지 못했습니다.",
+  "providers.addDescription": "추가한 뒤 로그인하면, 서버가 계정을 확인하고 연결됨으로 표시해요.",
+  "providers.addedSubscription": "계정을 추가했어요. 목록에서 로그인을 눌러 연결해 주세요.",
+  "providers.subscriptionLoginUnavailable":
+    "이 연결에서는 구독 계정에 로그인할 수 없어요. API 키를 쓰거나, 계정을 관리할 수 있는 기기에서 추가해 주세요.",
+  "providers.subscriptionLoginUnavailableOption": "(이 연결에서 로그인 불가)",
   "providers.addFailed": "계정을 추가하지 못했습니다.",
   "providers.probeAllFailed": "전체 계정을 확인하지 못했습니다.",
   "providers.err.directApiOwnerOnly":
@@ -928,7 +933,12 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.cancelled": "로그인을 취소했어요",
   "providers.login.expired": "시간이 지나 로그인이 끝났어요",
   "providers.login.deduplicated": "하던 로그인을 이어서 보여 줘요.",
-  "providers.login.recheckNotice": "이미 로그인됐을 수 있어요. 먼저 다시 확인해 주세요.",
+  "providers.login.expiredHelp": "다시 시도하면 새로 시작해요.",
+  "providers.login.cancelFailed": "로그인을 취소하지 못했어요",
+  "providers.login.recheckTitle": "로그인됐는지 확인하지 못했어요",
+  "providers.login.recheckNotice": "로그인을 마쳤다면 다시 확인해 주세요.",
+  "providers.login.gone":
+    "이 로그인은 더 이어 갈 수 없어요. 이미 로그인했다면 다시 확인하고, 아니면 다시 시도해 주세요.",
   "providers.login.staleDiscarded": "그사이 계정 상태가 바뀌었어요. 다시 확인해 주세요.",
   "providers.login.cancel": "취소",
   "providers.login.copyFallback": "명령 복사 보기",
@@ -940,8 +950,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.envRemove": "제거할 환경 변수:",
   "providers.login.profileDir": "프로필 경로: {path}",
   "providers.login.deviceCodeLabel": "기기 코드",
+  "providers.login.remaining": "{minutes}분 {seconds}초 남음",
+  "providers.login.remainingSeconds": "{seconds}초 남음",
   "providers.login.retry": "다시 시도",
   "providers.login.termsNotice": "내 구독을 이 컴퓨터에서 써도 되는지 약관을 확인해 주세요.",
+  "providers.login.termsOnce": "이 컴퓨터에서는 처음 한 번만 물어요.",
   "providers.login.termsConfirm": "확인하고 로그인",
   "providers.login.copyCodeAndOpen": "코드 복사하고 열기",
   "providers.login.copyCode": "코드만 복사",
@@ -951,10 +964,13 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.openBrowser": "브라우저에서 로그인",
   "providers.login.reopenBrowser": "브라우저 다시 열기",
   "providers.login.pasteLabel": "직접 주소 붙여넣기",
+  "providers.login.pasteField": "주소",
   "providers.login.pasteHelp":
     "자동으로 이어지지 않을 때만 써요. 로그인한 뒤 브라우저 주소창의 주소를 그대로 붙여 주세요.",
   "providers.login.sendUrl": "주소 보내기",
   "providers.login.relaySent": "주소를 보냈어요. 계정을 확인하고 있어요.",
+  "providers.login.relayForwarded":
+    "주소를 보냈어요. 계정을 확인하고 있어요. 브라우저에 오류가 보였다면 새 주소를 다시 붙여 주세요.",
   "providers.login.relayInvalid":
     "이 로그인의 주소가 아니에요. 주소창의 주소를 그대로 붙여넣어 주세요.",
   "providers.login.relayFailed": "주소를 보내지 못했어요. 다시 붙여넣어 주세요.",

@@ -62,7 +62,11 @@ export function AddAccountDialog({
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
   const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
-  const authMode = chosenAuthMode ?? (subscriptionLoginSupported ? "subscription_cli" : "api_key");
+  const requestedAuthMode = chosenAuthMode ?? "subscription_cli";
+  const authMode: AccountAuthMode =
+    requestedAuthMode === "subscription_cli" && !subscriptionLoginSupported
+      ? "api_key"
+      : requestedAuthMode;
   const [apiKey, setApiKey] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -104,6 +108,10 @@ export function AddAccountDialog({
       return;
     }
     const resolvedAuthMode: AccountAuthMode = isLocalHttp ? "local_none" : authMode;
+    if (resolvedAuthMode === "subscription_cli" && !subscriptionLoginSupported) {
+      toast.error(t("providers.subscriptionLoginUnavailable"));
+      return;
+    }
     if (resolvedAuthMode === "subscription_cli" && !multiProfileSupported) {
       toast.error("이 서비스는 현재 환경에서 다중 프로필 추가를 지원하지 않습니다.");
       return;
@@ -126,7 +134,7 @@ export function AddAccountDialog({
       onOpenChange(false);
       toast.success(
         resolvedAuthMode === "subscription_cli"
-          ? "계정을 추가했어요. 목록에서 로그인을 눌러 연결해 주세요."
+          ? t("providers.addedSubscription")
           : "프로바이더 계정이 추가되었습니다.",
       );
     } catch (error) {
@@ -141,15 +149,12 @@ export function AddAccountDialog({
       <DialogContent className="sm:max-w-md" data-testid="add-account-dialog">
         <DialogHeader>
           <DialogTitle>계정 추가</DialogTitle>
-          <DialogDescription>
-            추가한 뒤 로그인하면, 서버가 계정을 확인하고 연결됨으로 표시해요.
-          </DialogDescription>
+          <DialogDescription>{t("providers.addDescription")}</DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
           {!subscriptionLoginSupported && (
             <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
-              이 연결에서는 구독 계정에 로그인할 수 없어요. API 키를 쓰거나, 계정을 관리할 수 있는
-              기기에서 추가해 주세요.
+              {t("providers.subscriptionLoginUnavailable")}
             </p>
           )}
           {!initialProvider && (
@@ -219,7 +224,7 @@ export function AddAccountDialog({
                 >
                   공식 CLI 구독 로그인{" "}
                   {!subscriptionLoginSupported
-                    ? "(이 연결에서 로그인 불가)"
+                    ? t("providers.subscriptionLoginUnavailableOption")
                     : !multiProfileSupported
                       ? "(단일 호스트 로그인만 지원)"
                       : "(격리 프로필)"}

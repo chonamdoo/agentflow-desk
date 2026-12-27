@@ -8,9 +8,10 @@ import {
   PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS,
   ProviderLoginCallbackRelayRequest,
   type ProviderLoginSessionResponse,
+  parseSafeLoginExternalUrl,
 } from "@codeden/contracts";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { AlertCircle, Check, Info } from "lucide-react";
+import { AlertCircle, Check, ChevronRight, Info } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ import {
   isLoginSessionSupported,
   needsRemoteLoginTerms,
 } from "@/lib/remote-login";
+import { useSecondClock } from "@/lib/second-clock";
 
 const POLL_INTERVAL_MS = Math.min(
   PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS,
@@ -71,6 +73,7 @@ export type LoginStartOutcome =
 type LoginView =
   | "blocked"
   | "stale"
+  | "recheck"
   | "terms"
   | "ready"
   | "starting"
@@ -84,7 +87,60 @@ type LoginView =
   | "connected"
   | "unconfirmed"
   | "failed"
-  | "ended";
+  | "expired"
+  | "cancelled";
+
+type RelayStatus = "sending" | "sent" | "forwarded" | "invalid" | "failed";
+
+interface AuthorizeStep {
+  readonly key: string;
+  readonly callbackUrl: string;
+  readonly opened: boolean;
+  readonly pasteOpen: boolean;
+  readonly relay: RelayStatus | null;
+}
+
+const EMPTY_AUTHORIZE_STEP = {
+  callbackUrl: "",
+  opened: false,
+  pasteOpen: false,
+  relay: null,
+} as const;
+
+const RELAY_MESSAGES: Record<RelayStatus, MessageKey | null> = {
+  sending: null,
+  sent: "providers.login.relaySent",
+  forwarded: "providers.login.relayForwarded",
+  invalid: "providers.login.relayInvalid",
+  failed: "providers.login.relayFailed",
+};
+
+const RELAY_ALREADY_RECEIVED_CODES: ReadonlySet<string> = new Set([
+  "callback_already_relayed",
+  "callback_relay_in_progress",
+]);
+
+function isLoginAttemptGone(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false;
+  return (
+    error.status === 404 ||
+    error.status === 403 ||
+    (error.status === 409 && error.code === "login_attempt_stale")
+  );
+}
+
+function withSafeLinks(session: ProviderLoginSessionResponse): ProviderLoginSessionResponse {
+  return {
+    ...session,
+    deviceVerificationUrl: parseSafeLoginExternalUrl(session.deviceVerificationUrl),
+    authorizationUrl: parseSafeLoginExternalUrl(session.authorizationUrl),
+  };
+}
+
+function openLoginPage(url: string | undefined) {
+  const safeUrl = parseSafeLoginExternalUrl(url);
+  if (safeUrl) platform.openExternal(safeUrl);
+}
 
 type NoticeTone = "neutral" | "done" | "failed";
 
@@ -95,8 +151,9 @@ function sessionView(session: ProviderLoginSessionResponse, hasCommand: boolean)
     case "verifying":
       return "verifying";
     case "cancelled":
+      return "cancelled";
     case "expired":
-      return "ended";
+      return "expired";
     case "awaiting_user":
       if (session.deviceUserCode && session.deviceVerificationUrl) return "device_link";
       if (session.authorizationUrl) return "authorize";
@@ -154,6 +211,22 @@ function LoginNotice({
   );
 }
 
+function RemainingTime({ expiresAt }: { readonly expiresAt: string }) {
+  const { t } = useI18n();
+  const now = useSecondClock(true);
+  const left = Math.floor((Date.parse(expiresAt) - now) / 1000);
+  if (!(left > 0)) return null;
+  const minutes = Math.floor(left / 60);
+  const seconds = left % 60;
+  return (
+    <span data-testid="login-session-remaining" className="block tabular-nums text-[var(--fg3)]">
+      {minutes > 0
+        ? t("providers.login.remaining", { minutes, seconds })
+        : t("providers.login.remainingSeconds", { seconds })}
+    </span>
+  );
+}
+
 export function ProviderLoginDialog({
   accountId,
   accountLabel,
@@ -164,8 +237,9 @@ export function ProviderLoginDialog({
   startOutcome = null,
   startPending = false,
   startError = null,
+  recheckFirst = false,
   onStartAttempt,
-  onCancelled,
+  onEnded,
   onCancelPending,
   onClose,
   onProbe,
@@ -181,8 +255,9 @@ export function ProviderLoginDialog({
   readonly startOutcome?: LoginStartOutcome | null;
   readonly startPending?: boolean;
   readonly startError?: unknown;
+  readonly recheckFirst?: boolean;
   readonly onStartAttempt?: (accountId: string) => void;
-  readonly onCancelled?: () => void;
+  readonly onEnded?: (session: ProviderLoginSessionResponse) => void;
   readonly onCancelPending?: () => void;
   readonly onClose: () => void;
   readonly onProbe: (id: string) => void;
@@ -197,20 +272,20 @@ export function ProviderLoginDialog({
     readonly overrideSession: ProviderLoginSessionResponse | null;
     readonly confirmedSuccess: ProviderLoginSessionResponse | null;
     readonly extraCopy: AccountLoginCommandResponse | null;
+    readonly goneAttemptId: string | null;
   }>({
     accountId: null,
     pinnedAuthGeneration: null,
     overrideSession: null,
     confirmedSuccess: null,
     extraCopy: null,
+    goneAttemptId: null,
   });
   const notifiedAttemptRef = useRef<string | null>(null);
-  const [openedAttemptId, setOpenedAttemptId] = useState<string | null>(null);
-  const [callbackUrl, setCallbackUrl] = useState("");
-  const [relay, setRelay] = useState<{
-    readonly attemptId: string;
-    readonly status: "sending" | "sent" | "invalid" | "failed";
-  } | null>(null);
+  const [authorizeStep, setAuthorizeStep] = useState<AuthorizeStep>({
+    key: "",
+    ...EMPTY_AUTHORIZE_STEP,
+  });
 
   if (instanceState.accountId !== accountId) {
     setInstanceState({
@@ -219,6 +294,7 @@ export function ProviderLoginDialog({
       overrideSession: null,
       confirmedSuccess: null,
       extraCopy: null,
+      goneAttemptId: null,
     });
   }
 
@@ -235,6 +311,17 @@ export function ProviderLoginDialog({
   const overrideSession =
     instanceState.accountId === accountId ? instanceState.overrideSession : null;
   const baseSession = confirmedSuccess ?? overrideSession ?? startedSession;
+  const attemptGone =
+    baseSession !== null &&
+    confirmedSuccess === null &&
+    instanceState.accountId === accountId &&
+    instanceState.goneAttemptId === baseSession.attemptId;
+
+  const markGone = (attemptId: string) => {
+    setInstanceState((prev) =>
+      prev.accountId === accountId ? { ...prev, goneAttemptId: attemptId } : prev,
+    );
+  };
 
   const isAuthGenStale = (resp: ProviderLoginSessionResponse | null) =>
     resp !== null &&
@@ -242,11 +329,16 @@ export function ProviderLoginDialog({
     resp.authGeneration !== undefined &&
     !matchesLoginAuthGeneration(resp, pinnedAuthGeneration);
 
+  const notifyEnded = (next: ProviderLoginSessionResponse) => {
+    if (next.state === "cancelled" || next.state === "expired") onEnded?.(next);
+  };
+
   const pollEnabled = Boolean(
     accountId &&
       canStartLoginSession &&
       baseSession &&
       !confirmedSuccess &&
+      !attemptGone &&
       !isAuthGenStale(baseSession) &&
       !isTerminalLoginAttemptState(baseSession.state),
   );
@@ -255,6 +347,7 @@ export function ProviderLoginDialog({
     queryKey: ["provider-login-status", accountId, baseSession?.attemptId],
     enabled: pollEnabled,
     refetchInterval: (query) => {
+      if (isLoginAttemptGone(query.state.error)) return false;
       const latest = query.state.data;
       if (latest && isTerminalLoginAttemptState(latest.state)) return false;
       return POLL_INTERVAL_MS;
@@ -262,10 +355,13 @@ export function ProviderLoginDialog({
     gcTime: 0,
     retry: false,
     queryFn: async () => {
-      const next = await client.providerAccounts.getLoginSessionStatus(
-        accountId ?? "",
-        baseSession?.attemptId ?? "",
-      );
+      const attemptId = baseSession?.attemptId ?? "";
+      const next = await client.providerAccounts
+        .getLoginSessionStatus(accountId ?? "", attemptId)
+        .catch((error: unknown) => {
+          if (isLoginAttemptGone(error)) markGone(attemptId);
+          throw error;
+        });
       if (
         !isAuthGenStale(next) &&
         next.state === "succeeded" &&
@@ -281,33 +377,61 @@ export function ProviderLoginDialog({
           onVerified();
         }
       }
+      if (!isAuthGenStale(next)) notifyEnded(next);
       return next;
     },
   });
 
   const rawSession = confirmedSuccess ?? overrideSession ?? statusQuery.data ?? startedSession;
   const staleDiscarded = confirmedSuccess === null && isAuthGenStale(rawSession);
-  const session = staleDiscarded ? null : rawSession;
+  const session =
+    rawSession === null || staleDiscarded || attemptGone ? null : withSafeLinks(rawSession);
   const cancellableAttempt =
-    rawSession && !isTerminalLoginAttemptState(rawSession.state) ? rawSession : null;
+    rawSession && !attemptGone && !isTerminalLoginAttemptState(rawSession.state)
+      ? rawSession
+      : null;
+  const cancelled =
+    canStartLoginSession &&
+    rawSession?.state === "cancelled" &&
+    (overrideSession !== null || !staleDiscarded);
 
-  const copyCommand =
+  const needsHostCommand =
+    canStartLoginSession &&
+    session?.state === "awaiting_user" &&
+    !session.deviceUserCode &&
+    !session.authorizationUrl &&
+    (session.interaction === "host_terminal" || session.interaction === "copy_command");
+  const requestedCommand =
     (instanceState.accountId === accountId ? instanceState.extraCopy : null) ??
     (startOutcome?.kind === "legacy" ? startOutcome.command : null);
+  const hostCommandQuery = useQuery({
+    queryKey: ["provider-login-command", accountId, session?.attemptId],
+    enabled: needsHostCommand && requestedCommand === null,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 0,
+    retry: false,
+    queryFn: () => client.providerAccounts.loginCommand(accountId ?? ""),
+  });
+  const copyCommand =
+    requestedCommand ?? (needsHostCommand ? (hostCommandQuery.data ?? null) : null);
 
   const cancelMutation = useMutation({
     mutationFn: ({ id, attemptId }: { id: string; attemptId: string }) =>
       client.providerAccounts.cancelLoginSession(id, attemptId),
     onSuccess: (next) => {
-      onCancelled?.();
+      notifyEnded(next);
       setInstanceState((prev) =>
         prev.accountId === accountId && !prev.confirmedSuccess
           ? { ...prev, overrideSession: next }
           : prev,
       );
     },
-    onError: (error) => {
-      toast.error(formatError(error, t("providers.login.failed")));
+    onError: (error, { attemptId }) => {
+      if (isLoginAttemptGone(error)) {
+        markGone(attemptId);
+        return;
+      }
+      toast.error(formatError(error, t("providers.login.cancelFailed")));
     },
   });
 
@@ -325,25 +449,32 @@ export function ProviderLoginDialog({
 
   const view: LoginView = (() => {
     if (!canStartLoginSession) return "blocked";
-    if (staleDiscarded) return "stale";
+    if (cancelled) return "cancelled";
+    if (staleDiscarded || attemptGone) return "stale";
     if (session) return sessionView(session, copyCommand !== null);
     if (copyCommand) return "command";
     if (startPending) return "starting";
     if (startError) return "start_error";
+    if (recheckFirst) return "recheck";
     return needsRemoteLoginTerms(hostKind) ? "terms" : "ready";
   })();
 
-  if (view !== "authorize" && callbackUrl !== "") setCallbackUrl("");
+  const authorizeKey = view === "authorize" ? `${accountId}:${session?.attemptId}` : "";
+  if (authorizeStep.key !== authorizeKey) {
+    setAuthorizeStep({ key: authorizeKey, ...EMPTY_AUTHORIZE_STEP });
+  }
+  const { callbackUrl, opened, pasteOpen, relay } =
+    authorizeStep.key === authorizeKey ? authorizeStep : EMPTY_AUTHORIZE_STEP;
+  const updateAuthorizeStep = (patch: Partial<Omit<AuthorizeStep, "key">>) => {
+    setAuthorizeStep((prev) => (prev.key === authorizeKey ? { ...prev, ...patch } : prev));
+  };
 
   const formattedCommand = copyCommand ? formatIsolatedLoginCommand(copyCommand) : "";
   const showPollError =
     statusQuery.isError && session !== null && !isTerminalLoginAttemptState(session.state);
-  const browserOpened = session !== null && openedAttemptId === session.attemptId;
-  const relayStatus =
-    session !== null && relay?.attemptId === session.attemptId ? relay.status : null;
 
   const close = () => {
-    setCallbackUrl("");
+    updateAuthorizeStep({ callbackUrl: "" });
     onClose();
   };
 
@@ -359,7 +490,7 @@ export function ProviderLoginDialog({
   };
 
   const cancel = () => {
-    setCallbackUrl("");
+    updateAuthorizeStep({ callbackUrl: "" });
     if (accountId && cancellableAttempt) {
       cancelMutation.mutate({ id: accountId, attemptId: cancellableAttempt.attemptId });
       return;
@@ -368,30 +499,34 @@ export function ProviderLoginDialog({
     else onClose();
   };
 
-  const copyDeviceCode = async (code: string) => {
-    if (await copyText(code)) toast.success(t("providers.login.codeCopied"));
+  const copyDeviceCode = async (code: string, openUrl?: string) => {
+    const copying = copyText(code);
+    openLoginPage(openUrl);
+    if (await copying) toast.success(t("providers.login.codeCopied"));
     else toast.error(t("providers.login.codeCopyFailed"));
-  };
-
-  const copyDeviceCodeAndOpen = async (code: string, url: string) => {
-    await copyDeviceCode(code);
-    platform.openExternal(url);
   };
 
   const sendCallbackUrl = async (attemptId: string) => {
     const payload = ProviderLoginCallbackRelayRequest.safeParse({ callbackUrl });
-    setCallbackUrl("");
     if (!payload.success || !("callbackUrl" in payload.data)) {
-      setRelay({ attemptId, status: "invalid" });
+      updateAuthorizeStep({ callbackUrl: "", relay: "invalid" });
       return;
     }
-    setRelay({ attemptId, status: "sending" });
+    updateAuthorizeStep({ callbackUrl: "", relay: "sending" });
     try {
       const result = await client.providerAccounts.relayLoginCallback(attemptId, payload.data);
-      setRelay({ attemptId, status: result.ok ? "sent" : "failed" });
+      const accepted = result.outcome === "relayed" ? "sent" : "forwarded";
+      updateAuthorizeStep({ relay: result.ok ? accepted : "failed" });
     } catch (error) {
+      if (isLoginAttemptGone(error)) {
+        markGone(attemptId);
+        return;
+      }
+      const code = error instanceof ApiRequestError ? error.code : "";
       const rejected = error instanceof ApiRequestError && error.status === 400;
-      setRelay({ attemptId, status: rejected ? "invalid" : "failed" });
+      updateAuthorizeStep({
+        relay: RELAY_ALREADY_RECEIVED_CODES.has(code) ? "sent" : rejected ? "invalid" : "failed",
+      });
     }
   };
 
@@ -435,13 +570,13 @@ export function ProviderLoginDialog({
         {t(label)}
       </Button>
     ) : null;
-  const copyFallbackButton = (
+  const copyFallbackButton = (primary: boolean) => (
     <Button
       key="copy-fallback"
       type="button"
-      variant="outline"
+      variant={primary ? "default" : "outline"}
       data-testid="login-session-copy-fallback-btn"
-      disabled={copyFallbackMutation.isPending}
+      disabled={copyFallbackMutation.isPending || hostCommandQuery.isFetching}
       onClick={() => accountId && copyFallbackMutation.mutate(accountId)}
     >
       {t("providers.login.copyFallback")}
@@ -493,7 +628,7 @@ export function ProviderLoginDialog({
       case "start_error":
         return [closeButton, startButton("providers.login.retry")];
       case "device_link": {
-        const url = session?.deviceVerificationUrl ?? "";
+        const url = session?.deviceVerificationUrl;
         return [
           cancelButton,
           copyCodeButton(code, false),
@@ -501,7 +636,7 @@ export function ProviderLoginDialog({
             key="copy-open"
             type="button"
             data-testid="login-session-copy-open-btn"
-            onClick={() => void copyDeviceCodeAndOpen(code, url)}
+            onClick={() => void copyDeviceCode(code, url)}
           >
             {t("providers.login.copyCodeAndOpen")}
           </Button>,
@@ -510,36 +645,41 @@ export function ProviderLoginDialog({
       case "device_code":
         return [cancelButton, copyCodeButton(code, true)];
       case "authorize": {
-        const attemptId = session?.attemptId ?? "";
-        const url = session?.authorizationUrl ?? "";
+        const url = session?.authorizationUrl;
         return [
           cancelButton,
           <Button
             key="open-browser"
             type="button"
-            variant={browserOpened ? "outline" : "default"}
+            variant={pasteOpen ? "outline" : "default"}
             data-testid="login-session-open-browser-btn"
             onClick={() => {
-              platform.openExternal(url);
-              setOpenedAttemptId(attemptId);
+              openLoginPage(url);
+              updateAuthorizeStep({ opened: true, pasteOpen: true });
             }}
           >
-            {t(browserOpened ? "providers.login.reopenBrowser" : "providers.login.openBrowser")}
+            {t(opened ? "providers.login.reopenBrowser" : "providers.login.openBrowser")}
           </Button>,
-          <Button
-            key="send-url"
-            type="submit"
-            form="login-callback-form"
-            variant={browserOpened ? "default" : "outline"}
-            data-testid="login-session-send-url-btn"
-            disabled={relayStatus === "sending" || callbackUrl.trim() === ""}
-          >
-            {t("providers.login.sendUrl")}
-          </Button>,
+          pasteOpen ? (
+            <Button
+              key="send-url"
+              type="submit"
+              form="login-callback-form"
+              data-testid="login-session-send-url-btn"
+              disabled={relay === "sending" || callbackUrl.trim() === ""}
+            >
+              {t("providers.login.sendUrl")}
+            </Button>
+          ) : null,
         ];
       }
       case "host_wait":
-        return [cancelButton, copyFallbackButton];
+        return [
+          cancelButton,
+          copyFallbackButton(
+            session !== null && hostWaitMessage(session, hostKind) !== "providers.login.starting",
+          ),
+        ];
       case "command":
         return [
           cancellableAttempt ? cancelButton : closeButton,
@@ -556,22 +696,17 @@ export function ProviderLoginDialog({
             {t("providers.login.copyCmd")}
           </Button>,
         ];
+      case "recheck":
       case "unconfirmed":
         return [closeButton, recheckButton(true)];
       case "failed":
-        return [closeButton, copyFallbackButton, startButton("providers.login.retry")];
+        return [closeButton, copyFallbackButton(false), startButton("providers.login.retry")];
       case "stale":
         return cancellableAttempt
           ? [cancelButton, recheckButton(true)]
           : [closeButton, startButton("providers.login.retry", false), recheckButton(true)];
-      case "ended": {
-        const recheckFirst = session?.recheckRequired === true;
-        return [
-          closeButton,
-          startButton("providers.login.retry", !recheckFirst),
-          recheckFirst ? recheckButton(true) : null,
-        ];
-      }
+      case "expired":
+        return [closeButton, startButton("providers.login.retry")];
       default:
         return [closeButton];
     }
@@ -593,13 +728,9 @@ export function ProviderLoginDialog({
         return { tone: "done", title: t("providers.login.succeeded") };
       case "unconfirmed":
         return { tone: "neutral", title: t("providers.login.unverifiedOutcome") };
-      case "ended":
-        return {
-          tone: "neutral",
-          title: t(
-            session.state === "expired" ? "providers.login.expired" : "providers.login.cancelled",
-          ),
-        };
+      case "expired":
+        return { tone: "neutral", title: t("providers.login.expired") };
+      case "cancelled":
       case "stale":
       case "blocked":
         return null;
@@ -610,17 +741,13 @@ export function ProviderLoginDialog({
     }
   })();
 
-  const relayMessage =
-    relayStatus === "sent"
-      ? t("providers.login.relaySent")
-      : relayStatus === "invalid"
-        ? t("providers.login.relayInvalid")
-        : relayStatus === "failed"
-          ? t("providers.login.relayFailed")
-          : null;
+  const relayMessage = relay ? RELAY_MESSAGES[relay] : null;
 
   return (
-    <Dialog open={accountId !== null} onOpenChange={(open) => !open && close()}>
+    <Dialog
+      open={accountId !== null && view !== "cancelled"}
+      onOpenChange={(open) => !open && close()}
+    >
       <DialogContent className="sm:max-w-lg" data-testid="login-command-dialog" data-view={view}>
         <DialogHeader>
           <DialogTitle>
@@ -639,10 +766,17 @@ export function ProviderLoginDialog({
             />
           )}
           {view === "terms" && (
+            <LoginNotice data-testid="login-terms-notice" title={t("providers.login.termsNotice")}>
+              <p className="text-[var(--fg2)]">{t("providers.login.termsOnce")}</p>
+            </LoginNotice>
+          )}
+          {view === "recheck" && (
             <LoginNotice
-              data-testid="login-terms-notice"
-              title={t("providers.login.termsNotice")}
-            />
+              data-testid="login-session-recheck-notice"
+              title={t("providers.login.recheckTitle")}
+            >
+              <p className="text-[var(--fg2)]">{t("providers.login.recheckNotice")}</p>
+            </LoginNotice>
           )}
           {view === "starting" && !session && (
             <LoginNotice
@@ -653,7 +787,7 @@ export function ProviderLoginDialog({
           {view === "stale" && (
             <LoginNotice
               data-testid="login-session-stale-notice"
-              title={t("providers.login.staleDiscarded")}
+              title={t(attemptGone ? "providers.login.gone" : "providers.login.staleDiscarded")}
             />
           )}
           {view === "start_error" && (
@@ -680,10 +814,8 @@ export function ProviderLoginDialog({
               {session.deduplicated && !isTerminalLoginAttemptState(session.state) && (
                 <p className="text-[var(--fg3)]">{t("providers.login.deduplicated")}</p>
               )}
-              {view === "ended" && session.recheckRequired && (
-                <p data-testid="login-session-recheck-notice" className="text-[var(--fg2)]">
-                  {t("providers.login.recheckNotice")}
-                </p>
+              {view === "expired" && (
+                <p className="text-[var(--fg2)]">{t("providers.login.expiredHelp")}</p>
               )}
               {session.state === "failed" && session.reasonCode && (
                 <p className="font-mono text-2xs text-[var(--fg3)]">{session.reasonCode}</p>
@@ -702,50 +834,80 @@ export function ProviderLoginDialog({
                 >
                   {session.deviceUserCode}
                 </code>
+                <RemainingTime expiresAt={session.expiresAt} />
+                {view === "device_link" && (
+                  <a
+                    data-testid="login-session-device-link"
+                    href={session.deviceVerificationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-block break-all py-[var(--s1u)] text-[var(--fg2)] underline underline-offset-2"
+                  >
+                    {session.deviceVerificationUrl}
+                  </a>
+                )}
               </div>
             )}
           {session && view === "authorize" && (
-            <form
-              id="login-callback-form"
-              autoComplete="off"
-              className="space-y-[var(--s1_5u)]"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (relayStatus !== "sending") void sendCallbackUrl(session.attemptId);
-              }}
-            >
-              <label htmlFor="login-callback-url" className="block font-medium text-[var(--fg)]">
+            <div>
+              <button
+                type="button"
+                data-testid="login-session-paste-toggle"
+                aria-expanded={pasteOpen}
+                aria-controls="login-callback-form"
+                className="flex min-h-[var(--sz-control-sm)] items-center gap-[var(--s1u)] font-medium text-[var(--fg2)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+                onClick={() =>
+                  updateAuthorizeStep({ pasteOpen: !pasteOpen, callbackUrl: "", relay: null })
+                }
+              >
+                <ChevronRight
+                  className={`size-4 shrink-0 ${pasteOpen ? "rotate-90" : ""}`}
+                  aria-hidden="true"
+                />
                 {t("providers.login.pasteLabel")}
-              </label>
-              <Input
-                id="login-callback-url"
-                data-testid="login-session-callback-input"
-                inputMode="url"
+              </button>
+              <form
+                id="login-callback-form"
+                hidden={!pasteOpen}
                 autoComplete="off"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                placeholder="http://localhost"
-                aria-describedby="login-callback-help"
-                value={callbackUrl}
-                onChange={(event) => {
-                  setCallbackUrl(event.target.value);
-                  if (relayStatus !== "sending") setRelay(null);
+                className="space-y-[var(--s1_5u)] pt-[var(--s1_5u)]"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (relay !== "sending") void sendCallbackUrl(session.attemptId);
                 }}
-              />
-              <p id="login-callback-help" className="text-[var(--fg3)]">
-                {t("providers.login.pasteHelp")}
-              </p>
-              {relayMessage && (
-                <p
-                  role="status"
-                  data-testid="login-session-relay-message"
-                  className="text-[var(--fg2)]"
-                >
-                  {relayMessage}
+              >
+                <Input
+                  data-testid="login-session-callback-input"
+                  inputMode="url"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="http://localhost"
+                  aria-label={t("providers.login.pasteField")}
+                  aria-describedby="login-callback-help"
+                  value={callbackUrl}
+                  onChange={(event) =>
+                    updateAuthorizeStep({
+                      callbackUrl: event.target.value,
+                      relay: relay === "sending" ? relay : null,
+                    })
+                  }
+                />
+                <p id="login-callback-help" className="text-[var(--fg3)]">
+                  {t("providers.login.pasteHelp")}
                 </p>
-              )}
-            </form>
+                {relayMessage && (
+                  <p
+                    role="status"
+                    data-testid="login-session-relay-message"
+                    className="text-[var(--fg2)]"
+                  >
+                    {t(relayMessage)}
+                  </p>
+                )}
+              </form>
+            </div>
           )}
           {showPollError && (
             <p role="status" data-testid="login-session-poll-error" className="text-[var(--fg2)]">

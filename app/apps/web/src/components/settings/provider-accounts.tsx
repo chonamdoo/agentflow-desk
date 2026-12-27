@@ -483,11 +483,14 @@ export function ProviderAccountsSettings({
     readonly expectedAuthGeneration: number | null;
     readonly outcome: LoginStartOutcome | null;
     readonly error: unknown;
+    readonly recheckFirst: boolean;
   } | null>(null);
   const loginRequestSeqRef = useRef(0);
   const pendingLoginRequestIdRef = useRef<{ accountId: string; requestId: string } | null>(null);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const cancelledLoginSeqsRef = useRef(new Set<number>());
+  const startedLoginAccountRef = useRef<string | null>(null);
+  const recheckAccountIdsRef = useRef(new Set<string>());
   const [impactDialog, setImpactDialog] = useState<{
     accountId: string;
     mode: "logout" | "disconnect";
@@ -622,6 +625,7 @@ export function ProviderAccountsSettings({
     setProbingId(id);
     try {
       await client.providerAccounts.probe(id, { refresh: "manual" });
+      recheckAccountIdsRef.current.delete(id);
       refresh();
       toast.success("계정 상태를 확인했습니다.");
     } catch (error) {
@@ -658,11 +662,21 @@ export function ProviderAccountsSettings({
       if (pendingLoginRequestIdRef.current?.requestId === requestId) {
         pendingLoginRequestIdRef.current = null;
       }
-      if (cancelledLoginSeqsRef.current.delete(seq) && outcome.kind === "session") {
+      const cancelledWhilePreparing = cancelledLoginSeqsRef.current.delete(seq);
+      if (
+        cancelledWhilePreparing &&
+        outcome.kind === "session" &&
+        startedLoginAccountRef.current !== id
+      ) {
         client.providerAccounts
           .cancelLoginSession(id, outcome.session.attemptId)
+          .then((ended) => {
+            if (ended.recheckRequired) recheckAccountIdsRef.current.add(id);
+          })
           .catch((error: unknown) =>
-            toast.error(formatProviderAccountMutationError(error, t("providers.login.failed"))),
+            toast.error(
+              formatProviderAccountMutationError(error, t("providers.login.cancelFailed")),
+            ),
           );
       }
       if (loginRequestSeqRef.current !== seq) return;
@@ -683,14 +697,24 @@ export function ProviderAccountsSettings({
     },
   });
 
-  const handleLoginCommand = (id: string) => {
+  const handleLoginCommand = (id: string, startNew = false) => {
     const seq = ++loginRequestSeqRef.current;
+    startedLoginAccountRef.current = null;
+    if (startNew) recheckAccountIdsRef.current.delete(id);
+    const recheckFirst = recheckAccountIdsRef.current.has(id);
     const target = accounts.find((entry) => entry.account.id === id) ?? null;
     const expectedAuthGeneration = target
       ? (target.status.authGeneration ?? target.account.authGeneration ?? null)
       : null;
-    setLoginAttempt({ accountId: id, seq, expectedAuthGeneration, outcome: null, error: null });
-    if (!canStartLoginSession || needsRemoteLoginTerms(hostKind)) return;
+    setLoginAttempt({
+      accountId: id,
+      seq,
+      expectedAuthGeneration,
+      outcome: null,
+      error: null,
+      recheckFirst,
+    });
+    if (!canStartLoginSession || recheckFirst || needsRemoteLoginTerms(hostKind)) return;
     const reusedRequestId =
       pendingLoginRequestIdRef.current?.accountId === id
         ? pendingLoginRequestIdRef.current.requestId
@@ -702,12 +726,14 @@ export function ProviderAccountsSettings({
         `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       }`;
     pendingLoginRequestIdRef.current = { accountId: id, requestId };
+    startedLoginAccountRef.current = id;
     startLoginMutation.mutate({ id, requestId, seq });
   };
 
   const closeLogin = () => {
     loginRequestSeqRef.current += 1;
     pendingLoginRequestIdRef.current = null;
+    startedLoginAccountRef.current = null;
     setLoginAttempt(null);
   };
 
@@ -1096,7 +1122,7 @@ export function ProviderAccountsSettings({
             <div className="space-y-[var(--s4u)] p-[var(--s4u)]">
               <p className="text-xs text-muted-foreground">
                 {!loginSessionSupported
-                  ? "원격 호스트: API 키 기반 계정을 우선 권장합니다."
+                  ? t("providers.subscriptionLoginUnavailable")
                   : "공식 CLI로 직접 로그인하며, 서버가 실제 신원을 확인한 계정만 연결됨으로 표시합니다."}
               </p>
               {isError ? (
@@ -1904,15 +1930,24 @@ export function ProviderAccountsSettings({
         loginSessionSupported={loginSessionSupported}
         viewOnly={viewOnly}
         startOutcome={loginAttempt?.outcome ?? null}
-        startPending={startLoginMutation.isPending && loginAttempt !== null}
+        startPending={
+          startLoginMutation.isPending && startLoginMutation.variables?.seq === loginAttempt?.seq
+        }
         startError={loginAttempt?.error ?? null}
-        onStartAttempt={(id) => handleLoginCommand(id)}
-        onCancelled={() => {
-          pendingLoginRequestIdRef.current = null;
+        recheckFirst={loginAttempt?.recheckFirst ?? false}
+        onStartAttempt={(id) => handleLoginCommand(id, true)}
+        onEnded={(ended) => {
+          if (ended.recheckRequired) recheckAccountIdsRef.current.add(ended.accountId);
+          if (ended.state !== "cancelled" || loginRequestSeqRef.current !== loginAttempt?.seq) {
+            return;
+          }
+          closeLogin();
+          toast(t("providers.login.cancelled"), { id: "provider-login-cancelled" });
         }}
         onCancelPending={() => {
           if (loginAttempt) cancelledLoginSeqsRef.current.add(loginAttempt.seq);
           closeLogin();
+          toast(t("providers.login.cancelled"), { id: "provider-login-cancelled" });
         }}
         onClose={closeLogin}
         onProbe={(id) => void handleProbe(id)}

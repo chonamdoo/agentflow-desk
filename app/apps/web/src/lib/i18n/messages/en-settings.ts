@@ -888,6 +888,12 @@ export const enSettings = {
   "providers.impactFailed": "Could not load what this affects.",
   "providers.logoutFailed": "Could not sign the account out.",
   "providers.disconnectFailed": "Could not disconnect the account.",
+  "providers.addDescription":
+    "Sign in after adding it. It shows as connected once the server checks the account.",
+  "providers.addedSubscription": "Account added. Choose Sign in from the list to connect it.",
+  "providers.subscriptionLoginUnavailable":
+    "You can't sign in to subscription accounts from this connection. Use an API key, or add the account on a device that can manage accounts.",
+  "providers.subscriptionLoginUnavailableOption": "(sign-in unavailable here)",
   "providers.addFailed": "Could not add the account.",
   "providers.probeAllFailed": "Could not check all accounts.",
   "providers.err.directApiOwnerOnly":
@@ -942,7 +948,12 @@ export const enSettings = {
   "providers.login.cancelled": "Sign-in cancelled",
   "providers.login.expired": "Sign-in timed out",
   "providers.login.deduplicated": "Continuing the sign-in already in progress.",
-  "providers.login.recheckNotice": "You may already be signed in. Check again first.",
+  "providers.login.expiredHelp": "Try again to start over.",
+  "providers.login.cancelFailed": "Could not cancel sign-in",
+  "providers.login.recheckTitle": "Could not confirm whether you signed in",
+  "providers.login.recheckNotice": "If you finished signing in, check again.",
+  "providers.login.gone":
+    "This sign-in can't continue. If you already signed in, check again. Otherwise, try again.",
   "providers.login.staleDiscarded": "The account changed in the meantime. Check again.",
   "providers.login.cancel": "Cancel",
   "providers.login.copyFallback": "Show copy command",
@@ -954,9 +965,12 @@ export const enSettings = {
   "providers.login.envRemove": "Unset env vars:",
   "providers.login.profileDir": "Profile path: {path}",
   "providers.login.deviceCodeLabel": "Device code",
+  "providers.login.remaining": "{minutes}m {seconds}s left",
+  "providers.login.remainingSeconds": "{seconds}s left",
   "providers.login.retry": "Try again",
   "providers.login.termsNotice":
     "Check the terms to confirm you can use your subscription on this computer.",
+  "providers.login.termsOnce": "This is asked only once for this computer.",
   "providers.login.termsConfirm": "Confirm and sign in",
   "providers.login.copyCodeAndOpen": "Copy code and open",
   "providers.login.copyCode": "Copy code only",
@@ -966,10 +980,13 @@ export const enSettings = {
   "providers.login.openBrowser": "Sign in with browser",
   "providers.login.reopenBrowser": "Open browser again",
   "providers.login.pasteLabel": "Paste the address",
+  "providers.login.pasteField": "Address",
   "providers.login.pasteHelp":
     "If the page does not open after you sign in, paste the full address from the address bar.",
   "providers.login.sendUrl": "Send address",
   "providers.login.relaySent": "Address sent. Checking the account.",
+  "providers.login.relayForwarded":
+    "Address sent. Checking the account. If the browser showed an error, paste the new address.",
   "providers.login.relayInvalid":
     "That address is not for this sign-in. Paste the full address from the address bar.",
   "providers.login.relayFailed": "Could not send the address. Paste it again.",

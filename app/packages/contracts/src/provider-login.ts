@@ -150,12 +150,26 @@ export const ProviderLoginCommandRequest = z.union([
 ]);
 export type ProviderLoginCommandRequest = z.infer<typeof ProviderLoginCommandRequest>;
 
-const HTTPS_USERINFO_PATTERN = /^https:\/\/[^/?#]*@/i;
+const UNSAFE_URL_CHAR_PATTERN = /[\p{Cc}\s\\]/u;
+const HTTPS_AUTHORITY_PATTERN = /^https:\/\/[^/?#@]+(?:[/?#]|$)/;
+
+export function parseSafeLoginExternalUrl(raw: string | undefined): string | undefined {
+  if (!raw || raw.length > PROVIDER_LOGIN_MAX_URL_LEN) return undefined;
+  if (UNSAFE_URL_CHAR_PATTERN.test(raw) || !HTTPS_AUTHORITY_PATTERN.test(raw)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  return raw;
+}
 
 const ProviderLoginExternalUrl = z
-  .url({ protocol: /^https$/ })
-  .max(PROVIDER_LOGIN_MAX_URL_LEN)
-  .refine((value) => !HTTPS_USERINFO_PATTERN.test(value))
+  .string()
+  .refine((value) => parseSafeLoginExternalUrl(value) !== undefined)
   .optional()
   .catch(undefined);
 

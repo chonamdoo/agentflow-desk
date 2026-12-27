@@ -81,31 +81,38 @@ test("remote owner signs in from the browser with a device code and a pasted add
   });
   await new Promise<void>((ready) => listener.listen(0, "127.0.0.1", ready));
   const { port } = listener.address() as AddressInfo;
+  let server: Awaited<ReturnType<typeof startE2eServer>> | undefined;
   const redirect = encodeURIComponent(`http://127.0.0.1:${port}/auth/callback`);
   const authorizeUrl = `https://claude.ai/oauth/authorize?client_id=e2e&state=${OAUTH_STATE}&redirect_uri=${redirect}`;
   const callbackUrl = `http://127.0.0.1:${port}/auth/callback?code=e2e-code&state=${OAUTH_STATE}`;
 
-  const server = await startE2eServer({
-    builtin: true,
-    env: (base, env) => {
-      const bin = join(base, "login-cli");
-      mkdirSync(bin, { recursive: true });
-      loginDone = join(base, "login-done");
-      writeCli(
-        bin,
-        "codex",
-        `case "$*" in
+  const opened: string[] = [];
+  const recordOpened = (route: Route) => {
+    opened.push(route.request().url());
+    return route.abort();
+  };
+  try {
+    server = await startE2eServer({
+      builtin: true,
+      env: (base, env) => {
+        const bin = join(base, "login-cli");
+        mkdirSync(bin, { recursive: true });
+        loginDone = join(base, "login-done");
+        writeCli(
+          bin,
+          "codex",
+          `case "$*" in
   *--device-auth*)
     echo 'Open https://auth.openai.com/codex/device'
     echo 'Enter this one-time code'
     echo '   ${DEVICE_CODE}'
     sleep 30 ;;
 esac`,
-      );
-      writeCli(
-        bin,
-        "claude",
-        `case "$*" in
+        );
+        writeCli(
+          bin,
+          "claude",
+          `case "$*" in
   *"auth login"*)
     echo '${authorizeUrl}'
     while [ ! -f '${loginDone}' ]; do sleep 0.1; done
@@ -119,26 +126,21 @@ esac`,
     fi ;;
   *--version*) echo '2.1.0 (Claude Code)' ;;
 esac`,
-      );
-      return {
-        ...env,
-        PATH: [bin, env.PATH].join(delimiter),
-        AFDESK_HOST_KIND: "cloud_vm",
-        AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE: "1",
-      };
-    },
-  });
-  const opened: string[] = [];
-  const recordOpened = (route: Route) => {
-    opened.push(route.request().url());
-    return route.abort();
-  };
-  await context.route("https://claude.ai/**", recordOpened);
-  await context.route("https://auth.openai.com/**", recordOpened);
-  try {
-    const headers = { authorization: `Bearer ${server.token}` };
+        );
+        return {
+          ...env,
+          PATH: [bin, env.PATH].join(delimiter),
+          AFDESK_HOST_KIND: "cloud_vm",
+          AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE: "1",
+        };
+      },
+    });
+    await context.route("https://claude.ai/**", recordOpened);
+    await context.route("https://auth.openai.com/**", recordOpened);
+    const { url: serverUrl, token } = server;
+    const headers = { authorization: `Bearer ${token}` };
     const post = async (path: string, data: object, method = "POST") => {
-      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      const res = await page.request.fetch(`${serverUrl}/api${path}`, { method, headers, data });
       expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
       return res.json();
     };
@@ -157,10 +159,10 @@ esac`,
     const deviceAccount = await addAccount("codex");
     const browserAccount = await addAccount("claude");
 
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: server.url });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: serverUrl });
     await page.goto(server.launchUrl);
     await page.waitForURL((url) => !url.searchParams.has("token"));
-    await page.goto(`${server.url}/settings/providers`);
+    await page.goto(`${serverUrl}/settings/providers`);
 
     const dialog = page.getByTestId("login-command-dialog");
     await page.getByTestId(`provider-account-login-btn-${deviceAccount}`).click();
@@ -169,23 +171,34 @@ esac`,
     await dialog.getByRole("button", { name: "확인하고 로그인" }).click();
 
     await expect(page.getByTestId("login-session-device-code")).toHaveText(DEVICE_CODE);
+    await expect(page.getByTestId("login-session-remaining")).toContainText("남음");
+    await expect(page.getByTestId("login-session-device-link")).toHaveAttribute(
+      "href",
+      "https://auth.openai.com/codex/device",
+    );
     await expectDialogFits(page, "device-code");
     await dialog.getByRole("button", { name: "코드 복사하고 열기" }).click();
     await expect.poll(() => opened).toEqual(["https://auth.openai.com/codex/device"]);
     await page.bringToFront();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(DEVICE_CODE);
     await dialog.getByRole("button", { name: "취소" }).click();
-    await expect(dialog).toContainText("로그인을 취소했어요");
-    await expectDialogFits(page, "cancelled");
+    await expect(dialog).toBeHidden();
+    await expect(page.getByText("로그인을 취소했어요")).toBeVisible();
+    await page.getByTestId(`provider-account-login-btn-${deviceAccount}`).click();
+    await expect(dialog).toContainText("로그인됐는지 확인하지 못했어요");
+    await expectDialogFits(page, "recheck");
     await dialog.getByRole("button", { name: "닫기" }).first().click();
 
     await page.getByTestId(`provider-account-login-btn-${browserAccount}`).click();
+    await expect(dialog.getByRole("button", { name: "브라우저에서 로그인" })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "주소 보내기" })).toHaveCount(0);
+    await expectDialogFits(page, "authorize-closed");
     await dialog.getByRole("button", { name: "브라우저에서 로그인" }).click();
     await expect.poll(() => opened.at(-1)).toBe(authorizeUrl);
     await page.bringToFront();
     await expect(dialog.getByRole("button", { name: "브라우저 다시 열기" })).toBeVisible();
 
-    const input = dialog.getByLabel("직접 주소 붙여넣기");
+    const input = page.getByTestId("login-session-callback-input");
     await input.fill(callbackUrl.replace(OAUTH_STATE, "other-state"));
     await dialog.getByRole("button", { name: "주소 보내기" }).click();
     await expect(page.getByTestId("login-session-relay-message")).toContainText(
@@ -193,7 +206,7 @@ esac`,
     );
     await expect(input).toHaveValue("");
     expect(callbacks).toEqual([]);
-    await expectDialogFits(page, "authorize");
+    await expectDialogFits(page, "authorize-open");
 
     await input.fill(callbackUrl);
     await dialog.getByRole("button", { name: "주소 보내기" }).click();
@@ -212,7 +225,7 @@ esac`,
       "연결됨",
     );
   } finally {
-    await server.stop();
+    await server?.stop();
     listener.closeAllConnections();
     await new Promise((done) => listener.close(done));
   }
