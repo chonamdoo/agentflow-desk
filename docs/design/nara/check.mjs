@@ -17,7 +17,7 @@ const bg=e=>{const st=[];for(let x=e;x;x=x.parentElement){const c=P(getComputedS
 const o={con:[],hit:[],cut:[],left:[]},f=document.querySelector('.f'),ph=(f||(()=>{throw Error('빈 화면 '+location.search+' '+document.body.innerText.slice(0,80))})()).classList.contains('phone'),fr=f.getBoundingClientRect();
 for(const e of f.querySelectorAll('*')){const s=getComputedStyle(e),q=e.getBoundingClientRect();if(!q.width||!q.height||s.visibility=='hidden')continue;const txt=[...e.childNodes].filter(x=>x.nodeType==3).map(x=>x.data.trim()).join('');
 if(txt&&!e.closest('svg')){let op=1;for(let x=e;x&&x!=f;x=x.parentElement)op*=+getComputedStyle(x).opacity;const c=P(s.color),g=bg(e),a=c[3]*op,m=[0,1,2].map(i=>c[i]*a+g[i]*(1-a)),A=L(m),B=L(g),r=(Math.max(A,B)+.05)/(Math.min(A,B)+.05);if(r<4.5&&!e.closest('[disabled]'))o.con.push([(e.className&&e.className.baseVal==null?e.className:e.tagName)+'<'+(e.parentElement.className||e.parentElement.tagName),r.toFixed(2),txt.slice(0,14)]);
-if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
+if(e.scrollWidth>e.clientWidth+1&&s.display!='inline'&&!(e.matches('.ovi .tx>:is(b,small),.cnl>span,.flo b')&&s.textOverflow=='ellipsis'&&e.title==txt))o.cut.push([e.className||e.tagName,e.scrollWidth-e.clientWidth,txt.slice(0,20)])}
 if(e.tagName=='BUTTON'){const w=q.width,h=q.height;if(ph?(h<43.5||w<43.5):(h<28||w<28))o.hit.push([e.className+'<'+e.parentElement.className,Math.round(w)+'x'+Math.round(h),(e.textContent||e.getAttribute('aria-label')||'').slice(0,12)]);if(!e.textContent.trim()&&!e.getAttribute('aria-label')&&!e.querySelector('[aria-label],img[alt]'))o.hit.push(['이름없음 '+e.className,'',''])}
 if(e.closest('.log')&&(e.matches('.rt,.say0 .nm,.adn>span,.tl0,.log>.rws .tx,.nums>*:first-child')))o.left.push([e.className||e.tagName,Math.round(q.left-fr.left)])}
 return o};
@@ -533,12 +533,13 @@ const hostStatus = async ([device, width, light]) => {
   assert.notEqual(over[0], rest[0], `${device} ${width} 서버 줄에 마우스를 올려도 그대로`);
   for (const x of [rest, over, focus]) assert.ok(x.slice(0, 3).every(gray) && x[3] <= 0, `${device} ${width} 서버 줄 상태 ${x}`);
   if (device === "Mac" && width === 1440 && !light) {
-    await page.evaluate(() => {
+    const hidden = await page.evaluate(() => {
       reset(); S.dev = "Mac"; S.tab = "job"; S.job = "J05"; S.mo = 1; S.hk = "cpu"; S.ov = 0;
       S.hq = { k: "cpu", m: "1h", at: Date.now() - HOUR + 60, ok: null };
       draw();
+      return document.querySelectorAll(".f .hbn").length;
     });
-    assert.equal(await page.locator(".f .hbn").count(), 0, "1시간 숨김 중 알림이 보임");
+    assert.equal(hidden, 0, "1시간 숨김 중 알림이 보임");
     await page.waitForFunction(() => !S.hq && document.querySelectorAll(".f .hbn").length === 1, null, { timeout: 1500 });
   }
   await page.close();
@@ -778,7 +779,7 @@ const mirror = async ([device, width, height, light]) => {
         const flow = [".head", ".log", ".mch", ".pst", ".dks", ".foot .ask", ".qd", ".foot .comp", ".tabs"].map(q => [q, rect(q)]).filter(x => x[1]);
         flow.forEach(([a, p], n) => flow.slice(n + 1).forEach(([b, q]) => { if (meets(p, q)) say(`${a}와 ${b} 겹침`); }));
       }
-      for (const root of $$(".mir, .pip, .mch, .pst, .mbx, .mst, .mmn")) for (const e of [root, ...root.querySelectorAll("*")]) {
+      for (const root of $$(".mir, .pip, .mch, .pst, .mbx, .mst, .mmn, .mtg")) for (const e of [root, ...root.querySelectorAll("*")]) {
         if (e.closest(".phs, .wsv") || e.closest("svg") && e.tagName !== "svg") continue;
         const [s, b] = [getComputedStyle(e), e.getBoundingClientRect()];
         for (const k of ["color", "backgroundColor", "outlineColor", "borderTopColor"]) if (!gray(s[k])) say(`색이 있음 ${e.className} ${k} ${s[k]}`);
@@ -849,7 +850,7 @@ const mirror = async ([device, width, height, light]) => {
         for (const [open, name] of [[() => S.mm, "메뉴"], [() => S.mt, "글자 입력"], [() => S.mir, "전체 화면"]]) { expect(open(), `${name}가 먼저 닫힘`); press("Escape"); expect(!open(), `Esc로 ${name}가 안 닫힘`); }
         expect(document.querySelector("#msg").value === "쓰던 글" && S.at === "chat", "닫으면 쓰던 글이 사라짐");
         expect(chip()?.innerText.trim() === "실행 화면 3개 열림", "닫은 뒤 칩이 다름");
-        show("한 개 열림", { ls, pan: "live" }); look("개요의 실행 화면"); click('.ovr [data-a="mir:1"]'); expect(S.mir && $$(".mir").length === 1, "개요에서 전체 화면이 안 열림");
+        show("한 개 열림", { ls, pan: "live" }); look("개요의 실행 화면"); click('.ovr [data-a="mop:and"]'); expect(S.mir && $$(".mir").length === 1, "개요에서 전체 화면이 안 열림");
         click('.mir [aria-label="닫기"]'); expect(!S.mir && S.pan === "live", "닫으면 보던 자리로 안 돌아감");
       } else {
         click('.dock [data-a="mdk"]'); look("작은 화면으로"); expect(!S.pan && (floats ? $$(".pip").length === 1 : !!chip()), "작은 화면으로 안 돌아감");
@@ -922,6 +923,158 @@ const mirror = async ([device, width, height, light]) => {
   return result.count;
 };
 
+const vaultViews = [["iPhone", 320, 700], ["iPhone", 375, 812], ["Android", 360, 740], ["모바일 웹", 430, 932], ["웹", 320, 700], ["웹", 701, 900], ["Mac", 1280, 860], ["Mac", 1440, 960]];
+const vault = async ([device, width, height, light]) => {
+  const errors = [];
+  const page = await open(errors, width);
+  await page.setViewportSize({ width, height });
+  const result = await page.evaluate(([d, l, tone]) => {
+    const gray = eval(`(${tone})`);
+    const bad = [];
+    let count = 0;
+    const at = `${d} ${innerWidth}`;
+    const $$ = q => [...document.querySelectorAll(`.f ${q}`)];
+    const box = e => e.getBoundingClientRect();
+    const expect = (ok, x) => { count += 1; if (!ok) bad.push(`${at} ${x}`); };
+    const show = t => { HD.sxgo(SIT.findIndex(s => s.t === t)); S.dev = d; S.light = l; draw(); };
+    const click = q => { const e = $$(q)[0]; expect(e && !e.disabled, `${q} 못 누름`); e?.click(); };
+    const type = (e, v) => { e.value = v; e.dispatchEvent(new Event("input", { bubbles: true })); };
+    const near = (a, b) => Math.abs(a - b) < 1;
+    const token = k => { const e = $$("")[0] || document.querySelector(".f"); const x = e.appendChild(document.createElement("i")); x.style.color = `var(${k})`; const c = getComputedStyle(x).color; x.remove(); return c; };
+    const small = (q, text) => { const e = $$(q)[0]; const s = e && getComputedStyle(e); expect(e?.innerText.trim() === text && s.fontSize === "12px" && s.color === token("--fg3"), `${q} 글이나 모양이 다름 ${e?.innerText} ${s?.fontSize} ${s?.color}`); };
+    const actions = () => {
+      const out = [];
+      const [card, no, save] = [$$(".srq")[0], $$(".srq [data-a=srd]")[0], $$(".srq [data-a=srs]")[0]];
+      const [c, n, s] = [card, no, save].map(box);
+      if (ph()) {
+        if (s.bottom > n.top || !near(s.width, c.width - 32) || !near(n.width, s.width) || s.height < 44 || n.height < 44) out.push(`세로 버튼 차례나 크기 ${s.top} ${n.top} ${s.width} ${n.width}`);
+        if (!(save.compareDocumentPosition(no) & 4)) out.push("초점 차례가 보이는 차례와 다름");
+      } else {
+        if (!near(s.top, n.top) || n.right > s.left || !near(s.right, c.right - 16)) out.push("가로 버튼 차례나 자리");
+        if (!(no.compareDocumentPosition(save) & 4)) out.push("초점 차례가 보이는 차례와 다름");
+      }
+      const plain = getComputedStyle(no).backgroundColor, strong = getComputedStyle(save).backgroundColor;
+      if (!/, 0\)$/.test(plain) || plain === strong) out.push(`거절이 강조됨 ${plain} ${strong}`);
+      if ($$(".b.p").length !== 1) out.push(`강조 버튼 ${$$(".b.p").length}개`);
+      for (const e of [card, ...card.querySelectorAll("*")]) {
+        const st = getComputedStyle(e);
+        for (const k of ["color", "backgroundColor"]) if (!gray(st[k])) out.push(`색이 있음 ${e.className} ${st[k]}`);
+        if (e.tagName !== "INPUT" && e.scrollWidth > e.clientWidth + 1 && st.display !== "inline") out.push(`잘림 ${e.className || e.tagName}`);
+        if (box(e).left < c.left - .5 || box(e).right > c.right + .5) out.push(`카드 밖 ${e.className}`);
+      }
+      return out;
+    };
+    const look = where => { count += 1; bad.push(...actions().map(x => `${at} ${where} ${x}`)); };
+    const secret = "demo-key-1234";
+    const inputs = () => $$(".srq input");
+    const gone = where => {
+      expect(!$$(".srq, .srf").length, `${where} 입력칸이 남음`);
+      expect(!Object.keys(Z.v).some(k => k.startsWith("sr/")) && !document.documentElement.innerHTML.includes(secret), `${where} 원문이 남음`);
+    };
+
+    show("AI가 비밀 값을 요청할 때"); look("빈 카드");
+    small(".srq .trm", "24시간 후 자동 만료 · 암호화 저장");
+    if (innerHeight >= 700) expect(box($$(".srh h2")[0]).top >= box($$(".log")[0]).top, `제목이 가려짐 ${box($$(".srh h2")[0]).top} ${box($$(".log")[0]).top}`);
+    expect(inputs().map(e => e.type).join() === "password,text", `가림 ${inputs().map(e => e.type)}`);
+    expect($$(".srq [data-a=srs]")[0].disabled, "빈 채로 저장됨");
+    type(inputs()[1], "me@example.com"); expect($$(".srq [data-a=srs]")[0].disabled, "선택 칸만 넣어도 저장됨");
+    type(inputs()[0], "   "); expect($$(".srq [data-a=srs]")[0].disabled, "빈칸만 넣어도 저장됨");
+    type(inputs()[0], secret); expect(!$$(".srq [data-a=srs]")[0].disabled, "넣어도 저장이 잠김"); look("채운 카드");
+    click(".srq [data-a^=sre]"); expect(inputs()[0].type === "text" && inputs()[0].value === secret && $$(".srq [data-a^=sre]")[0].getAttribute("aria-pressed") === "true", "보기가 안 됨");
+    click(".srq [data-a^=sre]"); expect(inputs()[0].type === "password" && inputs()[0].value === secret, "다시 가려지지 않음");
+    S.cd = "off"; draw(); type(inputs()[0], secret); expect($$(".srq [data-a=srs]")[0].disabled, "끊겼는데 저장됨"); S.cd = ""; draw();
+    click(".srq [data-a=srs]"); gone("저장"); expect($$(".sxb")[0].innerText.trim() === "보안 저장됨 · 원문 비공개", `저장 글 ${$$(".sxb")[0].innerText}`);
+    show("AI가 비밀 값을 요청할 때"); type(inputs()[0], secret); inputs()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); gone("Enter 저장");
+    show("AI가 비밀 값을 요청할 때"); type(inputs()[0], secret); click(".srq [data-a=srd]"); gone("거절"); expect($$(".sxb")[0].innerText.trim() === "거절됨", "거절 글");
+    show("비밀 값을 여덟 개 요청할 때"); look("여덟 칸"); expect(inputs().length === 8, `칸 ${inputs().length}개`);
+    for (const [t, x] of [["비밀 값 요청이 끝난 뒤", "요청 종료됨"], ["비밀 값을 24시간 안에 넣지 않았을 때", "시간 초과"]]) { show(t); expect($$(".sxb")[0].innerText.trim() === x && !$$(".sxb input, .sxb button").length && box($$(".sxb .adn")[0]).height <= 48, `${t} ${$$(".sxb")[0].innerText}`); }
+    for (const t of ["비밀 값을 넣을 권한이 없을 때", "보기만 되는 기기에서 비밀 값 요청을 볼 때", "비밀 값 요청을 지난 기록에서 볼 때", "비밀 값 요청 받기를 껐을 때"]) { show(t); expect($$(".srq p").length === 1 && !$$(".srq input, .srq button").length, `${t} 누를 것이 있음`); }
+
+    const shapes = [];
+    for (const p of [...APV, "처음 듣는 곳"]) {
+      if (!APA[p]) APA[p] = [["내 계정", "이번 주", 50], ["둘째 계정", "이번 주", 60]];
+      reset(); S.dev = d; S.light = l; HD.view("acct"); HD.apv(p); draw();
+      const pane = () => ph() ? $$(".log .pgx")[0] : $$(".dock .pgx")[0];
+      const toggle = () => pane().querySelector("[role=switch]");
+      expect(toggle().getAttribute("aria-checked") === "false", `${p} 처음부터 켜짐`);
+      expect(toggle().disabled === ph(), `${p} 휴대폰 잠금이 다름`);
+      small(`${ph() ? ".log" : ".dock"} .trm`, "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다");
+      if (ph()) { Z.v[`apv/${p}//${ART}`] = true; draw(); } else { toggle().click(); }
+      expect(toggle().getAttribute("aria-checked") === "true" && pane().innerText.includes("미리 바꾸기"), `${p} 켜지지 않음`);
+      shapes.push([...pane().querySelectorAll(".fs0 *, .trm")].map(e => e.tagName + e.className).join());
+      if (ph()) expect(!pane().querySelector(".fs0 button:not(:disabled)"), `${p} 휴대폰에서 눌림`);
+      else {
+        [...pane().querySelectorAll("button.fr2")].find(e => e.innerText.includes("미리 바꾸기")).click();
+        expect($$(".sheet .a-c button span").map(e => e.innerText).join() === "0% 도달 시,잔여 10%,잔여 15%,잔여 20%", `${p} 값 ${$$(".sheet .a-c button span").map(e => e.innerText)}`);
+        $$(".sheet .a-c button")[2].click(); expect(pane().innerText.includes("잔여 15%"), `${p} 값이 안 바뀜`);
+      }
+    }
+    expect(new Set(shapes).size === 1, "프로바이더마다 모양이 다름");
+    show("구독 한도 시 자동 전환을 켰을 때");
+    const badge = $$(".bdg")[0];
+    expect(badge.innerText === "결제 중단" && gray(getComputedStyle(badge).color) && getComputedStyle(badge).color === token("--fg2") && getComputedStyle(badge).backgroundColor === (() => { const x = document.querySelector(".f").appendChild(document.createElement("i")); x.style.background = "var(--hov)"; const c = getComputedStyle(x).backgroundColor; x.remove(); return c; })(), "결제 중단 배지 색");
+    expect(badge.closest(".rw").innerText.includes("자동 전환에서 제외됨 · 남은 계정으로 실행") && !$$(".note0.bad").length, "남은 계정이 있는데 막힘으로 보임");
+    show("자동 전환할 계정이 남지 않았을 때");
+    expect(getComputedStyle($$(".bdg")[0]).color === token("--red") && $$(".note0.bad").length === 1 && !$$(".bdg")[0].closest(".rw").innerText.includes("남은 계정으로 실행"), "남은 계정이 없는데 막힘으로 안 보임");
+    show("소유자가 아닌 사람이 자동 전환을 볼 때");
+    expect(!$$(`${ph() ? ".log" : ".dock"} .fs0 button:not(:disabled)`).length && $$(".pcn").some(e => e.innerText.includes("소유자만")), "소유자가 아닌데 바꿀 수 있음");
+
+    const line = () => {
+      const e = $$(".flo")[0], s = getComputedStyle(e), out = [];
+      if (s.fontSize !== "12px" || s.color !== token("--fg3") || e.innerText.trim() === "") out.push("글자 모양");
+      if (box(e).height > 32) out.push(`한 줄이 아님 ${box(e).height}`);
+      if (box(e.querySelector("span")).right > box(e).right + .5 || e.querySelector("i:last-child").getBoundingClientRect().right > box(e).right + .5) out.push("줄 밖으로 넘침");
+      return out;
+    };
+    for (const [t, x] of [["한도가 차서 다른 계정으로 이어졌을 때", "내 계정 한도 도달 → 회사 계정으로 이어서 실행"], ["한도가 차기 전에 미리 바꿨을 때", "내 계정 한도 임박 → 둘째 계정으로 이어서 실행"], ["이름이 긴 계정으로 이어졌을 때", ""]]) {
+      show(t); expect(!line().length, `${t} ${line()}`);
+      if (x) expect($$(".flo")[0].textContent === x && $$(".flo b").every(e => e.scrollWidth <= e.clientWidth + 1), `${t} ${$$(".flo")[0].textContent}`);
+      else expect($$(".flo b").every(e => e.title === e.textContent), "긴 이름 전체를 볼 수 없음");
+    }
+    expect(ro0("서울") === "로" && ro0("가게") === "로" && ro0("회사 계정") === "으로" && ro0("work") === "로", "로와 으로");
+
+    const tiles = () => {
+      const out = [], L = $$(".mtl"), f = box(document.querySelector(".f"));
+      if (L.map(e => e.querySelector("b").innerText).join() !== "Pixel 10,iPhone 17,Chrome") out.push("세 화면이 아님");
+      L.forEach((e, n) => {
+        const [r, c, m] = [box(e), box(e.querySelector(".mcv")), box(e.querySelector(".mrc"))];
+        if (r.left < f.left - .5 || r.right > f.right + .5 || L[n + 1] && r.right > box(L[n + 1]).left + .5) out.push(`타일 겹침이나 넘침 ${n}`);
+        if (c.left < m.left - .5 || c.right > m.right + .5 || c.top < m.top - .5 || c.bottom > m.bottom + .5 || Math.abs(c.width / c.height - 166 / 366) > .005) out.push(`타일 화면 잘림이나 비율 ${n}`);
+        for (const x of e.querySelectorAll("b, small, em")) if (x.scrollWidth > x.clientWidth + 1) out.push(`타일 글 잘림 ${x.innerText}`);
+      });
+      return out;
+    };
+    if (ph()) {
+      show("휴대폰에서 다른 기기를 켤 때"); expect(!tiles().length, tiles().join());
+      expect(!$$('[data-a="go:term"]').length, "휴대폰에 터미널이 있음");
+      for (const k of ["ios", "web", "and"]) {
+        click(`[data-a="mop:${k}"]`); expect(S.lv === k && $$(`.mir .mcv.c-${k}`).length === 1 && $$("[role=dialog]").length === 1, `${k} 타일이 크게 안 열림`);
+        click(".mst .b"); expect(S.me && $$(".mst")[0].innerText.includes("내가 다루는 중"), `${k} 넘겨받기`); click(".mst .b");
+        click('.mir [aria-label="닫기"]'); expect($$(".mtl").length === 3 && S.pan === "live", `${k} 닫으면 세 화면으로 안 돌아옴`);
+      }
+      expect($$(".mtl.on").length === 3, "켠 화면이 남지 않음");
+      show("휴대폰에서 세 화면을 보기만 할 때"); expect(!tiles().length, tiles().join());
+      expect($$(".mtl").map(e => e.disabled).join() === "false,false,true", "보기만인데 켤 수 있음");
+      click('[data-a="mop:ios"]'); expect(!$$('.mst .b, [data-a^="mky"]').length, "보기만인데 다룰 수 있음");
+    }
+    const caught = (t, css, f) => { show(t); const e = document.head.appendChild(document.createElement("style")); e.textContent = css; expect(f().length, `일부러 깨기를 못 잡음 ${css}`); e.remove(); };
+    caught("AI가 비밀 값을 요청할 때", ".srq .acts{flex-direction:row-reverse!important;justify-content:flex-start!important}.srq.v .acts{flex-direction:column-reverse!important}", actions);
+    caught("AI가 비밀 값을 요청할 때", ".srq .no{background:#3d8bff!important}", actions);
+    caught("AI가 비밀 값을 요청할 때", ".srh h2{white-space:nowrap;width:40px;overflow:hidden}", actions);
+    caught("이름이 긴 계정으로 이어졌을 때", ".flo>span{display:block!important;white-space:normal!important;width:120px}", line);
+    if (ph()) {
+      caught("휴대폰에서 세 화면을 한눈에 볼 때", ".mtl .mcv{width:300px!important}", tiles);
+      caught("휴대폰에서 세 화면을 한눈에 볼 때", ".mtg{grid-template-columns:repeat(3,200px)!important}", tiles);
+    }
+    clearTimeout(tm);
+    return { bad: [...new Set(bad)], count };
+  }, [device, light, gray.toString()]);
+  await page.close();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(result.bad, [], `${device} ${width}x${height} ${light ? "라이트" : "다크"}`);
+  return result.count;
+};
+
 const suggestions = async () => {
   const errors = [];
   const page = await open(errors);
@@ -986,6 +1139,7 @@ const groups = {
   host: async () => `자원 부족 알림과 실행 중인 서버 ${await sum(hostViews.flatMap(([d, w]) => [0, 1].map(l => hostStatus([d, w, l]))))}번 실측, 겹침 0px, 무채색 통과`,
   ux: async () => `대기 말, 목록 거르기, 카드 덱, 실행 가드, 흐림, 가로폰, 한글 조합 ${await sum(uxViews.flatMap(v => [0, 1].map(l => uxPatterns([...v, l]))))}번 확인, 겹침 0px, 넘침 0px, 무채색 통과`,
   mirror: async () => `실행 화면 칩, 전체 화면, 작은 화면, 옆 칸 3종 ${await sum(mirrorViews.flatMap(v => [0, 1].map(l => mirror([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 무채색 통과`,
+  vault: async () => `비밀 값 카드, 계정 자동 전환, 휴대폰 세 화면 ${await sum(vaultViews.flatMap(v => [0, 1].map(l => vault([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 버튼 차례 통과`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
