@@ -834,6 +834,9 @@ impl ServerState {
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
+        if let Some(dir) = &data_dir {
+            power_gate.sync_keep_awake_from_settings(dir);
+        }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
