@@ -1549,6 +1549,43 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
         assert_eq!(sk_foreign_raw, sk_missing_raw, "{route}");
     }
 
+    db.create_bot_with_actor(
+        &json!({
+            "botId": "bot-free-2777",
+            "slug": "bot-free-2777",
+            "displayName": "bot-free-2777"
+        }),
+        "desktop_owner:local-human",
+    )
+    .expect("create projectless bot");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, \
+             authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES ('run-alpha-no-approval-2777', 'bot-alpha', 'custom', \
+             'run-alpha-no-approval-2777', 'owner', 0, 1, 1, 'NEEDS_YOU', 1000, 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, \
+             authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES ('run-free-2777', 'bot-free-2777', 'custom', 'run-free-2777', 'owner', 0, 1, 1, \
+             'WAITING_APPROVAL', 1000, 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
+             reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+             VALUES ('approval-skill-free-2777', 'bot-free-2777', 'run-free-2777', \
+             'skill_script:free', 'write_external', 0, 1, \
+             'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', \
+             1, 'pending', 1, 9999999999999)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed no-approval run and projectless skill approval");
+
     let (syn_mm_st, syn_mm_body, syn_mm_raw) = send_json(
         fx.port,
         TEST_TOKEN,
@@ -1557,7 +1594,7 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
         Some(&json!({
             "kind": "answer",
             "botId": "bot-alpha",
-            "runId": "run-alpha-2777",
+            "runId": "run-alpha-no-approval-2777",
             "approvalId": "needs_you:run-other-2777",
             "selectedOption": "cancel"
         })),
@@ -1574,14 +1611,25 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
         Some(&json!({
             "kind": "answer",
             "botId": "bot-alpha",
-            "runId": "run-alpha-2777",
-            "approvalId": "needs_you:run-alpha-2777",
+            "runId": "run-alpha-no-approval-2777",
+            "approvalId": "needs_you:run-alpha-no-approval-2777",
             "selectedOption": "cancel"
         })),
     )
     .await;
     assert_eq!(syn_ok_st, StatusCode::OK, "{syn_ok_raw}");
     assert_eq!(syn_ok_body["status"], "CANCELLED", "{syn_ok_raw}");
+
+    let (pad_st, pad_body, pad_raw) = send_json(
+        fx.port,
+        STANDARD_PHONES[0],
+        "POST",
+        "/api/bots/bot-free-2777%20/approvals/approval-skill-free-2777/deny",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(pad_st, StatusCode::FORBIDDEN, "{pad_raw}");
+    assert_eq!(pad_body["error"]["code"], "project_forbidden", "{pad_raw}");
 
     let (bio_foreign_st, bio_foreign_body, bio_foreign_raw) = send_json(
         fx.port,

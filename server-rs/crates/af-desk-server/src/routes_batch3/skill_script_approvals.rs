@@ -126,12 +126,14 @@ pub(super) async fn refuse_out_of_scope(
             return Ok(None);
         };
         if let Some(req_bot_id) = path_bot_id {
-            let matches_owner = db
-                .get_bot(&req_bot_id)
-                .ok()
-                .and_then(|bot| bot["botId"].as_str().map(str::to_string))
-                .as_deref()
-                == Some(owner_bot_id.as_str());
+            let trimmed_bot_id = req_bot_id.trim();
+            let matches_owner = !trimmed_bot_id.is_empty()
+                && db
+                    .get_bot(trimmed_bot_id)
+                    .ok()
+                    .and_then(|bot| bot["botId"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some(owner_bot_id.as_str());
             if !matches_owner {
                 return Ok(None);
             }
