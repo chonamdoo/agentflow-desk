@@ -130,6 +130,8 @@ struct SettingsInputSpec {
 pub struct SettingsPaneCallbacks {
     pub on_toggle_theme: Arc<dyn Fn() + Send + Sync>,
     pub on_patch_settings: Arc<dyn Fn(Value) -> bool + Send + Sync>,
+    pub on_patch_settings_with_lang_seq:
+        Option<Arc<dyn Fn(Value, Option<u64>) -> bool + Send + Sync>>,
     pub on_patch_project: Arc<dyn Fn(String, ProjectSettingsPatch) + Send + Sync>,
     pub on_refresh_provider_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_refresh_secrets: Arc<dyn Fn() + Send + Sync>,
@@ -169,6 +171,7 @@ impl Default for SettingsPaneCallbacks {
         Self {
             on_toggle_theme: Arc::new(|| {}),
             on_patch_settings: Arc::new(|_| true),
+            on_patch_settings_with_lang_seq: None,
             on_patch_project: Arc::new(|_, _| {}),
             on_refresh_provider_models: Arc::new(|_| {}),
             on_refresh_secrets: Arc::new(|| {}),
@@ -780,7 +783,6 @@ const DICTATION_LANGUAGES: &[(&str, &str)] = &[
 
 const WHISPER_MODELS: &[&str] = &["tiny", "tiny.en", "base", "base.en", "small", "small.en"];
 
-/// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
 fn apply_lang_to_document(doc: &mut SettingsDocument, lang: NaraDisplayLang) {
     let code = match lang {
         NaraDisplayLang::Ko => "ko",
@@ -849,10 +851,23 @@ impl LanguagePatchTracker {
         apply_lang_to_document(current, lang);
     }
 
+    fn next_seq(&self) -> u64 {
+        self.language_patch_seq.saturating_add(1)
+    }
+
     fn record_dispatch(&mut self, requested_lang: Option<NaraDisplayLang>) -> Option<u64> {
+        let seq = requested_lang.map(|_| self.next_seq());
+        self.commit_dispatch(requested_lang, seq)
+    }
+
+    fn commit_dispatch(
+        &mut self,
+        requested_lang: Option<NaraDisplayLang>,
+        allocated_seq: Option<u64>,
+    ) -> Option<u64> {
         if let Some(lang) = requested_lang {
-            self.language_patch_seq = self.language_patch_seq.saturating_add(1);
-            let seq = self.language_patch_seq;
+            let seq = allocated_seq.unwrap_or_else(|| self.next_seq());
+            self.language_patch_seq = self.language_patch_seq.max(seq);
             self.pending_language_patches.push_back((seq, lang));
             self.pending_patch_is_language.push_back(true);
             Some(seq)
@@ -907,7 +922,10 @@ impl LanguagePatchTracker {
                 self.committed_lang = incoming_lang;
             }
             apply_lang_to_document(confirmed, self.committed_lang);
-            if seq == self.language_patch_seq {
+            if self.pending_language_patches.is_empty() {
+                *display_lang = self.committed_lang;
+                apply_lang_to_document(current, self.committed_lang);
+            } else if seq == self.language_patch_seq {
                 *display_lang = incoming_lang;
                 apply_lang_to_document(current, incoming_lang);
             } else {
@@ -935,7 +953,10 @@ impl LanguagePatchTracker {
     ) {
         let optimistic_lang = *display_lang;
         let popped_lang_seq = self.pop_lang_seq(explicit_seq);
-        if let Some(seq) = popped_lang_seq {
+        if self.pending_language_patches.is_empty() {
+            *display_lang = self.committed_lang;
+            apply_lang_to_document(current, self.committed_lang);
+        } else if let Some(seq) = popped_lang_seq {
             if seq == self.language_patch_seq {
                 *display_lang = self.committed_lang;
                 apply_lang_to_document(current, self.committed_lang);
@@ -943,16 +964,14 @@ impl LanguagePatchTracker {
                 *display_lang = optimistic_lang;
                 apply_lang_to_document(current, optimistic_lang);
             }
-        } else if !self.pending_language_patches.is_empty() {
+        } else {
             *display_lang = optimistic_lang;
             apply_lang_to_document(current, optimistic_lang);
-        } else {
-            *display_lang = self.committed_lang;
-            apply_lang_to_document(current, self.committed_lang);
         }
     }
 }
 
+/// Native GPUI tabbed Settings workspace achieving full Web `components/settings/*` parity.
 pub struct SettingsPane {
     pub focus_handle: FocusHandle,
     factory_stop: Entity<FactoryStopControl>,
@@ -1278,14 +1297,20 @@ impl SettingsPane {
         is_idle_compaction: bool,
         language_request: Option<NaraDisplayLang>,
     ) -> bool {
-        let dispatched = (self.callbacks.on_patch_settings)(patch);
+        let allocated_seq = language_request.map(|_| self.language_sync.next_seq());
+        let dispatched = if let Some(cb) = &self.callbacks.on_patch_settings_with_lang_seq {
+            cb(patch, allocated_seq)
+        } else {
+            (self.callbacks.on_patch_settings)(patch)
+        };
         let accepted = self
             .settings_sync
             .apply_patch_dispatch(&mut self.settings, dispatched);
         if accepted {
             self.pending_patch_is_idle_compaction
                 .push_back(is_idle_compaction);
-            self.language_sync.record_dispatch(language_request);
+            self.language_sync
+                .commit_dispatch(language_request, allocated_seq);
         } else {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
@@ -3376,42 +3401,65 @@ impl SettingsPane {
             let draft_trimmed = self.response_style_custom_input.text().trim();
             let char_count = draft_trimmed.chars().count();
             let over_limit = char_count > MAX_RESPONSE_STYLE_CUSTOM_CHARS;
-            let custom_row = render_wrap_row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(dim::legacy::D220))
-                        .child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-response-style-custom-input",
-                            field: SettingsTextField::ResponseStyleCustom,
-                            placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
-                            masked: false,
-                        },
+            let custom_row =
+                render_wrap_row()
+                    .child(div().flex_1().min_w(px(dim::legacy::D220)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-response-style-custom-input",
+                                field: SettingsTextField::ResponseStyleCustom,
+                                placeholder: lang_mode.text(
+                                    "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
+                                    "e.g., Lead with the answer in plain, concise language.",
+                                ),
+                                masked: false,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-response-style-custom-apply",
+                        lang_mode.text("말투 적용", "Apply tone"),
+                        true,
                         palette,
-                        is_focused,
-                        caret_visible,
+                        |this, _, cx| this.submit_response_style_custom(cx),
                         cx,
-                    )),
-                )
-                .child(Self::render_action_button(
-                    "settings-response-style-custom-apply",
-                    "말투 적용",
-                    true,
-                    palette,
-                    |this, _, cx| this.submit_response_style_custom(cx),
-                    cx,
-                ));
+                    ));
             let meta_hint = if over_limit {
-                format!("최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.")
+                match lang_mode {
+                    NaraDisplayLang::Ko => {
+                        format!("최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.")
+                    }
+                    NaraDisplayLang::En => {
+                        format!("Up to {MAX_RESPONSE_STYLE_CUSTOM_CHARS} characters.")
+                    }
+                }
             } else if draft_trimmed.is_empty() {
-                "말투 규칙을 입력한 뒤 '말투 적용'을 누르면 저장됩니다.".to_string()
+                lang_mode
+                    .text(
+                        "말투 규칙을 입력한 뒤 '말투 적용'을 누르면 저장됩니다.",
+                        "Enter tone rules, then select 'Apply tone' to save.",
+                    )
+                    .to_string()
             } else if self.response_style_ui.confirmed.normalized_preset() != "custom"
                 || self.response_style_ui.confirmed.custom_text.trim() != draft_trimmed
             {
-                "'말투 적용'을 눌러 변경 사항을 저장하세요.".to_string()
+                lang_mode
+                    .text(
+                        "'말투 적용'을 눌러 변경 사항을 저장하세요.",
+                        "Select 'Apply tone' to save your changes.",
+                    )
+                    .to_string()
             } else {
-                "저장된 직접 입력 말투가 적용 중입니다.".to_string()
+                lang_mode
+                    .text(
+                        "저장된 직접 입력 말투가 적용 중입니다.",
+                        "Your saved custom tone is active.",
+                    )
+                    .to_string()
             };
             let custom_meta = render_wrap_row_between()
                 .child(
@@ -8599,5 +8647,39 @@ mod tests {
         );
         assert_eq!(display_lang, NaraDisplayLang::En);
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
+    }
+
+    #[test]
+    fn language_patch_converges_to_committed_lang_when_latest_fails_before_earlier_succeeds() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang;
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq1_en = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let seq2_ko = lang_sync.record_dispatch(Some(NaraDisplayLang::Ko));
+        display_lang = NaraDisplayLang::Ko;
+        apply_lang_to_document(&mut current, NaraDisplayLang::Ko);
+
+        let _ = sync.apply_settings_error(&mut current, true);
+        lang_sync.apply_error(&mut current, &mut display_lang, seq2_ko);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+
+        sync.pending_patches = sync.pending_patches.saturating_sub(1);
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::En,
+            true,
+            true,
+            seq1_en,
+        );
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
+        assert_eq!(display_lang, NaraDisplayLang::En);
+        assert_eq!(current.effective_language(), "en");
     }
 }

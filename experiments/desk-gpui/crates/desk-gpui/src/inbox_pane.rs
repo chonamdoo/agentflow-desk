@@ -1062,7 +1062,9 @@ impl Render for InboxPane {
         }
 
         if combined_total == 0 {
-            return root.child(header).child(render_empty_inbox(palette));
+            return root
+                .child(header)
+                .child(render_empty_inbox(self.display_lang, palette));
         }
 
         let selected_detail = self.selected_detail_item().cloned();
@@ -1351,7 +1353,7 @@ fn render_sent_items_view(
         ))
 }
 
-fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
+fn render_empty_inbox(lang: NaraDisplayLang, palette: &'static ThemePalette) -> gpui::Div {
     let (done_fg, done_bg, done_border) = palette.badge_colors(StatusTone::Done);
     div()
         .flex_1()
@@ -1381,13 +1383,16 @@ fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
                 .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child("확인이 필요한 항목이 없습니다"),
+                .child(lang.text("확인이 필요한 항목이 없습니다", "Nothing needs review")),
         )
         .child(
             div()
                 .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
-                .child("승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다."),
+                .child(lang.text(
+                    "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다.",
+                    "Approval requests and agent notices appear here.",
+                )),
         )
 }
 

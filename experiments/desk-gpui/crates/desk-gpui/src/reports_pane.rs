@@ -263,11 +263,28 @@ pub fn format_nullable_cost_ko(
     known_cost_usd: f64,
     unpriced_turns: i64,
 ) -> String {
+    format_nullable_cost(
+        cost_usd,
+        known_cost_usd,
+        unpriced_turns,
+        NaraDisplayLang::Ko,
+    )
+}
+
+pub fn format_nullable_cost(
+    cost_usd: Option<f64>,
+    known_cost_usd: f64,
+    unpriced_turns: i64,
+    lang: NaraDisplayLang,
+) -> String {
     if unpriced_turns > 0 || cost_usd.is_none() {
         if known_cost_usd > 0.0 {
-            format!("미책정 (확인 {})", format_usd(known_cost_usd))
+            match lang {
+                NaraDisplayLang::Ko => format!("미책정 (확인 {})", format_usd(known_cost_usd)),
+                NaraDisplayLang::En => format!("Unpriced (est. {})", format_usd(known_cost_usd)),
+            }
         } else {
-            "미책정".to_string()
+            lang.text("미책정", "Unpriced").to_string()
         }
     } else {
         format_usd(cost_usd.unwrap_or(0.0))
@@ -2144,10 +2161,11 @@ fn render_af_run_usage_section(
             )
         } else {
             (
-                format_nullable_cost_ko(
+                format_nullable_cost(
                     summary.cost_usd,
                     summary.known_cost_usd,
                     summary.unpriced_turns,
+                    lang,
                 ),
                 if summary.unpriced_turns > 0 {
                     match lang {
@@ -2269,7 +2287,7 @@ fn render_af_run_usage_section(
                 (lang.text("진행 중", "Running"), StatusTone::Idle)
             };
             let cost_text =
-                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+                format_nullable_cost(row.cost_usd, row.known_cost_usd, row.unpriced_turns, lang);
             let title = truncate_utf8_preview(
                 &if row.af_run.is_empty() {
                     row.af_task.clone()
@@ -2349,7 +2367,7 @@ fn render_af_run_usage_section(
                 None => row.af_run.clone(),
             };
             let cost_text =
-                format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
+                format_nullable_cost(row.cost_usd, row.known_cost_usd, row.unpriced_turns, lang);
             let trailing = div()
                 .flex()
                 .flex_wrap()
@@ -4696,6 +4714,18 @@ mod tests {
         assert_eq!(format_nullable_cost_ko(None, 0.0, 1), "미책정");
         assert_eq!(format_nullable_cost_ko(None, 0.4, 1), "미책정 (확인 $0.40)");
         assert_eq!(format_nullable_cost_ko(Some(0.4), 0.4, 0), "$0.40");
+        assert_eq!(
+            format_nullable_cost(None, 0.0, 1, NaraDisplayLang::En),
+            "Unpriced"
+        );
+        assert_eq!(
+            format_nullable_cost(None, 0.4, 1, NaraDisplayLang::En),
+            "Unpriced (est. $0.40)"
+        );
+        assert_eq!(
+            format_nullable_cost(Some(0.4), 0.4, 0, NaraDisplayLang::En),
+            "$0.40"
+        );
         assert_eq!(UsageBreakdownDimension::AfRun.as_str(), "af_run");
         assert_eq!(UsageBreakdownDimension::AfTask.as_str(), "af_task");
         assert_eq!(UsageBreakdownDimension::AfRun.label_ko(), "실행");

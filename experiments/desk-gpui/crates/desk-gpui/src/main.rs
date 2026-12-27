@@ -9083,14 +9083,16 @@ impl DeskApp {
                     on_toggle_theme: Arc::new(move || {
                         let _ = b_theme.try_send(BackendMsg::ToggleTheme);
                     }),
-                    on_patch_settings: Arc::new(move |patch| {
+                    on_patch_settings: Arc::new(|_| false),
+                    on_patch_settings_with_lang_seq: Some(Arc::new(move |patch, lang_seq| {
                         if patch_connection.load(Ordering::Acquire) == connection {
-                            b_patch.patch_settings_document(connection, patch);
+                            b_patch
+                                .patch_settings_document_with_lang_seq(connection, patch, lang_seq);
                             true
                         } else {
                             false
                         }
-                    }),
+                    })),
                     on_patch_project: Arc::new(move |pid, patch| {
                         b_proj.patch_project_settings(pid, patch);
                     }),
@@ -16429,6 +16431,7 @@ impl DeskApp {
             BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch,
+                lang_seq,
                 factory_request,
                 self_improvement_request,
                 result,
@@ -16451,7 +16454,7 @@ impl DeskApp {
                     });
                     let policy_changed = self.settings_pane.update(cx, |p, cx| {
                         let previous = p.confirmed_compaction_threshold();
-                        p.apply_settings_document(*doc, from_patch, cx);
+                        p.apply_settings_document_for_language_seq(*doc, from_patch, lang_seq, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
@@ -16497,7 +16500,12 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
-                        p.apply_settings_error(err.clone(), from_patch, cx);
+                        p.apply_settings_error_for_language_seq(
+                            err.clone(),
+                            from_patch,
+                            lang_seq,
+                            cx,
+                        );
                     });
                     if !from_patch {
                         let mut notified = false;
@@ -23176,8 +23184,12 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-find", "설정 검색", palette)
-            .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
+        ui_components::render_settings_button(
+            "settings-find",
+            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(self.display_lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
     }
 
     fn settings_back_button(
@@ -23185,11 +23197,14 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button("settings-back", "돌아가기", palette).on_click(
-            cx.listener(|this, _, window, cx| {
-                this.back_from_settings(window, cx);
-            }),
+        ui_components::render_settings_button(
+            "settings-back",
+            self.display_lang.text("돌아가기", "Back"),
+            palette,
         )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.back_from_settings(window, cx);
+        }))
     }
 
     fn render_settings_body(
@@ -23430,13 +23445,11 @@ impl DeskApp {
                                     self.display_lang.text("계정", "Accounts"),
                                     palette,
                                 )
-                                .pt(px(
-                                    if wide_content {
-                                        theme::SHELL_METRICS.settings.section_inset()
-                                    } else {
-                                        space::S3U
-                                    },
-                                )),
+                                .pt(px(if wide_content {
+                                    theme::SHELL_METRICS.settings.section_inset()
+                                } else {
+                                    space::S3U
+                                })),
                             )
                             .children(self.settings_subscriptions(palette, cx))
                             .child(self.render_account_controls(view_generation, palette, cx)),

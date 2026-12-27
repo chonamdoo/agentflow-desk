@@ -2940,9 +2940,10 @@ impl Render for ProbeRoot {
                                 old_pane.update(cx, |p, cx| {
                                     p.apply_settings_document(en_doc, false, cx);
                                 });
-                                Ok::<_, String>((app, old_pane.entity_id(), ko_doc))
+                                let backend_for_reconnect = backend.clone();
+                                Ok::<_, String>((app, backend_for_reconnect, old_pane.entity_id(), ko_doc))
                             });
-                            let (app, old_id, ko_doc) = match res {
+                            let (app, backend_for_reconnect, old_id, ko_doc) = match res {
                                 Ok(Ok(val)) => val,
                                 Ok(Err(e)) => {
                                     eprintln!("FAIL: {e}");
@@ -2965,6 +2966,10 @@ impl Render for ProbeRoot {
                                     );
                                 }
                                 let session_slot = Arc::new(Mutex::new(None::<String>));
+                                let _gen1 = backend_for_reconnect
+                                    .realtime_gen
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    + 1;
                                 app.update(cx, |a, cx| {
                                     a.handle_backend_msg(
                                         BackendMsg::ConnectionGenerationChanged,

@@ -1243,6 +1243,7 @@ pub enum BackendMsg {
     SettingsDocumentLoaded {
         connection: u64,
         from_patch: bool,
+        lang_seq: Option<u64>,
         factory_request: u64,
         self_improvement_request: u64,
         result: Result<Box<SettingsDocument>, String>,
@@ -6377,6 +6378,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: false,
+                    lang_seq: None,
                     factory_request,
                     self_improvement_request,
                     result: res,
@@ -6386,10 +6388,20 @@ impl BackendController {
     }
 
     pub fn patch_settings_document(&self, connection: u64, patch: serde_json::Value) {
+        self.patch_settings_document_with_lang_seq(connection, patch, None);
+    }
+
+    pub fn patch_settings_document_with_lang_seq(
+        &self,
+        connection: u64,
+        patch: serde_json::Value,
+        lang_seq: Option<u64>,
+    ) {
         let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
             let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
                 from_patch: true,
+                lang_seq,
                 factory_request: 0,
                 self_improvement_request: 0,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
@@ -6419,6 +6431,7 @@ impl BackendController {
                 .send(BackendMsg::SettingsDocumentLoaded {
                     connection,
                     from_patch: true,
+                    lang_seq,
                     factory_request: 0,
                     self_improvement_request: 0,
                     result: res,
