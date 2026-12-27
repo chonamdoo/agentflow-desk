@@ -280,8 +280,22 @@ test("T-07 personal assistant one-stop onboarding flow: gallery steps, create mo
     await page.setViewportSize({ width: 1440, height: 900 });
   }
 
+  const draftInput = page.getByTestId("bot-run-prompt-input");
+  await draftInput.fill("초안 강조 버튼 테스트");
+  await expect(guidance.getByTestId("bot-onboarding-start-chat-btn")).toHaveAttribute(
+    "data-variant",
+    "outline",
+  );
+  await draftInput.fill("");
+  await expect(guidance.getByTestId("bot-onboarding-start-chat-btn")).toHaveAttribute(
+    "data-variant",
+    "default",
+  );
+
   await guidance.getByTestId("bot-guidance-routines-btn").click();
   await expect(page.getByTestId("inspector-panel-routines")).toBeVisible();
+  await expect(page.getByTestId("inspector-panel-routines")).toBeInViewport();
+  await page.waitForTimeout(900);
   await expect(page.getByTestId("inspector-panel-routines")).toBeInViewport();
   await expect(guidance.getByTestId("bot-onboarding-start-chat-btn")).toHaveAttribute(
     "data-variant",

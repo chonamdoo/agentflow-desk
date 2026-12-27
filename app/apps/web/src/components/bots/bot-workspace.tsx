@@ -1538,6 +1538,94 @@ export function BotWorkspace({
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
+  const onboardingScrollCleanupRef = useRef<(() => void) | null>(null);
+  const scrollInspectorTarget = useCallback((selector: string) => {
+    onboardingScrollCleanupRef.current?.();
+    const inspectorEl = inspectorRef.current;
+    if (!inspectorEl) return;
+    let active = true;
+    let observer: ResizeObserver | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const win = typeof globalThis.window !== "undefined" ? globalThis.window : null;
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      inspectorEl.removeEventListener("wheel", stop);
+      inspectorEl.removeEventListener("touchstart", stop);
+      inspectorEl.removeEventListener("pointerdown", stop);
+      inspectorEl.removeEventListener("keydown", stop);
+      win?.removeEventListener("wheel", stop);
+      win?.removeEventListener("touchstart", stop);
+      if (onboardingScrollCleanupRef.current === stop) {
+        onboardingScrollCleanupRef.current = null;
+      }
+    };
+    const scrollNow = () => {
+      if (!inspectorEl.isConnected) {
+        stop();
+        return;
+      }
+      inspectorRef.current?.querySelector<HTMLElement>(selector)?.scrollIntoView?.({
+        block: "nearest",
+      });
+    };
+    const keepInView = () => {
+      if (!inspectorEl.isConnected) {
+        stop();
+        return;
+      }
+      const target = inspectorRef.current?.querySelector<HTMLElement>(selector);
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const vh = globalThis.innerHeight || 0;
+      const parentRect = inspectorRef.current?.getBoundingClientRect() ?? null;
+      const clipTop = parentRect ? Math.max(0, parentRect.top) : 0;
+      const clipBottom = parentRect && vh > 0 ? Math.min(vh, parentRect.bottom) : vh;
+      const visibleHeight = Math.min(rect.bottom, clipBottom) - Math.max(rect.top, clipTop);
+      if (clipBottom > clipTop && visibleHeight < Math.min(rect.height, 64)) {
+        target.scrollIntoView?.({ block: "nearest" });
+      }
+    };
+    onboardingScrollCleanupRef.current = stop;
+    inspectorEl.addEventListener("wheel", stop, { passive: true });
+    inspectorEl.addEventListener("touchstart", stop, { passive: true });
+    inspectorEl.addEventListener("pointerdown", stop, { passive: true });
+    inspectorEl.addEventListener("keydown", stop);
+    win?.addEventListener("wheel", stop, { passive: true });
+    win?.addEventListener("touchstart", stop, { passive: true });
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      globalThis.requestAnimationFrame(() => {
+        if (!active) return;
+        scrollNow();
+        globalThis.requestAnimationFrame(() => {
+          if (!active) return;
+          scrollNow();
+        });
+      });
+    } else {
+      scrollNow();
+    }
+    if (typeof globalThis.ResizeObserver === "function") {
+      observer = new globalThis.ResizeObserver(() => {
+        if (!active) return;
+        keepInView();
+      });
+      observer.observe(inspectorEl);
+      const overviewEl = inspectorEl.querySelector<HTMLElement>(
+        '[data-testid="inspector-panel-overview"]',
+      );
+      if (overviewEl) {
+        observer.observe(overviewEl);
+      }
+    }
+    timeoutId = setTimeout(stop, 1500);
+  }, []);
   const [dismissedOnboardingBotIds, setDismissedOnboardingBotIds] = useState<
     Readonly<Record<string, true>>
   >(() => readDismissedOnboardingBotIds());
@@ -4368,20 +4456,6 @@ export function BotWorkspace({
             : activeBot.routines.length > 0
               ? `멈춤 상태 예약 ${activeBot.routines.length}개`
               : "아침 요약과 반복 작업 설정";
-          const scrollInspectorTarget = (selector: string) => {
-            const run = () => {
-              inspectorRef.current
-                ?.querySelector<HTMLElement>(selector)
-                ?.scrollIntoView?.({ block: "nearest" });
-            };
-            if (typeof globalThis.requestAnimationFrame === "function") {
-              globalThis.requestAnimationFrame(() => {
-                globalThis.requestAnimationFrame(run);
-              });
-              return;
-            }
-            run();
-          };
           const openExternalConnections = () => {
             if (!hasUsableConnectors && router) {
               void router.navigate({ to: "/channels" });
@@ -4399,7 +4473,7 @@ export function BotWorkspace({
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
             });
-            scrollInspectorTarget('[data-testid="inspector-disclosure-routines"]');
+            scrollInspectorTarget('[data-testid="inspector-panel-routines"]');
           };
           const startChatNow = () => {
             if (runPromptInputDisabled) return;
