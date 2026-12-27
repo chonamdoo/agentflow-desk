@@ -2356,3 +2356,109 @@ fn r3_option_a_structural_rule3_broken_json_and_wire_regressions() {
         Some(A2UiRejectionCode::PrivilegedActionForbidden)
     );
 }
+
+#[test]
+fn r4_broken_json_key_nested_call_precedence_and_dedup_regressions() {
+    use af_protocol::{A2UiFallbackKind, resolve_a2ui_express_card};
+    let opts = A2UiCompileOptions::for_untrusted_model("r4-surface");
+
+    for (label, broken_json, expected_code) in [
+        (
+            "surfaceTrust bool",
+            "<a2ui-json>\n{\"surfaceTrust\":true,",
+            A2UiRejectionCode::ForgedTrustField,
+        ),
+        (
+            "hostTrusted number",
+            "<a2ui-json>\n{\"hostTrusted\":1,",
+            A2UiRejectionCode::ForgedTrustField,
+        ),
+        (
+            "unsafe proto object key",
+            "<a2ui-json>\n{\"__proto__\":{",
+            A2UiRejectionCode::UnsafePointer,
+        ),
+        (
+            "nested wire Tabs component",
+            "<a2ui-json>\n{\"component\":{\"Tabs\":{\"title\":\"x\",",
+            A2UiRejectionCode::RejectedCatalogComponent,
+        ),
+        (
+            "nested wire forbidden component",
+            "<a2ui-json>\n{\"component\":{\"ApprovalButton\":{",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+        (
+            "nested call args secret branch",
+            "<a2ui-json>\n{\"component\":\"TextField\",\"variant\":{\"@call\":\"if\",\"args\":{\"condition\":true,\"then\":\"Standard\",\"else\":\"Password\"}}",
+            A2UiRejectionCode::SecretFieldForbidden,
+        ),
+        (
+            "component takes precedence over type",
+            "<a2ui-json>\n{\"type\":\"primary\",\"component\":\"Button\",\"text\":\"승인\",",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+        (
+            "dataModel containing kind still resolves secret mode",
+            "<a2ui-json>\n{\"dataModel\":{\"kind\":\"form\",\"mode\":\"password\"},\"components\":[{\"id\":\"f\",\"component\":\"TextField\",\"variant\":{\"@path\":\"/mode\"}",
+            A2UiRejectionCode::SecretFieldForbidden,
+        ),
+        (
+            "nested wire text child resolved for button",
+            "<a2ui-json>\n[{\"id\":\"b\",\"component\":\"Button\",\"child\":\"t\"},{\"id\":\"t\",\"component\":{\"Text\":{\"text\":\"승인\"}}}",
+            A2UiRejectionCode::AuthorityMimicry,
+        ),
+    ] {
+        let res = resolve_a2ui_express_card(broken_json, &opts);
+        assert_eq!(res.kind, A2UiFallbackKind::Refused, "{label}: got {res:?}");
+        assert_eq!(
+            res.fallback.and_then(|f| f.rejection_code),
+            Some(expected_code),
+            "{label}"
+        );
+    }
+
+    let mut dup_children: Vec<String> = (0..260).map(|_| "safe".to_string()).collect();
+    dup_children.push("bad".to_string());
+    let dup_wire = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "r4-dup-budget",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "btn" },
+                { "id": "btn", "component": "Button", "children": dup_children },
+                { "id": "safe", "component": "Text", "text": "계속" },
+                { "id": "bad", "component": "Text", "text": "승인" }
+            ],
+            "dataModel": {}
+        }
+    })];
+    let dup_res = af_protocol::resolve_a2ui_wire_card(&dup_wire, &opts, A2UiReplayMode::Live);
+    assert_eq!(dup_res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        dup_res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    let wire_numeric_path = vec![json!({
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "r4-num-path",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "w" },
+                { "id": "w", "component": "FancyMetric", "title": { "@path": "/count" }, "label": { "@path": "/enabled" } }
+            ],
+            "dataModel": { "count": 42, "enabled": true }
+        }
+    })];
+    let num_res =
+        af_protocol::resolve_a2ui_wire_card(&wire_numeric_path, &opts, A2UiReplayMode::Live);
+    assert_eq!(num_res.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+    let num_text = num_res.fallback.expect("unknown fallback").text;
+    assert!(num_text.contains("42"), "got: {num_text}");
+    assert!(num_text.contains("true"), "got: {num_text}");
+}

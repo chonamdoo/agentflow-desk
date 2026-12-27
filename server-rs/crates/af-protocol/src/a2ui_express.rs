@@ -1693,10 +1693,12 @@ struct JsonScanObj {
     parent_key: Option<String>,
     in_data_model: bool,
     data_path: String,
+    keys: Vec<String>,
     kvs: Vec<(String, String)>,
     path_refs: Vec<(String, String)>,
     child_ids: Vec<String>,
     nested_action_names: Vec<String>,
+    has_secret_branch: bool,
     nested_secret_branches: bool,
 }
 
@@ -1730,7 +1732,7 @@ fn finalize_json_scan_obj(
         .kvs
         .iter()
         .any(|(k, _)| matches!(k.as_str(), "component" | "type" | "kind" | "componentType"));
-    if obj.in_data_model && !is_component_like {
+    if obj.in_data_model {
         for (k, v) in &obj.kvs {
             let full = if obj.data_path.is_empty() {
                 format!("/{k}")
@@ -1742,6 +1744,14 @@ fn finalize_json_scan_obj(
     } else if !is_component_like && obj.parent_key.is_none() {
         for (k, v) in &obj.kvs {
             data_map.entry(format!("/{k}")).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in &obj.kvs {
+        let kl = k.to_ascii_lowercase();
+        if matches!(kl.as_str(), "then" | "else")
+            && matches!(normalize_policy_text(v).as_str(), "password" | "obscured")
+        {
+            obj.has_secret_branch = true;
         }
     }
     if let Some(p) = parent {
@@ -1761,27 +1771,58 @@ fn finalize_json_scan_obj(
                     .extend(obj.nested_action_names.iter().cloned());
             }
             if matches!(pk, "variant" | "type") {
-                for (k, v) in &obj.kvs {
-                    let kl = k.to_ascii_lowercase();
-                    if matches!(kl.as_str(), "then" | "else")
-                        && matches!(normalize_policy_text(v).as_str(), "password" | "obscured")
-                    {
-                        p.nested_secret_branches = true;
-                    }
-                }
-                if obj.nested_secret_branches {
+                if obj.has_secret_branch || obj.nested_secret_branches {
                     p.nested_secret_branches = true;
                 }
+            } else if (pk == "args" || obj.keys.iter().any(|k| k == "@call"))
+                && obj.has_secret_branch
+            {
+                p.has_secret_branch = true;
+            }
+            if obj.nested_secret_branches {
+                p.nested_secret_branches = true;
+            }
+            if p.parent_key.as_deref() == Some("component") {
+                p.kvs.push(("component".to_string(), pk.to_string()));
+                for (k, v) in &obj.kvs {
+                    if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                        || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
+                        || matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    {
+                        p.kvs.push((k.clone(), v.clone()));
+                    }
+                }
+                p.path_refs.extend(obj.path_refs.iter().cloned());
+                p.child_ids.extend(obj.child_ids.iter().cloned());
+                p.nested_action_names
+                    .extend(obj.nested_action_names.iter().cloned());
+            }
+            if pk == "component" {
+                for (k, v) in &obj.kvs {
+                    if k == "component"
+                        || DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                        || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
+                        || matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    {
+                        p.kvs.push((k.clone(), v.clone()));
+                    }
+                }
+                p.path_refs.extend(obj.path_refs.iter().cloned());
+                p.child_ids.extend(obj.child_ids.iter().cloned());
+                p.nested_action_names
+                    .extend(obj.nested_action_names.iter().cloned());
             }
         }
         if obj.parent_key.as_deref() == Some("children") {
             p.child_ids.extend(obj.child_ids.iter().cloned());
         }
     }
-    if !obj.kvs.is_empty()
+    if !obj.keys.is_empty()
+        || !obj.kvs.is_empty()
         || !obj.path_refs.is_empty()
         || !obj.child_ids.is_empty()
         || !obj.nested_action_names.is_empty()
+        || obj.has_secret_branch
         || obj.nested_secret_branches
     {
         if let Some(pk) = obj.parent_key.as_deref()
@@ -1799,20 +1840,17 @@ fn collect_broken_json_node_texts(
     by_id: &HashMap<&str, usize>,
     objects: &[JsonScanObj],
     data_map: &HashMap<String, String>,
-    visiting: &mut HashSet<String>,
-    visits: &mut usize,
+    visited: &mut HashSet<String>,
     out: &mut Vec<String>,
-) {
-    if *visits >= WIRE_TEXT_VISIT_BUDGET {
-        return;
+) -> bool {
+    if !visited.insert(id.to_string()) {
+        return true;
     }
-    *visits += 1;
-    if !visiting.insert(id.to_string()) {
-        return;
+    if visited.len() > WIRE_TEXT_VISIT_BUDGET {
+        return false;
     }
     let Some(&idx) = by_id.get(id) else {
-        visiting.remove(id);
-        return;
+        return true;
     };
     let obj = &objects[idx];
     for (k, v) in &obj.kvs {
@@ -1834,9 +1872,11 @@ fn collect_broken_json_node_texts(
         }
     }
     for cid in &obj.child_ids {
-        collect_broken_json_node_texts(cid, by_id, objects, data_map, visiting, visits, out);
+        if !collect_broken_json_node_texts(cid, by_id, objects, data_map, visited, out) {
+            return false;
+        }
     }
-    visiting.remove(id);
+    true
 }
 
 fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
@@ -1931,6 +1971,11 @@ fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
                 i += 1;
             }
             ':' => {
+                if let Some(k) = pending_key.as_ref()
+                    && let Some(ContainerFrame::Obj(o)) = stack.last_mut()
+                {
+                    o.keys.push(k.clone());
+                }
                 expect_value = true;
                 i += 1;
             }
@@ -1994,6 +2039,26 @@ fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
     }
 
     for obj in &objects {
+        for raw_key in &obj.keys {
+            let key = raw_key.trim();
+            if reject_unsafe_object_key(key).is_err() {
+                return Some(A2UiRejectionCode::UnsafePointer);
+            }
+            if is_forbidden_trust_field_key(key) {
+                return Some(A2UiRejectionCode::ForgedTrustField);
+            }
+            if is_forbidden_title(key) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            if obj.parent_key.as_deref() == Some("component") {
+                if is_rejected_catalog_component(key) {
+                    return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                }
+                if is_forbidden_component_name(key) {
+                    return Some(A2UiRejectionCode::AuthorityMimicry);
+                }
+            }
+        }
         for (k, v) in &obj.kvs {
             let key = k.trim();
             if reject_unsafe_object_key(key).is_err() {
@@ -2051,7 +2116,8 @@ fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
         let comp_name = obj
             .kvs
             .iter()
-            .find(|(k, _)| matches!(k.as_str(), "component" | "type"))
+            .find(|(k, _)| k == "component")
+            .or_else(|| obj.kvs.iter().find(|(k, _)| k == "type"))
             .map(|(_, v)| v.as_str())
             .or(obj.parent_key.as_deref());
         if comp_name == Some("Button") {
@@ -2074,18 +2140,32 @@ fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
                     }
                 }
             }
-            let mut visiting = HashSet::new();
-            let mut visits = 0usize;
+            let mut visited = HashSet::new();
+            let mut complete = true;
             for cid in &obj.child_ids {
-                collect_broken_json_node_texts(
+                if !collect_broken_json_node_texts(
                     cid.trim(),
                     &by_id,
                     &objects,
                     &data_map,
-                    &mut visiting,
-                    &mut visits,
+                    &mut visited,
                     &mut texts,
-                );
+                ) {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                for other in &objects {
+                    for (k, v) in &other.kvs {
+                        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+                            let clean = v.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                }
             }
             if texts.iter().any(|t| is_forbidden_approval_substring(t)) {
                 return Some(A2UiRejectionCode::AuthorityMimicry);
@@ -2385,20 +2465,17 @@ fn collect_wire_node_texts(
     id: &str,
     by_id: &HashMap<&str, &Map<String, Value>>,
     data_model: &Value,
-    visiting: &mut HashSet<String>,
-    visits: &mut usize,
+    visited: &mut HashSet<String>,
     out: &mut Vec<String>,
-) {
-    if *visits >= WIRE_TEXT_VISIT_BUDGET {
-        return;
+) -> bool {
+    if !visited.insert(id.to_string()) {
+        return true;
     }
-    *visits += 1;
-    if !visiting.insert(id.to_string()) {
-        return;
+    if visited.len() > WIRE_TEXT_VISIT_BUDGET {
+        return false;
     }
     let Some(obj) = by_id.get(id).copied() else {
-        visiting.remove(id);
-        return;
+        return true;
     };
     let comp_name = obj
         .get("component")
@@ -2429,9 +2506,11 @@ fn collect_wire_node_texts(
         }
     }
     for cid in extract_wire_child_ids(obj, props_src) {
-        collect_wire_node_texts(&cid, by_id, data_model, visiting, visits, out);
+        if !collect_wire_node_texts(&cid, by_id, data_model, visited, out) {
+            return false;
+        }
     }
-    visiting.remove(id);
+    true
 }
 
 fn detect_wire_surface_refusal(
@@ -2489,17 +2568,50 @@ fn detect_wire_surface_refusal(
         }
         if name == "Button" {
             let mut texts = Vec::new();
-            let mut visiting = HashSet::new();
-            let mut visits = 0usize;
-            if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) {
-                collect_wire_node_texts(
-                    id,
-                    &by_id,
-                    data_model,
-                    &mut visiting,
-                    &mut visits,
-                    &mut texts,
-                );
+            let mut visited = HashSet::new();
+            let complete = if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) {
+                collect_wire_node_texts(id, &by_id, data_model, &mut visited, &mut texts)
+            } else {
+                true
+            };
+            if !complete {
+                for other in components {
+                    let Some(other_obj) = other.as_object() else {
+                        continue;
+                    };
+                    let other_name = other_obj
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .or_else(|| other_obj.get("type").and_then(Value::as_str))
+                        .or_else(|| {
+                            other_obj
+                                .get("component")
+                                .and_then(Value::as_object)
+                                .and_then(|inner| {
+                                    (inner.len() == 1).then(|| inner.keys().next()).flatten()
+                                })
+                                .map(String::as_str)
+                        });
+                    let other_props = other_name
+                        .and_then(|n| {
+                            other_obj
+                                .get("component")
+                                .and_then(Value::as_object)
+                                .and_then(|inner| inner.get(n))
+                                .and_then(Value::as_object)
+                        })
+                        .unwrap_or(other_obj);
+                    for key in DISPLAY_TEXT_PROP_KEYS {
+                        if let Some(val) = other_props.get(key)
+                            && let Some(s) = resolve_wire_prop_string(val, data_model)
+                        {
+                            let clean = s.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                }
             }
             if texts.iter().any(|t| is_forbidden_approval_substring(t)) {
                 return Some(A2UiRejectionCode::AuthorityMimicry);
@@ -2977,6 +3089,13 @@ struct UnknownRewriteCtx<'a> {
     extra_components: &'a mut Vec<Value>,
 }
 
+fn format_resolved_path_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Bool(b) => Some(b.to_string()),
+        other => format_readable_value(other),
+    }
+}
+
 fn rewrite_unknown_wire_component(
     raw: &Value,
     in_unknown_subtree: bool,
@@ -3115,7 +3234,14 @@ fn rewrite_unknown_wire_component(
                 if !clean.is_empty() && !texts.contains(&clean) {
                     texts.push(clean);
                 }
-            } else if extract_path_pointer(val).is_none() {
+            } else if let Some(ptr) = extract_path_pointer(val) {
+                if let Some(formatted) =
+                    resolve_json_pointer(data_model, ptr).and_then(format_resolved_path_value)
+                    && !texts.contains(&formatted)
+                {
+                    texts.push(formatted);
+                }
+            } else {
                 extract_readable_text_from_value(val, &mut texts);
             }
         }
@@ -3130,8 +3256,13 @@ fn rewrite_unknown_wire_component(
             if !clean.is_empty() && !texts.contains(&clean) {
                 texts.push(clean);
             }
-        } else if extract_path_pointer(v).is_some() {
-            continue;
+        } else if let Some(ptr) = extract_path_pointer(v) {
+            if let Some(formatted) =
+                resolve_json_pointer(data_model, ptr).and_then(format_resolved_path_value)
+                && !texts.contains(&formatted)
+            {
+                texts.push(formatted);
+            }
         } else if let Some(formatted) = format_readable_value(v) {
             if !texts.contains(&formatted) {
                 texts.push(formatted);
