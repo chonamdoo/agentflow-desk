@@ -21,6 +21,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1178,13 +1179,20 @@ fun AgentFlowAppShell(
                     )
                     val liveSurfaceState by liveSurfaceViewModel.state.collectAsStateWithLifecycle()
                     val liveSurfaceFrame by liveSurfaceViewModel.frameBytes.collectAsStateWithLifecycle()
-                    val liveSurfaceAvailable = snapshot?.liveSurfaceAvailable == true
+                    val liveSurfaceClosed = projectSessionState.sessionId == key.sessionId &&
+                        (projectSessionState.isDeleted || projectSessionState.session?.isArchived == true)
+                    val liveSurfaceCapabilities = snapshot?.liveSurfaceCapabilities.takeUnless { liveSurfaceClosed }
+                        ?: com.agentflow.mobile.core.model.LiveSurfaceCapabilities()
+                    val liveSurfaceAvailable = liveSurfaceCapabilities.surfaceAvailable
+                    val liveSurfaceHostKey = homeState.activeHost
+                        ?.let { "${it.id}|${it.baseUrl}|${it.pairedAtEpochMs}" }.orEmpty()
                     var liveSurfaceInitialSyncSkipped by remember(key.sessionId) { mutableStateOf(true) }
-                    LaunchedEffect(key.sessionId, liveSurfaceAvailable, allowEdit) {
+                    LaunchedEffect(key.sessionId, liveSurfaceCapabilities, allowEdit, liveSurfaceHostKey) {
                         liveSurfaceViewModel.attachSession(
                             sessionId = key.sessionId,
-                            available = liveSurfaceAvailable,
+                            capabilities = liveSurfaceCapabilities,
                             isReadOnly = !allowEdit,
+                            hostKey = liveSurfaceHostKey,
                         )
                     }
                     LaunchedEffect(
@@ -1450,7 +1458,36 @@ fun AgentFlowAppShell(
                             } else {
                                 null
                             },
-                            liveSurfaceOverlaySlot = if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
+                            liveSurfaceToolSlot = if (
+                                liveSurfaceState.sessionId == key.sessionId && liveSurfaceCapabilities.isReported
+                            ) {
+                                { dismiss ->
+                                    com.agentflow.mobile.ui.components.MobileActionRow(
+                                        label = "실행 화면",
+                                        icon = com.agentflow.mobile.core.designsystem.icons.DsIcons.Device,
+                                        hint = liveSurfaceState.surfaces.size.takeIf { it > 0 }?.let { "${it}개 열림" },
+                                        modifier = Modifier.testTag("live-surface-tool"),
+                                    ) {
+                                        dismiss()
+                                        liveSurfaceViewModel.openPicker()
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            liveSurfaceOverlaySlot = if (
+                                liveSurfaceState.sessionId == key.sessionId &&
+                                !liveSurfaceState.isOpen &&
+                                liveSurfaceState.pickerOpen
+                            ) {
+                                {
+                                    com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
+                                        state = liveSurfaceState,
+                                        onDismiss = liveSurfaceViewModel::closePicker,
+                                        onOpenKind = liveSurfaceViewModel::openKind,
+                                    )
+                                }
+                            } else if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
                                 {
                                     val captureScope = androidx.compose.runtime.rememberCoroutineScope()
                                     com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
@@ -1505,6 +1542,7 @@ fun AgentFlowAppShell(
                                             }
                                         },
                                         onFrameRendered = liveSurfaceViewModel::acknowledgeFrame,
+                                        onOpenKind = { liveSurfaceViewModel.openKind(it) },
                                     )
                                 }
                             } else {

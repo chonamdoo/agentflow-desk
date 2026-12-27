@@ -221,6 +221,7 @@ fun ProjectSessionScreen(
     lastReceivedAt: String? = null,
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
+    liveSurfaceToolSlot: (@Composable (() -> Unit) -> Unit)? = null,
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
     secretRequestActions: SecretRequestActions = SecretRequestActions(),
     modifier: Modifier = Modifier,
@@ -904,6 +905,7 @@ fun ProjectSessionScreen(
                     .background(tokens.s1)
                     .navigationBarsPadding(),
             ) {
+                if (lockReason == ProjectSessionComposerLockReason.READ_ONLY) liveSurfaceChipSlot?.invoke()
                 val lockedSendBlock = state.starter.sendBlockNotice
                 if (lockedSendBlock != null) {
                     NoticeBox(
@@ -1045,6 +1047,7 @@ fun ProjectSessionScreen(
                 isStopping = state.isInterrupting,
                 onStop = if (canInterrupt) openInterruptAlert else null,
                 onOpenPlus = { showAttachmentSheet = true },
+                inputToolsSlot = liveSurfaceToolSlot,
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
                 currentModel = session?.model,

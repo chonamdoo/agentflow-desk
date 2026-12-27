@@ -123,8 +123,8 @@ class LiveSurfaceWsClient(
                     val hello = buildJsonObject {
                         put("type", "hello")
                         put("surfaceId", ticket.surfaceId)
-                        put("viewerMode", "mobile_single")
-                        put("maxFps", 15)
+                        put("viewerMode", LiveSurfaceConstants.VIEWER_MODE)
+                        put("maxFps", LiveSurfaceConstants.MAX_FPS)
                     }
                     webSocket.send(hello.toString())
                     val watch = buildJsonObject {

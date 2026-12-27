@@ -59,10 +59,13 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.LIVE_SURFACE_OPENABLE_KINDS
 import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
+import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
+import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +143,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    onOpenKind: (LiveSurfaceKind) -> Unit = {},
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     if (!state.isOpen || state.activeSurface == null) return
@@ -164,6 +168,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onSubmitText = onSubmitText,
             onCaptureScreenshot = onCaptureScreenshot,
             onFrameRendered = onFrameRendered,
+            onOpenKind = onOpenKind,
             decodeDispatcher = decodeDispatcher,
         )
     }
@@ -186,6 +191,7 @@ internal fun LiveSurfaceMirrorContent(
     onSubmitText: (isComposing: Boolean) -> Unit,
     onCaptureScreenshot: () -> Unit,
     onFrameRendered: (generation: Long, frameSeq: Long) -> Unit = { _, _ -> },
+    onOpenKind: (LiveSurfaceKind) -> Unit = {},
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val active = state.activeSurface ?: return
@@ -200,14 +206,24 @@ internal fun LiveSurfaceMirrorContent(
             textFieldValue = TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length))
         }
     }
-    val canSwitch = state.surfaces.size > 1
+    val unopenedKinds = if (state.available) {
+        LIVE_SURFACE_OPENABLE_KINDS.filter { state.surfaceOfKind(it) == null }
+    } else {
+        emptyList()
+    }
+    val canSwitch = (state.surfaces.size > 1 || unopenedKinds.isNotEmpty()) && state.openingKind == null
+    val headerDetail = when (active.kind) {
+        LiveSurfaceKind.ANDROID, LiveSurfaceKind.IOS -> liveSurfaceKindLabel(active.kind)
+        else -> active.subtitle
+    }
+    val deviceLocked = state.deviceLocked || active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
     val canControlNow = state.canSendControlInput
-    val canInteract = !state.isReadOnly && active.canControl &&
+    val canInteract = !state.controlBlocked && active.canControl &&
         !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
     val showBack = canInteract && active.actions.back
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
-        !state.sensitiveRedacted && !state.isDisconnected && !state.isReconnecting
+        !state.sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
     val header = state.latestFrameHeader
     val frameGen = header?.generation
     val frameSeq = header?.frameSeq
@@ -278,7 +294,7 @@ internal fun LiveSurfaceMirrorContent(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                active.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                                headerDetail?.takeIf { it.isNotBlank() }?.let { sub ->
                                     Text(
                                         text = sub,
                                         style = MaterialTheme.typography.labelSmall,
@@ -304,10 +320,44 @@ internal fun LiveSurfaceMirrorContent(
                             state.surfaces.forEach { item ->
                                 DropdownMenuItem(
                                     text = { Text(item.displayName) },
+                                    trailingIcon = if (item.surfaceId == active.surfaceId) {
+                                        {
+                                            Icon(
+                                                imageVector = DsIcons.Check,
+                                                contentDescription = "보는 중",
+                                                tint = tokens.fg2,
+                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
                                     onClick = {
                                         switcherOpen = false
                                         onSwitchSurface(item.surfaceId)
                                     },
+                                    modifier = Modifier.testTag("live-surface-switch-item-${item.surfaceId}"),
+                                )
+                            }
+                            unopenedKinds.forEach { kind ->
+                                val reason = state.kindBlockedReason(kind)
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(liveSurfaceKindLabel(kind))
+                                            Text(
+                                                text = reason ?: if (state.isReadOnly) "꺼짐" else "열기",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = tokens.fg3,
+                                            )
+                                        }
+                                    },
+                                    enabled = state.canOpenKind(kind),
+                                    onClick = {
+                                        switcherOpen = false
+                                        onOpenKind(kind)
+                                    },
+                                    modifier = Modifier.testTag("live-surface-switch-open-${kind.wire}"),
                                 )
                             }
                         }
@@ -341,14 +391,16 @@ internal fun LiveSurfaceMirrorContent(
                             expanded = moreOpen,
                             onDismissRequest = { moreOpen = false },
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("화면 캡처") },
-                                enabled = canCapture,
-                                onClick = {
-                                    moreOpen = false
-                                    onCaptureScreenshot()
-                                },
-                            )
+                            if (!state.isReadOnly) {
+                                DropdownMenuItem(
+                                    text = { Text("화면 캡처") },
+                                    enabled = canCapture,
+                                    onClick = {
+                                        moreOpen = false
+                                        onCaptureScreenshot()
+                                    },
+                                )
+                            }
                             if (canInteract && active.actions.unicodeText) {
                                 DropdownMenuItem(
                                     text = { Text("글자 입력") },
@@ -402,10 +454,21 @@ internal fun LiveSurfaceMirrorContent(
                     )
                 }
 
+                state.openFailure?.let { message ->
+                    NaraNote(
+                        title = "화면을 바꾸지 못했어요",
+                        reason = message,
+                        isError = true,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3u)
+                            .testTag("live-surface-open-failure"),
+                    )
+                }
+
                 if (state.sensitiveRedacted) {
                     NaraNote(
                         title = "민감한 화면 보호 중",
-                        reason = "인증 화면이 보여 잠시 가렸어요.",
+                        reason = "인증 화면이 보여 잠시 가렸어요. 그 화면이 닫히면 다시 보여요.",
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u)
                             .testTag("live-surface-sensitive-notice"),
@@ -479,7 +542,7 @@ internal fun LiveSurfaceMirrorContent(
                         contentAlignment = Alignment.Center,
                     ) {
                         val currentBitmap = bitmap
-                        if (currentBitmap != null && !state.sensitiveRedacted) {
+                        if (currentBitmap != null && !state.sensitiveRedacted && !deviceLocked && !state.isPaused) {
                             Image(
                                 bitmap = currentBitmap.asImageBitmap(),
                                 contentDescription = "${active.displayName} 화면",
@@ -489,11 +552,17 @@ internal fun LiveSurfaceMirrorContent(
                         } else {
                             Text(
                                 text = when {
-                                    state.sensitiveRedacted -> "민감한 화면을 보호하고 있어요"
+                                    state.openingKind != null -> "${liveSurfaceKindLabel(state.openingKind)} 여는 중…"
+                                    state.sensitiveRedacted -> "가려 둔 화면이에요"
+                                    deviceLocked -> "잠금이 풀리면 다시 보여요"
                                     state.isReconnecting -> "다시 연결하는 중…"
                                     state.isDisconnected -> "연결이 끊겼어요"
+                                    state.isPaused -> "화면이 잠시 멈췄어요"
                                     else -> "화면을 불러오는 중…"
                                 },
+                                modifier = Modifier
+                                    .padding(horizontal = AgentFlowSpacing.s3u)
+                                    .testTag("live-surface-placeholder"),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = tokens.fg3,
                             )
@@ -544,18 +613,22 @@ internal fun LiveSurfaceMirrorContent(
                             onClick = { onToggleTextInput(false) },
                         )
                     }
-                } else if (active.reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED) {
+                } else if (deviceLocked) {
                     NaraNote(
                         title = "기기가 잠겨 있어요",
-                        reason = "잠금을 푼 뒤 다시 조작해 주세요.",
+                        reason = "컴퓨터에서 기기 잠금을 풀어 주세요.",
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                             .testTag("live-surface-locked-notice"),
                     )
-                } else if (state.isReadOnly || !active.canControl) {
+                } else if (state.controlBlocked || !active.canControl) {
                     NaraNote(
                         title = "보기만 할 수 있어요",
-                        reason = "조작은 허용한 컴퓨터에서 해요.",
+                        reason = if (!state.isReadOnly && !state.capabilities.remoteControlAvailable) {
+                            "이 컴퓨터는 휴대폰 조작을 지원하지 않아요."
+                        } else {
+                            "조작은 허용한 컴퓨터에서 해요."
+                        },
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                             .testTag("live-surface-readonly-note"),

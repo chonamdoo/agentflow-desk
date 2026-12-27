@@ -580,7 +580,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
-    val liveSurfaceAvailable: Boolean = false,
+    val liveSurfaceCapabilities: LiveSurfaceCapabilities = LiveSurfaceCapabilities(),
     val sideChatAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
     val completionChecksAvailable: Boolean = false,

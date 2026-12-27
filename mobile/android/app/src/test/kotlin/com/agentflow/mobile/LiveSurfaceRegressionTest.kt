@@ -19,8 +19,10 @@ import com.agentflow.mobile.core.model.LiveSurfaceInputAction
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceState
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
+import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.LiveSurfaceTicket
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
+import com.agentflow.mobile.domain.repository.LiveSurfaceHttpException
 import com.agentflow.mobile.domain.repository.LiveSurfaceRepository
 import com.agentflow.mobile.domain.repository.LiveSurfaceStreamSession
 import com.agentflow.mobile.ui.components.LiveSurfaceMirrorContent
@@ -117,6 +119,16 @@ class LiveSurfaceRegressionTest {
 
         override suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>> = Result.success(listed)
 
+        override suspend fun createSurface(
+            sessionId: String,
+            kind: LiveSurfaceKind,
+            targetId: String?,
+        ): Result<LiveSurfaceSummary> = Result.failure(LiveSurfaceHttpException(503, "unavailable"))
+
+        override suspend fun deleteSurface(surfaceId: String): Result<Unit> = Result.success(Unit)
+
+        override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> = Result.success(emptyList())
+
         override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = Result.success(
             LiveSurfaceTicket(
                 surfaceId = surfaceId,
@@ -158,7 +170,7 @@ class LiveSurfaceRegressionTest {
             AgentFlowTheme {
                 LiveSurfaceMirrorContent(
                     state = LiveSurfaceUiState(
-                        available = true,
+                        capabilities = ALL_LIVE_CAPABILITIES,
                         isReadOnly = false,
                         surfaces = persistentListOf(surface),
                         activeSurfaceId = surface.surfaceId,
@@ -205,7 +217,7 @@ class LiveSurfaceRegressionTest {
     fun refreshSurfacesWhileConnectedPreservesControlEpochAndControlNotHeldReleasesLease() = runVmTest {
         val repo = FakeLiveSurfaceRepository(listOf(sampleSurface(epoch = 5L)))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
 
         vm.openOverlay("s-1")
@@ -256,7 +268,7 @@ class LiveSurfaceRegressionTest {
     fun onAppBackgroundedCancelsScheduledReconnectAndSkipsNewReconnect() = runVmTest {
         val repo = FakeLiveSurfaceRepository(listOf(sampleSurface()))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
 
         vm.openOverlay("s-1")
@@ -280,7 +292,7 @@ class LiveSurfaceRegressionTest {
     fun staleInputAckPreservesNewDraftSurfaceSwitchClearsDraftAndEndedCloseStaysIdle() = runVmTest {
         val repo = FakeLiveSurfaceRepository(listOf(sampleSurface("s-1"), sampleSurface("s-2")))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
 
         vm.openOverlay("s-1")
@@ -326,7 +338,7 @@ class LiveSurfaceRegressionTest {
     fun terminalErrorStopsReconnectAndPreReadyDisconnectHonorsMaxAttemptsAndRefreshSwitchClearsDraft() = runVmTest {
         val repo = FakeLiveSurfaceRepository(listOf(sampleSurface("s-1"), sampleSurface("s-2")))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
 
         vm.openOverlay("s-1")
@@ -381,7 +393,7 @@ class LiveSurfaceRegressionTest {
     fun forbiddenErrorStopsReconnectOutOfOrderFrameIsDroppedAndControlLossClearsDraft() = runVmTest {
         val repo = FakeLiveSurfaceRepository(listOf(sampleSurface("s-1")))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
 
         vm.openOverlay("s-1")
