@@ -15,13 +15,11 @@ ONLY_STAGE=""
 ONLY_STAGE10_SUBSTEPS=""
 COMPLETION_REPORT=""
 STAGE10_TMP_REPORT=""
-AF_ADR_LINT_SESSION_CACHE=""
+CI_LINT_BIN=""
+CI_LINT_BIN_CHECKED=0
 cleanup_ci_tmp() {
   if [ -n "$STAGE10_TMP_REPORT" ]; then
     rm -f -- "$STAGE10_TMP_REPORT"
-  fi
-  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
-    rm -f -- "$AF_ADR_LINT_SESSION_CACHE"
   fi
 }
 trap cleanup_ci_tmp EXIT
@@ -842,18 +840,39 @@ run_stage_1() {
   cargo test --manifest-path "$SERVER_MANIFEST" -p "$ADR_LINT_PKG"
 }
 
-ensure_lint_session_cache() {
-  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
+resolve_ci_lint_bin() {
+  if [ "$CI_LINT_BIN_CHECKED" -eq 1 ]; then
     return 0
   fi
-  local tmp_base="${TMPDIR:-/tmp}"
-  AF_ADR_LINT_SESSION_CACHE="$(mktemp "${tmp_base%/}/af-adr-lint-session.XXXXXX" 2>/dev/null || true)"
+  CI_LINT_BIN_CHECKED=1
+  if [ "${AF_LINT_FAST_OFF:-0}" = "1" ] || [ "${AFDESK_B_OFF:-0}" = "1" ] || [ "${AF_B_OFF:-0}" = "1" ]; then
+    return 0
+  fi
+  local cand=""
+  cand="$(sh "$LINT_DIFF_SCRIPT" --print-bin-path --repo-root "$REPO_ROOT" 2>/dev/null || true)"
+  case "$cand" in
+    ""|*$'\n'*) return 0 ;;
+  esac
+  if [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ] && [ -O "$cand" ]; then
+    CI_LINT_BIN="$cand"
+  fi
 }
 
 run_lint_diff_in_session() {
-  ensure_lint_session_cache
-  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
-    AF_ADR_LINT_SESSION_CACHE="$AF_ADR_LINT_SESSION_CACHE" sh "$LINT_DIFF_SCRIPT" "$@"
+  resolve_ci_lint_bin
+  if [ -n "$CI_LINT_BIN" ]; then
+    local has_repo_root=0 arg
+    for arg in "$@"; do
+      if [ "$arg" = "--repo-root" ]; then
+        has_repo_root=1
+        break
+      fi
+    done
+    if [ "$has_repo_root" -eq 1 ]; then
+      "$CI_LINT_BIN" "$@"
+    else
+      "$CI_LINT_BIN" --repo-root "$REPO_ROOT" "$@"
+    fi
   else
     sh "$LINT_DIFF_SCRIPT" "$@"
   fi

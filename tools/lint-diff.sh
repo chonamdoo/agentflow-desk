@@ -41,25 +41,6 @@ if [ "${1:-}" = "--print-bin-path" ]; then
   fi
 fi
 
-if [ "$PRINT_BIN_PATH" -eq 0 ] && [ "${AF_LINT_FAST_OFF:-0}" != "1" ] && [ "${AFDESK_B_OFF:-0}" != "1" ] && [ "${AF_B_OFF:-0}" != "1" ]; then
-  FAST_STAGED_ONLY=0
-  FAST_STAGED_ROOT="$REPO_ROOT"
-  if [ "$#" -eq 1 ] && [ "$1" = "--staged" ]; then
-    FAST_STAGED_ONLY=1
-  elif [ "$#" -eq 3 ] && [ "$1" = "--repo-root" ] && [ -n "$2" ] && [ "$3" = "--staged" ]; then
-    FAST_STAGED_ONLY=1
-    FAST_STAGED_ROOT="$2"
-  elif [ "$#" -eq 3 ] && [ "$1" = "--staged" ] && [ "$2" = "--repo-root" ] && [ -n "$3" ]; then
-    FAST_STAGED_ONLY=1
-    FAST_STAGED_ROOT="$3"
-  fi
-  if [ "$FAST_STAGED_ONLY" -eq 1 ] && [ -d "$FAST_STAGED_ROOT" ]; then
-    if git -C "$FAST_STAGED_ROOT" diff --cached --quiet >/dev/null 2>&1; then
-      exit 0
-    fi
-  fi
-fi
-
 if [ "${AF_LINT_FAST_OFF:-0}" = "1" ] || [ "${AFDESK_B_OFF:-0}" = "1" ] || [ "${AF_B_OFF:-0}" = "1" ]; then
   if [ "$PRINT_BIN_PATH" -eq 1 ]; then
     exit 1
@@ -139,36 +120,6 @@ if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
   BUILT_BIN="$TARGET_DIR/$CARGO_BUILD_TARGET/release/af-adr-lint"
 else
   BUILT_BIN="$TARGET_DIR/release/af-adr-lint"
-fi
-
-SESSION_CACHE_FILE="${AF_ADR_LINT_SESSION_CACHE:-}"
-write_session_cache() {
-  SC_OUT_KEY="$1"
-  SC_OUT_BIN="$2"
-  [ "$PRINT_BIN_PATH" -eq 0 ] || return 0
-  [ -n "$SESSION_CACHE_FILE" ] || return 0
-  [ -f "$SESSION_CACHE_FILE" ] && [ ! -L "$SESSION_CACHE_FILE" ] && [ -O "$SESSION_CACHE_FILE" ] && [ -w "$SESSION_CACHE_FILE" ] || return 0
-  SC_TMP="${SESSION_CACHE_FILE}.tmp.$$"
-  if (umask 077 && printf '%s\t%s\t%s\n' "$REPO_ROOT" "$SC_OUT_KEY" "$SC_OUT_BIN" > "$SC_TMP" 2>/dev/null); then
-    mv -f -- "$SC_TMP" "$SESSION_CACHE_FILE" 2>/dev/null || rm -f -- "$SC_TMP" 2>/dev/null || true
-  else
-    rm -f -- "$SC_TMP" 2>/dev/null || true
-  fi
-}
-
-if [ "$PRINT_BIN_PATH" -eq 0 ] && [ -n "$SESSION_CACHE_FILE" ] && [ -f "$SESSION_CACHE_FILE" ] && [ ! -L "$SESSION_CACHE_FILE" ] && [ -O "$SESSION_CACHE_FILE" ] && [ -r "$SESSION_CACHE_FILE" ]; then
-  SC_TAB=$(printf '\t')
-  SC_ROOT=""
-  SC_KEY=""
-  SC_BIN=""
-  if IFS="$SC_TAB" read -r SC_ROOT SC_KEY SC_BIN < "$SESSION_CACHE_FILE"; then
-    case "$SC_KEY" in
-      *[!0-9a-f]*|"") SC_KEY="" ;;
-    esac
-    if [ "${#SC_KEY}" -eq 64 ] && [ "$SC_ROOT" = "$REPO_ROOT" ] && [ "$SC_BIN" = "$BIN_DIR/af-adr-lint-$SC_KEY" ] && [ -f "$SC_BIN" ] && [ -x "$SC_BIN" ]; then
-      exec_lint "$SC_BIN" "$@"
-    fi
-  fi
 fi
 
 EFF_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
@@ -318,7 +269,6 @@ fi
 
 CACHED_BIN="$BIN_DIR/af-adr-lint-$KEY"
 if [ -x "$CACHED_BIN" ]; then
-  write_session_cache "$KEY" "$CACHED_BIN"
   exec_lint "$CACHED_BIN" "$@"
 fi
 
@@ -474,5 +424,4 @@ if [ ! -x "$FINAL_BIN" ]; then
   exec_debug_fallback "$@"
 fi
 
-write_session_cache "$VERIFIED_KEY" "$FINAL_BIN"
 exec_lint "$FINAL_BIN" "$@"
