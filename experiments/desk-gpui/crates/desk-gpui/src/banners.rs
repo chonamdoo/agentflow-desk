@@ -1246,7 +1246,12 @@ mod tests {
                 "af-desk-host host adopt --commit"
             ]
         );
-        assert!(copied.detail.expect("detail").contains("Nara 서버를 멈춘 채로"));
+        assert!(
+            copied
+                .detail
+                .expect("detail")
+                .contains("Nara 서버를 멈춘 채로")
+        );
     }
 
     #[test]
