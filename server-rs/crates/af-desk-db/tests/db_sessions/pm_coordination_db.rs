@@ -53,6 +53,15 @@ fn code_of(err: &DbError) -> &'static str {
     }
 }
 
+fn assert_check_constraint(result: Result<(), DbError>, constraint: &str) {
+    let err = result.expect_err("SQLite CHECK constraint must reject row");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("CHECK constraint failed") && msg.contains(constraint),
+        "expected CHECK constraint {constraint}, got: {msg}"
+    );
+}
+
 fn native_claim(
     project_id: &str,
     user_turn_id: &str,
@@ -116,6 +125,26 @@ fn dispatch_input(
         request_id: request_id.to_string(),
         requested_children,
         host_harness_disabled: false,
+    }
+}
+
+fn settle_input(
+    project_id: &str,
+    user_turn_id: &str,
+    pm_session_id: &str,
+    outcome: PmCoordinationSettleOutcome,
+    remaining_children: u8,
+    detail: Option<&str>,
+) -> SettlePmCoordinationInput {
+    SettlePmCoordinationInput {
+        project_id: project_id.to_string(),
+        user_turn_id: user_turn_id.to_string(),
+        pm_session_id: pm_session_id.to_string(),
+        execution_generation: 1,
+        binding_digest: DIGEST_A.to_string(),
+        outcome,
+        remaining_children,
+        detail: detail.map(str::to_string),
     }
 }
 
@@ -225,8 +254,26 @@ fn idempotent_claim_replay_matches_exact_binding_and_blocks_rotation() {
     rotated_session.max_children = 1;
     assert_eq!(
         code_of(
-            &db.claim_pm_coordination(rotated_session)
+            &db.claim_pm_coordination(rotated_session.clone())
                 .expect_err("changed max_children must not overwrite claim")
+        ),
+        "coordinator_already_claimed"
+    );
+    rotated_session.max_children = 2;
+    rotated_session.cancel_scope = PmCancelScope::IndividualAndTurn;
+    assert_eq!(
+        code_of(
+            &db.claim_pm_coordination(rotated_session.clone())
+                .expect_err("changed cancel_scope must not match replay")
+        ),
+        "coordinator_already_claimed"
+    );
+    rotated_session.cancel_scope = PmCancelScope::TurnOnly;
+    rotated_session.observability = PmObservability::Unknown;
+    assert_eq!(
+        code_of(
+            &db.claim_pm_coordination(rotated_session)
+                .expect_err("changed observability must not match replay")
         ),
         "coordinator_already_claimed"
     );
@@ -446,7 +493,158 @@ fn restart_recovery_marks_in_flight_unknown_and_blocks_redispatch() {
 }
 
 #[test]
-fn estop_cancel_and_late_settlement_invariants_hold() {
+fn completed_and_unknown_settle_paths_and_terminal_replay_validation() {
+    let db = open_memory();
+
+    db.claim_pm_coordination(desk_claim("proj-a", "t-complete", "pm-1", 0, false))
+        .expect("claim complete");
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-complete",
+                "pm-1",
+                PmCoordinationSettleOutcome::Unknown,
+                0,
+                None,
+            ))
+            .expect_err("undispatched claim cannot settle unknown")
+        ),
+        "coordination_not_dispatched"
+    );
+    db.mark_pm_coordination_dispatched(dispatch_input(
+        "proj-a",
+        "t-complete",
+        "pm-1",
+        0,
+        "req-complete",
+        2,
+    ))
+    .expect("dispatch complete");
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-complete",
+                "pm-1",
+                PmCoordinationSettleOutcome::Completed,
+                1,
+                None,
+            ))
+            .expect_err("completed with active children must fail")
+        ),
+        "children_still_active"
+    );
+    let completed = db
+        .settle_pm_coordination(settle_input(
+            "proj-a",
+            "t-complete",
+            "pm-1",
+            PmCoordinationSettleOutcome::Completed,
+            0,
+            Some("ok"),
+        ))
+        .expect("settle completed");
+    assert_eq!(completed.status, PmCoordinationStatus::Completed);
+    assert_eq!(completed.active_children, 0);
+    assert_eq!(completed.last_outcome.as_deref(), Some("ok"));
+    assert!(completed.settled_at.is_some());
+
+    let replay_completed = db
+        .settle_pm_coordination(settle_input(
+            "proj-a",
+            "t-complete",
+            "pm-1",
+            PmCoordinationSettleOutcome::Completed,
+            0,
+            Some("ok"),
+        ))
+        .expect("matching terminal replay");
+    assert_eq!(replay_completed.status, PmCoordinationStatus::Completed);
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-complete",
+                "pm-1",
+                PmCoordinationSettleOutcome::Completed,
+                1,
+                None,
+            ))
+            .expect_err("terminal replay with mismatched remaining_children must fail")
+        ),
+        "children_count_mismatch"
+    );
+
+    db.claim_pm_coordination(native_claim("proj-a", "t-unknown", "pm-2", 0))
+        .expect("claim unknown");
+    db.mark_pm_coordination_dispatched(dispatch_input(
+        "proj-a",
+        "t-unknown",
+        "pm-2",
+        0,
+        "req-unknown",
+        2,
+    ))
+    .expect("dispatch unknown");
+    let unknown = db
+        .settle_pm_coordination(settle_input(
+            "proj-a",
+            "t-unknown",
+            "pm-2",
+            PmCoordinationSettleOutcome::Unknown,
+            1,
+            Some("reply_lost"),
+        ))
+        .expect("settle unknown");
+    assert_eq!(unknown.status, PmCoordinationStatus::Unknown);
+    assert_eq!(unknown.active_children, 1);
+    assert_eq!(unknown.last_outcome.as_deref(), Some("reply_lost"));
+    assert!(unknown.settled_at.is_some());
+
+    let replay_unknown = db
+        .settle_pm_coordination(settle_input(
+            "proj-a",
+            "t-unknown",
+            "pm-2",
+            PmCoordinationSettleOutcome::Unknown,
+            1,
+            None,
+        ))
+        .expect("matching unknown replay");
+    assert_eq!(replay_unknown.active_children, 1);
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-unknown",
+                "pm-2",
+                PmCoordinationSettleOutcome::Unknown,
+                0,
+                None,
+            ))
+            .expect_err("unknown replay with mismatched remaining_children must fail")
+        ),
+        "children_count_mismatch"
+    );
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-unknown",
+                "pm-2",
+                PmCoordinationSettleOutcome::Completed,
+                0,
+                None,
+            ))
+            .expect_err("different terminal outcome must fail")
+        ),
+        "coordination_already_settled"
+    );
+}
+
+#[test]
+fn estop_cancel_binding_mismatch_and_late_settlement_invariants_hold() {
     let db = open_memory();
     db.claim_pm_coordination(desk_claim("proj-a", "t-estop", "pm-1", 0, false))
         .expect("claim");
@@ -484,8 +682,58 @@ fn estop_cancel_and_late_settlement_invariants_hold() {
     );
 
     let epoch = db.get_estop_epoch().expect("epoch");
+    assert_eq!(
+        code_of(
+            &db.claim_pm_coordination(native_claim("proj-a", "t-stale-claim", "pm-1", epoch - 1))
+                .expect_err("stale estop epoch on claim must fail")
+        ),
+        "estop_epoch_changed"
+    );
+
+    db.claim_pm_coordination(desk_claim(
+        "proj-a",
+        "t-epoch-dispatch",
+        "pm-1",
+        epoch,
+        false,
+    ))
+    .expect("claim before epoch bump");
+    db.set_estop(true).expect("estop bump 2");
+    db.set_estop(false).expect("estop clear 2");
+    assert_eq!(
+        code_of(
+            &db.mark_pm_coordination_dispatched(dispatch_input(
+                "proj-a",
+                "t-epoch-dispatch",
+                "pm-1",
+                epoch,
+                "req-ed",
+                1,
+            ))
+            .expect_err("epoch change before dispatch must fail")
+        ),
+        "estop_epoch_changed"
+    );
+    assert_eq!(
+        db.get_pm_coordination_claim("proj-a", "t-epoch-dispatch")
+            .expect("get")
+            .expect("exists")
+            .status,
+        PmCoordinationStatus::Aborted
+    );
+
+    let epoch = db.get_estop_epoch().expect("epoch after bump");
     db.claim_pm_coordination(desk_claim("proj-a", "t-cancel-flow", "pm-2", epoch, false))
         .expect("claim cancel flow");
+    let mut wrong_dispatch = dispatch_input("proj-a", "t-cancel-flow", "pm-2", epoch, "req-bad", 1);
+    wrong_dispatch.binding_digest = DIGEST_B.to_string();
+    assert_eq!(
+        code_of(
+            &db.mark_pm_coordination_dispatched(wrong_dispatch)
+                .expect_err("dispatch binding mismatch must fail")
+        ),
+        "coordination_binding_mismatch"
+    );
     db.mark_pm_coordination_dispatched(dispatch_input(
         "proj-a",
         "t-cancel-flow",
@@ -495,56 +743,87 @@ fn estop_cancel_and_late_settlement_invariants_hold() {
         2,
     ))
     .expect("dispatch cancel flow");
+    assert_eq!(
+        code_of(
+            &db.request_pm_coordination_cancel("proj-a", "t-cancel-flow", "pm-other", 1)
+                .expect_err("cancel binding mismatch must fail")
+        ),
+        "coordination_binding_mismatch"
+    );
     let cancel_req = db
         .request_pm_coordination_cancel("proj-a", "t-cancel-flow", "pm-2", 1)
         .expect("request cancel");
     assert_eq!(cancel_req.status, PmCoordinationStatus::CancelRequested);
+    let mut wrong_settle = settle_input(
+        "proj-a",
+        "t-cancel-flow",
+        "pm-2",
+        PmCoordinationSettleOutcome::Aborted,
+        0,
+        None,
+    );
+    wrong_settle.binding_digest = DIGEST_B.to_string();
     assert_eq!(
         code_of(
-            &db.settle_pm_coordination(SettlePmCoordinationInput {
-                project_id: "proj-a".to_string(),
-                user_turn_id: "t-cancel-flow".to_string(),
-                pm_session_id: "pm-2".to_string(),
-                execution_generation: 1,
-                binding_digest: DIGEST_A.to_string(),
-                outcome: PmCoordinationSettleOutcome::Completed,
-                remaining_children: 0,
-                detail: None,
-            })
+            &db.settle_pm_coordination(wrong_settle)
+                .expect_err("settle binding mismatch must fail")
+        ),
+        "coordination_binding_mismatch"
+    );
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-cancel-flow",
+                "pm-2",
+                PmCoordinationSettleOutcome::Completed,
+                0,
+                None,
+            ))
             .expect_err("late completion after cancel request must fail")
         ),
         "coordination_cannot_complete"
     );
     assert_eq!(
         code_of(
-            &db.settle_pm_coordination(SettlePmCoordinationInput {
-                project_id: "proj-a".to_string(),
-                user_turn_id: "t-cancel-flow".to_string(),
-                pm_session_id: "pm-2".to_string(),
-                execution_generation: 1,
-                binding_digest: DIGEST_A.to_string(),
-                outcome: PmCoordinationSettleOutcome::Aborted,
-                remaining_children: 1,
-                detail: None,
-            })
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-cancel-flow",
+                "pm-2",
+                PmCoordinationSettleOutcome::Aborted,
+                1,
+                None,
+            ))
             .expect_err("abort before child reap must fail")
         ),
         "children_still_active"
     );
     let settled = db
-        .settle_pm_coordination(SettlePmCoordinationInput {
-            project_id: "proj-a".to_string(),
-            user_turn_id: "t-cancel-flow".to_string(),
-            pm_session_id: "pm-2".to_string(),
-            execution_generation: 1,
-            binding_digest: DIGEST_A.to_string(),
-            outcome: PmCoordinationSettleOutcome::Aborted,
-            remaining_children: 0,
-            detail: Some("reaped".to_string()),
-        })
+        .settle_pm_coordination(settle_input(
+            "proj-a",
+            "t-cancel-flow",
+            "pm-2",
+            PmCoordinationSettleOutcome::Aborted,
+            0,
+            Some("reaped"),
+        ))
         .expect("abort after reap");
     assert_eq!(settled.status, PmCoordinationStatus::Aborted);
     assert_eq!(settled.active_children, 0);
+    assert_eq!(
+        code_of(
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-cancel-flow",
+                "pm-2",
+                PmCoordinationSettleOutcome::Aborted,
+                1,
+                None,
+            ))
+            .expect_err("aborted replay with mismatched remaining_children must fail")
+        ),
+        "children_count_mismatch"
+    );
 
     db.claim_pm_coordination(native_claim("proj-a", "t-stale-complete", "pm-3", epoch))
         .expect("claim stale complete");
@@ -557,20 +836,18 @@ fn estop_cancel_and_late_settlement_invariants_hold() {
         1,
     ))
     .expect("dispatch stale complete");
-    db.set_estop(true).expect("estop bump");
-    db.set_estop(false).expect("estop clear");
+    db.set_estop(true).expect("estop bump 3");
+    db.set_estop(false).expect("estop clear 3");
     assert_eq!(
         code_of(
-            &db.settle_pm_coordination(SettlePmCoordinationInput {
-                project_id: "proj-a".to_string(),
-                user_turn_id: "t-stale-complete".to_string(),
-                pm_session_id: "pm-3".to_string(),
-                execution_generation: 1,
-                binding_digest: DIGEST_A.to_string(),
-                outcome: PmCoordinationSettleOutcome::Completed,
-                remaining_children: 0,
-                detail: None,
-            })
+            &db.settle_pm_coordination(settle_input(
+                "proj-a",
+                "t-stale-complete",
+                "pm-3",
+                PmCoordinationSettleOutcome::Completed,
+                0,
+                None,
+            ))
             .expect_err("completion after epoch change must fail")
         ),
         "estop_epoch_changed"
@@ -681,60 +958,137 @@ fn validation_and_sqlite_checks_reject_invalid_bindings_and_state() {
         "invalid_execution_generation"
     );
 
-    let raw_mismatch = db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO pm_coordination_claims ( \
-                project_id, user_turn_id, pm_session_id, execution_generation, \
-                coordinator, status, execution_mode, decision_reason, observability, \
-                cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
-                active_children, dispatched_count, created_at, updated_at \
-             ) VALUES ( \
-                'proj-a', 't-raw-1', 'pm-1', 1, 'native', 'claimed', 'host_exclusive', \
-                'native_verified', 'observable', 'turn_only', ?1, 0, 2, 0, 0, 't', 't' \
-             )",
-            [DIGEST_A],
-        )?;
-        Ok(())
-    });
-    assert!(
-        raw_mismatch.is_err(),
-        "CHECK must reject coordinator/mode mismatch"
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-1', 'pm-1', 1, 'native', 'claimed', 'host_exclusive', \
+                    'native_verified', 'observable', 'turn_only', ?1, 0, 2, 0, 0, 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_coord_mode_chk",
     );
 
-    let raw_dispatch_ts = db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO pm_coordination_claims ( \
-                project_id, user_turn_id, pm_session_id, execution_generation, \
-                coordinator, status, execution_mode, decision_reason, observability, \
-                cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
-                active_children, dispatched_count, created_at, updated_at \
-             ) VALUES ( \
-                'proj-a', 't-raw-2', 'pm-1', 1, 'desk', 'dispatched', 'host_exclusive', \
-                'host_harness_verified', 'observable', 'turn_only', ?1, 0, 2, 1, 1, 't', 't' \
-             )",
-            [DIGEST_A],
-        )?;
-        Ok(())
-    });
-    assert!(raw_dispatch_ts.is_err(), "CHECK must require dispatched_at");
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-2', 'pm-1', 1, 'desk', 'dispatched', 'host_exclusive', \
+                    'host_harness_verified', 'observable', 'turn_only', ?1, 0, 2, 1, 1, 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_dispatch_ts_chk",
+    );
 
-    let raw_active_overflow = db.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO pm_coordination_claims ( \
-                project_id, user_turn_id, pm_session_id, execution_generation, \
-                coordinator, status, execution_mode, decision_reason, observability, \
-                cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
-                active_children, dispatched_count, created_at, updated_at, dispatched_at \
-             ) VALUES ( \
-                'proj-a', 't-raw-3', 'pm-1', 1, 'desk', 'dispatched', 'host_exclusive', \
-                'host_harness_verified', 'observable', 'turn_only', ?1, 0, 1, 2, 1, 't', 't', 't' \
-             )",
-            [DIGEST_A],
-        )?;
-        Ok(())
-    });
-    assert!(
-        raw_active_overflow.is_err(),
-        "CHECK must reject active > max"
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at, dispatched_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-3', 'pm-1', 1, 'desk', 'dispatched', 'host_exclusive', \
+                    'host_harness_verified', 'observable', 'turn_only', ?1, 0, 1, 2, 1, 't', 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_active_children_chk",
+    );
+
+    let nul_padded_digest = format!("{DIGEST_A}\0extra");
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-4', 'pm-1', 1, 'native', 'claimed', 'native_exclusive', \
+                    'native_verified', 'observable', 'turn_only', ?1, 0, 2, 0, 0, 't', 't' \
+                 )",
+                [nul_padded_digest],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_binding_chk",
+    );
+
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-5', 'pm-1', 1, 'denied', 'claimed', 'direct_only', \
+                    'unknown_capability', 'unknown', 'none', ?1, 0, 0, 0, 0, 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_status_state_chk",
+    );
+
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-6', 'pm-1', 1, 'desk', 'dispatched', 'host_exclusive', \
+                    'host_harness_verified', 'observable', 'turn_only', ?1, 0, 2, 1, 0, 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_status_state_chk",
+    );
+
+    assert_check_constraint(
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO pm_coordination_claims ( \
+                    project_id, user_turn_id, pm_session_id, execution_generation, \
+                    coordinator, status, execution_mode, decision_reason, observability, \
+                    cancel_scope, binding_digest, authorized_estop_epoch, max_children, \
+                    active_children, dispatched_count, created_at, updated_at, dispatched_at \
+                 ) VALUES ( \
+                    'proj-a', 't-raw-7', 'pm-1', 1, 'desk', 'completed', 'host_exclusive', \
+                    'host_harness_verified', 'observable', 'turn_only', ?1, 0, 2, 0, 1, 't', 't', 't' \
+                 )",
+                [DIGEST_A],
+            )?;
+            Ok(())
+        }),
+        "pm_coord_claims_status_state_chk",
     );
 }

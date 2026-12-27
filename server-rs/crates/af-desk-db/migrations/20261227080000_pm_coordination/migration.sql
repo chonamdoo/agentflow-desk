@@ -32,11 +32,19 @@ CREATE TABLE IF NOT EXISTS `pm_coordination_claims` (
 	CONSTRAINT `pm_coord_claims_max_children_chk` CHECK(`max_children` BETWEEN 0 AND 2),
 	CONSTRAINT `pm_coord_claims_active_children_chk` CHECK(`active_children` >= 0 AND `active_children` <= `max_children`),
 	CONSTRAINT `pm_coord_claims_dispatched_chk` CHECK(`dispatched_count` >= 0),
-	CONSTRAINT `pm_coord_claims_binding_chk` CHECK(length(`binding_digest`) = 64 AND `binding_digest` NOT GLOB '*[^0-9a-f]*'),
+	CONSTRAINT `pm_coord_claims_binding_chk` CHECK(length(`binding_digest`) = 64 AND length(CAST(`binding_digest` AS BLOB)) = 64 AND `binding_digest` NOT GLOB '*[^0-9a-f]*'),
 	CONSTRAINT `pm_coord_claims_coord_mode_chk` CHECK(
 		(`coordinator` = 'native' AND `execution_mode` = 'native_exclusive' AND `observability` != 'unobservable' AND `cancel_scope` != 'none')
 		OR (`coordinator` = 'desk' AND `execution_mode` = 'host_exclusive' AND `observability` != 'unobservable' AND `cancel_scope` != 'none')
 		OR (`coordinator` = 'denied' AND `execution_mode` IN ('direct_only', 'denied') AND `max_children` = 0 AND `active_children` = 0 AND `dispatched_count` = 0)
+	),
+	CONSTRAINT `pm_coord_claims_status_state_chk` CHECK(
+		(`coordinator` = 'denied' AND `status` = 'denied' AND `settled_at` IS NOT NULL)
+		OR (`coordinator` IN ('native', 'desk') AND `status` = 'claimed' AND `dispatched_count` = 0 AND `active_children` = 0 AND `settled_at` IS NULL)
+		OR (`coordinator` IN ('native', 'desk') AND `status` IN ('dispatched', 'cancel_requested') AND `dispatched_count` > 0 AND `settled_at` IS NULL)
+		OR (`coordinator` IN ('native', 'desk') AND `status` = 'completed' AND `dispatched_count` > 0 AND `active_children` = 0 AND `settled_at` IS NOT NULL)
+		OR (`coordinator` IN ('native', 'desk') AND `status` = 'aborted' AND `active_children` = 0 AND `settled_at` IS NOT NULL)
+		OR (`coordinator` IN ('native', 'desk') AND `status` = 'unknown' AND `dispatched_count` > 0 AND `settled_at` IS NOT NULL)
 	),
 	CONSTRAINT `pm_coord_claims_dispatch_ts_chk` CHECK(
 		(`dispatched_count` = 0 AND `dispatched_at` IS NULL)
