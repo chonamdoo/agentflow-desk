@@ -1060,4 +1060,10 @@ export const enSettings = {
   "settings.utility.job.handoffSummaries.label": "Handoff summaries",
   "settings.utility.job.handoffSummaries.help":
     "What a session did, in the brief of a handoff. Off: its last reply.",
+  "settings.mobileAccounts.label": "Allow AI account sign-in and management from phones",
+  "settings.mobileAccounts.help":
+    "Connected phones can sign in to AI accounts and add, edit, remove and reorder them. API key accounts still change only on the computer. Read-only phones can't.",
+  "settings.mobileAccounts.ownerOnly": "Only the owner of this computer can change this.",
+  "settings.mobileAccounts.loadFailed": "Couldn't load this setting.",
+  "settings.mobileAccounts.saveFailed": "Couldn't save the setting",
 } as const;

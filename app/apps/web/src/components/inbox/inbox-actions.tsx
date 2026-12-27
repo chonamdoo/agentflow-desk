@@ -20,6 +20,7 @@ import { toast } from "sonner";
 import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
+import { PrFeedbackFixButton } from "@/components/work-assist/pr-feedback-fix-button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
@@ -248,6 +249,7 @@ export function InboxActions({ item }: { item: InboxItem }) {
               <GitMerge /> {merge.isPending ? "Merging…" : "Merge"}
             </Button>
           )}
+          <PrFeedbackFixButton item={item} />
           {(item.sessionId || item.pr) && (
             <Button size="sm" variant="outline" onClick={openPr}>
               <GitPullRequest /> Open PR

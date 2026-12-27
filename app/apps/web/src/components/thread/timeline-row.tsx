@@ -12,6 +12,7 @@ import { useMemo, useState } from "react";
 import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
 import { useChatAccountUnavailableForTurn } from "@/components/composer/account-unavailable";
 import { useTurnCostText } from "@/components/usage/session-cost";
+import { TurnTimingLimits, useTurnTiming } from "@/components/work-assist/turn-timing";
 import { useClient } from "@/lib/api";
 import { isExecutableFile } from "@/lib/executable-file";
 import { duration } from "@/lib/format";
@@ -53,6 +54,7 @@ function Working({
     [transcript, threadId, turn],
   );
   const heardAt = useTurnHeardAt(sessionId, turn.id);
+  const timing = useTurnTiming(sessionId, turn.id);
   const openChildThread = useLayoutStore((s) => s.openChildThread);
   const [subtasksOpen, setSubtasksOpen] = useState(false);
   const openSubtask = (childThreadId: string) => {
@@ -63,7 +65,7 @@ function Working({
     <>
       <WorkingCard
         stage={derived.stage}
-        startedAt={turn.startedAt}
+        startedAt={timing?.startedAtMs ?? turn.startedAt}
         lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
         steps={derived.steps}
         details={derived.details}
@@ -71,6 +73,7 @@ function Working({
         onOpenSubtasks={() => setSubtasksOpen(true)}
         testId={`working-turn-${turn.id}`}
       />
+      <TurnTimingLimits timing={timing} />
       <SubtasksSheet
         open={subtasksOpen}
         subtasks={derived.subtasks}

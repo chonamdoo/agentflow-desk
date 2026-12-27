@@ -36,6 +36,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  hasRiskBriefingContent,
+  RiskBriefingCard,
+} from "@/components/workbench/risk-briefing-card";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   decisionKeys,
@@ -194,6 +198,8 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     onError: (e) => toast.error(t("diff.restoreFailed"), { description: e.message }),
   });
   const files = data?.files ?? noFiles;
+  const riskBriefing =
+    data?.riskBriefing && hasRiskBriefingContent(data.riskBriefing) ? data.riskBriefing : undefined;
   const commentPolicyBoundary = useMemo(
     () => parseCommentPolicyBoundary(data?.commentPolicy),
     [data?.commentPolicy],
@@ -412,6 +418,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         </p>
       )}
       <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
+        {riskBriefing && (
+          <div className="p-2 pb-0">
+            <RiskBriefingCard briefing={riskBriefing} />
+          </div>
+        )}
         {commentPolicy && (
           <div className="p-2 pb-0">
             <CommentPolicyCard report={commentPolicy} />
@@ -459,7 +470,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
                 : t("diff.noChangesYet")
             }
             className={
-              anchors.outdated.length > 0 || commentPolicy || commentPolicyError
+              anchors.outdated.length > 0 || riskBriefing || commentPolicy || commentPolicyError
                 ? undefined
                 : "h-full"
             }
