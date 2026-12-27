@@ -265,6 +265,11 @@ public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
         struct Capabilities: Decodable {
             struct Item: Decodable {
                 let state: String?
+                let reason: String?
+
+                var availability: ServerCapabilityAvailability {
+                    state == "available" ? .available : .unavailable(reason: reason)
+                }
             }
             let schema: Int?
             let items: [String: Item]?
@@ -304,7 +309,7 @@ public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
                 path: "/api/snapshot",
                 bearerToken: context.token
             )
-            let mapped = envelope.capabilities?.items?.compactMapValues { $0.state }
+            let mapped = envelope.capabilities?.items?.mapValues(\.availability)
             return LiveSurfaceCapabilities.from(schema: envelope.capabilities?.schema, items: mapped)
         }
     }
@@ -372,6 +377,21 @@ public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
             )
         }
         return response
+    }
+
+    private struct DevicesEnvelope: Decodable {
+        let devices: [LiveSurfaceDevice]
+    }
+
+    public func listDevices() async throws -> [LiveSurfaceDevice] {
+        try await execute(write: false) { context in
+            let envelope: DevicesEnvelope = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/mobile/devices",
+                bearerToken: context.token
+            )
+            return envelope.devices
+        }
     }
 
     public func webSocketURL(surfaceId: String, ticket: String) async -> URL? {

@@ -139,6 +139,8 @@ private final class MockLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked
 
     func deleteSurface(surfaceId: String) async throws {}
 
+    func listDevices() async throws -> [LiveSurfaceDevice] { [] }
+
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
         let err = lock.withLock { () -> Error? in
             ticketCallCount += 1
@@ -390,6 +392,7 @@ final class LiveSurfaceTests: XCTestCase {
         XCTAssertEqual(client.capabilitiesCalls, 0)
         XCTAssertTrue(vm.canDisplayChip)
 
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 2, controlOwner: .agent, canControl: true, actions: agentOwned.actions, geometry: nil))
         vm.sendKey(.home)
         XCTAssertEqual(vm.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
         XCTAssertTrue(socket.sent.isEmpty)
@@ -434,6 +437,7 @@ final class LiveSurfaceTests: XCTestCase {
         await vm.load(sessionId: "s-1", scope: .standard, capabilities: caps, client: failClient)
         vm.openOverlay(client: failClient)
         try? await Task.sleep(for: .milliseconds(50))
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 2, controlOwner: .user, canControl: true, actions: actions, geometry: nil))
         vm.toggleControl()
         vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 3, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 2))
         XCTAssertTrue(vm.holdsLocalControlLease)
@@ -495,6 +499,7 @@ final class LiveSurfaceTests: XCTestCase {
         vm.openOverlay(client: client)
         try? await Task.sleep(for: .milliseconds(50))
 
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 1, controlOwner: .user, canControl: true, actions: noTextActions, geometry: nil))
         XCTAssertFalse(vm.holdsLocalControlLease)
         XCTAssertEqual(
             LiveSurfaceMirrorCopy.controlStatusTitle(surface: surface, isReadonly: false, holdsLocalControlLease: vm.holdsLocalControlLease),
@@ -585,6 +590,7 @@ final class LiveSurfaceTests: XCTestCase {
         vm.openOverlay(client: client)
         try? await Task.sleep(for: .milliseconds(40))
 
+        vm.handleServerEvent(.ready(surfaceId: "surf-dup", kind: .android, state: .live, generation: 1, controlEpoch: 1, controlOwner: .none, canControl: true, actions: surface.actions, geometry: nil))
         vm.toggleControl()
         vm.toggleControl()
         try? await Task.sleep(for: .milliseconds(40))

@@ -40,6 +40,8 @@ public enum LiveSurfaceContract {
     public static let errorMobileReadonly = "mobile_readonly"
     public static let errorUnauthorized = "unauthorized"
     public static let errorForbiddenOrigin = "forbidden_origin"
+    public static let errorInUse = "in_use"
+    public static let errorCapabilityUnavailable = "capability_unavailable"
 }
 
 public enum LiveSurfaceKind: String, Codable, Sendable, Equatable, Hashable {
@@ -63,8 +65,31 @@ public enum LiveSurfaceKind: String, Codable, Sendable, Equatable, Hashable {
         }
     }
 
+    public static let phoneOrder: [LiveSurfaceKind] = [.android, .ios, .chrome]
+
     public var supportsBackButton: Bool {
         self == .android || self == .chrome
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .android: return "Android 에뮬레이터"
+        case .ios: return "iOS 시뮬레이터"
+        case .chrome: return "Chrome"
+        case .unknown: return "실행 화면"
+        }
+    }
+
+    public var categoryKo: String {
+        self == .chrome ? "브라우저" : labelKo
+    }
+
+    public var platformKo: String {
+        switch self {
+        case .android: return "Android"
+        case .ios: return "iOS"
+        case .chrome, .unknown: return categoryKo
+        }
     }
 
     public var systemIconName: String {
@@ -93,6 +118,10 @@ public enum LiveSurfaceState: String, Codable, Sendable, Equatable, Hashable {
 
     public var isTerminal: Bool {
         self == .ended || self == .error
+    }
+
+    public var isDisconnected: Bool {
+        isTerminal || self == .reconnecting
     }
 }
 
@@ -253,6 +282,32 @@ public struct LiveSurfaceSummary: Identifiable, Codable, Sendable, Equatable, Ha
         state == .paused && reasonCode == LiveSurfaceContract.errorDeviceLocked
     }
 
+    public var isForcedPaused: Bool {
+        isSensitivePaused || isDeviceLockedPaused
+    }
+
+    public func renamed(_ name: String) -> LiveSurfaceSummary {
+        LiveSurfaceSummary(
+            surfaceId: surfaceId,
+            sessionId: sessionId,
+            kind: kind,
+            state: state,
+            displayName: name,
+            subtitle: subtitle,
+            actions: actions,
+            controlEpoch: controlEpoch,
+            controlOwner: controlOwner,
+            controlOwnerLabel: controlOwnerLabel,
+            canControl: canControl,
+            geometry: geometry,
+            lastFrameAt: lastFrameAt,
+            activeViewers: activeViewers,
+            generation: generation,
+            reasonCode: reasonCode,
+            message: message
+        )
+    }
+
     public init(
         surfaceId: String,
         sessionId: String,
@@ -403,19 +458,33 @@ public struct LiveSurfaceCapabilities: Sendable, Equatable, Hashable {
     public let ios: Bool
     public let chrome: Bool
     public let remoteControl: Bool
+    public let isReported: Bool
+    public let unavailableReasons: [String: String]
 
     public init(
         surface: Bool = false,
         android: Bool = false,
         ios: Bool = false,
         chrome: Bool = false,
-        remoteControl: Bool = false
+        remoteControl: Bool = false,
+        isReported: Bool? = nil,
+        unavailableReasons: [String: String] = [:]
     ) {
         self.surface = surface
         self.android = android
         self.ios = ios
         self.chrome = chrome
         self.remoteControl = remoteControl
+        self.isReported = isReported ?? surface
+        self.unavailableReasons = unavailableReasons
+    }
+
+    public func unavailableReason(kind: LiveSurfaceKind) -> String? {
+        guard !supports(kind: kind) else { return nil }
+        if let key = kind.capabilityKey, let reason = unavailableReasons[key] {
+            return reason
+        }
+        return unavailableReasons[LiveSurfaceContract.capLiveSurface]
     }
 
     public func supports(kind: LiveSurfaceKind) -> Bool {
@@ -433,17 +502,37 @@ public struct LiveSurfaceCapabilities: Sendable, Equatable, Hashable {
         return supports(kind: kind)
     }
 
-    public static func from(schema: Int?, items: [String: String]?) -> LiveSurfaceCapabilities {
-        guard schema == 1, let items else { return LiveSurfaceCapabilities() }
+    public static func from(
+        schema: Int?,
+        items: [String: ServerCapabilityAvailability]?
+    ) -> LiveSurfaceCapabilities {
+        guard schema == PhaseBCapabilityContract.schemaVersion, let items else {
+            return LiveSurfaceCapabilities()
+        }
         func isOpen(_ key: String) -> Bool {
-            items[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "available"
+            items[key]?.isAvailable == true
+        }
+        let keys = [
+            LiveSurfaceContract.capLiveSurface,
+            LiveSurfaceContract.capLiveAndroid,
+            LiveSurfaceContract.capLiveIOS,
+            LiveSurfaceContract.capLiveChrome,
+            LiveSurfaceContract.capLiveRemoteControl
+        ]
+        var reasons: [String: String] = [:]
+        for key in keys {
+            if case .unavailable(let reason?) = items[key] {
+                reasons[key] = reason
+            }
         }
         return LiveSurfaceCapabilities(
             surface: isOpen(LiveSurfaceContract.capLiveSurface),
             android: isOpen(LiveSurfaceContract.capLiveAndroid),
             ios: isOpen(LiveSurfaceContract.capLiveIOS),
             chrome: isOpen(LiveSurfaceContract.capLiveChrome),
-            remoteControl: isOpen(LiveSurfaceContract.capLiveRemoteControl)
+            remoteControl: isOpen(LiveSurfaceContract.capLiveRemoteControl),
+            isReported: items[LiveSurfaceContract.capLiveSurface] != nil,
+            unavailableReasons: reasons
         )
     }
 }
@@ -641,6 +730,9 @@ public enum LiveSurfaceMirrorCopy {
         if surface.state == .error || surface.state == .ended {
             return "연결이 끊겼어요"
         }
+        if surface.state == .paused {
+            return "화면을 잠시 멈췄어요"
+        }
         if isReadonly || !surface.canControl {
             return "보기만 할 수 있어요"
         }
@@ -655,12 +747,22 @@ public enum LiveSurfaceMirrorCopy {
         }
     }
 
-    public static func controlStatusDetail(surface: LiveSurfaceSummary, isReadonly: Bool) -> String? {
+    public static func controlStatusDetail(
+        surface: LiveSurfaceSummary,
+        isReadonly: Bool,
+        isMissingControlTool: Bool = false
+    ) -> String? {
         if surface.isSensitivePaused {
             return "비밀번호·인증 화면은 원격으로 보이지 않아요."
         }
         if surface.isDeviceLockedPaused {
             return "기기의 잠금을 해제하면 다시 보거나 다룰 수 있어요."
+        }
+        if surface.state == .paused {
+            return "다시 이어지면 바로 보여요."
+        }
+        if isMissingControlTool {
+            return "이 컴퓨터에는 화면을 다루는 도구가 없어요"
         }
         if isReadonly || !surface.canControl {
             return "조작은 허용한 컴퓨터에서 해요"
@@ -682,6 +784,7 @@ public protocol LiveSurfaceClientProtocol: Sendable {
     func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary
     func deleteSurface(surfaceId: String) async throws
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse
+    func listDevices() async throws -> [LiveSurfaceDevice]
     func webSocketURL(surfaceId: String, ticket: String) async -> URL?
     func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask
 }

@@ -389,6 +389,35 @@ public struct ProjectSessionView: View {
         #endif
     }
 
+    private struct LiveSurfaceContext: Hashable {
+        let sessionId: String
+        let contextKey: String
+        let scope: MobileScope?
+        let capabilities: LiveSurfaceCapabilities?
+        let isClosed: Bool
+    }
+
+    private func liveSurfaceContext(state: ProjectSessionState) -> LiveSurfaceContext {
+        LiveSurfaceContext(
+            sessionId: sessionId,
+            contextKey: "\(hostId ?? "offline")|\(connectionStore?.state.pairedGeneration ?? 0)",
+            scope: sessionScope,
+            capabilities: projectsStore?.state.serverCapabilities.liveSurface,
+            isClosed: (state.session ?? cachedSession)?.isArchived == true
+                || (state.sessionId == sessionId && (state.isDeleted || state.accessState.isUnavailable))
+        )
+    }
+
+    private func liveSurfaceTools(disconnected: Bool) -> [ComposerRoomToolAction] {
+        guard liveSurfaceModel.canOpenDevices, !disconnected else { return [] }
+        return [
+            ComposerRoomToolAction(id: "composer-live-surface-menu-item", title: "실행 화면", systemImage: "globe") {
+                composerFocused = false
+                Task { await liveSurfaceModel.openDevices(client: liveSurfaceClient) }
+            }
+        ]
+    }
+
     private func requestStopConfirmation(isTurnInFlight: Bool) {
         guard isTurnInFlight else {
             store.send(.interruptSession)
@@ -703,7 +732,7 @@ public struct ProjectSessionView: View {
             VStack(spacing: AgentFlowSpace.u2) {
                 cardDeckSection(state: state, isTurnInFlight: isTurnInFlight, disconnected: disconnected, palette: palette)
                 queuedMessagesSection(state: state, session: session, disconnected: disconnected, palette: palette)
-                if !liveSurfaceModel.isShowingOverlay, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
+                if !liveSurfaceModel.isPresented, let notice = liveSurfaceModel.errorMessage, !notice.isEmpty {
                     NaraNote(
                         message: notice,
                         tone: .neutral,
@@ -714,7 +743,7 @@ public struct ProjectSessionView: View {
                     .padding(.horizontal, AgentFlowSpace.u4)
                     .accessibilityIdentifier("live-surface-session-notice")
                 }
-                if liveSurfaceModel.canDisplayChip {
+                if liveSurfaceModel.canDisplayChip, !disconnected {
                     HStack {
                         LiveSurfaceMirrorChip(
                             text: liveSurfaceModel.chipText,
@@ -728,22 +757,28 @@ public struct ProjectSessionView: View {
                 composerBar(state: state, disconnected: disconnected, palette: palette)
             }
         }
-        .task(id: "\(sessionId)-\(hostId ?? "offline")-\(sessionScope?.rawValue ?? "none")-\(projectsStore?.state.serverCapabilities.liveSurface.surface == true)") {
+        .task(id: liveSurfaceContext(state: state)) {
+            let context = liveSurfaceContext(state: store.state)
+            guard !context.isClosed else {
+                liveSurfaceModel.close()
+                return
+            }
             await liveSurfaceModel.load(
-                sessionId: sessionId,
-                scope: sessionScope,
-                capabilities: projectsStore?.state.serverCapabilities.liveSurface,
+                sessionId: context.sessionId,
+                contextKey: context.contextKey,
+                scope: context.scope,
+                capabilities: context.capabilities,
                 client: liveSurfaceClient
             )
         }
         #if os(iOS)
         .fullScreenCover(
             isPresented: Binding(
-                get: { liveSurfaceModel.isShowingOverlay },
-                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+                get: { liveSurfaceModel.isPresented },
+                set: { if !$0 { liveSurfaceModel.dismiss(client: liveSurfaceClient) } }
             )
         ) {
-            LiveSurfaceMirrorView(
+            LiveSurfaceStageView(
                 viewModel: liveSurfaceModel,
                 client: liveSurfaceClient,
                 onCaptureScreenshot: copyLiveSurfaceScreenshot
@@ -752,11 +787,11 @@ public struct ProjectSessionView: View {
         #else
         .sheet(
             isPresented: Binding(
-                get: { liveSurfaceModel.isShowingOverlay },
-                set: { if !$0 { liveSurfaceModel.closeOverlay(client: liveSurfaceClient) } }
+                get: { liveSurfaceModel.isPresented },
+                set: { if !$0 { liveSurfaceModel.dismiss(client: liveSurfaceClient) } }
             )
         ) {
-            LiveSurfaceMirrorView(
+            LiveSurfaceStageView(
                 viewModel: liveSurfaceModel,
                 client: liveSurfaceClient,
                 onCaptureScreenshot: copyLiveSurfaceScreenshot
@@ -796,7 +831,7 @@ public struct ProjectSessionView: View {
             loadedFollowupsSettings = fetched
         }
         .onDisappear {
-            liveSurfaceModel.disconnect()
+            liveSurfaceModel.close()
             dismissStopConfirmation()
             closeRecallSearch()
             closeMaterialPicker()
@@ -2394,6 +2429,7 @@ public struct ProjectSessionView: View {
                         set: { store.send(.updateAttachments($0)) }
                     ),
                     onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                    roomTools: liveSurfaceTools(disconnected: disconnected),
                     modelConfig: modelRepository.map { repo in
                         UnifiedComposerModelConfig(
                             repository: repo,
