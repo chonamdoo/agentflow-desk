@@ -163,14 +163,22 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
     queryKey: snapshotKey,
     queryFn: async ({ signal }) => {
       signal?.throwIfAborted();
-      const read = snapshotReadGuard(queryClient);
-      const authorityEpoch = getPersonalAssistAuthorityState().epoch;
-      const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
-      const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
-        ? snap
-        : withoutPersonalReplyStyleCapability(snap);
-      const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
-      return mergeGuardedSnapshot(prev, guarded, queryClient, read);
+      const onAbort = () => {
+        clearSnapshotCoalesce(client);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const read = snapshotReadGuard(queryClient);
+        const authorityEpoch = getPersonalAssistAuthorityState().epoch;
+        const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
+        const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
+          ? snap
+          : withoutPersonalReplyStyleCapability(snap);
+        const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
+        return mergeGuardedSnapshot(prev, guarded, queryClient, read);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
     },
   });
 }

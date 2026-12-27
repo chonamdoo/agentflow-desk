@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useSettings } from "@/components/settings/settings-ui";
 import { SessionGithubBadges } from "@/components/thread/session-github-badges";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
@@ -16,7 +17,6 @@ import { startHostHeartbeat } from "@/lib/host-connection";
 import { useProjectStatus } from "@/lib/orchestration";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
-import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import { snapshotQueryOptions } from "@/lib/snapshot-inbox";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -72,6 +72,16 @@ function SnapshotObserver({
   queryClient: QueryClient;
 }) {
   useQuery(snapshotQueryOptions(client, queryClient));
+  return null;
+}
+
+function SettingsUpdateProbe({
+  onReady,
+}: {
+  onReady: (update: ReturnType<typeof useSettings>["updateAsync"]) => void;
+}) {
+  const { updateAsync } = useSettings();
+  onReady(updateAsync);
   return null;
 }
 
@@ -253,10 +263,11 @@ describe("issue 3309 web network optimizations", () => {
     await retryAfterReject;
   });
 
-  it("W2 restores snapshot invalidation on settings.updated and forces fresh read-after-write after invalidate or capability notice", async () => {
+  it("W2 restores snapshot invalidation on settings.updated, bypasses stale coalesce on useSettings.update, and clears on consecutive invalidateQueries", async () => {
     const { base, snap } = await createFixture();
     vi.useFakeTimers();
     let rtListener: ((msg: unknown) => void) | undefined;
+    let triggerSettingsUpdate: ReturnType<typeof useSettings>["updateAsync"] | undefined;
     const pendingResolvers: Array<(next: typeof snap) => void> = [];
     const rtGetSnapshot = vi.fn(
       () =>
@@ -264,11 +275,20 @@ describe("issue 3309 web network optimizations", () => {
           pendingResolvers.push(resolve);
         }),
     );
+    const updatedSettings = {
+      ...snap.settings,
+      sessions: {
+        ...snap.settings.sessions,
+        autoRetry: !snap.settings.sessions.autoRetry,
+      },
+    };
     const rtClient: CodeDenClient = {
       ...base,
       kind: "http",
       getSnapshot: rtGetSnapshot,
       getHealth: vi.fn(async () => base.getHealth()),
+      updateSettings: vi.fn(async () => updatedSettings),
+      getFeatureStatus: vi.fn(async () => base.getFeatureStatus()),
       onConnectionChange: (listener) => {
         listener("open");
         return () => {};
@@ -282,9 +302,16 @@ describe("issue 3309 web network optimizations", () => {
       defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
     });
     render(
-      <QueryClientProvider client={rtQuery}>
-        <SnapshotObserver client={rtClient} queryClient={rtQuery} />
-      </QueryClientProvider>,
+      <ClientProvider client={rtClient}>
+        <QueryClientProvider client={rtQuery}>
+          <SnapshotObserver client={rtClient} queryClient={rtQuery} />
+          <SettingsUpdateProbe
+            onReady={(update) => {
+              triggerSettingsUpdate = update;
+            }}
+          />
+        </QueryClientProvider>
+      </ClientProvider>,
     );
     const stopRt = startRealtime(rtClient, rtQuery);
     try {
@@ -306,15 +333,7 @@ describe("issue 3309 web network optimizations", () => {
               sessionId: null,
               ts: new Date().toISOString(),
               type: "settings.updated",
-              payload: {
-                settings: {
-                  ...snap.settings,
-                  sessions: {
-                    ...snap.settings.sessions,
-                    autoRetry: !snap.settings.sessions.autoRetry,
-                  },
-                },
-              },
+              payload: { settings: updatedSettings },
             },
           ],
         });
@@ -323,10 +342,15 @@ describe("issue 3309 web network optimizations", () => {
       expect(rtGetSnapshot).toHaveBeenCalledTimes(2);
 
       await act(async () => {
-        await rtQuery.cancelQueries({ queryKey: snapshotKey });
-        clearSnapshotCoalesce(rtClient);
-        void rtQuery.refetchQueries({ queryKey: snapshotKey });
+        if (!triggerSettingsUpdate) throw new Error("Expected useSettings updateAsync");
+        const updatePromise = triggerSettingsUpdate({
+          sessions: { autoRetry: updatedSettings.sessions.autoRetry },
+        });
         await vi.advanceTimersByTimeAsync(10);
+        while (pendingResolvers.length > 0) {
+          pendingResolvers.shift()?.({ ...snap, seq: snap.seq + 1, settings: updatedSettings });
+        }
+        await updatePromise;
       });
       expect(rtGetSnapshot).toHaveBeenCalledTimes(3);
 
@@ -353,21 +377,18 @@ describe("issue 3309 web network optimizations", () => {
         }
         await vi.advanceTimersByTimeAsync(10);
       });
-      expect(rtQuery.getQueryState(snapshotKey)?.isInvalidated).toBe(false);
 
       await act(async () => {
-        const first = rtQuery.fetchQuery({
-          ...snapshotQueryOptions(rtClient, rtQuery),
-          staleTime: 0,
-        });
+        void rtQuery.refetchQueries({ queryKey: snapshotKey });
         expect(rtGetSnapshot).toHaveBeenCalledTimes(5);
-        void rtQuery.invalidateQueries({ queryKey: snapshotKey });
-        const afterInvalidate = coalesceSnapshotRequest(rtClient, () => rtClient.getSnapshot());
-        expect(rtGetSnapshot).toHaveBeenCalledTimes(6);
+        const firstInvalidate = rtQuery.invalidateQueries({ queryKey: snapshotKey });
+        const secondInvalidate = rtQuery.invalidateQueries({ queryKey: snapshotKey });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(rtGetSnapshot).toHaveBeenCalledTimes(7);
         while (pendingResolvers.length > 0) {
           pendingResolvers.shift()?.({ ...snap, seq: snap.seq + 3 });
         }
-        await Promise.all([first, afterInvalidate]);
+        await Promise.all([firstInvalidate, secondInvalidate]);
       });
     } finally {
       stopRt();
@@ -395,6 +416,13 @@ describe("issue 3309 web network optimizations", () => {
     expect(minSockets).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(minSockets).toHaveLength(2);
+    visibilitySpy.mockReturnValue("hidden");
+    minSockets.at(-1)?.emitClose(1006);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(minSockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(minSockets).toHaveLength(3);
+    visibilitySpy.mockReturnValue("visible");
     stopMin();
 
     const capSockets: FakeWs[] = [];
@@ -488,6 +516,8 @@ describe("issue 3309 web network optimizations", () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(ws?.close).toHaveBeenCalledTimes(1);
       expect(getHealth).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(created).toHaveLength(2);
     } finally {
       stopHb();
       stopSub();

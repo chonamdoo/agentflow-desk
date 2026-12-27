@@ -40,6 +40,7 @@ test("real server keeps /api/health paused while WS is open and bounds boot snap
 
     await page.goto(server.launchUrl);
     await expect.poll(() => wsHelloReceived).toBe(true);
+    expect(bootSnapshotCalls).toBeGreaterThanOrEqual(1);
     expect(bootSnapshotCalls).toBeLessThanOrEqual(2);
 
     measuring = true;

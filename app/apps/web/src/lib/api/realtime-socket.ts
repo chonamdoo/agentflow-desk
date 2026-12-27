@@ -17,10 +17,15 @@ function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
-function applyJitter(delayMs: number, random: () => number, maxDelayMs: number): number {
+function applyJitter(
+  delayMs: number,
+  random: () => number,
+  maxDelayMs: number,
+  minDelayMs = 1,
+): number {
   const sample = Math.min(1, Math.max(0, random()));
   const factor = 1 + (sample * 2 - 1) * RECONNECT_JITTER_RATIO;
-  return Math.min(maxDelayMs, Math.max(1, Math.round(delayMs * factor)));
+  return Math.min(maxDelayMs, Math.max(minDelayMs, Math.round(delayMs * factor)));
 }
 
 function normalizeServerMessage(raw: unknown): unknown {
@@ -298,11 +303,12 @@ export class RealtimeSocket {
   private scheduleReconnect(): void {
     if (this.timer) clearTimeout(this.timer);
     const hidden = isDocumentHidden();
+    const minCap = hidden ? HIDDEN_RECONNECT_MIN_DELAY_MS : 1;
     const maxCap = hidden ? HIDDEN_RECONNECT_MAX_DELAY_MS : RECONNECT_MAX_DELAY_MS;
     const base = hidden
       ? Math.min(Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS), maxCap)
       : Math.min(this.delay, maxCap);
-    const delayMs = applyJitter(base, this.options.random ?? Math.random, maxCap);
+    const delayMs = applyJitter(base, this.options.random ?? Math.random, maxCap, minCap);
     this.timerForHidden = hidden;
     this.timer = setTimeout(() => this.connect(), delayMs);
     const nextBase = hidden ? Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS) : this.delay;
