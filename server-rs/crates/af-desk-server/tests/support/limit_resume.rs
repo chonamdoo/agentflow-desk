@@ -637,6 +637,16 @@ async fn archiving_a_project_cancels_its_chat_resumes_across_restart() {
         .await;
 
     let desk = desk.restart(HostMode::Normal).await;
+    desk.db()
+        .restore_registered_project(&project_id)
+        .expect("restore project");
+    assert!(
+        desk.db()
+            .get_project(&project_id)
+            .expect("project")
+            .archived_at
+            .is_none()
+    );
     desk.install_cli();
     desk.lift_limit();
     desk.make_all_due();
@@ -644,15 +654,6 @@ async fn archiving_a_project_cancels_its_chat_resumes_across_restart() {
         .iter()
         .map(|(id, sid)| (sid.as_str(), "stopped", *id))
         .collect();
-    desk.assert_none_resume(&checks).await;
-
-    desk.call(
-        Method::POST,
-        "/api/projects",
-        Some(json!({ "id": project_id, "name": "proj-limit", "path": project_path })),
-    )
-    .await;
-    desk.make_all_due();
     desk.assert_none_resume(&checks).await;
     desk.stop().await;
 }

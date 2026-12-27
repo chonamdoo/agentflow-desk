@@ -317,12 +317,20 @@ pub(crate) fn close_project_limit_resumes_on_conn(
     project_id: &str,
     reason: LimitResumeReason,
 ) -> Result<(), DbError> {
-    conn.execute(
-        "UPDATE session_limit_resumes SET resume_at = NULL, reason = ?2 \
-         WHERE resume_at IS NOT NULL \
-           AND session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
-        params![project_id, reason.as_str()],
-    )?;
+    let session_ids = conn
+        .prepare(
+            "SELECT r.session_id FROM session_limit_resumes r \
+             JOIN sessions s ON s.id = r.session_id \
+             WHERE r.resume_at IS NOT NULL \
+               AND s.project_id = ?1 \
+               AND s.deleted_at IS NULL \
+             ORDER BY r.session_id",
+        )?
+        .query_map([project_id], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for session_id in session_ids {
+        end_limit_resume_on_conn(conn, &session_id, reason)?;
+    }
     Ok(())
 }
 
@@ -1203,7 +1211,21 @@ mod tests {
             let failed_turn_id = fx.hit_limit(&sid, Ok(in_one_hour()));
             assert!(fx.is_scheduled(&sid), "{provider}");
 
+            let count_updated = |id: &str| -> i64 {
+                fx.db
+                    .with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT COUNT(*) FROM events \
+                             WHERE session_id = ?1 AND type = 'session.updated'",
+                            [id],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .expect("events")
+            };
+            let updated_before = count_updated(&sid);
             fx.db.archive_project("p-arch").expect("archive project");
+            assert_eq!(count_updated(&sid), updated_before + 1, "{provider}");
             for restored in [false, true] {
                 if restored {
                     fx.db
