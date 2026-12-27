@@ -128,6 +128,68 @@ impl Drop for Server {
     }
 }
 
+const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn read_http_head(stream: &mut TcpStream) -> Option<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Some((buf, false));
+        }
+        let limit = remaining.min(chunk.len());
+        let n = match stream.read(&mut chunk[..limit]) {
+            Ok(0) => return (!buf.is_empty()).then_some((buf, false)),
+            Ok(n) => n,
+            Err(_) => return (!buf.is_empty()).then_some((buf, false)),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if find_header_end(&buf).is_some() {
+            return Some((buf, true));
+        }
+    }
+}
+
+fn is_ws_upgrade_request(buf: &[u8]) -> bool {
+    let Some(end) = find_header_end(buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut lines = head.lines();
+    let Some(request_line) = lines.next() else {
+        return false;
+    };
+    let is_ws_path = request_line
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|target| target == "/ws" || target.starts_with("/ws?"));
+    request_line.starts_with("GET ")
+        && is_ws_path
+        && lines.any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("upgrade")
+                    && value.trim().eq_ignore_ascii_case("websocket")
+            })
+        })
+}
+
+fn is_switching_protocols_response(buf: &[u8]) -> bool {
+    let Some(end) = find_header_end(buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    let mut parts = status_line.split_whitespace();
+    parts.next().is_some_and(|ver| ver.starts_with("HTTP/1.")) && parts.next() == Some("101")
+}
+
 struct Relay {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -171,15 +233,11 @@ impl Relay {
                 std::thread::spawn(move || {
                     let _ = client.set_nonblocking(false);
                     let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut initial = [0u8; 4096];
-                    let n = match client.read(&mut initial) {
-                        Ok(n) if n > 0 => n,
-                        _ => return,
+                    let Some((req_buf, has_req_end)) = read_http_head(&mut client) else {
+                        return;
                     };
-                    let head = String::from_utf8_lossy(&initial[..n]);
-                    let first_line = head.lines().next().unwrap_or_default();
-                    let is_ws = first_line.starts_with("GET /ws");
-                    if is_ws && pause_conn.load(Ordering::Acquire) {
+                    let is_ws_req = has_req_end && is_ws_upgrade_request(&req_buf);
+                    if is_ws_req && pause_conn.load(Ordering::Acquire) {
                         let _ = client.shutdown(Shutdown::Both);
                         return;
                     }
@@ -187,25 +245,55 @@ impl Relay {
                         let _ = client.shutdown(Shutdown::Both);
                         return;
                     };
-                    let _ = client.set_read_timeout(None);
-                    let _ = upstream.set_read_timeout(None);
-                    if upstream.write_all(&initial[..n]).is_err() {
+                    if upstream.write_all(&req_buf).is_err() {
                         let _ = client.shutdown(Shutdown::Both);
                         return;
                     }
-                    if is_ws {
-                        ws_count.fetch_add(1, Ordering::AcqRel);
-                        active.fetch_add(1, Ordering::AcqRel);
-                        if let (Ok(c_dup), Ok(u_dup)) = (client.try_clone(), upstream.try_clone())
-                            && let Ok(mut list) = sockets.lock()
-                        {
-                            list.push((c_dup, u_dup));
+                    let mut upgraded = false;
+                    if is_ws_req {
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Some((resp_buf, has_resp_end)) = read_http_head(&mut upstream) else {
+                            let _ = client.shutdown(Shutdown::Both);
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            return;
+                        };
+                        if client.write_all(&resp_buf).is_err() {
+                            let _ = client.shutdown(Shutdown::Both);
+                            let _ = upstream.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        if has_resp_end && is_switching_protocols_response(&resp_buf) {
+                            let registered = match (client.try_clone(), upstream.try_clone()) {
+                                (Ok(c_dup), Ok(u_dup)) => {
+                                    if let Ok(mut list) = sockets.lock() {
+                                        if pause_conn.load(Ordering::Acquire) {
+                                            false
+                                        } else {
+                                            list.push((c_dup, u_dup));
+                                            ws_count.fetch_add(1, Ordering::AcqRel);
+                                            active.fetch_add(1, Ordering::AcqRel);
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if !registered {
+                                let _ = client.shutdown(Shutdown::Both);
+                                let _ = upstream.shutdown(Shutdown::Both);
+                                return;
+                            }
+                            upgraded = true;
                         }
                     }
+                    let _ = client.set_read_timeout(None);
+                    let _ = upstream.set_read_timeout(None);
                     let (Ok(mut c_read), Ok(mut u_write)) =
                         (client.try_clone(), upstream.try_clone())
                     else {
-                        if is_ws {
+                        if upgraded {
                             active.fetch_sub(1, Ordering::AcqRel);
                         }
                         return;
@@ -217,7 +305,7 @@ impl Relay {
                     let _ = std::io::copy(&mut upstream, &mut client);
                     let _ = client.shutdown(Shutdown::Write);
                     let _ = t1.join();
-                    if is_ws {
+                    if upgraded {
                         active.fetch_sub(1, Ordering::AcqRel);
                     }
                 });
@@ -470,6 +558,13 @@ async fn revoked_here(screen: &mut Screen<'_>) -> Result<(), String> {
 async fn read_again(screen: &mut Screen<'_>) -> Result<(), String> {
     screen.show("resynced", "still valid").await?;
     let serial = screen.pane(shown)?.0;
+    let active_started = Instant::now();
+    while screen.relay.active_ws() < 1 {
+        if active_started.elapsed() >= WAIT {
+            return Err("timed out waiting for an active upgraded WebSocket".to_owned());
+        }
+        screen.pause(Duration::from_millis(20)).await;
+    }
     let before = screen.relay.ws_connections();
     screen.relay.pause_ws(true);
     screen.relay.drop_ws();
@@ -484,7 +579,13 @@ async fn read_again(screen: &mut Screen<'_>) -> Result<(), String> {
     screen.publish("resynced", "after resync")?;
     screen.relay.pause_ws(false);
     let reconnect_started = Instant::now();
-    while screen.relay.ws_connections() <= before {
+    while screen.relay.ws_connections() <= before
+        || screen.relay.active_ws() < 1
+        || !screen
+            .app
+            .read_with(screen.cx, |app, _| app.is_connected_health())
+            .map_err(|err| err.to_string())?
+    {
         if reconnect_started.elapsed() >= WAIT {
             return Err("timed out waiting for the WebSocket to reconnect".to_owned());
         }
