@@ -517,6 +517,20 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
+    fun insertSideAnswerIntoParent(messageId: String) {
+        val current = mutableState.value
+        if (current.isDeleted || current.session == null || current.session.isArchived) return
+        val answer = current.sideChat.messages
+            .firstOrNull { it.messageId == messageId && it.role == BotChatRole.ASSISTANT && !it.isError }
+            ?.displayContent
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+        val draft = current.inputText
+        editInput(if (draft.isEmpty()) answer else "$draft\n\n$answer")
+        closeSideChat()
+    }
+
     fun editSideChatDraft(value: String) {
         mutableState.value = mutableState.value.copy(
             sideChat = mutableState.value.sideChat.copy(draft = value),
