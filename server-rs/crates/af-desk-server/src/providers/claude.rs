@@ -1189,6 +1189,10 @@ impl ProviderAdapter for ClaudeAdapter {
             },
             login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
+            remote_login_args: super::claude_auth::CLAUDE_REMOTE_LOGIN_ARGS,
+            remote_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             oauth_origins: &[
@@ -1209,6 +1213,7 @@ impl ProviderAdapter for ClaudeAdapter {
                     path_prefix: "/oauth/authorize",
                 },
             ],
+            device_verification_origins: &[],
             sdk_required: true,
         },
         instructions: InstructionPolicy {

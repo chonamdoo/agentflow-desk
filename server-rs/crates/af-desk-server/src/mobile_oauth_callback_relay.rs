@@ -26,7 +26,7 @@ const MAX_CODE_LEN: usize = 2048;
 const MAX_STATE_LEN: usize = 1024;
 const MAX_QUERY_LEN: usize = 4096;
 const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove mobile_oauth_callback_relay.rs and its /login-sessions/:id/callback route arm once all supported providers support relay-free mobile login (e.g. Device Code).";
+pub const UNSHIP_TRIGGER: &str = "Remove mobile_oauth_callback_relay.rs and its /login-sessions/:id/callback route arm once all supported providers support relay-free mobile and remote desktop (ssh-attach) login (e.g. Device Code).";
 
 struct RelayFlightGuard {
     manager: Arc<ProviderLoginSessionManager>,
@@ -74,6 +74,7 @@ pub enum RelayValidationError {
     InvalidQuery,
     InvalidCode,
     InvalidState,
+    StateMismatch,
     TooLong,
 }
 
@@ -103,6 +104,7 @@ impl RelayValidationError {
             Self::InvalidQuery => "Callback query is invalid.",
             Self::InvalidCode => "OAuth code is invalid.",
             Self::InvalidState => "OAuth state is invalid.",
+            Self::StateMismatch => "OAuth state did not match the active login session.",
             Self::TooLong => "Callback input exceeds maximum allowed length.",
         }
     }
@@ -189,6 +191,61 @@ pub fn validate_and_build_forward_url(
     assigned_port: u16,
     assigned_path: &str,
 ) -> Result<String, RelayValidationError> {
+    validate_and_build_forward_url_with_state(req, assigned_port, assigned_path, None)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_single_state_from_query(query: &str) -> Result<Option<String>, RelayValidationError> {
+    let mut found: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "state" {
+            if found.is_some() {
+                return Err(RelayValidationError::InvalidState);
+            }
+            let val = v.into_owned();
+            if val.is_empty() || val.len() > MAX_STATE_LEN || has_forbidden_char(&val) {
+                return Err(RelayValidationError::InvalidState);
+            }
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
+
+fn verify_expected_oauth_state(
+    forward_url: &str,
+    expected_oauth_state: Option<&str>,
+) -> Result<(), RelayValidationError> {
+    let parsed = Url::parse(forward_url).map_err(|_| RelayValidationError::InvalidUrl)?;
+    let query = parsed.query().unwrap_or("");
+    let actual_state = extract_single_state_from_query(query)?;
+    if let Some(expected) = expected_oauth_state {
+        let Some(actual) = actual_state.as_deref() else {
+            return Err(RelayValidationError::StateMismatch);
+        };
+        if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) {
+            return Err(RelayValidationError::StateMismatch);
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_and_build_forward_url_with_state(
+    req: &CallbackRelayRequest,
+    assigned_port: u16,
+    assigned_path: &str,
+    expected_oauth_state: Option<&str>,
+) -> Result<String, RelayValidationError> {
     if assigned_port == 0 {
         return Err(RelayValidationError::PortMismatch);
     }
@@ -211,90 +268,87 @@ pub fn validate_and_build_forward_url(
         return Err(RelayValidationError::ConflictingInput);
     }
 
-    if let Some(raw_url) = req.callback_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        let trimmed = raw_url.trim();
-        if trimmed.len() > MAX_CALLBACK_URL_LEN {
-            return Err(RelayValidationError::TooLong);
-        }
-        if has_forbidden_char(trimmed) {
-            return Err(RelayValidationError::ControlChar);
-        }
-        let parsed = Url::parse(trimmed).map_err(|_| RelayValidationError::InvalidUrl)?;
-        if parsed.scheme() != "http" {
-            return Err(RelayValidationError::InvalidScheme);
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(RelayValidationError::UserInfoForbidden);
-        }
-        if !is_allowed_loopback_host(&parsed) {
-            return Err(RelayValidationError::HostForbidden);
-        }
-        if parsed.port() != Some(assigned_port) {
-            return Err(RelayValidationError::PortMismatch);
-        }
-        if parsed.fragment().is_some() {
-            return Err(RelayValidationError::FragmentForbidden);
-        }
-        let raw_path =
-            extract_raw_path_before_parse(trimmed).ok_or(RelayValidationError::InvalidPath)?;
-        if !is_safe_non_root_callback_path(raw_path) || raw_path != assigned_path {
-            return Err(RelayValidationError::InvalidPath);
-        }
-        if parsed.path() != assigned_path {
-            return Err(RelayValidationError::InvalidPath);
-        }
-        return Ok(match parsed.query() {
-            Some(q) if !q.is_empty() => {
-                if q.len() > MAX_QUERY_LEN {
-                    return Err(RelayValidationError::TooLong);
-                }
-                if has_forbidden_char(q) {
-                    return Err(RelayValidationError::ControlChar);
-                }
-                format!("http://127.0.0.1:{assigned_port}{assigned_path}?{q}")
-            }
-            _ => format!("http://127.0.0.1:{assigned_port}{assigned_path}"),
-        });
-    }
-
-    if let Some(raw_code) = req.code.as_deref().filter(|s| !s.trim().is_empty()) {
-        if raw_code.len() > MAX_CODE_LEN {
-            return Err(RelayValidationError::TooLong);
-        }
-        if has_forbidden_char(raw_code) {
-            return Err(RelayValidationError::InvalidCode);
-        }
-        let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        ser.append_pair("code", raw_code.trim());
-        if let Some(raw_state) = req.state.as_deref().filter(|s| !s.trim().is_empty()) {
-            if raw_state.len() > MAX_STATE_LEN {
+    let forward_url =
+        if let Some(raw_url) = req.callback_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            let trimmed = raw_url.trim();
+            if trimmed.len() > MAX_CALLBACK_URL_LEN {
                 return Err(RelayValidationError::TooLong);
             }
-            if has_forbidden_char(raw_state) {
-                return Err(RelayValidationError::InvalidState);
+            if has_forbidden_char(trimmed) {
+                return Err(RelayValidationError::ControlChar);
             }
-            ser.append_pair("state", raw_state.trim());
-        }
-        let query = ser.finish();
-        return Ok(format!(
-            "http://127.0.0.1:{assigned_port}{assigned_path}?{query}"
-        ));
-    }
-
-    let raw_query = req.query.as_deref().map(str::trim).unwrap_or_default();
-    let stripped = raw_query.strip_prefix('?').unwrap_or(raw_query);
-    if stripped.is_empty() {
-        return Err(RelayValidationError::InvalidQuery);
-    }
-    if stripped.len() > MAX_QUERY_LEN {
-        return Err(RelayValidationError::TooLong);
-    }
-    if has_forbidden_char(stripped) || stripped.contains('#') {
-        return Err(RelayValidationError::InvalidQuery);
-    }
-    Ok(format!(
-        "http://127.0.0.1:{assigned_port}{assigned_path}?{stripped}"
-    ))
+            let parsed = Url::parse(trimmed).map_err(|_| RelayValidationError::InvalidUrl)?;
+            if parsed.scheme() != "http" {
+                return Err(RelayValidationError::InvalidScheme);
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(RelayValidationError::UserInfoForbidden);
+            }
+            if !is_allowed_loopback_host(&parsed) {
+                return Err(RelayValidationError::HostForbidden);
+            }
+            if parsed.port() != Some(assigned_port) {
+                return Err(RelayValidationError::PortMismatch);
+            }
+            if parsed.fragment().is_some() {
+                return Err(RelayValidationError::FragmentForbidden);
+            }
+            let raw_path =
+                extract_raw_path_before_parse(trimmed).ok_or(RelayValidationError::InvalidPath)?;
+            if !is_safe_non_root_callback_path(raw_path) || raw_path != assigned_path {
+                return Err(RelayValidationError::InvalidPath);
+            }
+            if parsed.path() != assigned_path {
+                return Err(RelayValidationError::InvalidPath);
+            }
+            match parsed.query() {
+                Some(q) if !q.is_empty() => {
+                    if q.len() > MAX_QUERY_LEN {
+                        return Err(RelayValidationError::TooLong);
+                    }
+                    if has_forbidden_char(q) {
+                        return Err(RelayValidationError::ControlChar);
+                    }
+                    format!("http://127.0.0.1:{assigned_port}{assigned_path}?{q}")
+                }
+                _ => format!("http://127.0.0.1:{assigned_port}{assigned_path}"),
+            }
+        } else if let Some(raw_code) = req.code.as_deref().filter(|s| !s.trim().is_empty()) {
+            if raw_code.len() > MAX_CODE_LEN {
+                return Err(RelayValidationError::TooLong);
+            }
+            if has_forbidden_char(raw_code) {
+                return Err(RelayValidationError::InvalidCode);
+            }
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("code", raw_code.trim());
+            if let Some(raw_state) = req.state.as_deref().filter(|s| !s.trim().is_empty()) {
+                if raw_state.len() > MAX_STATE_LEN {
+                    return Err(RelayValidationError::TooLong);
+                }
+                if has_forbidden_char(raw_state) {
+                    return Err(RelayValidationError::InvalidState);
+                }
+                ser.append_pair("state", raw_state.trim());
+            }
+            let query = ser.finish();
+            format!("http://127.0.0.1:{assigned_port}{assigned_path}?{query}")
+        } else {
+            let raw_query = req.query.as_deref().map(str::trim).unwrap_or_default();
+            let stripped = raw_query.strip_prefix('?').unwrap_or(raw_query);
+            if stripped.is_empty() {
+                return Err(RelayValidationError::InvalidQuery);
+            }
+            if stripped.len() > MAX_QUERY_LEN {
+                return Err(RelayValidationError::TooLong);
+            }
+            if has_forbidden_char(stripped) || stripped.contains('#') {
+                return Err(RelayValidationError::InvalidQuery);
+            }
+            format!("http://127.0.0.1:{assigned_port}{assigned_path}?{stripped}")
+        };
+    verify_expected_oauth_state(&forward_url, expected_oauth_state)?;
+    Ok(forward_url)
 }
 
 async fn send_loopback_get(
@@ -544,10 +598,11 @@ pub async fn handle_callback_relay(
         return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
     }
 
-    let forward_url = match validate_and_build_forward_url(
+    let forward_url = match validate_and_build_forward_url_with_state(
         &parsed_req,
         session.assigned_port,
         &session.assigned_path,
+        session.expected_oauth_state.as_deref(),
     ) {
         Ok(url) => url,
         Err(err) => {
@@ -950,5 +1005,121 @@ mod tests {
         );
         let req_line = server.await.expect("join");
         assert!(req_line.starts_with("GET /auth/callback?code=c1&state=s1 HTTP/1.1"));
+    }
+
+    #[test]
+    fn enforces_rfc9700_exact_oauth_state_binding_without_leaking_state() {
+        let expected = "expected-opaque-state-123";
+        let ok_url = CallbackRelayRequest {
+            callback_url: Some(format!(
+                "http://127.0.0.1:41234/auth/callback?code=abc&state={expected}"
+            )),
+            code: None,
+            state: None,
+            query: None,
+        };
+        assert!(
+            validate_and_build_forward_url_with_state(
+                &ok_url,
+                41234,
+                "/auth/callback",
+                Some(expected)
+            )
+            .is_ok()
+        );
+
+        let ok_code = CallbackRelayRequest {
+            callback_url: None,
+            code: Some("abc".to_owned()),
+            state: Some(expected.to_owned()),
+            query: None,
+        };
+        assert!(
+            validate_and_build_forward_url_with_state(
+                &ok_code,
+                41234,
+                "/auth/callback",
+                Some(expected)
+            )
+            .is_ok()
+        );
+
+        let ok_query = CallbackRelayRequest {
+            callback_url: None,
+            code: None,
+            state: None,
+            query: Some(format!("code=abc&state={expected}")),
+        };
+        assert!(
+            validate_and_build_forward_url_with_state(
+                &ok_query,
+                41234,
+                "/auth/callback",
+                Some(expected)
+            )
+            .is_ok()
+        );
+
+        for (bad_req, expected_err) in [
+            (
+                CallbackRelayRequest {
+                    callback_url: Some("http://127.0.0.1:41234/auth/callback?code=abc".to_owned()),
+                    code: None,
+                    state: None,
+                    query: None,
+                },
+                RelayValidationError::StateMismatch,
+            ),
+            (
+                CallbackRelayRequest {
+                    callback_url: None,
+                    code: Some("abc".to_owned()),
+                    state: None,
+                    query: None,
+                },
+                RelayValidationError::StateMismatch,
+            ),
+            (
+                CallbackRelayRequest {
+                    callback_url: None,
+                    code: Some("abc".to_owned()),
+                    state: Some("wrong-state-secret".to_owned()),
+                    query: None,
+                },
+                RelayValidationError::StateMismatch,
+            ),
+            (
+                CallbackRelayRequest {
+                    callback_url: Some(format!(
+                        "http://127.0.0.1:41234/auth/callback?code=abc&state={expected}&state={expected}"
+                    )),
+                    code: None,
+                    state: None,
+                    query: None,
+                },
+                RelayValidationError::InvalidState,
+            ),
+            (
+                CallbackRelayRequest {
+                    callback_url: None,
+                    code: None,
+                    state: None,
+                    query: Some(format!("code=abc&state=wrong&state={expected}")),
+                },
+                RelayValidationError::InvalidState,
+            ),
+        ] {
+            let err = validate_and_build_forward_url_with_state(
+                &bad_req,
+                41234,
+                "/auth/callback",
+                Some(expected),
+            )
+            .expect_err("must reject state violation");
+            assert_eq!(err, expected_err);
+            assert_eq!(err.code(), "invalid_callback_input");
+            assert!(!err.message().contains(expected));
+            assert!(!err.message().contains("wrong-state-secret"));
+        }
     }
 }

@@ -4136,3 +4136,509 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
     assert_eq!(st_boff, StatusCode::SERVICE_UNAVAILABLE, "{body_boff}");
     assert_eq!(body_boff["error"]["code"], "feature_disabled");
 }
+
+#[tokio::test]
+async fn remote_owner_ssh_attach_login_session_device_auth_state_binding_and_permissions_e2e() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn http_json(
+        port: u16,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, http::HeaderMap, Value) {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let host_hdr = format!("127.0.0.1:{port}");
+        let mut req = Request::builder().method(method).uri(path);
+        let mut has_host = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            req = req.header(*k, *v);
+        }
+        if !has_host {
+            req = req.header("host", host_hdr);
+        }
+        if !bytes.is_empty() {
+            req = req.header("content-type", "application/json");
+        }
+        let resp = tx
+            .send_request(req.body(Full::new(Bytes::from(bytes))).unwrap())
+            .await
+            .expect("send");
+        let st = resp.status();
+        let resp_headers = resp.headers().clone();
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        let json = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        (st, resp_headers, json)
+    }
+
+    async fn attach_cookie(local_port: u16, attach_port: u16, label: &str) -> String {
+        let local_auth = format!("Bearer {TEST_TOKEN}");
+        let attach_host = format!("127.0.0.1:{attach_port}");
+        let attach_origin = format!("http://127.0.0.1:{attach_port}");
+        let (health_st, _, health) = http_json(
+            attach_port,
+            Method::GET,
+            "/api/health",
+            None,
+            &[("host", &attach_host), ("origin", &attach_origin)],
+        )
+        .await;
+        assert_eq!(health_st, StatusCode::OK, "{health}");
+        let instance_id = health["instanceId"].as_str().expect("instanceId");
+        let (issue_st, _, issue) = http_json(
+            local_port,
+            Method::POST,
+            "/api/auth/device/issue",
+            Some(json!({ "label": label })),
+            &[("authorization", &local_auth)],
+        )
+        .await;
+        assert_eq!(issue_st, StatusCode::OK, "{issue}");
+        let code = issue["code"].as_str().expect("code");
+        let (ex_st, ex_headers, ex_body) = http_json(
+            attach_port,
+            Method::POST,
+            "/api/auth/device/exchange",
+            Some(json!({
+                "code": code,
+                "deviceLabel": label,
+                "instanceId": instance_id,
+            })),
+            &[("host", &attach_host), ("origin", &attach_origin)],
+        )
+        .await;
+        assert_eq!(ex_st, StatusCode::OK, "{ex_body}");
+        let expected_name = format!("codeden_attach_{attach_port}=");
+        for val in ex_headers.get_all(http::header::SET_COOKIE) {
+            if let Ok(raw) = val.to_str()
+                && raw.starts_with(&expected_name)
+            {
+                return raw.split(';').next().unwrap_or("").to_string();
+            }
+        }
+        panic!("missing attach cookie");
+    }
+
+    let root = std::env::temp_dir().join(format!("af-remote-owner-e2e-{}", uuid::Uuid::new_v4()));
+    for d in ["bin", "home", "lock", "data", "proj-a"] {
+        fs::create_dir_all(root.join(d)).expect("mkdir");
+    }
+    let attach_probe = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let attach_port = attach_probe.local_addr().expect("addr").port();
+    drop(attach_probe);
+
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cb");
+    let cb_port = cb_listener.local_addr().expect("cb addr").port();
+    let seen_cb = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_cb_bg = Arc::clone(&seen_cb);
+    let cb_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = cb_listener.accept().await {
+            let mut buf = [0_u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let first = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            seen_cb_bg.lock().await.push(first.clone());
+            let resp = if first.starts_with("GET /success") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{cb_port}/success\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let expected_state = "rfc9700-e2e-state-1";
+    let mobile_state = "rfc9700-mobile-state-2";
+    let codex_args_log = root.join("codex-args.log");
+    write_exec(
+        &root.join("bin/codex"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *\"--device-auth\"*)\n    echo 'Open https://auth.openai.com/codex/device'\n    echo ''\n    echo 'Enter this one-time code'\n    echo '   QWER-67890'\n    sleep 5\n    ;;\n  *\"login\"*)\n    echo 'https://auth.openai.com/oauth/authorize?client_id=test&state={mobile_state}&redirect_uri=http%3A%2F%2F127.0.0.1%3A{cb_port}%2Fauth%2Fcallback'\n    sleep 5\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
+            codex_args_log.display(),
+        ),
+    );
+    write_exec(
+        &root.join("bin/claude"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\"auth login\"*)\n    echo 'https://claude.ai/oauth/authorize?client_id=test&state={expected_state}&redirect_uri=http%3A%2F%2F127.0.0.1%3A{cb_port}%2Fauth%2Fcallback'\n    sleep 5\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n"
+        ),
+    );
+
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let stderr = fs::File::create(root.join("server.stderr")).expect("stderr");
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env(
+        "AFDESK_MIGRATIONS_DIR",
+        af_desk_db::test_support::migrations_dir(),
+    )
+    .env("HOME", root.join("home"))
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", root.join("bin").display()),
+    )
+    .env_remove("AFDESK_TEST_PROVIDER_BIN")
+    .env_remove("AFDESK_HOST_KIND")
+    .env_remove("AFDESK_B_OFF");
+    let mut child = cmd
+        .args(["--host", "127.0.0.1", "--port", "0"])
+        .args(["--enable-ssh-attach", "--attach-port"])
+        .arg(attach_port.to_string())
+        .args(["--token-file", token_path.to_str().unwrap()])
+        .args(["--lock-home", root.join("lock").to_str().unwrap()])
+        .args(["--data-dir", root.join("data").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).expect("ready line") > 0);
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let local_port = ready["port"].as_u64().expect("port") as u16;
+    std::thread::spawn(move || {
+        let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+    });
+    let fx = ServerFx {
+        child,
+        port: local_port,
+        root: root.clone(),
+        token: TEST_TOKEN.to_string(),
+        keep_root_on_drop: false,
+    };
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if fx
+            .try_api_with_token(Method::GET, "/api/health", None, Some(&fx.token))
+            .await
+            .is_some_and(|(s, _)| s == StatusCode::OK)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let proj_id = fx.create_project("Remote Owner Proj", "proj-a").await;
+    let codex_acc = "acc-remote-codex";
+    let claude_acc = "acc-remote-claude";
+    fx.create_account(codex_acc, "codex", "Remote Codex").await;
+    fx.create_account(claude_acc, "claude", "Remote Claude")
+        .await;
+
+    let attach_host = format!("127.0.0.1:{attach_port}");
+    let attach_origin = format!("http://127.0.0.1:{attach_port}");
+    let cookie_a = attach_cookie(local_port, attach_port, "Mac A").await;
+    let cookie_b = attach_cookie(local_port, attach_port, "Mac B").await;
+    let (std_tok, _) = fx
+        .pair_mobile("m-remote-std", "mobile:standard", &[&proj_id])
+        .await;
+    let (ro_tok, _) = fx
+        .pair_mobile("m-remote-ro", "mobile:readonly", &[&proj_id])
+        .await;
+
+    let (_, local_list) = fx.api(Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(local_list["loginSessionSupported"], true);
+
+    let (ssh_list_st, _, ssh_list) = http_json(
+        attach_port,
+        Method::GET,
+        "/api/provider-accounts",
+        None,
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+    assert_eq!(ssh_list_st, StatusCode::OK, "{ssh_list}");
+    assert_eq!(ssh_list["loginSessionSupported"], true);
+
+    let (_, std_off_list) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &std_tok)
+        .await;
+    assert_eq!(std_off_list["loginSessionSupported"], false);
+
+    let (_, ro_list) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &ro_tok)
+        .await;
+    assert_eq!(ro_list["loginSessionSupported"], false);
+
+    let (en_st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowAccountManagement": true } })),
+        )
+        .await;
+    assert_eq!(en_st, StatusCode::OK);
+
+    let (_, std_on_list) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &std_tok)
+        .await;
+    assert_eq!(std_on_list["loginSessionSupported"], true);
+
+    let (_, ro_on_list) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &ro_tok)
+        .await;
+    assert_eq!(ro_on_list["loginSessionSupported"], false);
+
+    let (codex_st, _, codex_start) = http_json(
+        attach_port,
+        Method::POST,
+        &format!("/api/provider-accounts/{codex_acc}/login-command"),
+        Some(json!({ "action": "start", "requestId": "ssh-codex-1" })),
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+    assert_eq!(codex_st, StatusCode::OK, "{codex_start}");
+    assert_eq!(codex_start["interaction"], "device_code");
+    let codex_att = codex_start["attemptId"].as_str().expect("codex attemptId");
+    let mut saw_device = false;
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < poll_deadline {
+        let (st, _, body) = http_json(
+            attach_port,
+            Method::POST,
+            &format!("/api/provider-accounts/{codex_acc}/login-command"),
+            Some(json!({ "action": "status", "attemptId": codex_att })),
+            &[
+                ("host", attach_host.as_str()),
+                ("origin", attach_origin.as_str()),
+                ("cookie", &cookie_a),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        if body["deviceUserCode"] == "QWER-67890"
+            && body["deviceVerificationUrl"] == "https://auth.openai.com/codex/device"
+        {
+            saw_device = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_device, "ssh_attach owner missing device code/url");
+    let (cancel_st, _, _) = http_json(
+        attach_port,
+        Method::POST,
+        &format!("/api/provider-accounts/{codex_acc}/login-command"),
+        Some(json!({ "action": "cancel", "attemptId": codex_att })),
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK);
+    let ssh_codex_args = fs::read_to_string(&codex_args_log).expect("codex args");
+    assert!(ssh_codex_args.contains("--device-auth"), "{ssh_codex_args}");
+
+    let (cl_st, _, cl_start) = http_json(
+        attach_port,
+        Method::POST,
+        &format!("/api/provider-accounts/{claude_acc}/login-command"),
+        Some(json!({ "action": "start", "requestId": "ssh-claude-1" })),
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+    assert_eq!(cl_st, StatusCode::OK, "{cl_start}");
+    let cl_att = cl_start["attemptId"].as_str().expect("claude attemptId");
+    let mut saw_auth_url = false;
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < poll_deadline {
+        let (st, _, body) = http_json(
+            attach_port,
+            Method::POST,
+            &format!("/api/provider-accounts/{claude_acc}/login-command"),
+            Some(json!({ "action": "status", "attemptId": cl_att })),
+            &[
+                ("host", attach_host.as_str()),
+                ("origin", attach_origin.as_str()),
+                ("cookie", &cookie_a),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        if body["authorizationUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://claude.ai/oauth/authorize"))
+        {
+            saw_auth_url = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(saw_auth_url, "ssh_attach owner missing authorizationUrl");
+
+    let relay_path = format!("/api/provider-accounts/login-sessions/{cl_att}/callback");
+    for (path, body) in [
+        (
+            format!("/api/provider-accounts/{claude_acc}/login-command"),
+            json!({ "action": "status", "attemptId": cl_att }),
+        ),
+        (
+            format!("/api/provider-accounts/{claude_acc}/login-command"),
+            json!({ "action": "cancel", "attemptId": cl_att }),
+        ),
+        (
+            relay_path.clone(),
+            json!({ "code": "hijack", "state": expected_state }),
+        ),
+    ] {
+        let (st, _, err) = http_json(
+            attach_port,
+            Method::POST,
+            &path,
+            Some(body),
+            &[
+                ("host", attach_host.as_str()),
+                ("origin", attach_origin.as_str()),
+                ("cookie", &cookie_b),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path} {err}");
+        assert_eq!(err["error"]["code"], "forbidden");
+    }
+
+    for bad_cb in [
+        json!({ "code": "no-state" }),
+        json!({ "code": "wrong-state", "state": "mismatch-state" }),
+    ] {
+        let (st, _, err) = http_json(
+            attach_port,
+            Method::POST,
+            &relay_path,
+            Some(bad_cb),
+            &[
+                ("host", attach_host.as_str()),
+                ("origin", attach_origin.as_str()),
+                ("cookie", &cookie_a),
+            ],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_callback_input");
+    }
+    assert!(
+        seen_cb.lock().await.is_empty(),
+        "bad state must not hit loopback listener"
+    );
+
+    let (ok_cb_st, _, ok_cb_body) = http_json(
+        attach_port,
+        Method::POST,
+        &relay_path,
+        Some(json!({ "code": "good-code", "state": expected_state })),
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+    assert_eq!(ok_cb_st, StatusCode::OK, "{ok_cb_body}");
+    assert_eq!(ok_cb_body["outcome"], "relayed");
+    let _ = http_json(
+        attach_port,
+        Method::POST,
+        &format!("/api/provider-accounts/{claude_acc}/login-command"),
+        Some(json!({ "action": "cancel", "attemptId": cl_att })),
+        &[
+            ("host", attach_host.as_str()),
+            ("origin", attach_origin.as_str()),
+            ("cookie", &cookie_a),
+        ],
+    )
+    .await;
+
+    let _ = fs::remove_file(&codex_args_log);
+    let (m_st, m_start) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/provider-accounts/{codex_acc}/login-command"),
+            Some(json!({ "action": "start", "requestId": "mobile-codex-1" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(m_st, StatusCode::OK, "{m_start}");
+    assert_eq!(m_start["interaction"], "host_browser");
+    let m_att = m_start["attemptId"].as_str().expect("mobile attemptId");
+    let mut m_saw_url = false;
+    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < poll_deadline {
+        let (st, body) = fx
+            .api_bearer(
+                Method::POST,
+                &format!("/api/provider-accounts/{codex_acc}/login-command"),
+                Some(json!({ "action": "status", "attemptId": m_att })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        if body["authorizationUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://auth.openai.com/oauth/authorize"))
+        {
+            m_saw_url = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(m_saw_url, "mobile:standard codex missing authorizationUrl");
+    let m_args = fs::read_to_string(&codex_args_log).expect("mobile codex args");
+    assert!(!m_args.contains("--device-auth"), "{m_args}");
+    let (m_cb_st, m_cb_body) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/provider-accounts/login-sessions/{m_att}/callback"),
+            Some(json!({ "code": "mobile-code", "state": mobile_state })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(m_cb_st, StatusCode::OK, "{m_cb_body}");
+    let _ = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/provider-accounts/{codex_acc}/login-command"),
+            Some(json!({ "action": "cancel", "attemptId": m_att })),
+            &std_tok,
+        )
+        .await;
+
+    cb_task.abort();
+}

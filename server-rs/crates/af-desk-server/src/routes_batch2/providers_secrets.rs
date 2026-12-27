@@ -328,6 +328,10 @@ pub async fn handle(
                                     ),
                                 ),
                             );
+                            obj.insert(
+                                "loginSessionSupported".to_string(),
+                                Value::Bool(can_manage_provider_accounts(ctx)),
+                            );
                         }
                         json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                     }
@@ -981,6 +985,31 @@ pub async fn handle(
                     }
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
+                    }
+                    if detect_current_host_kind() == "cloud_vm"
+                        && let Some(raw_val) = body.get("profileDir")
+                        && !raw_val.is_null()
+                    {
+                        let Some(raw_dir) = raw_val.as_str() else {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid("profileDir must be a string".to_string()),
+                                ctx,
+                            ));
+                        };
+                        match resolve_isolated_profile_components(ctx.data_dir, raw_dir) {
+                            Ok((_, rel_components))
+                                if rel_components.len() >= 2 && rel_components[0] == "profiles" => {
+                            }
+                            Ok(_) => {
+                                return Some(profile_dir_error_response(
+                                    ProfileDirError::Invalid(
+                                        "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                    ),
+                                    ctx,
+                                ));
+                            }
+                            Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                        }
                     }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
@@ -5119,6 +5148,18 @@ fn validate_create_provider_account_profile_input(
     data_dir: &Path,
     body: &Value,
 ) -> Result<(), ProfileDirError> {
+    validate_create_provider_account_profile_input_for_host(
+        data_dir,
+        body,
+        detect_current_host_kind(),
+    )
+}
+
+fn validate_create_provider_account_profile_input_for_host(
+    data_dir: &Path,
+    body: &Value,
+    host_kind: &str,
+) -> Result<(), ProfileDirError> {
     let explicit_id = if let Some(id_val) = body.get("id")
         && !id_val.is_null()
     {
@@ -5137,6 +5178,24 @@ fn validate_create_provider_account_profile_input(
         None
     };
 
+    if host_kind == "cloud_vm"
+        && let Some(raw_val) = body.get("profileDir")
+        && !raw_val.is_null()
+    {
+        let Some(raw_dir) = raw_val.as_str() else {
+            return Err(ProfileDirError::Invalid(
+                "profileDir must be a string".to_string(),
+            ));
+        };
+        let (_, rel_components) = resolve_isolated_profile_components(data_dir, raw_dir)?;
+        if rel_components.len() < 2 || rel_components[0] != "profiles" {
+            return Err(ProfileDirError::Invalid(
+                "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/"
+                    .to_string(),
+            ));
+        }
+    }
+
     if body.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
         return Ok(());
     }
@@ -5153,6 +5212,11 @@ fn validate_create_provider_account_profile_input(
         _ => format!("profiles/{}", explicit_id.unwrap_or("pending-account")),
     };
     let (_, rel_components) = resolve_isolated_profile_components(data_dir, &effective_raw)?;
+    if host_kind == "cloud_vm" && (rel_components.len() < 2 || rel_components[0] != "profiles") {
+        return Err(ProfileDirError::Invalid(
+            "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+        ));
+    }
     if body
         .get("providerKind")
         .and_then(Value::as_str)
@@ -5185,6 +5249,13 @@ fn ensure_isolated_profile_dir(
         ));
     };
     let (canonical_data_dir, rel_components) = resolve_isolated_profile_components(data_dir, raw)?;
+    if detect_current_host_kind() == "cloud_vm"
+        && (rel_components.len() < 2 || rel_components[0] != "profiles")
+    {
+        return Err(ProfileDirError::Invalid(
+            "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+        ));
+    }
     let isolated_agy = account
         .get("providerKind")
         .and_then(Value::as_str)
@@ -5315,12 +5386,23 @@ fn build_login_spec_from_payload(
         .and_then(|env| find_executable(raw_binary, env))
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| raw_binary.to_string());
-    let login_args = argv
-        .iter()
-        .skip(1)
-        .filter_map(Value::as_str)
-        .map(ToOwned::to_owned)
-        .collect();
+    let setup = &provider.descriptor().setup;
+    let is_remote_login =
+        actor.starts_with("ssh_attach:") || detect_current_host_kind() == "cloud_vm";
+    let login_args = if is_remote_login && !setup.remote_login_args.is_empty() {
+        setup
+            .remote_login_args
+            .iter()
+            .copied()
+            .map(ToOwned::to_owned)
+            .collect()
+    } else {
+        argv.iter()
+            .skip(1)
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    };
     let mut env = BTreeMap::new();
     if let Some(obj) = payload.get("env").and_then(Value::as_object) {
         for (key, value) in obj {
@@ -5353,15 +5435,20 @@ fn build_login_spec_from_payload(
             cwd = fallback_home;
         }
     }
-    let interaction = if actor.starts_with("ssh_attach:") {
-        af_protocol::provider_login::ProviderLoginInteraction::HostTerminal
+    let interaction = if is_remote_login {
+        setup
+            .remote_login_interaction
+            .unwrap_or(af_protocol::provider_login::ProviderLoginInteraction::HostTerminal)
     } else {
         af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
     };
-    let allowed_oauth_origins = provider
-        .descriptor()
-        .setup
+    let allowed_oauth_origins = setup
         .oauth_origins
+        .iter()
+        .map(|origin| (origin.host.to_string(), origin.path_prefix.to_string()))
+        .collect();
+    let allowed_device_verification_origins = setup
+        .device_verification_origins
         .iter()
         .map(|origin| (origin.host.to_string(), origin.path_prefix.to_string()))
         .collect();
@@ -5376,6 +5463,7 @@ fn build_login_spec_from_payload(
         interaction,
         rebind,
         allowed_oauth_origins,
+        allowed_device_verification_origins,
     })
 }
 
@@ -7840,6 +7928,105 @@ exit 1
                 true,
             )
             .is_none()
+        );
+
+        for provider in crate::providers::SupportedProvider::ALL {
+            let setup = &provider.descriptor().setup;
+            let remote_spec = super::build_login_spec_from_payload(
+                provider,
+                &fallback_payload,
+                &dir,
+                false,
+                "ssh_attach:session-remote-1",
+                None,
+                false,
+            )
+            .expect("remote login spec");
+            let expected_args: Vec<String> = if !setup.remote_login_args.is_empty() {
+                setup
+                    .remote_login_args
+                    .iter()
+                    .copied()
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else {
+                vec!["login".to_owned()]
+            };
+            assert_eq!(remote_spec.login_args, expected_args);
+            assert_eq!(
+                remote_spec.interaction,
+                setup
+                    .remote_login_interaction
+                    .unwrap_or(af_protocol::provider_login::ProviderLoginInteraction::HostTerminal)
+            );
+            assert_eq!(
+                remote_spec.allowed_device_verification_origins.len(),
+                setup.device_verification_origins.len()
+            );
+
+            let mobile_spec = super::build_login_spec_from_payload(
+                provider,
+                &fallback_payload,
+                &dir,
+                false,
+                "mobile:standard:dev-1",
+                None,
+                false,
+            )
+            .expect("mobile login spec");
+            assert_eq!(mobile_spec.login_args, vec!["login".to_owned()]);
+            assert_eq!(
+                mobile_spec.interaction,
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
+            );
+        }
+
+        let cloud_good = serde_json::json!({
+            "id": "cloud-ok",
+            "providerKind": crate::providers::SupportedProvider::ALL[0].id(),
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/cloud-ok",
+        });
+        assert!(
+            super::validate_create_provider_account_profile_input_for_host(
+                &dir,
+                &cloud_good,
+                "cloud_vm",
+            )
+            .is_ok()
+        );
+        for bad_dir in [
+            "custom/cloud-bad",
+            "profiles",
+            "/tmp/outside-profile",
+            "../profiles/escape",
+        ] {
+            let bad = serde_json::json!({
+                "id": "cloud-bad",
+                "providerKind": crate::providers::SupportedProvider::ALL[0].id(),
+                "profileIsolation": "isolated_dir",
+                "profileDir": bad_dir,
+            });
+            assert!(
+                super::validate_create_provider_account_profile_input_for_host(
+                    &dir, &bad, "cloud_vm",
+                )
+                .is_err(),
+                "expected cloud_vm rejection for {bad_dir}"
+            );
+        }
+        let non_isolated_custom = serde_json::json!({
+            "id": "cloud-custom",
+            "providerKind": crate::providers::SupportedProvider::ALL[0].id(),
+            "profileDir": "custom/escape",
+        });
+        assert!(
+            super::validate_create_provider_account_profile_input_for_host(
+                &dir,
+                &non_isolated_custom,
+                "cloud_vm",
+            )
+            .is_err()
         );
 
         let _ = db.close();

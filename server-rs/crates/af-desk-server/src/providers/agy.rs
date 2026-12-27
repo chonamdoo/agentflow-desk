@@ -177,12 +177,17 @@ impl ProviderAdapter for AgyAdapter {
             },
             login_command: "agy acp --login",
             login_args: &["acp", "--login"],
+            remote_login_args: &[],
+            remote_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostTerminal,
+            ),
             login_verification: LoginVerification::DeferredToSession,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
             oauth_origins: &[super::OAuthOriginSpec {
                 host: "accounts.google.com",
                 path_prefix: "/o/oauth2/",
             }],
+            device_verification_origins: &[],
             sdk_required: false,
         },
         instructions: InstructionPolicy {

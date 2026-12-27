@@ -350,6 +350,8 @@ pub struct ProviderLoginSessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_user_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_verification_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
@@ -562,6 +564,20 @@ mod tests {
                 Some(expected_copy),
                 "loginCopyCommand for {caller}"
             );
+            if caller == "ssh_attach" {
+                assert_eq!(
+                    row["loginStart"].as_str(),
+                    Some("allow_provider_remote_mode")
+                );
+                assert_eq!(
+                    row["ownSessionAuthArtifacts"].as_str(),
+                    Some("owner_awaiting_user_only")
+                );
+                assert_eq!(
+                    row["callbackRelay"].as_str(),
+                    Some("owner_awaiting_user_with_state_binding")
+                );
+            }
         }
 
         let errors = doc["accountErrorCodes"]
@@ -596,6 +612,7 @@ mod tests {
             request_id: None,
             auth_generation: Some(1),
             device_user_code: None,
+            device_verification_url: None,
             authorization_url: None,
             reason_code: None,
             message: None,
@@ -673,5 +690,41 @@ mod tests {
         let isolation: ProviderAccountIsolationStatus =
             serde_json::from_value(serde_json::json!("future_isolation")).expect("isolation");
         assert_eq!(isolation, ProviderAccountIsolationStatus::Unknown);
+    }
+
+    #[test]
+    fn device_verification_url_serializes_when_present_and_omits_when_none() {
+        let mut resp = ProviderLoginSessionResponse {
+            attempt_id: "att-dev".to_owned(),
+            account_id: "acc-dev".to_owned(),
+            state: ProviderLoginAttemptState::AwaitingUser,
+            interaction: ProviderLoginInteraction::DeviceCode,
+            expires_at: "2026-12-26T10:05:00Z".to_owned(),
+            verification_state: ProviderLoginVerificationState::NeedsLogin,
+            request_id: Some("req-dev".to_owned()),
+            auth_generation: Some(1),
+            device_user_code: Some("ABCD-12345".to_owned()),
+            device_verification_url: None,
+            authorization_url: None,
+            reason_code: None,
+            message: None,
+            deduplicated: None,
+            recheck_required: None,
+        };
+        let without = serde_json::to_value(&resp).expect("serialize without");
+        assert!(without.get("deviceVerificationUrl").is_none());
+
+        resp.device_verification_url = Some("https://auth.example.com/device".to_owned());
+        let with = serde_json::to_value(&resp).expect("serialize with");
+        assert_eq!(
+            with["deviceVerificationUrl"].as_str(),
+            Some("https://auth.example.com/device")
+        );
+        let roundtrip: ProviderLoginSessionResponse =
+            serde_json::from_value(with).expect("deserialize");
+        assert_eq!(
+            roundtrip.device_verification_url,
+            resp.device_verification_url
+        );
     }
 }

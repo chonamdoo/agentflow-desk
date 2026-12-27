@@ -10914,19 +10914,19 @@ pub fn spawn_session_turn_with_provenance(
                 let prov = provider.id().to_string();
                 let sid_pre = session.id.clone();
                 let cur_acct = session.account_id.clone();
-                let proj_id = session.project_id.clone();
                 move |d| {
                     prepare_owner_rotation_at_turn_start(
                         d,
                         &dd,
-                        &prov,
-                        &sid_pre,
-                        cur_acct.as_deref(),
-                        proj_id.as_deref(),
-                        reseed_was_pending,
-                        has_explicit_account,
-                        allow_proactive_rotation,
-                        start_account_version,
+                        &PreTurnRotationInput {
+                            provider: &prov,
+                            session_id: &sid_pre,
+                            current_account_id: cur_acct.as_deref(),
+                            reseed_was_pending,
+                            has_explicit_account,
+                            allow_proactive_rotation,
+                            start_account_version,
+                        },
                     )
                 }
             })
@@ -11037,7 +11037,6 @@ pub fn spawn_session_turn_with_provenance(
         let pre_turn_account_id = pre_turn_switched_account
             .clone()
             .or_else(|| session.account_id.clone());
-        drop(turn);
         if let Some(new_acct) = pre_turn_switched_account {
             session.account_id = Some(new_acct);
             session.resume_token = None;
@@ -14563,18 +14562,30 @@ enum PreTurnRotationDecision {
     },
 }
 
-fn prepare_owner_rotation_at_turn_start(
-    d: &DeskDb,
-    data_dir: &Path,
-    provider: &str,
-    session_id: &str,
-    current_account_id: Option<&str>,
-    _project_id: Option<&str>,
+struct PreTurnRotationInput<'a> {
+    provider: &'a str,
+    session_id: &'a str,
+    current_account_id: Option<&'a str>,
     reseed_was_pending: bool,
     has_explicit_account: bool,
     allow_proactive_rotation: bool,
     start_account_version: i64,
+}
+
+fn prepare_owner_rotation_at_turn_start(
+    d: &DeskDb,
+    data_dir: &Path,
+    input: &PreTurnRotationInput<'_>,
 ) -> Result<PreTurnRotationDecision, DbError> {
+    let PreTurnRotationInput {
+        provider,
+        session_id,
+        current_account_id,
+        reseed_was_pending,
+        has_explicit_account,
+        allow_proactive_rotation,
+        start_account_version,
+    } = *input;
     let mut accounts = d.list_provider_accounts().unwrap_or_default();
     let probes = crate::account_selection::read_probes_map(data_dir);
     crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
