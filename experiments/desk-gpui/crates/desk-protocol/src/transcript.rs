@@ -697,6 +697,8 @@ pub struct QueuedMessageRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 impl QueuedMessageRecord {
@@ -706,6 +708,53 @@ impl QueuedMessageRecord {
 
     pub fn is_editable(&self) -> bool {
         self.editable.unwrap_or(true)
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("held"))
+    }
+
+    pub fn has_attachments(&self) -> bool {
+        self.input
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    pub fn attachment_names(&self) -> Vec<String> {
+        self.input
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("name")
+                            .or_else(|| item.get("filename"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                item.get("path")
+                                    .and_then(Value::as_str)
+                                    .and_then(|p| p.rsplit(['/', '\\']).next())
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn client_message_id(&self) -> Option<&str> {
+        self.input
+            .get("clientMessageId")
+            .or_else(|| self.input.get("client_message_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -1065,5 +1114,38 @@ mod tests {
             kind: None,
         });
         assert!(latest_followups_from_snapshot(&superseded_by_new_turn).is_none());
+    }
+
+    #[test]
+    fn queued_message_record_parses_held_state_attachments_and_client_message_id() {
+        let held: super::QueuedMessageRecord = serde_json::from_value(json!({
+            "id": "q-held",
+            "sessionId": "s-1",
+            "state": "held",
+            "input": {
+                "text": "",
+                "clientMessageId": "cid-held-1",
+                "attachments": [
+                    { "name": "spec.pdf" },
+                    { "path": "/tmp/diagram.png" }
+                ]
+            }
+        }))
+        .expect("parse held queued message");
+        assert!(held.is_held());
+        assert!(held.has_attachments());
+        assert_eq!(held.attachment_names(), vec!["spec.pdf", "diagram.png"]);
+        assert_eq!(held.client_message_id(), Some("cid-held-1"));
+
+        let normal: super::QueuedMessageRecord = serde_json::from_value(json!({
+            "id": "q-normal",
+            "sessionId": "s-1",
+            "input": { "text": "hello" }
+        }))
+        .expect("parse normal queued message");
+        assert!(!normal.is_held());
+        assert!(!normal.has_attachments());
+        assert!(normal.attachment_names().is_empty());
+        assert_eq!(normal.client_message_id(), None);
     }
 }

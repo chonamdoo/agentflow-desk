@@ -36,7 +36,8 @@ pub fn input_after_restart(
     messages.retain(|rec| rec.item["kind"] == "user_message");
     let received_last = messages.iter().map(|rec| rec.created_at.clone()).max();
     let dropped = db.turns_dropped_while_waiting(session_id)?;
-    messages.retain(|rec| !dropped.contains(&rec.turn_id));
+    let leftovers = db.archived_leftover_turn_ids(session_id)?;
+    messages.retain(|rec| !dropped.contains(&rec.turn_id) && !leftovers.contains(&rec.turn_id));
     let Some((asked, text)) = last_request(&messages, text_of) else {
         return Ok((
             (NOTICE.to_string(), Vec::new(), sender),
