@@ -471,6 +471,15 @@ impl HostAlertSnoozeStore {
         self.entries.remove(device_id);
     }
 
+    pub fn one_hour_expiry_delay_ms(&self, device_id: &str, now_ms: i64) -> Option<u64> {
+        let entry = self.entries.get(device_id)?;
+        let HostAlertSnoozeMode::OneHour { until_ms } = entry.mode else {
+            return None;
+        };
+        let remaining = until_ms.saturating_sub(now_ms);
+        (remaining > 0).then_some(remaining as u64)
+    }
+
     pub fn observe(
         &mut self,
         device_id: &str,
@@ -1323,6 +1332,11 @@ mod tests {
         ));
 
         assert!(store.snooze_for_hour("mac-a", HostPressureKind::Cpu, 1_000));
+        assert_eq!(
+            store.one_hour_expiry_delay_ms("mac-a", 1_000),
+            Some(HOST_ALERT_HOUR_MS as u64)
+        );
+        assert_eq!(store.one_hour_expiry_delay_ms("mac-b", 1_000), None);
         assert!(store.is_suppressed(
             "mac-a",
             HostPressureKind::Cpu,

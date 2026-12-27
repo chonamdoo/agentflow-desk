@@ -1409,7 +1409,10 @@ fn subscription_meter(
                 .resets_at
                 .as_deref()
                 .and_then(|raw| quota_reset_countdown_ko(raw, now)),
-            measured_at_ko: None,
+            measured_at_ko: entry
+                .observed_at
+                .as_deref()
+                .and_then(|raw| quota_measured_at_label_ko(raw, offset)),
             is_limited,
             ..Default::default()
         }

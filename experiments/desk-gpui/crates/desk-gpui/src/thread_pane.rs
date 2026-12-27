@@ -2554,6 +2554,7 @@ pub struct ThreadPane {
     moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
+    pub connected: bool,
     pub(crate) draft_scope_locked: bool,
     expanded_send_files: Option<u64>,
     draft_project: Option<String>,
@@ -2811,6 +2812,7 @@ impl ThreadPane {
             moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
+            connected: true,
             draft_scope_locked: false,
             expanded_send_files: None,
             draft_project: None,
@@ -4962,16 +4964,20 @@ impl ThreadPane {
     }
 
     pub fn submit_queue_edit(&mut self, cx: &mut Context<Self>) {
-        let (Some(sid), Some(mid), Some(cb)) = (
-            self.session_id.clone(),
-            self.queue_editing_message_id.clone(),
-            self.on_queue_edit.clone(),
+        let Some((sid, mid)) = resolve_queue_edit_submit_target(
+            self.session_id.as_deref(),
+            self.queue_editing_message_id.as_deref(),
+            self.on_queue_edit.is_some(),
+            self.busy_queue_message_id.is_some(),
+            self.connected,
+            self.is_session_archived(),
+            self.work_items_device_read_only,
         ) else {
             return;
         };
-        if self.busy_queue_message_id.is_some() {
+        let Some(cb) = self.on_queue_edit.clone() else {
             return;
-        }
+        };
         let next_text = self.composer.text().trim().to_string();
         if next_text.is_empty() {
             self.error_message = Some("수정할 내용을 입력해 주세요.".to_string());
@@ -5287,6 +5293,7 @@ impl ThreadPane {
     pub fn reset_subagents(&mut self) {
         self.subagents_connected = false;
         self.subagents = None;
+        self.subtasks_sheet_open = false;
     }
 
     pub fn refresh_subagent_support(
@@ -5991,6 +5998,7 @@ impl ThreadPane {
         self.draft_project = (self.capture_start)().project_id;
         self.new_task_draft = true;
         self.unread_message_id = None;
+        self.subtasks_sheet_open = false;
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_provider = None;
@@ -6520,6 +6528,7 @@ impl ThreadPane {
             self.own_archive = false;
             self.archive_project_id = None;
             self.unread_message_id = None;
+            self.subtasks_sheet_open = false;
             self.items.clear();
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
@@ -10262,8 +10271,28 @@ impl Render for ThreadPane {
                 })
         };
 
-        let (subagent_layout, mut root) = if show_starter_surface {
-            (None, root)
+        let working_card = self.build_working_card_data(Instant::now()).filter(|card| {
+            working_card_dismiss_key(card, &self.items)
+                .as_deref()
+                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
+        });
+        let sheet_replaces_top_subagent_panel = self.subtasks_sheet_open
+            && working_card
+                .as_ref()
+                .is_some_and(|card| card.subtask_count > 0);
+        let (subagent_layout, mut root) = if show_starter_surface
+            || !should_render_top_subagent_panel(
+                self.subtasks_sheet_open,
+                working_card.as_ref().map_or(0, |card| card.subtask_count),
+            ) {
+            (
+                None,
+                if show_starter_surface {
+                    root
+                } else {
+                    root.child(body)
+                },
+            )
         } else if let Some(panel) = self.render_subagent_panel(palette, cx) {
             let tasks = div()
                 .id("thread-subagent-panel")
@@ -10289,11 +10318,7 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(mut working_card) = self.build_working_card_data(Instant::now())
-            && working_card_dismiss_key(&working_card, &self.items)
-                .as_deref()
-                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
-        {
+        if let Some(mut working_card) = working_card {
             let captured_provider = self.relogin_provider_id();
             let has_relogin_target =
                 self.on_connect_provider.is_some() && captured_provider.is_some();
@@ -10325,56 +10350,53 @@ impl Render for ThreadPane {
                         palette,
                         false,
                     )))
-                    .when(
-                        self.subtasks_sheet_open && working_card.subtask_count > 0,
-                        |col| {
-                            col.children(self.render_subagent_panel(palette, cx).map(|panel| {
-                                centered_reading_row(
-                                    div()
-                                        .id("thread-subtasks-sheet-drawer")
-                                        .w_full()
-                                        .mt(px(space::S1_5U))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(space::S1U))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(type_scale::XS2))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(palette.fg2))
-                                                        .child(format!(
-                                                            "하위 작업 {}",
-                                                            working_card.subtask_count
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("thread-subtasks-sheet-close")
-                                                        .px(px(space::S2U))
-                                                        .py(px(space::S0_5U))
-                                                        .rounded(px(radius::SM))
-                                                        .bg(rgb(palette.s2))
-                                                        .text_size(px(type_scale::XS3))
-                                                        .text_color(rgb(palette.fg2))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.subtasks_sheet_open = false;
-                                                            cx.notify();
-                                                        }))
-                                                        .child("닫기"),
-                                                ),
-                                        )
-                                        .child(panel),
-                                )
-                            }))
-                        },
-                    )
+                    .when(sheet_replaces_top_subagent_panel, |col| {
+                        col.children(self.render_subagent_panel(palette, cx).map(|panel| {
+                            centered_reading_row(
+                                div()
+                                    .id("thread-subtasks-sheet-drawer")
+                                    .w_full()
+                                    .mt(px(space::S1_5U))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg2))
+                                                    .child(format!(
+                                                        "하위 작업 {}",
+                                                        working_card.subtask_count
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("thread-subtasks-sheet-close")
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(rgb(palette.s2))
+                                                    .text_size(px(type_scale::XS3))
+                                                    .text_color(rgb(palette.fg2))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.subtasks_sheet_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("닫기"),
+                                            ),
+                                    )
+                                    .child(panel),
+                            )
+                        }))
+                    })
                     .children(login.map(centered_reading_row)),
             );
         }
@@ -11142,7 +11164,7 @@ impl Render for ThreadPane {
             let q_busy = self.busy_queue_message_id.is_some();
             let q_enabled = queue_actions_enabled(
                 q_busy,
-                self.send_ready,
+                self.connected,
                 self.is_session_archived(),
                 self.work_items_device_read_only,
             );
@@ -11295,7 +11317,7 @@ impl Render for ThreadPane {
                                                     move |this, _, _, cx| {
                                                         if !queue_actions_enabled(
                                                             this.busy_queue_message_id.is_some(),
-                                                            this.send_ready,
+                                                            this.connected,
                                                             this.is_session_archived(),
                                                             this.work_items_device_read_only,
                                                         ) {
@@ -11326,7 +11348,7 @@ impl Render for ThreadPane {
                                                 move |this, _, _, cx| {
                                                     if !queue_actions_enabled(
                                                         this.busy_queue_message_id.is_some(),
-                                                        this.send_ready,
+                                                        this.connected,
                                                         this.is_session_archived(),
                                                         this.work_items_device_read_only,
                                                     ) {
@@ -11364,7 +11386,7 @@ impl Render for ThreadPane {
                                                 move |this, _, _, cx| {
                                                     if !queue_actions_enabled(
                                                         this.busy_queue_message_id.is_some(),
-                                                        this.send_ready,
+                                                        this.connected,
                                                         this.is_session_archived(),
                                                         this.work_items_device_read_only,
                                                     ) {
@@ -14024,6 +14046,25 @@ pub(crate) fn should_show_queue_send_now_warning(
     actions_enabled: bool,
 ) -> bool {
     has_queued_messages && is_turn_active && actions_enabled
+}
+
+pub(crate) fn should_render_top_subagent_panel(sheet_open: bool, subtask_count: usize) -> bool {
+    !(sheet_open && subtask_count > 0)
+}
+
+pub(crate) fn resolve_queue_edit_submit_target(
+    session_id: Option<&str>,
+    editing_message_id: Option<&str>,
+    has_callback: bool,
+    busy: bool,
+    connected: bool,
+    archived: bool,
+    read_only_device: bool,
+) -> Option<(String, String)> {
+    if !has_callback || !queue_actions_enabled(busy, connected, archived, read_only_device) {
+        return None;
+    }
+    Some((session_id?.to_string(), editing_message_id?.to_string()))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -19558,5 +19599,84 @@ mod tests {
         assert!(!should_show_queue_send_now_warning(false, true, true));
         assert!(!should_show_queue_send_now_warning(true, false, true));
         assert!(!should_show_queue_send_now_warning(true, true, false));
+        assert!(should_render_top_subagent_panel(false, 2));
+        assert!(!should_render_top_subagent_panel(true, 2));
+        assert!(should_render_top_subagent_panel(true, 0));
+    }
+
+    #[test]
+    fn submit_queue_edit_blocks_when_disconnected_archived_readonly_or_busy() {
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                false,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                true,
+                true,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(("s-1".to_string(), "m-1".to_string()))
+        );
     }
 }

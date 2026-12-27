@@ -754,25 +754,17 @@ fn status_bar_meter_windows(
 
 fn format_status_bar_window_label(
     win: &StatusBarQuotaWindow,
-    index: usize,
-    tier: StatusBarWidthTier,
+    _index: usize,
+    _tier: StatusBarWidthTier,
 ) -> String {
-    if tier == StatusBarWidthTier::Wide && index == 0 && win.remaining_percent.is_some() {
-        win.window_label_ko.clone()
-    } else {
-        win.window_label_ko.trim_end_matches(" 남음").to_string()
-    }
+    win.window_label_ko.trim_end_matches(" 남음").to_string()
 }
 
 fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalette) -> u32 {
-    if win.is_limited {
-        palette.failed
-    } else if win.is_warning {
-        palette.needs
-    } else if win.remaining_percent.is_none() {
+    if win.remaining_percent.is_none() && !win.is_limited {
         palette.text_tertiary
     } else {
-        palette.done
+        crate::ui_components::quota_meter_color_hex(win.remaining_percent, win.is_limited, palette)
     }
 }
 
@@ -2729,6 +2721,7 @@ pub struct DeskApp {
     remote_attach_revision_guard: MonotonicRevisionGuard,
     state_revision_guard: MonotonicRevisionGuard,
     host_status_revision_guard: MonotonicRevisionGuard,
+    host_alert_expiry_task: Option<gpui::Task<()>>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
     af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
@@ -3185,6 +3178,13 @@ impl DeskApp {
             is_standalone: false,
             identity: None,
         };
+        let device_id = self.host_alert_device_id();
+        self.surface_state.set_host_resources(
+            &device_id,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        self.host_alert_expiry_task = None;
         self.surface_state.host_mode.headless_host = false;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
@@ -6064,6 +6064,7 @@ impl DeskApp {
             host_status_revision_guard: MonotonicRevisionGuard::with_connection_epoch(
                 initial_generation,
             ),
+            host_alert_expiry_task: None,
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
             af_attach_blocked_by_task: HashMap::new(),
@@ -7739,6 +7740,38 @@ impl DeskApp {
         }
     }
 
+    fn host_alert_device_id(&self) -> String {
+        self.connection_mode
+            .remote_destination()
+            .unwrap_or("local")
+            .to_string()
+    }
+
+    fn schedule_host_alert_expiry(&mut self, cx: &mut Context<Self>) {
+        let device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(delay_ms) = self
+            .surface_state
+            .host_alert_expiry_delay_ms(&device_id, now_ms)
+        else {
+            self.host_alert_expiry_task = None;
+            return;
+        };
+        let wait_ms = delay_ms.saturating_add(1_000);
+        self.host_alert_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let id = app.host_alert_device_id();
+                app.surface_state
+                    .observe_host_resources(&id, chrono::Utc::now().timestamp_millis());
+                app.schedule_host_alert_expiry(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
         self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
@@ -7749,7 +7782,9 @@ impl DeskApp {
             pane.clear_tool_approvals_on_disconnect();
             cx.notify();
         });
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            pane.connected = connected;
             pane.clear_tool_approvals_and_queue_on_disconnect();
             cx.notify();
         });
@@ -10185,6 +10220,13 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                let device_id = self.host_alert_device_id();
+                self.surface_state.set_host_resources(
+                    &device_id,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                self.host_alert_expiry_task = None;
                 self.connect_wizard_modal
                     .update(cx, |modal, cx| modal.reset_for_reconnect(is_remote, cx));
                 self.bots_pane.update(cx, |pane, cx| {
@@ -10638,6 +10680,16 @@ impl DeskApp {
                 if let Ok(st) = result
                     && self.host_status_revision_guard.accept_strict(stamp)
                 {
+                    let device_id = self.host_alert_device_id();
+                    let converted = st
+                        .host_resources
+                        .map(crate::surface_state::convert_protocol_host_resources);
+                    self.surface_state.set_host_resources(
+                        &device_id,
+                        converted,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    self.schedule_host_alert_expiry(cx);
                     self.surface_state
                         .set_host_mode(st.mode, st.headless_host, st.reason);
                     self.sync_safety_gates(cx);
@@ -19747,9 +19799,18 @@ impl DeskApp {
 
     fn sync_thread_work_items_writable(&self, cx: &mut Context<Self>) {
         let writable = self.surface_state.can_mutate();
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            let mut changed = false;
             if pane.work_items_connection_writable != writable {
                 pane.work_items_connection_writable = writable;
+                changed = true;
+            }
+            if pane.connected != connected {
+                pane.connected = connected;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -25454,6 +25515,7 @@ fn build_status_bar_element(
                         .child(note.clone()),
                 );
             }
+            let mut tip_parts = Vec::new();
             for (win_idx, win) in windows.enumerate() {
                 if win_idx > 0 {
                     item = item.child(
@@ -25481,14 +25543,30 @@ fn build_status_bar_element(
                     win_color,
                     palette,
                 ));
+                if let Some(countdown) = win.resets_countdown_ko.as_deref() {
+                    tip_parts.push(countdown.to_string());
+                } else if let Some(reset) = win.resets_at_short.as_deref() {
+                    tip_parts.push(format!("{reset} 초기화"));
+                }
+                if let Some(measured) = win.measured_at_ko.as_deref() {
+                    tip_parts.push(measured.to_string());
+                }
+            }
+            if !tip_parts.is_empty() {
+                item = item.tooltip(crate::ui_components::build_room_hint_tooltip(
+                    tip_parts.join(" · "),
+                    palette,
+                ));
             }
         } else {
-            let pct_color = if meter.is_limited {
-                palette.failed
-            } else if meter.is_warning {
-                palette.needs
-            } else {
+            let pct_color = if meter.remaining_percent.is_none() && !meter.is_limited {
                 palette.text_tertiary
+            } else {
+                crate::ui_components::quota_meter_color_hex(
+                    meter.remaining_percent,
+                    meter.is_limited,
+                    palette,
+                )
             };
             let status_text = match meter.status_label_ko.as_deref() {
                 Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
@@ -26540,11 +26618,7 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
-        let host_device_id = self
-            .connection_mode
-            .remote_destination()
-            .unwrap_or("local")
-            .to_string();
+        let host_device_id = self.host_alert_device_id();
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
             .observe_host_resources(&host_device_id, now_ms);
@@ -26616,8 +26690,12 @@ impl Render for DeskApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let now_ms = chrono::Utc::now().timestamp_millis();
-                                    this.surface_state
-                                        .snooze_host_alert_for_hour(&device_hour, now_ms);
+                                    if this
+                                        .surface_state
+                                        .snooze_host_alert_for_hour(&device_hour, now_ms)
+                                    {
+                                        this.schedule_host_alert_expiry(cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child("1시간"),
@@ -30916,12 +30994,33 @@ mod tests {
         assert!(windows.next().is_none());
         assert_eq!(
             format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Wide),
-            "주간 남음"
+            "주간"
         );
         assert_eq!(
             format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Narrow),
             "주간"
         );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(status_bar_window_tone_color(gemini_weekly, dark), dark.fg3);
+        let restricted_with_left = StatusBarQuotaWindow {
+            window_id: "5h".into(),
+            window_label_ko: "5시간 남음".into(),
+            remaining_percent: Some(25),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_window_tone_color(&restricted_with_left, dark),
+            dark.fg3
+        );
+        let exhausted = StatusBarQuotaWindow {
+            window_id: "weekly".into(),
+            window_label_ko: "주간 남음".into(),
+            remaining_percent: Some(0),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(status_bar_window_tone_color(&exhausted, dark), dark.failed);
 
         let mut short_window_limited = meters[2].clone();
         short_window_limited.windows[0].is_limited = true;

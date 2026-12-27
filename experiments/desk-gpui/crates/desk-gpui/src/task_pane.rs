@@ -2376,7 +2376,8 @@ impl TaskListPane {
                             active_draft_pid.as_deref(),
                         )
                     });
-                let live_badge = project_live_status_badge(project);
+                let live_badge = project_live_status_badge(project)
+                    .map(|b| calm_badge_when_disconnected(b, self.connected));
                 let pid = project.id.clone();
                 let pid_for_toggle = project.id.clone();
                 let pid_for_new_task = project.id.clone();
@@ -3746,13 +3747,18 @@ fn render_sidebar_project_task_row(
 ) -> gpui::Stateful<gpui::Div> {
     let spec = project_task_status_spec(task);
     let danger_bg = palette.danger_bg();
-    let (_, effective_tone, _) = sidebar_row_status_presentation(connected, spec.tone, spec.label);
+    let (show_live_indicator, effective_tone, _) =
+        sidebar_row_status_presentation(connected, spec.tone, spec.label);
     let dot_hex = if task.is_draft {
         if connected {
             palette.ember
         } else {
             palette.idle
         }
+    } else if show_live_indicator {
+        palette.tone_hex(effective_tone)
+    } else if spec.tone == StatusTone::Running {
+        palette.idle
     } else {
         palette.tone_hex(effective_tone)
     };
@@ -4074,8 +4080,14 @@ fn render_task_row(
     };
 
     let highlighted = is_selected || is_active;
-    let status_hex = palette.tone_hex(spec.tone);
-    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(spec.tone);
+    let (show_live_indicator, effective_tone, effective_label) =
+        sidebar_row_status_presentation(this.connected, spec.tone, spec.label);
+    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
+        palette.idle
+    } else {
+        palette.tone_hex(effective_tone)
+    };
+    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(effective_tone);
 
     let card_bg = if is_active {
         rgb(palette.s2)
@@ -4267,7 +4279,7 @@ fn render_task_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(badge_fg)
                         .whitespace_nowrap()
-                        .child(spec.label),
+                        .child(effective_label),
                 ),
         )
 }
@@ -4968,5 +4980,20 @@ mod tests {
         assert!(!err_motion);
         assert_eq!(err_tone, StatusTone::Failed);
         assert_eq!(err_label, "전체 정지");
+
+        let proj_badge = project_live_status_badge(&ProjectSidebarItem {
+            id: "p1".into(),
+            name: "alpha".into(),
+            branch: Some("main".into()),
+            working_count: 3,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            held: false,
+            tasks: Vec::new(),
+        })
+        .expect("working project badge");
+        let calmed_proj = calm_badge_when_disconnected(proj_badge, false);
+        assert_eq!(calmed_proj.tone, StatusTone::Idle);
+        assert_eq!(calmed_proj.label, "3");
     }
 }

@@ -229,6 +229,27 @@ impl Default for SurfaceState {
     }
 }
 
+pub fn convert_protocol_host_resources(
+    snapshot: desk_protocol::HostResourcesSnapshot,
+) -> HostResourcesSnapshot {
+    let pressure_kind = snapshot.pressure_kind.map(|kind| match kind {
+        desk_protocol::HostPressureKind::Cpu => HostPressureKind::Cpu,
+        desk_protocol::HostPressureKind::Memory => HostPressureKind::Memory,
+        desk_protocol::HostPressureKind::Disk => HostPressureKind::Disk,
+    });
+    HostResourcesSnapshot {
+        host_name: snapshot.host_name,
+        cpu_busy_ratio: snapshot.cpu_busy_ratio.map(|ratio| ratio as f32),
+        overloaded: snapshot.overloaded,
+        pressure_kind,
+        memory_total_bytes: snapshot.memory_total_bytes,
+        memory_used_bytes: snapshot.memory_used_bytes,
+        disk_free_bytes: snapshot.disk_free_bytes,
+        disk_low: snapshot.disk_low,
+        waiting_tasks_count: Some(u64::from(snapshot.waiting_tasks_count)),
+    }
+}
+
 impl SurfaceState {
     pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
         let (kind, disk_low) = match &self.host_resources {
@@ -248,7 +269,6 @@ impl SurfaceState {
             .observe(device_id, kind, disk_low, now_ms);
     }
 
-    #[cfg(test)]
     pub fn set_host_resources(
         &mut self,
         device_id: &str,
@@ -256,7 +276,15 @@ impl SurfaceState {
         now_ms: i64,
     ) {
         self.host_resources = snapshot;
+        if self.host_resources.is_none() {
+            self.host_alert_menu_open = false;
+        }
         self.observe_host_resources(device_id, now_ms);
+    }
+
+    pub fn host_alert_expiry_delay_ms(&self, device_id: &str, now_ms: i64) -> Option<u64> {
+        self.host_alert_snooze
+            .one_hour_expiry_delay_ms(device_id, now_ms)
     }
 
     pub fn snooze_host_alert_until_clear(&mut self, device_id: &str) -> bool {
@@ -586,6 +614,8 @@ impl SurfaceState {
         self.connection.connected = false;
         self.connection.disconnect_reason = Some(reason.into());
         self.host_mode.resume_in_flight = false;
+        self.host_resources = None;
+        self.host_alert_menu_open = false;
         self.demote_pending_durability_on_disconnect();
     }
 
@@ -1297,5 +1327,49 @@ mod tests {
         assert!(!s.snooze_host_alert_until_clear("dev-a"));
         assert!(!s.snooze_host_alert_for_hour("dev-a", 4_000));
         assert!(s.visible_host_resource_notice("dev-a", 4_000).is_some());
+
+        let proto = desk_protocol::HostResourcesSnapshot {
+            host_name: Some("작업실".into()),
+            cpu_cores: 8,
+            load_avg_1m: Some(12.0),
+            cpu_busy_ratio: Some(0.95),
+            overloaded: true,
+            pressure_kind: Some(desk_protocol::HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_total_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: 3,
+            sampled_at: "2026-12-27T08:00:00Z".into(),
+        };
+        let converted = convert_protocol_host_resources(proto);
+        s.set_host_resources("dev-proto", Some(converted), 10_000);
+        let notice = s
+            .visible_host_resource_notice("dev-proto", 10_000)
+            .expect("converted notice");
+        assert_eq!(notice.kind, HostPressureKind::Cpu);
+        assert!(notice.metrics.contains("CPU 95%"));
+        assert!(s.snooze_host_alert_for_hour("dev-proto", 10_000));
+        assert_eq!(
+            s.host_alert_expiry_delay_ms("dev-proto", 10_000),
+            Some(desk_ui_kit::nara::HOST_ALERT_HOUR_MS as u64)
+        );
+        assert!(
+            s.visible_host_resource_notice("dev-proto", 10_500)
+                .is_none()
+        );
+        let expired_at = 10_000 + desk_ui_kit::nara::HOST_ALERT_HOUR_MS;
+        assert!(
+            s.visible_host_resource_notice("dev-proto", expired_at)
+                .is_some()
+        );
+        s.on_transport_closed("offline");
+        assert!(s.host_resources.is_none());
+        assert!(!s.host_alert_menu_open);
+        assert!(
+            s.visible_host_resource_notice("dev-proto", expired_at)
+                .is_none()
+        );
     }
 }

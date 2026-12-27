@@ -206,7 +206,23 @@ pub(super) fn compact_meter(
     let note = meter
         .primary_window
         .as_ref()
-        .map(|w| format!("{} {amount}", w.window_label_ko))
+        .map(|w| {
+            let period = w.window_label_ko.trim_end_matches(" 남음");
+            let mut parts = vec![if w.remaining_percent.is_some() {
+                format!("{period} {amount} 남음")
+            } else {
+                format!("{period} {amount}")
+            }];
+            if let Some(reset) = w.resets_countdown_ko.as_deref() {
+                parts.push(reset.to_string());
+            } else if let Some(reset) = w.resets_at_short.as_deref() {
+                parts.push(format!("{reset} 초기화"));
+            }
+            if let Some(measured) = w.measured_at_ko.as_deref() {
+                parts.push(measured.to_string());
+            }
+            parts.join(" · ")
+        })
         .or_else(|| meter.status_label_ko.clone())
         .unwrap_or_default();
     div()
