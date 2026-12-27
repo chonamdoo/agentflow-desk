@@ -58,7 +58,6 @@ fn poll_interval(state: &Batch3State) -> Option<Duration> {
 const IDLE_INTERVAL: Duration = POLL_INTERVAL;
 #[cfg(any(test, feature = "test-support"))]
 const IDLE_INTERVAL: Duration = TEST_IDLE_INTERVAL;
-const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(crate) fn is_on(state: &Batch3State) -> bool {
     poll_interval(state).is_some()
@@ -170,13 +169,8 @@ pub fn spawn_telegram_receive(mut runtime: TelegramReceiveRuntime) {
                     break;
                 }
             }
-            let wait = if last_idle_token.is_some() {
-                IDLE_FALLBACK_INTERVAL
-            } else {
-                active_interval
-            };
             let woke_by_notify = tokio::select! {
-                () = tokio::time::sleep(wait) => false,
+                () = tokio::time::sleep(active_interval) => false,
                 () = runtime.state.telegram_receive_notify.notified() => true,
                 changed = runtime.shutdown_rx.changed() => {
                     if changed.is_err() {
@@ -279,13 +273,77 @@ mod tests {
         assert!(after_initial >= 1);
         let idle_before = db.idle_millis();
 
-        tokio::time::advance(Duration::from_secs(125)).await;
+        for _ in 0..25 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(selects.load(Ordering::Relaxed), after_initial);
+        assert!(db.idle_millis() >= idle_before);
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn telegram_receive_rechecks_on_db_change_without_notify() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let state = test_state();
+        let selects = Arc::new(AtomicU64::new(0));
+        db.set_test_select_counter(Some(Arc::clone(&selects)))
+            .expect("select counter");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        spawn_telegram_receive(test_runtime(
+            Arc::clone(&db),
+            Arc::clone(&state),
+            shutdown_rx,
+        ));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while selects.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < wait_deadline, "initial check did not run");
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::task::yield_now().await;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+        let after_initial = selects.load(Ordering::Relaxed);
+        assert!(after_initial >= 1);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(selects.load(Ordering::Relaxed), after_initial);
-        assert!(db.idle_millis() >= idle_before);
+
+        let now = now_millis();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO external_connectors \
+                 (id, kind, label, transport_mode, state, vault_ref, config_json_nonsecret, cursor_json, allowlist_json, created_at, updated_at) \
+                 VALUES ('tg-direct', 'telegram', 'TG Direct', 'polling', 'paused', 'vault:connector.tg.direct', '{}', '{}', '{}', ?1, ?1)",
+                [now],
+            )?;
+            Ok(())
+        })
+        .expect("direct db insert");
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let recheck_deadline = Instant::now() + Duration::from_secs(2);
+        while selects.load(Ordering::Relaxed) == after_initial {
+            assert!(
+                Instant::now() < recheck_deadline,
+                "telegram receive did not recheck after direct DB change"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(selects.load(Ordering::Relaxed) > after_initial);
 
         let _ = shutdown_tx.send(true);
     }

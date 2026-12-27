@@ -681,21 +681,27 @@ pub fn spawn_webhook_wake_worker(
             }
         };
 
-        loop {
-            let wait = if last_idle_token.is_some() {
+        let mut next_poll_at = tokio::time::Instant::now()
+            + if last_idle_token.is_some() {
                 Duration::from_secs(WEBHOOK_WAKE_IDLE_FALLBACK_SECS)
             } else {
                 Duration::from_secs(WEBHOOK_WAKE_POLL_SECS)
             };
+
+        loop {
             tokio::select! {
                 _ = notify.notified() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    last_idle_token = None;
+                    if last_idle_token.take().is_some() {
+                        let active_at =
+                            tokio::time::Instant::now() + Duration::from_secs(WEBHOOK_WAKE_POLL_SECS);
+                        next_poll_at = next_poll_at.min(active_at);
+                    }
                     spawn_one_by_one(&worker, &sem);
                 }
-                () = tokio::time::sleep(wait) => {
+                () = tokio::time::sleep_until(next_poll_at) => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
@@ -705,6 +711,8 @@ pub fn spawn_webhook_wake_worker(
                             .ok()
                             .flatten();
                         if current == Some(idle_token) {
+                            next_poll_at = tokio::time::Instant::now()
+                                + Duration::from_secs(WEBHOOK_WAKE_IDLE_FALLBACK_SECS);
                             continue;
                         }
                     }
@@ -715,8 +723,10 @@ pub fn spawn_webhook_wake_worker(
                     {
                         Some((token, false)) => {
                             last_idle_token = Some(token);
+                            next_poll_at = tokio::time::Instant::now()
+                                + Duration::from_secs(WEBHOOK_WAKE_IDLE_FALLBACK_SECS);
                         }
-                        Some((_, true)) => {
+                        Some((_, true)) | None => {
                             last_idle_token = None;
                             let now = now_millis();
                             let _ = worker
@@ -727,9 +737,8 @@ pub fn spawn_webhook_wake_worker(
                                 )
                                 .await;
                             spawn_one_by_one(&worker, &sem);
-                        }
-                        None => {
-                            last_idle_token = None;
+                            next_poll_at = tokio::time::Instant::now()
+                                + Duration::from_secs(WEBHOOK_WAKE_POLL_SECS);
                         }
                     }
                 }
