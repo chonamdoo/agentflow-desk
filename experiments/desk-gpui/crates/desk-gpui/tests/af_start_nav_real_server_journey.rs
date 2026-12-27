@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, DeskClient, DeskConfig,
-    HostMode, ProjectSettingsPatch, StartSessionOutcome, StartSessionRequest,
+    HostMode,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Keystroke, WindowBounds, WindowOptions,
@@ -455,21 +455,27 @@ async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
     assert!(state.start_throttle.is_none());
     assert!(state.worker_refusal.is_none());
     queue_factory_item(data_dir, pid);
-    client
-        .patch_project_settings(
-            pid,
-            &ProjectSettingsPatch {
-                default_provider: Some(Some(UNSEEN_PROVIDER.into())),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("choose a provider the server does not know");
+    exec_sqlite(
+        data_dir,
+        &format!("UPDATE projects SET default_provider = '{UNSEEN_PROVIDER}' WHERE id = '{pid}';"),
+        "seed unregistered default provider",
+    );
     write_cost(None, 1);
     client
         .trigger_factory_control(pid, "factory/tick", None)
         .await
         .expect("unknown cost pass");
+}
+
+fn exec_sqlite(data_dir: &Path, sql: &str, label: &str) {
+    let status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(sql)
+        .status()
+        .expect("run sqlite3");
+    assert!(status.success(), "{label}: {status}");
 }
 
 fn queue_factory_item(data_dir: &Path, project_id: &str) {
@@ -489,39 +495,70 @@ fn queue_factory_item(data_dir: &Path, project_id: &str) {
          VALUES ('item-refused', '{project_id}', 'queued', 'issue:acme/demo#7', '{item}', \
          '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z');"
     );
-    let status = Command::new("sqlite3")
-        .arg("-cmd")
-        .arg(".timeout 5000")
-        .arg(data_dir.join("agentflow.db"))
-        .arg(sql)
-        .status()
-        .expect("run sqlite3");
-    assert!(status.success(), "seed queued factory item: {status}");
+    exec_sqlite(data_dir, &sql, "seed queued factory item");
 }
 
-async fn create_project_chat(client: &DeskClient, title: String) -> String {
-    let outcome = client
-        .start_session(&StartSessionRequest {
-            project_id: Some("proj-nav-1".into()),
-            provider: Some("claude".into()),
-            title: Some(title),
-            create_worktree: Some(false),
-            ..Default::default()
-        })
-        .await
-        .expect("create project chat without a turn");
-    let StartSessionOutcome::Started { session_id, .. } = outcome else {
-        panic!("project chat was not created: {outcome:?}");
-    };
-    session_id
+fn post_json(base_url: &str, token: &str, path: &str, body: &Value) -> (String, Value) {
+    let addr = base_url
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/');
+    let payload = body.to_string();
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+    let (head, raw_body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("invalid HTTP response for {path}: {response}"));
+    let status_line = head.lines().next().unwrap_or("").to_string();
+    assert!(
+        status_line.contains(" 200 ") || status_line.contains(" 201 "),
+        "{response}"
+    );
+    let parsed = serde_json::from_str(raw_body)
+        .unwrap_or_else(|err| panic!("invalid JSON for {path}: {err}: {response}"));
+    (status_line, parsed)
 }
 
-async fn seed_project_archive(client: &DeskClient) -> String {
-    let first =
-        create_project_chat(client, "한글로 길게 기록한 프로젝트 결정 사항 ".repeat(4)).await;
+fn create_project_chat(base_url: &str, token: &str, title: String) -> String {
+    let (_, created) = post_json(
+        base_url,
+        token,
+        "/api/sessions",
+        &json!({
+            "projectId": "proj-nav-1",
+            "provider": "claude",
+            "role": "agent",
+            "title": title,
+            "createWorktree": false
+        }),
+    );
+    created["sessionId"]
+        .as_str()
+        .or_else(|| created["session"]["id"].as_str())
+        .or_else(|| created["id"].as_str())
+        .unwrap_or_else(|| panic!("project chat was not created: {created}"))
+        .to_string()
+}
+
+async fn seed_project_archive(client: &DeskClient, base_url: &str, token: &str) -> String {
+    let first = create_project_chat(
+        base_url,
+        token,
+        "한글로 길게 기록한 프로젝트 결정 사항 ".repeat(4),
+    );
     client.archive_session(&first, false).await.unwrap();
     for i in 1..=100 {
-        let sid = create_project_chat(client, format!("최근 대화 {i}")).await;
+        let sid = create_project_chat(base_url, token, format!("최근 대화 {i}"));
         client.archive_session(&sid, false).await.unwrap();
     }
     let snapshot = client.get_snapshot().await.unwrap();
@@ -530,21 +567,13 @@ async fn seed_project_archive(client: &DeskClient) -> String {
 }
 
 fn restore_from_other_client(base_url: &str, token: &str, sid: &str) {
-    let addr = base_url
-        .strip_prefix("http://")
-        .unwrap()
-        .trim_end_matches('/');
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(
-        stream,
-        "POST /api/sessions/{sid}/unarchive HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-    )
-    .unwrap();
-    let response = BufReader::new(stream).lines().next().unwrap().unwrap();
-    assert!(response.contains(" 200 "), "{response}");
+    let (status_line, body) = post_json(
+        base_url,
+        token,
+        &format!("/api/sessions/{sid}/unarchive"),
+        &json!({}),
+    );
+    assert!(status_line.contains(" 200 "), "{status_line}: {body}");
 }
 
 async fn verify_project_archive(
@@ -553,6 +582,8 @@ async fn verify_project_archive(
     win: AnyWindowHandle,
     runtime: &tokio::runtime::Runtime,
     client: &DeskClient,
+    base_url: &str,
+    token: &str,
     first: &str,
 ) {
     win.update(cx, |_, window, cx| {
@@ -614,7 +645,7 @@ async fn verify_project_archive(
         .unwrap()
     })
     .await;
-    let fresh = runtime.block_on(create_project_chat(client, "현재 대화".into()));
+    let fresh = create_project_chat(base_url, token, "현재 대화".into());
     wait_for_ui(cx, "live project chat after archive selection", |cx| {
         app.read_with(cx, |app, cx| {
             app.task_pane
@@ -1286,7 +1317,7 @@ pub fn run() {
         .block_on(client.refresh_provider_models("claude"))
         .expect("discover Claude models");
     runtime.block_on(prepare_factory_throttle(&client, &data_dir));
-    let oldest_archive = runtime.block_on(seed_project_archive(&client));
+    let oldest_archive = runtime.block_on(seed_project_archive(&client, &base_url, token));
     backend.connect_client(client.clone());
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
@@ -1651,7 +1682,7 @@ pub fn run() {
 
                 verify_start_modes(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe, &marker_path).await;
                 verify_refused_starts(cx, &app_entity, &ui_tx_flow, any_win, &probe, &click_probe).await;
-                verify_project_archive(cx, &app_entity, any_win, &runtime, &client, &oldest_archive).await;
+                verify_project_archive(cx, &app_entity, any_win, &runtime, &client, &base_url, token, &oldest_archive).await;
                 restore_from_other_client(&base_url, token, &oldest_archive);
                 wait_for_ui(cx, "remote restore re-enables the displayed conversation", |cx| {
                     app_entity.read_with(cx, |app, cx| {
