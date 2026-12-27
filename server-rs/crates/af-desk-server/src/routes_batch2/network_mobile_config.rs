@@ -2989,14 +2989,15 @@ async fn handle_mcp_marketplace(
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        if !is_intent_install
+        let has_oauth_payload = body.get("oauth").is_some_and(|v| !v.is_null());
+        if (!is_intent_install || has_oauth_payload)
             && (!matches!(ctx.ingress_mode, IngressMode::Local)
                 || !crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor))
         {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "local_confirmation_required",
-                "Nara에 직접 추가하는 MCP 서버는 로컬 소유자 세션에서만 등록할 수 있습니다.",
+                "Nara에 직접 추가하거나 OAuth 자격 증명을 포함하는 MCP 서버는 로컬 소유자 세션에서만 등록할 수 있습니다.",
                 ctx.csp_host,
                 ctx.skip_csp,
             ));
@@ -3308,10 +3309,13 @@ async fn handle_mcp_marketplace(
                 Ok(v) => v,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
-            let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+            let vault_arc = ctx.server_state.as_ref().map(|s| Arc::clone(&s.vault));
+            let vault_ref = vault_arc.as_deref();
             return Some(
-                match crate::mcp_marketplace_runtime::refresh_install_oauth_token(
-                    &existing, vault_ref, true,
+                match crate::mcp_marketplace_runtime::refresh_install_oauth_token_arc(
+                    &existing,
+                    vault_arc.clone(),
+                    true,
                 )
                 .await
                 {
@@ -3348,10 +3352,13 @@ async fn handle_mcp_marketplace(
             let res = run_db(ctx.db, move |db| db.get_mcp_install_with_snapshot(&iid)).await;
             return Some(match res {
                 Ok((install, cas_snapshot)) => {
-                    let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
-                    let outcome =
-                        crate::mcp_marketplace_runtime::run_installed_test(&install, vault_ref)
-                            .await;
+                    let vault_arc = ctx.server_state.as_ref().map(|s| Arc::clone(&s.vault));
+                    let vault_ref = vault_arc.as_deref();
+                    let outcome = crate::mcp_marketplace_runtime::run_installed_test_arc(
+                        &install,
+                        vault_arc.clone(),
+                    )
+                    .await;
                     let iid_save = id.to_string();
                     let ok_flag = outcome.ok;
                     let err_opt = outcome.error.clone();
