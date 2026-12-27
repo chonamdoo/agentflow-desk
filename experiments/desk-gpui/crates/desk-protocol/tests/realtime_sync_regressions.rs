@@ -62,6 +62,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         effort: None,
         account_id: None,
         autonomy: Some("auto".to_string()),
+        effective_autonomy: None,
         status: SessionStatus::Idle,
         cwd: "/tmp/proj-a".to_string(),
         worktree_path: None,
