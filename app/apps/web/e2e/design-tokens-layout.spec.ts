@@ -66,7 +66,7 @@ test("bot templates, the channel wizard and network settings fit from 320 to 144
     [
       "/settings/network",
       async () => {
-        await expect(page.getByRole("button").first()).toBeVisible();
+        await expect(page.getByTestId("network-address").first()).toBeVisible();
       },
     ],
   ];

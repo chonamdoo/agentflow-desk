@@ -30,6 +30,7 @@ export function StoreyTabs({
         return (
           <label
             key={t.id}
+            data-touch-target="true"
             data-testid={`factory-view-storey-${t.id}`}
             className={cn(
               "relative inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground has-focus-visible:ring-2 has-focus-visible:ring-ring",

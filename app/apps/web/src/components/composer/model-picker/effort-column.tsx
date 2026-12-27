@@ -1,6 +1,6 @@
 import type { ReasoningEffort } from "@codeden/contracts";
 import { Check } from "lucide-react";
-import { type KeyboardEvent, useId } from "react";
+import { type KeyboardEvent, useId, useRef } from "react";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
 import { EFFORT_NAME } from "./logic";
@@ -65,6 +65,18 @@ export function EffortColumn({
   onBack: () => void;
 }) {
   const name = useId();
+  const spaceTarget = useRef<EventTarget | null>(null);
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== " ") return onColumnKeyDown(e, onBack);
+    e.preventDefault();
+    spaceTarget.current = e.target;
+  };
+  const onKeyUp = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== " ") return;
+    e.preventDefault();
+    if (e.target === spaceTarget.current && e.target instanceof HTMLInputElement) e.target.click();
+    spaceTarget.current = null;
+  };
   return (
     <div
       data-picker-effort
@@ -87,7 +99,8 @@ export function EffortColumn({
           role="radiogroup"
           aria-label="Reasoning effort"
           className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-1.5"
-          onKeyDown={(e) => onColumnKeyDown(e, onBack)}
+          onKeyDown={onKeyDown}
+          onKeyUp={onKeyUp}
         >
           {levels.map((level, i) => {
             const selected = level === value;
@@ -95,6 +108,7 @@ export function EffortColumn({
               <label
                 key={level}
                 data-effort={level}
+                data-touch-target="true"
                 className={cn(ROW, selected && "text-foreground")}
               >
                 <input
