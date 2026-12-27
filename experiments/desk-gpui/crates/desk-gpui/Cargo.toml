@@ -179,6 +179,11 @@ path = "tests/entrypoints/run_bot_genui_skills_g66_g67_real_server.rs"
 harness = false
 
 [[test]]
+name = "bot_page_revoke_real_server_journey"
+path = "tests/entrypoints/run_bot_page_revoke_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "bot_write_scope_real_server_journey"
 path = "tests/entrypoints/run_bot_write_scope_real_server_journey.rs"
 harness = false

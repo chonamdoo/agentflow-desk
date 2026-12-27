@@ -9844,6 +9844,8 @@ impl DeskApp {
             }
             BackendMsg::RealtimeResynced => {
                 self.backend.refresh_resolved_inbox();
+                self.bots_pane
+                    .update(cx, |pane, cx| pane.reload_open_page(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
@@ -13179,6 +13181,15 @@ impl DeskApp {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
                 cx.notify();
+            }
+            BackendMsg::BotPageChanged {
+                bot_id,
+                page_id,
+                revoked,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.page_changed(&bot_id, &page_id, revoked, cx)
+                });
             }
             BackendMsg::BotPagesLoaded {
                 bot_id,

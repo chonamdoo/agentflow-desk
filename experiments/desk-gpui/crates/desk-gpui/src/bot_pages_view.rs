@@ -105,12 +105,109 @@ impl Viewer {
     }
 }
 
+fn apply_page_result(viewer: &mut Viewer, result: PageView) -> bool {
+    viewer.expire();
+    let unreachable = matches!(result, PageView::Failed(None | Some(500..=599)));
+    if unreachable
+        && matches!(
+            viewer.result,
+            Some(PageView::Expired | PageView::Failed(Some(410)))
+        )
+    {
+        return false;
+    }
+    viewer.result = Some(result);
+    true
+}
+
+fn apply_page_revoked(
+    viewer: &mut Viewer,
+    page_serial: &mut u64,
+    page_id: &str,
+    serial: u64,
+    result: Result<(), String>,
+) -> Result<bool, String> {
+    if viewer.page_id.as_deref() != Some(page_id) {
+        return Ok(false);
+    }
+    match result {
+        Ok(()) => {
+            *page_serial = page_serial.wrapping_add(1);
+            viewer.serial = *page_serial;
+            viewer.result = Some(PageView::Failed(Some(410)));
+            viewer.timer = None;
+            Ok(true)
+        }
+        Err(err) => {
+            if viewer.serial != serial {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 impl BotsPane {
     pub(crate) fn viewing_pages(&self) -> bool {
         self.page_viewer.is_some()
     }
 
-    pub(super) fn open_pages(
+    #[cfg(all(feature = "test-support", unix))]
+    pub(crate) fn page_state(&self) -> Option<(u64, Option<&PageView>)> {
+        self.page_viewer
+            .as_ref()
+            .map(|viewer| (viewer.serial, viewer.result.as_ref()))
+    }
+
+    pub(crate) fn page_changed(
+        &mut self,
+        bot: &str,
+        page_id: &str,
+        revoked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_bot_id() != Some(bot) || self.active_room_id().is_some() {
+            return;
+        }
+        let Some(viewer) = self.page_viewer.as_mut() else {
+            return;
+        };
+        match viewer.page_id.as_deref() {
+            Some(open) if open != page_id => {}
+            Some(_) if revoked => {
+                self.page_serial = self.page_serial.wrapping_add(1);
+                viewer.serial = self.page_serial;
+                viewer.result = Some(PageView::Failed(Some(410)));
+                viewer.timer = None;
+                cx.notify();
+            }
+            _ => self.reload_open_page(cx),
+        }
+    }
+
+    pub(crate) fn reload_open_page(&mut self, cx: &mut Context<Self>) {
+        if self.active_room_id().is_some() || self.scope_is_unverified() || !self.connected {
+            return;
+        }
+        let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(load) = self.on_pages.clone() else {
+            return;
+        };
+        let Some(viewer) = self.page_viewer.as_mut() else {
+            return;
+        };
+        self.page_serial = self.page_serial.wrapping_add(1);
+        let serial = self.page_serial;
+        viewer.serial = serial;
+        let page_id = viewer.page_id.clone();
+        self.watch_page_expiry(serial, cx);
+        load(bot, page_id, serial);
+    }
+
+    pub(crate) fn open_pages(
         &mut self,
         page_id: Option<String>,
         window: &mut Window,
@@ -179,7 +276,14 @@ impl BotsPane {
         let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
             return;
         };
-        viewer.result = Some(result);
+        apply_page_result(viewer, result);
+        self.watch_page_expiry(serial, cx);
+    }
+
+    fn watch_page_expiry(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+            return;
+        };
         viewer.expire();
         if let Some(mut remaining) = viewer.remaining() {
             viewer.timer = Some(cx.spawn(async move |pane, cx| {
@@ -203,6 +307,8 @@ impl BotsPane {
                     }
                 }
             }));
+        } else {
+            viewer.timer = None;
         }
         cx.notify();
     }
@@ -215,28 +321,23 @@ impl BotsPane {
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_bot_id() != Some(bot) {
+        if self.selected_bot_id() != Some(bot) || self.active_room_id().is_some() {
             return;
         }
-        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+        let Some(viewer) = self.page_viewer.as_mut() else {
             return;
         };
-        if viewer.page_id.as_deref() != Some(page_id) {
-            return;
-        }
-        match result {
-            Ok(()) => {
-                viewer.result = Some(PageView::Expired);
-                viewer.timer = None;
-            }
+        match apply_page_revoked(viewer, &mut self.page_serial, page_id, serial, result) {
+            Ok(true) => cx.notify(),
+            Ok(false) => {}
             Err(err) => {
                 self.error_message = Some(format!("자료 철회 실패 · {err}"));
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
-    pub(super) fn revoke_active_page(&mut self, serial: u64, cx: &mut Context<Self>) {
+    pub(crate) fn revoke_active_page(&mut self, serial: u64, cx: &mut Context<Self>) {
         let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
             return;
         };
@@ -1305,5 +1406,154 @@ mod tests {
         assert_eq!(slides.active(0, &cards[0]), Some(1));
         slides.step(2, &cards, true);
         assert_eq!(slides.visible(2, &cards[2]), cards[2].rows);
+    }
+
+    fn sample_preview() -> PageView {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+        let port = listener.local_addr().expect("stub addr").port();
+        let body = serde_json::json!({
+            "page": {
+                "botId": "bot-1",
+                "pageId": "page-1",
+                "title": "제목",
+                "sourceKind": "page_blocks_v1",
+                "currentVersion": 1,
+                "revokedAt": null,
+                "expiresAt": null,
+                "compilerVersion": "v1"
+            },
+            "bundle": {
+                "pageId": "page-1",
+                "title": "제목",
+                "sourceKind": "page_blocks_v1",
+                "cspHeader": "default-src 'none'; sandbox",
+                "content": "본문",
+                "blocks": [],
+                "dataSnapshot": {}
+            }
+        })
+        .to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write response");
+        });
+        let client = desk_protocol::DeskClient::new(
+            desk_protocol::DeskConfig::new(format!("http://127.0.0.1:{port}"), "test-token")
+                .expect("config"),
+        )
+        .expect("client");
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let view = rt.block_on(client.read_bot_pages("bot-1", Some("page-1")));
+        handle.join().expect("join stub server");
+        assert!(matches!(view, PageView::Preview(_)), "{view:?}");
+        view
+    }
+
+    #[test]
+    fn revoke_success_closes_open_page_even_after_reload_bumps_serial() {
+        let mut page_serial = 2u64;
+        let mut viewer = Viewer {
+            serial: 2,
+            page_id: Some("page-1".to_owned()),
+            result: Some(sample_preview()),
+            timer: None,
+            slides: SlideSelection::default(),
+        };
+        assert_eq!(
+            apply_page_revoked(&mut viewer, &mut page_serial, "other-page", 1, Ok(())),
+            Ok(false)
+        );
+        assert!(matches!(viewer.result, Some(PageView::Preview(_))));
+        assert_eq!(
+            apply_page_revoked(
+                &mut viewer,
+                &mut page_serial,
+                "page-1",
+                1,
+                Err("stale failure".to_owned())
+            ),
+            Ok(false)
+        );
+        assert!(matches!(viewer.result, Some(PageView::Preview(_))));
+        assert_eq!(
+            apply_page_revoked(&mut viewer, &mut page_serial, "page-1", 1, Ok(())),
+            Ok(true)
+        );
+        assert_eq!(page_serial, 3);
+        assert_eq!(viewer.serial, 3);
+        assert!(matches!(viewer.result, Some(PageView::Failed(Some(410)))));
+        assert_eq!(
+            apply_page_revoked(
+                &mut viewer,
+                &mut page_serial,
+                "page-1",
+                3,
+                Err("current failure".to_owned())
+            ),
+            Err("current failure".to_owned())
+        );
+    }
+
+    #[test]
+    fn unreachable_reload_hides_unverified_preview_but_preserves_revoked_and_expired() {
+        let mut preview_viewer = Viewer {
+            serial: 1,
+            page_id: Some("page-1".to_owned()),
+            result: Some(sample_preview()),
+            timer: None,
+            slides: SlideSelection::default(),
+        };
+        assert!(apply_page_result(
+            &mut preview_viewer,
+            PageView::Failed(None)
+        ));
+        assert!(matches!(
+            preview_viewer.result,
+            Some(PageView::Failed(None))
+        ));
+
+        let mut preview_503 = Viewer {
+            serial: 1,
+            page_id: Some("page-1".to_owned()),
+            result: Some(sample_preview()),
+            timer: None,
+            slides: SlideSelection::default(),
+        };
+        assert!(apply_page_result(
+            &mut preview_503,
+            PageView::Failed(Some(503))
+        ));
+        assert!(matches!(
+            preview_503.result,
+            Some(PageView::Failed(Some(503)))
+        ));
+
+        for terminal in [PageView::Failed(Some(410)), PageView::Expired] {
+            for failure in [PageView::Failed(None), PageView::Failed(Some(502))] {
+                let expected_revoked = matches!(terminal, PageView::Failed(Some(410)));
+                let mut viewer = Viewer {
+                    serial: 1,
+                    page_id: Some("page-1".to_owned()),
+                    result: Some(terminal.clone()),
+                    timer: None,
+                    slides: SlideSelection::default(),
+                };
+                assert!(!apply_page_result(&mut viewer, failure));
+                if expected_revoked {
+                    assert!(matches!(viewer.result, Some(PageView::Failed(Some(410)))));
+                } else {
+                    assert!(matches!(viewer.result, Some(PageView::Expired)));
+                }
+            }
+        }
     }
 }
