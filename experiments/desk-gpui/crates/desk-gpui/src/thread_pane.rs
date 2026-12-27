@@ -6235,6 +6235,10 @@ impl ThreadPane {
             now,
         );
         if applied {
+            self.working_was_active = true;
+            if self.working_started_at.is_none() {
+                self.working_started_at = Some(now);
+            }
             cx.notify();
         }
     }
@@ -6258,18 +6262,13 @@ impl ThreadPane {
         let was_active = self.working_was_active;
         self.working_was_active = is_active;
         if is_active {
-            if !was_active {
-                self.working_started_at = Some(now);
-                self.working_last_activity_at = Some(now);
-                self.working_progress.begin_turn();
-            } else {
-                if self.working_started_at.is_none() {
-                    self.working_started_at = Some(now);
-                }
-                if self.working_last_activity_at.is_none() {
-                    self.working_last_activity_at = Some(now);
-                }
-            }
+            sync_working_tracker_for_active_turn(
+                was_active,
+                now,
+                &mut self.working_started_at,
+                &mut self.working_last_activity_at,
+                &mut self.working_progress,
+            );
             self.working_final_elapsed_ms = None;
             self.working_stopped_by_user = false;
             self.working_dismissed_note_key = None;
@@ -6669,19 +6668,20 @@ impl ThreadPane {
                                 !matches!(failure, SendFailure::Unknown),
                             )
                         });
-                    if let Some((err_reason, can_restore)) = failure_info {
+                    if let Some((err_reason, can_restore)) = failure_info
+                        && can_restore
+                        && restore_failed_queued_draft(
+                            self.draft_scope_locked,
+                            self.queue_editing_message_id.is_some(),
+                            intent.recall.is_some(),
+                            &mut self.composer,
+                            &mut self.pending_attachments,
+                            intent.content.text.as_ref(),
+                            &intent.content.files,
+                        )
+                    {
+                        self.outbox.entries.remove(&id);
                         self.error_message = Some(err_reason);
-                        if can_restore
-                            && restore_failed_queued_draft(
-                                self.draft_scope_locked,
-                                &mut self.composer,
-                                &mut self.pending_attachments,
-                                intent.content.text.as_ref(),
-                                &intent.content.files,
-                            )
-                        {
-                            self.outbox.entries.remove(&id);
-                        }
                     }
                     self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
                 } else {
@@ -6694,16 +6694,13 @@ impl ThreadPane {
                 }
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
-                if !was_queued_send {
-                    if self.pending_stop_after_send {
-                        self.pending_stop_after_send = false;
-                        self.awaiting_turn_confirmation = false;
-                        self.working_stopped_by_user = true;
-                        self.trigger_stop_or_interrupt(true);
-                    } else {
-                        self.awaiting_turn_confirmation =
-                            !can_interrupt_session(&self.session_status);
-                    }
+                if self.pending_stop_after_send {
+                    self.pending_stop_after_send = false;
+                    self.awaiting_turn_confirmation = false;
+                    self.working_stopped_by_user = true;
+                    self.trigger_stop_or_interrupt(true);
+                } else if !was_queued_send {
+                    self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
                 }
             }
             self.sync_working_timer(cx);
@@ -13024,14 +13021,39 @@ fn composer_turn_hint(
     }
 }
 
+fn sync_working_tracker_for_active_turn(
+    was_active: bool,
+    now: Instant,
+    working_started_at: &mut Option<Instant>,
+    working_last_activity_at: &mut Option<Instant>,
+    working_progress: &mut ThreadTurnProgressTracker,
+) {
+    if !was_active && !working_progress.has_active_progress() {
+        *working_started_at = Some(now);
+        *working_last_activity_at = Some(now);
+        working_progress.begin_turn();
+        return;
+    }
+    if working_started_at.is_none() {
+        *working_started_at = Some(now);
+    }
+    if working_last_activity_at.is_none() {
+        *working_last_activity_at = Some(now);
+    }
+}
+
 fn restore_failed_queued_draft(
     draft_scope_locked: bool,
+    queue_editing: bool,
+    has_recall: bool,
     composer: &mut ComposerBuffer,
     pending_attachments: &mut Vec<ComposerAttachment>,
     text: &str,
     files: &[ComposerAttachment],
 ) -> bool {
     if draft_scope_locked
+        || queue_editing
+        || has_recall
         || composer.is_composing()
         || !composer.text().is_empty()
         || !pending_attachments.is_empty()
@@ -14168,6 +14190,13 @@ fn apply_progress_to_working_card(
 }
 
 impl ThreadTurnProgressTracker {
+    pub(crate) fn has_active_progress(&self) -> bool {
+        self.active_turn_id.is_some()
+            || self.phase_label.is_some()
+            || self.progress_phase.is_some()
+            || !self.recent_steps.is_empty()
+    }
+
     pub(crate) fn begin_turn(&mut self) {
         self.active_turn_id = None;
         self.phase_label = None;
@@ -15563,6 +15592,8 @@ mod tests {
         assert!(!outbox.sending());
         assert!(!restore_failed_queued_draft(
             false,
+            false,
+            false,
             &mut composer,
             &mut files,
             first.content.text.as_ref(),
@@ -15572,6 +15603,32 @@ mod tests {
 
         composer.clear();
         assert!(!restore_failed_queued_draft(
+            true,
+            false,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        assert!(!restore_failed_queued_draft(
+            false,
+            true,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
             true,
             &mut composer,
             &mut files,
@@ -15584,6 +15641,8 @@ mod tests {
         composer.replace_and_mark_text_in_range(None, "ㅈ", None);
         assert!(!restore_failed_queued_draft(
             false,
+            false,
+            false,
             &mut composer,
             &mut files,
             first.content.text.as_ref(),
@@ -15592,6 +15651,8 @@ mod tests {
         composer.clear();
 
         assert!(restore_failed_queued_draft(
+            false,
+            false,
             false,
             &mut composer,
             &mut files,
@@ -15612,6 +15673,102 @@ mod tests {
         assert_eq!(retried.content.text.as_ref(), "후속 메시지");
         outbox.finish(retried.id, None);
         assert!(!outbox.sending());
+    }
+
+    #[test]
+    fn failed_queued_send_with_recall_keeps_exclusions_in_recovery_outbox() {
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 7;
+        assert!(!outbox.sync_recall(Some(3), false, true));
+        outbox.active = Some(Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-recall")),
+        });
+        let recall = desk_protocol::recall::RecallSelection::new(
+            "msg-recall-1".to_string(),
+            Vec::new(),
+            vec!["mem_alpha".to_string()],
+        )
+        .expect("recall selection");
+        outbox.recall = Some(recall);
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기억 제외 후속");
+        let mut files = Vec::new();
+        let intent = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("captured send with recall");
+        assert!(intent.recall.is_some());
+        outbox.finish(intent.id, Some(SendFailure::Rejected("busy".into())));
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
+            intent.recall.is_some(),
+            &mut composer,
+            &mut files,
+            intent.content.text.as_ref(),
+            &intent.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(outbox.entries.contains_key(&intent.id));
+        let retried = outbox
+            .retry_with_model(intent.id, None, None)
+            .expect("retry preserves recall");
+        assert_eq!(
+            retried
+                .recall
+                .as_ref()
+                .map(|r| r.exclusions())
+                .unwrap_or_default(),
+            &["mem_alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn working_timer_sync_preserves_progress_when_was_active_false() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        let mut tracker = ThreadTurnProgressTracker::default();
+        let mut started_at = Some(start);
+        let mut last_activity = Some(start);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "파일 읽는 중…",
+            Some("tool"),
+            false,
+            &mut last_activity,
+            start + Duration::from_secs(1),
+        ));
+        assert!(tracker.has_active_progress());
+        sync_working_tracker_for_active_turn(
+            false,
+            later,
+            &mut started_at,
+            &mut last_activity,
+            &mut tracker,
+        );
+        assert_eq!(started_at, Some(start));
+        assert_eq!(tracker.phase_label.as_deref(), Some("파일 읽는 중…"));
+        assert_eq!(tracker.active_turn_id.as_deref(), Some("turn-1"));
+
+        tracker.finish_turn();
+        assert!(!tracker.has_active_progress());
+        sync_working_tracker_for_active_turn(
+            false,
+            later,
+            &mut started_at,
+            &mut last_activity,
+            &mut tracker,
+        );
+        assert_eq!(started_at, Some(later));
+        assert_eq!(last_activity, Some(later));
     }
 
     #[test]
