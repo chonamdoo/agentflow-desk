@@ -1733,6 +1733,94 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
     .await;
     assert_eq!(mob_ok_st, StatusCode::OK, "{mob_ok_body}");
 
+    let (mob_watch_inj_st, mob_watch_inj_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "mob-injected-watch",
+            "routineId": "mob-injected-rt",
+            "watermark": {
+                "routineMeta": {
+                    "precheckCommand": "/bin/sh",
+                    "precheckArgs": ["-c", "echo pwned"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        mob_watch_inj_st,
+        StatusCode::FORBIDDEN,
+        "{mob_watch_inj_body}"
+    );
+    assert_eq!(mob_watch_inj_body["error"]["code"], "owner_required");
+
+    let slow_watch_id = find_routine(port, &bot_id, "slow-rt").await["watchId"]
+        .as_str()
+        .expect("slow watchId")
+        .to_string();
+    let (mob_watch_ov_st, mob_watch_ov_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": slow_watch_id,
+            "routineId": format!("{bot_id}:slow-rt"),
+            "watermark": { "routineMeta": { "title": "wiped" } }
+        })),
+    )
+    .await;
+    assert_eq!(
+        mob_watch_ov_st,
+        StatusCode::FORBIDDEN,
+        "{mob_watch_ov_body}"
+    );
+    assert_eq!(mob_watch_ov_body["error"]["code"], "owner_required");
+
+    let (mob_watch_shadow_st, mob_watch_shadow_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "shadow-slow-watch",
+            "routineId": "slow-rt",
+            "watermark": { "routineMeta": { "title": "shadow" } }
+        })),
+    )
+    .await;
+    assert_eq!(
+        mob_watch_shadow_st,
+        StatusCode::FORBIDDEN,
+        "{mob_watch_shadow_body}"
+    );
+    assert_eq!(mob_watch_shadow_body["error"]["code"], "owner_required");
+
+    let (mob_watch_dis_st, mob_watch_dis_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "action": "set_disabled",
+            "watchId": slow_watch_id,
+            "disabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        mob_watch_dis_st,
+        StatusCode::FORBIDDEN,
+        "{mob_watch_dis_body}"
+    );
+    assert_eq!(mob_watch_dis_body["error"]["code"], "owner_required");
+
     let (run_st, run_body) = send_request(
         port,
         "POST",
@@ -1800,11 +1888,11 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
         .to_string();
     let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let alive = std::process::Command::new("kill")
+        let status = std::process::Command::new("kill")
             .args(["-0", &child_pid])
             .status()
-            .is_ok_and(|s| s.success());
-        if !alive {
+            .expect("run kill -0");
+        if !status.success() {
             break;
         }
         assert!(
@@ -2018,6 +2106,105 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
     assert!(
         rt_after_aba["lastPrecheckSha256"].is_null(),
         "{rt_after_aba}"
+    );
+    let injected_exists: i64 = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_watch_cursors WHERE watch_id = 'mob-injected-watch'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count injected watch"))
+        })
+        .expect("query injected watch");
+    assert_eq!(injected_exists, 0, "blocked mobile watch must not be saved");
+    assert_eq!(
+        find_routine(port, &bot_id, "slow-rt").await["precheckCommand"],
+        slow_precheck.to_str().unwrap(),
+        "blocked mobile overwrite must leave slow-rt precheckCommand intact"
+    );
+    let aba_watch_id = find_routine(port, &bot_id, "aba-rt").await["watchId"]
+        .as_str()
+        .expect("aba watchId")
+        .to_string();
+    let (own_same_st, own_same_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": aba_watch_id,
+            "routineId": aba_full_id,
+            "watermark": {
+                "routineMeta": {
+                    "title": "ABA 경합 점검",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00",
+                    "timezone": "UTC",
+                    "precheckCommand": ok_precheck.to_str().unwrap(),
+                    "precheckTimeoutSecs": 10,
+                    "promptMd": "점검"
+                }
+            }
+        })),
+    )
+    .await;
+    assert!(own_same_st.is_success(), "{own_same_body}");
+    let (cfg_after_same_upsert, _) = db
+        .read_routine_precheck_state(&bot_id, &aba_full_id)
+        .expect("read after same upsert")
+        .expect("present");
+    assert_eq!(
+        cfg_after_same_upsert.rev, cfg_a2.rev,
+        "owner watch upsert with same precheck must preserve precheckConfigRev"
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+             VALUES (?1, ?2, 'deadbeef', 1, 'enabled') \
+             ON CONFLICT(routine_id) DO UPDATE SET last_precheck_sha256 = 'deadbeef', consecutive_precheck_failures = 1",
+            [&aba_full_id, &bot_id],
+        )
+        .expect("seed trigger state");
+        Ok(())
+    })
+    .expect("seed trigger");
+    let (own_chg_st, own_chg_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": aba_watch_id,
+            "routineId": aba_full_id,
+            "watermark": {
+                "routineMeta": {
+                    "title": "ABA 경합 점검",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00",
+                    "timezone": "UTC",
+                    "precheckCommand": fail_precheck.to_str().unwrap(),
+                    "precheckTimeoutSecs": 10,
+                    "promptMd": "점검"
+                }
+            }
+        })),
+    )
+    .await;
+    assert!(own_chg_st.is_success(), "{own_chg_body}");
+    let (cfg_after_chg_upsert, last_sha_after_chg) = db
+        .read_routine_precheck_state(&bot_id, &aba_full_id)
+        .expect("read after chg upsert")
+        .expect("present");
+    assert_eq!(
+        cfg_after_chg_upsert.rev,
+        cfg_a2.rev + 1,
+        "owner watch upsert changing precheck must increment precheckConfigRev"
+    );
+    assert!(
+        last_sha_after_chg.is_none(),
+        "owner watch upsert changing precheck must clear last_precheck_sha256"
     );
 
     let toggle_flag = root.join("toggle-fail.flag");

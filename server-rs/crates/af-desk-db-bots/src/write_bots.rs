@@ -7075,7 +7075,21 @@ impl BotsDb<'_> {
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
+        self.upsert_bot_watch_cursor_with_owner(body, true)
+    }
+
+    pub fn upsert_bot_watch_cursor_with_owner(
+        &self,
+        body: &Value,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
         let now = now_millis();
+        if !is_owner && watch_body_has_precheck_keys(body) {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the owner can configure routine precheck commands.".to_string(),
+            });
+        }
         if body.get("action").and_then(Value::as_str) == Some("set_disabled") {
             let watch_id = body
                 .get("watchId")
@@ -7109,6 +7123,13 @@ impl BotsDb<'_> {
                             message: format!("Watch cursor {watch_id} not found"),
                         });
                     };
+                    if !is_owner && routine_wm_has_precheck(&wm_raw) {
+                        return Err(DbError::Forbidden {
+                            code: "owner_required",
+                            message: "Only the owner can modify a routine with precheck configured."
+                                .to_string(),
+                        });
+                    }
                     tx.execute(
                         "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
                         params![watch_id, i64::from(disabled), now],
@@ -7197,11 +7218,16 @@ impl BotsDb<'_> {
             .get("lastDigestSha256")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let watermark = body
+        let mut watermark = body
             .get("watermark")
             .cloned()
             .unwrap_or_else(|| spec.clone());
-        let watermark_json = serde_json::to_string(&watermark)?;
+        let next_precheck = watermark
+            .get("routineMeta")
+            .and_then(Value::as_object)
+            .map(validate_routine_precheck_meta)
+            .transpose()?
+            .flatten();
         let consecutive_errors = body
             .get("consecutiveErrors")
             .and_then(Value::as_i64)
@@ -7214,6 +7240,55 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let existing_by_watch: Option<String> = tx
+                    .query_row(
+                        "SELECT watermark_json FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                        [&watch_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let existing_by_routine: Option<String> = tx
+                    .query_row(
+                        "SELECT watermark_json FROM bot_watch_cursors \
+                         WHERE bot_id = ?1 AND routine_id IN (?2, ?3) LIMIT 1",
+                        params![bid, routine_id, format!("{bid}:{routine_id}")],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let existing_wm_raw = existing_by_watch.as_deref().or(existing_by_routine.as_deref());
+                if !is_owner && existing_wm_raw.is_some_and(routine_wm_has_precheck) {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the owner can modify a routine with precheck configured."
+                            .to_string(),
+                    });
+                }
+                let mut precheck_changed = false;
+                if let Some(prev_raw) = existing_wm_raw {
+                    let prev_wm: Value =
+                        serde_json::from_str(prev_raw).unwrap_or_else(|_| json!({}));
+                    let prev_rev = prev_wm
+                        .get("precheckConfigRev")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let prev_precheck = prev_wm
+                        .get("routineMeta")
+                        .and_then(Value::as_object)
+                        .and_then(|m| validate_routine_precheck_meta(m).ok().flatten());
+                    precheck_changed =
+                        !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref());
+                    let next_rev = if precheck_changed {
+                        prev_rev.saturating_add(1)
+                    } else {
+                        prev_rev
+                    };
+                    if (next_rev > 0 || prev_wm.get("precheckConfigRev").is_some())
+                        && let Some(wm_obj) = watermark.as_object_mut()
+                    {
+                        wm_obj.insert("precheckConfigRev".to_string(), json!(next_rev));
+                    }
+                }
+                let watermark_json = serde_json::to_string(&watermark)?;
                 tx.execute(
                     "INSERT INTO bot_watch_cursors \
                      (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
@@ -7237,6 +7312,20 @@ impl BotsDb<'_> {
                         now
                     ],
                 )?;
+                if precheck_changed {
+                    let next_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, NULL, 0, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             last_precheck_sha256 = NULL, \
+                             consecutive_precheck_failures = 0, \
+                             state = excluded.state",
+                        params![routine_id, bid, next_state],
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -11070,6 +11159,31 @@ fn precheck_specs_eq(a: Option<&RoutinePrecheckConfig>, b: Option<&RoutinePreche
 pub fn routine_body_has_precheck_keys(body: &Value) -> bool {
     body.as_object()
         .is_some_and(|obj| obj.keys().any(|k| k.starts_with("precheck")))
+}
+
+pub fn watch_body_has_precheck_keys(body: &Value) -> bool {
+    match body {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.starts_with("precheck") || watch_body_has_precheck_keys(v)),
+        Value::Array(items) => items.iter().any(watch_body_has_precheck_keys),
+        _ => false,
+    }
+}
+
+fn routine_wm_has_precheck(wm_raw: &str) -> bool {
+    let Ok(wm) = serde_json::from_str::<Value>(wm_raw) else {
+        return false;
+    };
+    let has_meta_precheck = wm
+        .get("routineMeta")
+        .and_then(Value::as_object)
+        .is_some_and(|meta| meta.keys().any(|k| k.starts_with("precheck")));
+    let has_rev = wm
+        .get("precheckConfigRev")
+        .and_then(Value::as_i64)
+        .is_some_and(|rev| rev > 0);
+    has_meta_precheck || has_rev
 }
 
 fn routine_meta_matches_precheck_config(wm: &Value, expected: &RoutinePrecheckConfig) -> bool {

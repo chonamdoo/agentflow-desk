@@ -623,6 +623,15 @@ impl DeskDb {
         self.bots().upsert_bot_watch_cursor(body)
     }
 
+    pub fn upsert_bot_watch_cursor_with_owner(
+        &self,
+        body: &Value,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .upsert_bot_watch_cursor_with_owner(body, is_owner)
+    }
+
     pub fn delete_bot_channel_binding(
         &self,
         bot_id: &str,

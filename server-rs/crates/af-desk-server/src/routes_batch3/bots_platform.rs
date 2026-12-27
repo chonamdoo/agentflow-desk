@@ -5132,8 +5132,21 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
+            if !is_owner && af_desk_db::write_bots::watch_body_has_precheck_keys(&body) {
+                return Some(crate::http_primitives::with_no_store(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the owner can configure routine precheck commands.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
             let is_toggle = body.get("action").and_then(Value::as_str) == Some("set_disabled");
-            let res = run_db(ctx.db, move |db| db.upsert_bot_watch_cursor(&body)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.upsert_bot_watch_cursor_with_owner(&body, is_owner)
+            })
+            .await;
             return Some(match res {
                 Ok(v) => {
                     let status = if is_toggle {
