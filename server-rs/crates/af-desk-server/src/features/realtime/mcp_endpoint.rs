@@ -1873,6 +1873,7 @@ async fn handle_tool_call(
                 let tool_result = crate::secret_requests::execute_materialize_secret_ref_mcp_tool(
                     ctx.db,
                     vault.as_ref(),
+                    &ctx.batch3.env,
                     data_dir,
                     session_id,
                     &args,

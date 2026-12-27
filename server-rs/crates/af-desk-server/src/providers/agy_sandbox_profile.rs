@@ -948,6 +948,10 @@ fn is_scoped_attachment_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
     }
 }
 
+fn is_scoped_secret_request_files_dir_ci(candidate: &Path, desk_dir: &Path) -> bool {
+    path_starts_with_ci(candidate, &desk_dir.join("secret-request-files"))
+}
+
 fn is_allowed_desk_readable_dir_ci(
     candidate: &Path,
     desk_dir: &Path,
@@ -956,7 +960,9 @@ fn is_allowed_desk_readable_dir_ci(
     let in_staged_skills = staged_skills_dir_name
         .filter(|name| !name.is_empty())
         .is_some_and(|name| path_starts_with_ci(candidate, &desk_dir.join(name)));
-    in_staged_skills || is_scoped_attachment_leaf_ci(candidate, desk_dir)
+    in_staged_skills
+        || is_scoped_attachment_leaf_ci(candidate, desk_dir)
+        || is_scoped_secret_request_files_dir_ci(candidate, desk_dir)
 }
 
 fn is_allowlisted_workspace_under_desk_dir_ci(candidate: &Path, desk_dir: &Path) -> bool {

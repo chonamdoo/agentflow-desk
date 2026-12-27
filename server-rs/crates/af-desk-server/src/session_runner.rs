@@ -11744,6 +11744,16 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_sr) = session_secret_request_mcp {
                         active_sr.close().await;
                     }
+                    let _ = state
+                        .secret_requests
+                        .cancel_pending_for_turn(
+                            &db,
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "agent_stopped",
+                        )
+                        .await;
                     return;
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
@@ -11756,6 +11766,16 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_sr) = session_secret_request_mcp {
                         active_sr.close().await;
                     }
+                    let _ = state
+                        .secret_requests
+                        .cancel_pending_for_turn(
+                            &db,
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "agent_stopped",
+                        )
+                        .await;
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
                     if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -11901,6 +11921,10 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_sr) = session_secret_request_mcp {
                     active_sr.close().await;
                 }
+                let _ = state
+                    .secret_requests
+                    .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                    .await;
                 let should_drain = {
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -11949,6 +11973,10 @@ pub fn spawn_session_turn_with_provenance(
             if let Some(active_sr) = session_secret_request_mcp {
                 active_sr.close().await;
             }
+            let _ = state
+                .secret_requests
+                .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                .await;
             turn_results.finish().await;
             drop(_write_lease);
             return;
@@ -12621,6 +12649,13 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         let Some(mut outcome) = maybe_outcome else {
+            if let Some(active_sr) = session_secret_request_mcp {
+                active_sr.close().await;
+            }
+            let _ = state
+                .secret_requests
+                .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                .await;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             drop(slot_guard);

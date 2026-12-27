@@ -1239,6 +1239,13 @@ async fn dispatch_session_turn_action_locked_inner(
     };
     let mut stopped_a_turn =
         is_control && !compact_already_pending && cancel_active_turn(env.state, &sid);
+    if matches!(action.as_str(), "stop" | "interrupt") {
+        let _ = env
+            .state
+            .secret_requests
+            .cancel_pending_for_session(env.db, env.realtime, &sid, "agent_stopped")
+            .await;
+    }
     if !is_control {
         crate::session_cli_process::refresh_unverified_for_session(env.db, &sid).await;
     }

@@ -490,14 +490,14 @@ pub fn is_valid_secret_ref_handle(handle: &str) -> bool {
     hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub fn resolve_secret_ref(
+pub fn resolve_secret_ref_with_meta(
     db: &DeskDb,
     vault: &ServerVault,
     handle: &str,
     session_id: &str,
     project_id: Option<&str>,
     now_ms: u64,
-) -> Result<Option<Zeroizing<String>>, SecretRequestHttpError> {
+) -> Result<Option<(SecretRefRecord, Zeroizing<String>)>, SecretRequestHttpError> {
     if !is_valid_secret_ref_handle(handle) {
         return Ok(None);
     }
@@ -515,7 +515,7 @@ pub fn resolve_secret_ref(
     else {
         return Ok(None);
     };
-    vault
+    let secret = vault
         .consume_secret_request(
             &ref_rec.vault_key,
             &ref_rec.session_id,
@@ -529,7 +529,20 @@ pub fn resolve_secret_ref(
                 "store_failed",
                 format!("failed to decrypt secret reference: {err}"),
             )
-        })
+        })?;
+    Ok(secret.map(|v| (ref_rec, v)))
+}
+
+pub fn resolve_secret_ref(
+    db: &DeskDb,
+    vault: &ServerVault,
+    handle: &str,
+    session_id: &str,
+    project_id: Option<&str>,
+    now_ms: u64,
+) -> Result<Option<Zeroizing<String>>, SecretRequestHttpError> {
+    resolve_secret_ref_with_meta(db, vault, handle, session_id, project_id, now_ms)
+        .map(|opt| opt.map(|(_, value)| value))
 }
 
 fn ensure_secret_files_dir(data_dir: &Path) -> Result<PathBuf, SecretRequestHttpError> {
@@ -650,6 +663,23 @@ pub fn cleanup_session_secret_request_files(db: &DeskDb, session_id: &str) -> us
     let count = handles.len();
     let _ = db.clear_secret_ref_files(&handles);
     count
+}
+
+pub fn cleanup_collected_secret_request_artifacts(
+    vault: Option<&ServerVault>,
+    file_paths: &[String],
+    vault_keys: &[String],
+) -> usize {
+    for path in file_paths {
+        remove_file_if_regular(Path::new(path));
+    }
+    if let Some(vault) = vault {
+        let now_ms = now_ms_u64();
+        for key in vault_keys {
+            let _ = vault.delete_secret_request(key, now_ms);
+        }
+    }
+    file_paths.len()
 }
 
 pub fn cleanup_session_secret_requests(
@@ -1035,8 +1065,10 @@ async fn load_saved_refs_json(db: &Arc<DeskDb>, session_id: &str, request_id: &s
     refs_to_json(deliveries)
 }
 
-pub fn request_secret_tool_descriptor() -> Value {
-    let description = if crate::mcp_schema_compat::is_class_b_off() {
+pub const SECRET_REQUEST_CLASS_B_UNSHIP_TRIGGER: &str = "Remove autonomous request_secret description guidance once providers natively emit host-trusted secret_request calls without prompt hints.";
+
+pub fn request_secret_tool_descriptor_with_class_b(class_b_off: bool) -> Value {
+    let description = if class_b_off {
         "Request a secret value from the owner via an encrypted host-trusted card."
     } else {
         "Ask the owner for an API key, token, or credential through a host-trusted encrypted card. Never ask the user to paste secrets into plain chat text. Returns opaque secret-ref handles or 0600 temp file paths."
@@ -1131,6 +1163,10 @@ pub fn request_secret_tool_descriptor() -> Value {
     })
 }
 
+pub fn request_secret_tool_descriptor() -> Value {
+    request_secret_tool_descriptor_with_class_b(crate::mcp_schema_compat::is_class_b_off())
+}
+
 pub fn materialize_secret_ref_tool_descriptor() -> Value {
     json!({
         "name": MCP_TOOL_MATERIALIZE_SECRET_REF,
@@ -1166,6 +1202,7 @@ pub fn materialize_secret_ref_tool_descriptor() -> Value {
 pub async fn execute_materialize_secret_ref_mcp_tool(
     db: &Arc<DeskDb>,
     vault: Option<&Arc<ServerVault>>,
+    env: &Arc<ExecEnvState>,
     data_dir: &Path,
     session_id: &str,
     args: &Value,
@@ -1228,18 +1265,33 @@ pub async fn execute_materialize_secret_ref_mcp_tool(
     let sid_consume = session_id.to_string();
     let vault_consume = Arc::clone(vault);
     let consumed = run_db(db, move |d| {
-        Ok(resolve_secret_ref(
+        let resolved = resolve_secret_ref_with_meta(
             d,
             &vault_consume,
             &handle_owned,
             &sid_consume,
             project_id.as_deref(),
             now_u64,
-        ))
+        );
+        let Ok(Some((ref_rec, value))) = resolved else {
+            return Ok(resolved.map(|opt| opt.map(|(_, v)| (v, false))));
+        };
+        let should_redact = d
+            .get_secret_request(&ref_rec.session_id, &ref_rec.request_id)
+            .ok()
+            .flatten()
+            .is_none_or(|parent| {
+                parent
+                    .fields
+                    .iter()
+                    .find(|f| f.name == ref_rec.field_name)
+                    .is_none_or(|f| f.secret)
+            });
+        Ok(Ok(Some((value, should_redact))))
     })
     .await;
-    let secret_val = match consumed {
-        Ok(Ok(Some(v))) => v,
+    let (secret_val, should_redact) = match consumed {
+        Ok(Ok(Some(pair))) => pair,
         Ok(Ok(None)) => {
             return err_tool_call_result(
                 SECRET_REQUEST_SCHEMA_ID,
@@ -1258,6 +1310,9 @@ pub async fn execute_materialize_secret_ref_mcp_tool(
             );
         }
     };
+    if should_redact {
+        env.register_runtime_secret(secret_val.as_str());
+    }
     let file_path = match write_secret_file_atomic_0600(data_dir, handle, secret_val.as_str()) {
         Ok(p) => p,
         Err(err) => {
@@ -1633,24 +1688,34 @@ pub async fn execute_request_secret_mcp_tool(
                         "refs": [],
                     }),
                 ),
-                Ok(SecretRequestTransitionOutcome::AgentStopped(rec)) => ok_tool_call_result(
-                    SECRET_REQUEST_SCHEMA_ID,
-                    json!({
-                        "requestId": rec.request_id,
-                        "status": SECRET_REQUEST_STATUS_CANCELLED,
-                        "delivery": rec.delivery,
-                        "refs": [],
-                    }),
-                ),
-                _ => ok_tool_call_result(
-                    SECRET_REQUEST_SCHEMA_ID,
-                    json!({
-                        "requestId": record.request_id,
-                        "status": SECRET_REQUEST_STATUS_TIMED_OUT,
-                        "delivery": record.delivery,
-                        "refs": [],
-                    }),
-                ),
+                Ok(SecretRequestTransitionOutcome::AgentStopped(rec)) => {
+                    params
+                        .broker
+                        .notify_waiter(&rec.request_id, SecretRequestWaitOutcome::Cancelled);
+                    ok_tool_call_result(
+                        SECRET_REQUEST_SCHEMA_ID,
+                        json!({
+                            "requestId": rec.request_id,
+                            "status": SECRET_REQUEST_STATUS_CANCELLED,
+                            "delivery": rec.delivery,
+                            "refs": [],
+                        }),
+                    )
+                }
+                _ => {
+                    params
+                        .broker
+                        .notify_waiter(&record.request_id, SecretRequestWaitOutcome::TimedOut);
+                    ok_tool_call_result(
+                        SECRET_REQUEST_SCHEMA_ID,
+                        json!({
+                            "requestId": record.request_id,
+                            "status": SECRET_REQUEST_STATUS_TIMED_OUT,
+                            "delivery": record.delivery,
+                            "refs": [],
+                        }),
+                    )
+                }
             }
         }
     }

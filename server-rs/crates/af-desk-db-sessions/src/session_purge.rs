@@ -87,6 +87,8 @@ pub struct DeletedSession {
     pub project_path: Option<String>,
     pub checkpoint_refs: Vec<String>,
     pub has_shared_ref_component: bool,
+    pub secret_request_file_paths: Vec<String>,
+    pub secret_request_vault_keys: Vec<String>,
 }
 
 pub fn legacy_ref_component(session_id: &str) -> String {
@@ -193,6 +195,22 @@ impl SessionsDb<'_> {
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![session_id, now],
                 )?;
+                let secret_request_file_paths = {
+                    let mut sr_file_stmt = tx.prepare(
+                        "SELECT file_path FROM session_secret_refs
+                         WHERE session_id = ?1 AND file_path IS NOT NULL AND TRIM(file_path) <> ''",
+                    )?;
+                    let rows = sr_file_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let secret_request_vault_keys = {
+                    let mut sr_key_stmt = tx.prepare(
+                        "SELECT vault_key FROM session_secret_refs
+                         WHERE session_id = ?1 AND consumed_at IS NULL AND TRIM(vault_key) <> ''",
+                    )?;
+                    let rows = sr_key_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
                 hide_deleted_session_on_conn(tx, session_id, now)?;
                 append_event_on_conn(
                     tx,
@@ -208,6 +226,8 @@ impl SessionsDb<'_> {
                     project_path,
                     checkpoint_refs,
                     has_shared_ref_component,
+                    secret_request_file_paths,
+                    secret_request_vault_keys,
                 })
             })
         })
