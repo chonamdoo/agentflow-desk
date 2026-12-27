@@ -1798,10 +1798,15 @@ impl FactorySupervisor {
                     });
                 if merged {
                     let Some(sha) = pr_snap.and_then(|snap| snap.merge_sha.clone()) else {
-                        record_error(
-                            &mut last_gh_error,
-                            format!("merge commit for PR #{} is not available yet", pr.number),
-                        );
+                        let message = if repo.is_none() {
+                            format!(
+                                "cannot read merge commit for PR #{}: project remote repository is unknown",
+                                pr.number
+                            )
+                        } else {
+                            format!("merge commit for PR #{} is not available yet", pr.number)
+                        };
+                        record_error(&mut last_gh_error, message);
                         awaiting_merge_commit.insert(row.id.clone());
                         continue;
                     };

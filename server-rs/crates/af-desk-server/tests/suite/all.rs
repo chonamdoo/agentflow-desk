@@ -157,8 +157,6 @@ mod oncall_repro_e2e;
 mod pinned_af_capability_contract;
 #[path = "../pm_session_perf_and_display.rs"]
 mod pm_session_perf_and_display;
-#[path = "../suite/pr_feedback_fix_turn_e2e.rs"]
-mod pr_feedback_fix_turn_e2e;
 #[path = "../proc_profiles_hardening.rs"]
 mod proc_profiles_hardening;
 #[path = "../progress_heartbeats_e2e.rs"]

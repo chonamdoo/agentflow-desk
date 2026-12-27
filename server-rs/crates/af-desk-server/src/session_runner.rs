@@ -12136,6 +12136,8 @@ pub fn spawn_session_turn_with_provenance(
             }
             Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
+        turn_results.finish().await;
+        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -12178,8 +12180,6 @@ pub fn spawn_session_turn_with_provenance(
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
             drop(_session_guard);
-            turn_results.finish().await;
-            drop(_write_lease);
             return;
         }
         match outcome {
@@ -12826,8 +12826,6 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         drop(_session_guard);
-        turn_results.finish().await;
-        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _drain_guard = session_lock.lock().await;
         if !has_active_turn(&state, &session.id) {

@@ -1300,7 +1300,7 @@ async fn pr_feedback_fix_turn_class_b_off_fails_closed() {
         let out = std::process::Command::new(exe)
             .args([
                 "--exact",
-                "pr_feedback_fix_turn_e2e::pr_feedback_fix_turn_class_b_off_fails_closed",
+                "pr_feedback_fix_turn_class_b_off_fails_closed",
                 "--nocapture",
             ])
             .env("AFDESK_B_OFF", "1")

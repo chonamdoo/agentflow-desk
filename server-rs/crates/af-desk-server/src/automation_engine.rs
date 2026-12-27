@@ -3941,16 +3941,36 @@ pub async fn run_automation_scheduler_tick(
                 legacy_slot_key.clone(),
                 scope_pid.clone(),
             );
+            enum SkipNextCheck {
+                Stopped,
+                AlreadyHandled,
+                Proceed(Option<String>, Option<Box<AutomationRunRecord>>),
+            }
             let state = Arc::clone(&runtime.state);
-            let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
+            let data_dir_c = runtime.data_dir.clone();
+            let check = run_db_err(&runtime.db, move |db| {
+                let _admission = lock_admission(db, &state)?;
                 let snap = db.load_automation_schedule_snapshot()?;
                 let eff = resolve_project_schedule_state(&auto_c, scope_c.as_deref(), &snap);
-                if !eff.enabled {
-                    return Ok(None);
+                let fresh_settings = af_desk_db::read_settings_json(&data_dir_c);
+                let fresh_global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&fresh_settings);
+                let project_paused = !eff.project_enabled || eff.project_schedule_paused;
+                let stopped = crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    state.current_host_mode(),
+                    fresh_global_paused || eff.global_paused,
+                    project_paused,
+                )
+                .is_err();
+                if stopped {
+                    return Ok(SkipNextCheck::Stopped);
                 }
-                let _admission = lock_admission(db, &state)?;
+                if !eff.enabled {
+                    return Ok(SkipNextCheck::AlreadyHandled);
+                }
                 if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 if sk_c != legacy_sk_c
                     && db.has_automation_run_for_work_key_and_project(
@@ -3959,18 +3979,19 @@ pub async fn run_automation_scheduler_tick(
                         scope_c.as_deref(),
                     )?
                 {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 let skipped =
                     db.consume_automation_skip_next(&auto_c, scope_c.as_deref(), &sk_c)?;
-                Ok(Some((scope_c, skipped)))
+                Ok(SkipNextCheck::Proceed(scope_c, skipped.map(Box::new)))
             })
-            .await
-            else {
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
+            .await;
+            let (eff_pid, skipped) = match check {
+                Ok(SkipNextCheck::Stopped) => continue,
+                Ok(SkipNextCheck::Proceed(eff_pid, skipped)) => (eff_pid, skipped.map(|r| *r)),
+                Ok(SkipNextCheck::AlreadyHandled) | Err(_) => {
+                    let _ = runtime.db.load_or_advance_automation_cursor(
+                        &AdvanceAutomationCursorRequest {
                             automation_id: &auto.id,
                             project_scope_key: scope_key,
                             schedule_version: &sched_ver,
@@ -3979,8 +4000,10 @@ pub async fn run_automation_scheduler_tick(
                             catch_up_missed: guards_cfg.catch_up_missed,
                             claim_slot_ms: Some(latest_due),
                             clear_pending: true,
-                        });
-                continue;
+                        },
+                    );
+                    continue;
+                }
             };
             if let Some(skipped) = skipped {
                 let _ =

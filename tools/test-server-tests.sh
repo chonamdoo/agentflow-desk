@@ -2505,6 +2505,7 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   rm -rf "$FAKE_CRATE"
   mkdir -p "$FAKE_CRATE"
   cp -R "$real/Cargo.toml" "$real/tests" "$FAKE_CRATE/"
+  provider_registry_fixtures
   bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
   drop_tests '^af-desk-server test '
   names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {
