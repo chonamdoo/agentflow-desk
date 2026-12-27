@@ -9470,6 +9470,8 @@ impl DeskApp {
             });
             self.schedule_pane
                 .update(cx, |pane, cx| pane.reset_connection(cx));
+            self.factory_incidents_pane
+                .update(cx, |pane, cx| pane.reset_connection(cx));
             self.show_global_search_modal = false;
             self.pending_global_search_focus = false;
             self.search_return_focus = None;
@@ -9569,6 +9571,10 @@ impl DeskApp {
                 let pname = self.active_project().map(|p| p.name.clone());
                 self.automations_pane.update(cx, |pane, cx| {
                     pane.set_context(ready_client.clone(), pid, pname, cx);
+                });
+                let factory_open = self.center_mode == CenterMode::FactoryIncidents;
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_client(ready_client.clone(), factory_open, cx);
                 });
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client.clone(), cx);
@@ -9675,6 +9681,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(err);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.factory_incidents_pane
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 self.qa_pane.update(cx, |pane, cx| {
@@ -9696,6 +9704,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.factory_incidents_pane
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 self.automations_pane
@@ -9731,6 +9741,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.factory_incidents_pane
+                    .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 let remote_port =
@@ -9774,6 +9786,10 @@ impl DeskApp {
                         pane.set_context(ready_client.clone(), pid, pname, cx);
                     });
                 }
+                let factory_open = self.center_mode == CenterMode::FactoryIncidents;
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_client(ready_client.clone(), factory_open, cx);
+                });
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client, cx);
                 });
@@ -10172,6 +10188,8 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -10413,6 +10431,17 @@ impl DeskApp {
                 }
                 self.refresh_health_studio_if_open(cx);
                 cx.notify();
+            }
+            BackendMsg::FactoryChanged(project_id) => {
+                if self.center_mode == CenterMode::FactoryIncidents {
+                    self.factory_incidents_pane.update(cx, |pane, cx| {
+                        pane.reload_for_change(&project_id, cx);
+                    });
+                }
+            }
+            BackendMsg::FactoryStopChanged => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
             }
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {

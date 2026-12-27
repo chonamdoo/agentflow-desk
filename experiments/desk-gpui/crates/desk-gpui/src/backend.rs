@@ -914,6 +914,8 @@ pub enum BackendMsg {
         tone_file: Option<BotToneFile>,
     },
     AutomationsChanged,
+    FactoryChanged(String),
+    FactoryStopChanged,
     ConnectorsChanged,
     WorkflowChanged {
         bot_id: Option<String>,
@@ -1413,6 +1415,8 @@ impl BackendMsg {
                 | Self::BotSendReadOnly
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
+                | Self::FactoryChanged(_)
+                | Self::FactoryStopChanged
         )
     }
 
@@ -13192,6 +13196,14 @@ pub fn map_realtime_notice_to_backend_msg(
             Some(BackendMsg::BotApprovalsChanged { bot_id })
         }
         RealtimeNotice::AutomationsUpdated { .. } => Some(BackendMsg::AutomationsChanged),
+        RealtimeNotice::FactoryChanged { project_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::FactoryChanged(project_id)),
+        }),
+        RealtimeNotice::FactoryStopChanged => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::FactoryStopChanged),
+        }),
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })
@@ -17839,6 +17851,32 @@ Idle: 2
     }
 
     #[test]
+    fn factory_notices_map_scoped_and_drop_on_replaced_connection() {
+        let changed = map_realtime_notice_to_backend_msg(
+            RealtimeNotice::FactoryChanged {
+                project_id: "alpha".to_string(),
+            },
+            7,
+        )
+        .expect("factory changed message");
+        assert!(matches!(
+            &changed,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(msg.as_ref(), BackendMsg::FactoryChanged(pid) if pid == "alpha")
+        ));
+        assert!(changed.for_connection(8).is_none());
+
+        let stop = map_realtime_notice_to_backend_msg(RealtimeNotice::FactoryStopChanged, 7)
+            .expect("factory stop changed message");
+        assert!(matches!(
+            &stop,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(msg.as_ref(), BackendMsg::FactoryStopChanged)
+        ));
+        assert!(stop.for_connection(8).is_none());
+    }
+
+    #[test]
     fn preset_bot_matching_by_display_name_is_idempotent_and_builds_valid_requests() {
         let existing = vec![
             BotSummary {
@@ -19612,6 +19650,8 @@ Idle: 2
             BackendMsg::BotSendReadOnly,
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
+            BackendMsg::FactoryChanged("project-1".to_string()),
+            BackendMsg::FactoryStopChanged,
         ]
     }
 
