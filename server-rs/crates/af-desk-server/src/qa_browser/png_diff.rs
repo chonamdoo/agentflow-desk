@@ -51,7 +51,13 @@ pub(crate) fn compare_pngs(
     }
     let total_pixels = u64::from(base.width).saturating_mul(u64::from(base.height));
     let mut changed_pixels = 0u64;
-    for (b_px, c_px) in base.rgba.chunks_exact(4).zip(curr.rgba.chunks_exact(4)) {
+    for (b_px, c_px) in base
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(curr.rgba.as_chunks::<4>().0)
+    {
         let dr = b_px[0].abs_diff(c_px[0]);
         let dg = b_px[1].abs_diff(c_px[1]);
         let db = b_px[2].abs_diff(c_px[2]);
@@ -142,7 +148,12 @@ pub fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
                 if !data.len().is_multiple_of(3) {
                     return Err(QaError::browser("Invalid PNG palette chunk"));
                 }
-                palette = data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                palette = data
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
             }
             b"IDAT" => {
                 if idat.len().saturating_add(data.len()) > MAX_INFLATE_BYTES {
@@ -271,7 +282,7 @@ fn expand_row_to_rgba(
             }
         }
         2 => {
-            for px in row.chunks_exact(3) {
+            for px in row.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -284,7 +295,7 @@ fn expand_row_to_rgba(
             }
         }
         4 => {
-            for px in row.chunks_exact(2) {
+            for px in row.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }

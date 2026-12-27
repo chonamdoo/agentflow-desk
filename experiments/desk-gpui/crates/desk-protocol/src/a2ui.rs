@@ -555,15 +555,14 @@ fn normalize_component_node(raw: &Value) -> Option<A2UiComponentNode> {
             let (name, nested) = comp_map.iter().next()?;
             let nested_map = nested.as_object()?.clone();
             (name.trim().to_string(), nested_map)
-        } else if let Some(comp_name) = obj.get("type").and_then(Value::as_str) {
+        } else {
+            let comp_name = obj.get("type").and_then(Value::as_str)?;
             let mut p = obj.clone();
             p.remove("id");
             p.remove("type");
             p.remove("child");
             p.remove("children");
             (comp_name.trim().to_string(), p)
-        } else {
-            return None;
         };
 
     if component.is_empty() {

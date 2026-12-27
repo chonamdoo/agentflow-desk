@@ -628,14 +628,13 @@ pub fn extract_write_scope_patterns(scope_json: &str) -> Option<Vec<String>> {
                 patterns.push(s.to_string());
             }
         }
-    } else if let Some(prefix) = obj.get("prefix").and_then(serde_json::Value::as_str) {
+    } else {
+        let prefix = obj.get("prefix").and_then(serde_json::Value::as_str)?;
         let clean_prefix = prefix.trim_end_matches('/');
         if clean_prefix.is_empty() {
             return None;
         }
         patterns.push(format!("{clean_prefix}/**"));
-    } else {
-        return None;
     }
     if patterns.is_empty() {
         None
@@ -665,7 +664,8 @@ pub fn extract_computer_app_bundle_ids(scope_json: &str) -> Option<Vec<String>> 
                 return None;
             }
             ids.push("*".to_string());
-        } else if let Some(bundle_ids) = bundle_ids_val.as_array() {
+        } else {
+            let bundle_ids = bundle_ids_val.as_array()?;
             for entry in bundle_ids {
                 let s = entry.as_str()?;
                 if s != "*" && !is_valid_bundle_id(s) {
@@ -673,16 +673,13 @@ pub fn extract_computer_app_bundle_ids(scope_json: &str) -> Option<Vec<String>> 
                 }
                 ids.push(s.to_string());
             }
-        } else {
-            return None;
         }
-    } else if let Some(bundle_id) = obj.get("bundleId").and_then(serde_json::Value::as_str) {
+    } else {
+        let bundle_id = obj.get("bundleId").and_then(serde_json::Value::as_str)?;
         if bundle_id != "*" && !is_valid_bundle_id(bundle_id) {
             return None;
         }
         ids.push(bundle_id.to_string());
-    } else {
-        return None;
     }
     Some(ids)
 }

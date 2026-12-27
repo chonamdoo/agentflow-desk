@@ -90,7 +90,7 @@ fn live_surface_error_response(
 async fn check_session_accessible(
     session_id: &str,
     ctx: &Batch3Context<'_>,
-) -> Result<bool, Response<Full<Bytes>>> {
+) -> Result<bool, Box<Response<Full<Bytes>>>> {
     let scope = request_read_scope(ctx);
     let sid = session_id.to_string();
     let db_res = run_db(ctx.db, move |db: &DeskDb| {
@@ -111,7 +111,7 @@ async fn check_session_accessible(
         Ok(allowed) => Ok(allowed),
         Err(err) => {
             let b1 = ctx.as_batch1();
-            Err(db_error_response(err, &b1))
+            Err(Box::new(db_error_response(err, &b1)))
         }
     }
 }
@@ -151,7 +151,7 @@ async fn handle_list(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Full
         Ok(false) => {
             return session_not_found(session_id, ctx);
         }
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     }
     let list = ctx
         .state
@@ -176,7 +176,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         Ok(false) => {
             return session_not_found(session_id, ctx);
         }
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     }
     let req: CreateLiveSurfaceRequest = match serde_json::from_slice(ctx.body) {
         Ok(parsed) => parsed,

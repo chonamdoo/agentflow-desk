@@ -31,7 +31,7 @@
 |---|---|
 | 출발점 | **구현 브랜치는 `main`(`42d85f39` 이상)에서 가른다.** 다른 브랜치를 먼저 병합하지 않는다 |
 | 줄 번호의 기준 | SPEC의 `파일:줄`은 전부 `4543c89fe4902c541be3e45b2d6d5f356f7e63f6`의 것이다. `main`은 그보다 앞서 있어 줄이 밀렸을 수 있다. **줄 번호가 안 맞으면 함수 이름(또는 인용한 식별자)으로 찾는다.** `git diff --stat 4543c89 origin/main -- crates tests`로 달라진 파일을 먼저 본다. 기준 커밋의 af도 하나 빌드해 둔다(`AF_OLD_BIN`. 호환 시험이 쓴다) |
-| 도구 | Rust `1.97.0`(저장소의 toolchain 파일), `uv`, Python 3.11 이상. `sh tools/dev-setup.sh` |
+| 도구 | Rust `1.101.0`(저장소의 toolchain 파일), `uv`, Python 3.11 이상. `sh tools/dev-setup.sh` |
 | 전체 검사 | `sh tools/local-ci.sh rust pytest`. 결과는 `target/local-ci/<sha>/report.md` |
 | 시험 훅 빌드 | cargo feature `af-cli/test-seams`. pytest에서는 `AF_SEAM_BIN`(`tools/local-ci.sh:15`, `tests/conftest.py:14`) |
 | 정본 설계 | `docs/design/agent-flow-v2-design.md`. **이 저장소는 코드보다 정본을 먼저 고치게 한다**(`AGENTS.md`). 고칠 절: 호출자 유도(D-R15)에 "워커 잎 안의 호출은 사람 주체가 아니다", index.lock 절에 "범위가 빈 것이 확인되면 나이 조건을 쓰지 않는다", 중단 절에 취소 의사 표지와 새 순서(계약 §6.4), 새 레코드(계약 §2) |

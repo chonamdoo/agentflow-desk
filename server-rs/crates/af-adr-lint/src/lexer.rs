@@ -2152,12 +2152,11 @@ fn update_ts_pending(
         Tok::FatArrow(_) => {
             *pending = PendingDecl::Body;
         }
-        Tok::Punct(b'=', _) => {
+        Tok::Punct(b'=', _)
             if !matches!(next_non_newline(tokens, idx), Some(Tok::Punct(b'=', _)))
-                && matches!(*pending, PendingDecl::TsClassMethodCandidate)
-            {
-                *pending = PendingDecl::None;
-            }
+                && matches!(*pending, PendingDecl::TsClassMethodCandidate) =>
+        {
+            *pending = PendingDecl::None;
         }
         _ => {}
     }

@@ -1897,7 +1897,7 @@ fn cmd_eval_run(args: &[String]) -> ExitCode {
     let mut budget_used = 0u32;
     let mut cassettes = Vec::with_capacity(cases_with_paths.len());
 
-    for ((_, case), hunks) in cases_with_paths.iter().zip(case_hunks.into_iter()) {
+    for ((_, case), hunks) in cases_with_paths.iter().zip(case_hunks) {
         if let Err(err) = check_live_case_budget(budget_used, budget_limit, total_cases, &guards) {
             eprintln!("af-review-gate eval run: {err}");
             return ExitCode::from(6);

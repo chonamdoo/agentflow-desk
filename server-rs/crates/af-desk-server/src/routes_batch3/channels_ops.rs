@@ -265,7 +265,7 @@ pub async fn handle_channel_tickets(
                 return Some(ctx.err(st, code, &msg));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -360,7 +360,7 @@ pub async fn handle_channel_tickets(
                 return Some(ctx.err(st, code, &msg));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let tid_owned = tid.to_string();
             let res = run_db(ctx.db, move |db| db.revoke_channel_ticket(&tid_owned)).await;
@@ -949,7 +949,7 @@ pub async fn handle_channel_connector_delivery(
                 return Some(ctx.err(st, code, &msg));
             }
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
@@ -1036,7 +1036,7 @@ pub async fn handle_channel_connector_delivery(
             .await
             {
                 Ok(cid) => cid,
-                Err(err_resp) => return Some(err_resp),
+                Err(err_resp) => return Some(*err_resp),
             };
             let channel_id = body
                 .get("channelId")
@@ -1080,7 +1080,7 @@ pub async fn handle_channel_connector_delivery(
             let send_lock = ctx.state.card_commit_lock("channel_ticket_send", ticket_id);
             let _send_guard = send_lock.lock().await;
             if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+                return Some(*resp);
             }
 
             let (url, hdrs) = match prepare_messenger_delivery_target_by_id(
@@ -1092,7 +1092,7 @@ pub async fn handle_channel_connector_delivery(
             .await
             {
                 Ok(target) => target,
-                Err(err_resp) => return Some(err_resp),
+                Err(err_resp) => return Some(*err_resp),
             };
             let tid_claim = ticket.action_id.clone();
             let prov_claim = provider.to_string();
@@ -1327,52 +1327,52 @@ async fn resolve_delivery_connector_id(
     bound_connector_id: Option<&str>,
     requested_connector_id: Option<&str>,
     ctx: &Batch3Context<'_>,
-) -> Result<String, Response<Full<Bytes>>> {
+) -> Result<String, Box<Response<Full<Bytes>>>> {
     if let Some(bound) = bound_connector_id {
         if let Some(req) = requested_connector_id
             && req != bound
         {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::CONFLICT,
                 "ticket_connector_mismatch",
                 "Channel action ticket is bound to a different connector",
-            ));
+            )));
         }
         return Ok(bound.to_string());
     }
     if let Some(req) = requested_connector_id {
         if !req.eq_ignore_ascii_case(provider) {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::CONFLICT,
                 "ticket_connector_unbound",
                 "Channel action ticket was issued without a bound connector and cannot deliver through a custom connector",
-            ));
+            )));
         }
         return Ok(req.to_string());
     }
     let b1 = ctx.as_batch1();
     let connectors = run_db(ctx.db, |db| db.list_connectors_rich())
         .await
-        .map_err(|err| db_error_response(err, &b1))?;
+        .map_err(|err| Box::new(db_error_response(err, &b1)))?;
     let matching: Vec<_> = connectors
         .into_iter()
         .filter(|c| c.id == provider || c.kind.eq_ignore_ascii_case(provider))
         .collect();
     if matching.is_empty() {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::NOT_FOUND,
             "connector_not_found",
             "No configured connector found for provider",
-        ));
+        )));
     }
     if let Some(exact) = matching.iter().find(|c| c.id == provider) {
         return Ok(exact.id.clone());
     }
-    Err(ctx.err(
+    Err(Box::new(ctx.err(
         StatusCode::CONFLICT,
         "ticket_connector_unbound",
         "Channel action ticket was issued without a bound connector and cannot deliver through a custom connector",
-    ))
+    )))
 }
 
 async fn prepare_messenger_delivery_target_by_id(
@@ -1380,42 +1380,42 @@ async fn prepare_messenger_delivery_target_by_id(
     connector_id: &str,
     channel_id: &str,
     ctx: &Batch3Context<'_>,
-) -> Result<(String, Vec<(String, String)>), Response<Full<Bytes>>> {
+) -> Result<(String, Vec<(String, String)>), Box<Response<Full<Bytes>>>> {
     let b1 = ctx.as_batch1();
     let cid_owned = connector_id.to_string();
     let rec = run_db(ctx.db, move |db| {
         db.get_connector_runtime_record(&cid_owned)
     })
     .await
-    .map_err(|err| db_error_response(err, &b1))?
+    .map_err(|err| Box::new(db_error_response(err, &b1)))?
     .ok_or_else(|| {
-        ctx.err(
+        Box::new(ctx.err(
             StatusCode::NOT_FOUND,
             "connector_not_found",
             "No configured connector found for provider",
-        )
+        ))
     })?;
     if !rec.kind.eq_ignore_ascii_case(provider) {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "ticket_connector_mismatch",
             "Target connector kind does not match ticket provider",
-        ));
+        )));
     }
     if rec.state == "paused" {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "connector_paused",
             "Connector is paused and cannot deliver outbound messages",
-        ));
+        )));
     }
     let vault = resolve_vault(ctx);
     let secrets = load_connector_secrets(&vault, &rec.id).ok_or_else(|| {
-        ctx.err(
+        Box::new(ctx.err(
             StatusCode::CONFLICT,
             "connector_credentials_missing",
             "Connector credentials are not loaded in vault",
-        )
+        ))
     })?;
     let base = rec
         .config_nonsecret
@@ -1439,11 +1439,11 @@ async fn prepare_messenger_delivery_target_by_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ctx.err(
+                    Box::new(ctx.err(
                         StatusCode::CONFLICT,
                         "connector_credentials_missing",
                         "Missing Slack botToken",
-                    )
+                    ))
                 })?;
             (
                 format!("{base}/chat.postMessage"),
@@ -1460,11 +1460,11 @@ async fn prepare_messenger_delivery_target_by_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ctx.err(
+                    Box::new(ctx.err(
                         StatusCode::CONFLICT,
                         "connector_credentials_missing",
                         "Missing Telegram botToken",
-                    )
+                    ))
                 })?;
             (
                 format!("{base}/bot{tok}/sendMessage"),
@@ -1478,11 +1478,11 @@ async fn prepare_messenger_delivery_target_by_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ctx.err(
+                    Box::new(ctx.err(
                         StatusCode::CONFLICT,
                         "connector_credentials_missing",
                         "Missing Discord botToken",
-                    )
+                    ))
                 })?;
             let enc_ch: String =
                 url::form_urlencoded::byte_serialize(channel_id.as_bytes()).collect();
@@ -1501,11 +1501,11 @@ async fn prepare_messenger_delivery_target_by_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ctx.err(
+                    Box::new(ctx.err(
                         StatusCode::CONFLICT,
                         "connector_credentials_missing",
                         "Missing WhatsApp accessToken",
-                    )
+                    ))
                 })?;
             let phone_id = secrets
                 .get("phoneNumberId")
@@ -1514,11 +1514,11 @@ async fn prepare_messenger_delivery_target_by_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ctx.err(
+                    Box::new(ctx.err(
                         StatusCode::CONFLICT,
                         "connector_credentials_missing",
                         "Missing WhatsApp phoneNumberId",
-                    )
+                    ))
                 })?;
             (
                 format!("{base}/{phone_id}/messages"),
@@ -2157,7 +2157,7 @@ pub async fn handle_bot_ticket_route(
     let is_needs_you_answer = matches!(op, BotTicketOp::Dispatch)
         && body.get("kind").and_then(Value::as_str).map(str::trim) == Some("answer");
     if !is_needs_you_answer && let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
 
     match op {
@@ -2417,7 +2417,7 @@ pub async fn handle_bot_ticket_route(
                                 )
                                 .await
                             {
-                                return resp;
+                                return *resp;
                             }
                         }
                         json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)

@@ -828,9 +828,8 @@ fn raw_fields(call: &NormalizedToolCall, cwd: &Path, output: Option<&str>) -> Ma
             ("command", Some(json!(command))),
             (
                 "cwd",
-                Some(full_path(cwd, folder.as_deref().unwrap_or(".")))
-                    .filter(|_| !cwd.as_os_str().is_empty() || folder.is_some())
-                    .map(Value::String),
+                (!cwd.as_os_str().is_empty() || folder.is_some())
+                    .then(|| Value::String(full_path(cwd, folder.as_deref().unwrap_or(".")))),
             ),
             ("exitCode", exit_code.map(|code| json!(code))),
         ],

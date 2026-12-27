@@ -1678,10 +1678,9 @@ impl TailscaleServeManager {
             let _ = self.write_owner_file(&owner);
             let _ = &mut handle;
             (owner.host, owner.serve_port, owner.path, owner.ingress_port)
-        } else if let Some(owner) = self.read_owner_file() {
-            (owner.host, owner.serve_port, owner.path, owner.ingress_port)
         } else {
-            return None;
+            let owner = self.read_owner_file()?;
+            (owner.host, owner.serve_port, owner.path, owner.ingress_port)
         };
 
         let Some(bin) = self.resolve_bin() else {

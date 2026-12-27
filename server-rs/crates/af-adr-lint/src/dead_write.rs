@@ -731,10 +731,8 @@ fn tokens_enable_test(stream: &TokenStream) -> bool {
                     return true;
                 }
             }
-            TokenTree::Group(group) => {
-                if tokens_enable_test(&group.stream()) {
-                    return true;
-                }
+            TokenTree::Group(group) if tokens_enable_test(&group.stream()) => {
+                return true;
             }
             _ => {}
         }

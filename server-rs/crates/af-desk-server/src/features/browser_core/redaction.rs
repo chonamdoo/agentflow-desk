@@ -380,7 +380,9 @@ pub fn apply_redaction_masks_rgba(
             let start = ((py as usize) * (img_width as usize) + (rect.x as usize)) * 4;
             let end = start + (rect.width as usize) * 4;
             rgba[start..end]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
         }
     }

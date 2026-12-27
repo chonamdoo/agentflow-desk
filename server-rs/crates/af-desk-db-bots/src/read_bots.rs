@@ -2551,10 +2551,11 @@ impl BotsDb<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let count = rows.len();
-            let mut expected_seq = 1i64;
             let mut expected_prev = GENESIS_EVENT_SHA256.to_string();
 
-            for (seq, ev_type, payload_json, prev_sha, sha256, at) in rows {
+            for (expected_seq, (seq, ev_type, payload_json, prev_sha, sha256, at)) in
+                (1i64..).zip(rows)
+            {
                 if seq != expected_seq {
                     return Ok(json!({
                         "valid": false,
@@ -2605,7 +2606,6 @@ impl BotsDb<'_> {
                     }));
                 }
                 expected_prev = sha256;
-                expected_seq += 1;
             }
 
             Ok(json!({

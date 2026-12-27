@@ -546,11 +546,10 @@ fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
     let (time_with_frac, tz_offset_secs) =
         if let Some(stripped) = time_tz_part.strip_suffix(['Z', 'z']) {
             (stripped, 0i64)
-        } else if let Some(pos) = time_tz_part.rfind(['+', '-']) {
+        } else {
+            let pos = time_tz_part.rfind(['+', '-'])?;
             let offset = parse_tz_offset_secs(&time_tz_part[pos..])?;
             (&time_tz_part[..pos], offset)
-        } else {
-            return None;
         };
 
     let hms_part = time_with_frac.split('.').next().unwrap_or(time_with_frac);
