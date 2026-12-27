@@ -1,0 +1,405 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use desk_protocol::{AutomationExportFile, SkippedAutomation};
+use serde_json::{Value, json};
+
+use crate::composer::{decode_base64, encode_base64};
+
+const SAME_NAME_TRIES: usize = 100;
+const MAX_IMPORT_ZIP_BYTES: u64 = 1024 * 1024;
+const MAX_FILE_NAME_BYTES: usize = 255;
+const MAX_STEM_BYTES: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAutomations {
+    pub path: Option<PathBuf>,
+    pub count: usize,
+    pub skipped: Vec<SkippedAutomation>,
+}
+
+impl SavedAutomations {
+    pub fn notice(&self) -> String {
+        match (self.count, self.skipped.len()) {
+            (0, 0) => "내보낼 자동화가 없어요.".to_string(),
+            (0, skipped) => format!("자동화 {skipped}개를 모두 내보내지 못했어요."),
+            (count, 0) => format!("자동화 {count}개를 저장했어요."),
+            (count, skipped) => {
+                format!("자동화 {count}개를 저장했고 {skipped}개는 빠졌어요.")
+            }
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let saved = self
+            .path
+            .iter()
+            .map(|path| format!("저장한 파일: {}", path.display()));
+        let skipped = self
+            .skipped
+            .iter()
+            .map(|item| format!("빠진 자동화: {} · {}", item.name, skip_reason(&item.reason)));
+        saved.chain(skipped).collect()
+    }
+}
+
+fn skip_reason(reason: &str) -> &str {
+    match reason {
+        "50 file limit" => "한 번에 50개까지만 내보낼 수 있어요",
+        "Invalid or larger than 128 KB" => "내용이 올바르지 않거나 128KB보다 커요",
+        "1 MB ZIP limit" => "묶음 파일이 1MB를 넘어요",
+        other => other,
+    }
+}
+
+pub fn downloads_folder() -> PathBuf {
+    let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
+pub fn save_automations(
+    folder: &Path,
+    export: AutomationExportFile,
+) -> Result<SavedAutomations, String> {
+    let path = if export.count == 0 {
+        None
+    } else {
+        let bytes = decode_base64(&export.zip_base64)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or("서버가 보낸 파일을 읽지 못했어요. 다시 해 주세요.")?;
+        Some(write_new_file(folder, &export.file_name, &bytes)?)
+    };
+    Ok(SavedAutomations {
+        path,
+        count: export.count,
+        skipped: export.skipped,
+    })
+}
+
+fn is_reserved_windows_name(stem: &str) -> bool {
+    let head = stem.split('.').next().unwrap_or(stem).to_ascii_uppercase();
+    matches!(head.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (head.len() == 4
+            && (head.starts_with("COM") || head.starts_with("LPT"))
+            && matches!(head.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn sanitize_export_file_name(raw: &str) -> Result<String, String> {
+    let invalid = || "서버가 보낸 파일 이름을 읽지 못했어요. 다시 해 주세요.".to_string();
+    if raw.is_empty()
+        || raw.len() > MAX_FILE_NAME_BYTES
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+    {
+        return Err(invalid());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return Err(invalid());
+    }
+    let stem = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) => {
+            if !ext.eq_ignore_ascii_case("zip") {
+                return Err(invalid());
+            }
+            stem.trim()
+        }
+        None => trimmed,
+    };
+    if stem.is_empty()
+        || stem.starts_with('.')
+        || stem.ends_with('.')
+        || stem.len() > MAX_STEM_BYTES
+        || is_reserved_windows_name(stem)
+    {
+        return Err(invalid());
+    }
+    Ok(stem.to_string())
+}
+
+fn write_new_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let stem = sanitize_export_file_name(name)?;
+    let failed = |err: std::io::Error| {
+        format!(
+            "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
+            folder.display()
+        )
+    };
+    let folder_meta = std::fs::symlink_metadata(folder).map_err(failed)?;
+    if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+        return Err(format!(
+            "{} 폴더는 바로가기이거나 일반 폴더가 아니어서 저장하지 않았어요.",
+            folder.display()
+        ));
+    }
+    for turn in 1..=SAME_NAME_TRIES {
+        let path = folder.join(match turn {
+            1 => format!("{stem}.zip"),
+            _ => format!("{stem}-{turn}.zip"),
+        });
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(failed(err)),
+        };
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(failed(err));
+        }
+        return Ok(path);
+    }
+    Err(format!(
+        "{} 폴더에 같은 이름의 파일이 너무 많아요. 정리한 뒤 다시 해 주세요.",
+        folder.display()
+    ))
+}
+
+pub fn is_absolute_zip_path(typed: &str) -> bool {
+    let path = Path::new(typed.trim());
+    let is_zip = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    path.is_absolute() && is_zip
+}
+
+pub fn saved_file_payload(typed: &str) -> Option<Result<Value, String>> {
+    if !is_absolute_zip_path(typed) {
+        return None;
+    }
+    let path = Path::new(typed.trim());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return Some(Err(format!(
+                "{} 파일을 읽지 못했어요. ({err})",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Some(Err(format!(
+            "{} 경로는 일반 파일이 아니어서 읽지 못했어요.",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_IMPORT_ZIP_BYTES {
+        return Some(Err(format!(
+            "{} 파일이 1MB를 넘어 가져오지 못했어요.",
+            path.display()
+        )));
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return Some(Err(format!(
+                "{} 파일을 읽지 못했어요. ({err})",
+                path.display()
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(MAX_IMPORT_ZIP_BYTES + 1).read_to_end(&mut bytes) {
+        return Some(Err(format!(
+            "{} 파일을 읽지 못했어요. ({err})",
+            path.display()
+        )));
+    }
+    if (bytes.len() as u64) > MAX_IMPORT_ZIP_BYTES {
+        return Some(Err(format!(
+            "{} 파일이 1MB를 넘어 가져오지 못했어요.",
+            path.display()
+        )));
+    }
+    Some(Ok(json!({"zipBase64": encode_base64(&bytes)})))
+}
+
+pub fn import_result(answer: &Value) -> Result<String, String> {
+    let refused: Vec<String> = answer["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let part = |key: &str| item[key].as_str().unwrap_or_default().to_string();
+            format!("{} ({})", part("fileName"), part("error"))
+        })
+        .collect();
+    let brought = ["created", "imported"]
+        .iter()
+        .find_map(|key| answer[*key].as_array())
+        .map_or(0, Vec::len);
+    match (brought, refused.is_empty()) {
+        (0, true) => Err("파일에 가져올 자동화가 없어요.".to_string()),
+        (0, false) => Err(format!("가져오지 못했어요: {}", refused.join(", "))),
+        (count, true) => Ok(format!("자동화 {count}개를 가져왔습니다.")),
+        (count, false) => Ok(format!(
+            "자동화 {count}개를 가져왔습니다. 가져오지 못한 파일: {}",
+            refused.join(", ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn export_named(file_name: &str, count: usize, zip: &str) -> AutomationExportFile {
+        serde_json::from_value(json!({
+            "fileName": file_name, "count": count, "zipBase64": zip,
+            "skipped": [{"name": "큰 자동화", "reason": "Invalid or larger than 128 KB"}]
+        }))
+        .expect("export answer")
+    }
+
+    fn export(count: usize, zip: &str) -> AutomationExportFile {
+        export_named("agentflow-automations.zip", count, zip)
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("af-export-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("folder");
+        path
+    }
+
+    #[test]
+    fn the_file_is_saved_byte_for_byte_and_never_replaces_another() {
+        let folder = folder("saved");
+        let bytes: Vec<u8> = (0..=255).collect();
+        for name in ["agentflow-automations.zip", "agentflow-automations-2.zip"] {
+            let saved =
+                save_automations(&folder, export(2, &encode_base64(&bytes))).expect("saved");
+            assert_eq!(saved.path.as_deref(), Some(folder.join(name).as_path()));
+            assert_eq!(std::fs::read(folder.join(name)).expect("file"), bytes);
+            assert_eq!(saved.notice(), "자동화 2개를 저장했고 1개는 빠졌어요.");
+            assert!(saved.lines()[1].contains("큰 자동화 · 내용이 올바르지 않거나 128KB보다 커요"));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn unsafe_file_names_and_symlink_targets_are_rejected() {
+        let folder = folder("unsafe");
+        let zip = encode_base64(b"PK\x05\x06");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil.zip",
+            "..\\evil.zip",
+            "/etc/evil.zip",
+            "C:\\evil.zip",
+            "evil\0.zip",
+            "evil\n.zip",
+            ".hidden.zip",
+            ".env",
+            "a..b.zip",
+            "foo.",
+            "CON.zip",
+            "nul",
+            "LPT1.zip",
+            "CON.backup.zip",
+            "evil.sh",
+            "evil.command",
+        ] {
+            assert!(
+                save_automations(&folder, export_named(bad, 1, &zip)).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        let symlink_dir = folder.join("link-dir");
+        let real_dir = folder.join("real-dir");
+        std::fs::create_dir_all(&real_dir).expect("real dir");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_dir, &symlink_dir).expect("symlink dir");
+            assert!(save_automations(&symlink_dir, export(1, &zip)).is_err());
+            assert_eq!(std::fs::read_dir(&real_dir).expect("real dir").count(), 0);
+
+            let victim = real_dir.join("victim.zip");
+            std::fs::write(&victim, b"keep-me").expect("victim");
+            let leaf_link = real_dir.join("agentflow-automations.zip");
+            std::os::unix::fs::symlink(&victim, &leaf_link).expect("leaf symlink");
+            let saved = save_automations(&real_dir, export(1, &zip)).expect("saved beside link");
+            assert_eq!(
+                saved.path.as_deref(),
+                Some(real_dir.join("agentflow-automations-2.zip").as_path())
+            );
+            assert_eq!(std::fs::read(&victim).expect("victim intact"), b"keep-me");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_saved_is_not_a_success() {
+        let folder = folder("refused");
+        assert!(save_automations(&folder, export(1, "not base64")).is_err());
+        assert!(save_automations(&folder, export(1, "AAAB====")).is_err());
+        assert!(save_automations(&folder.join("missing"), export(1, "UEsFBg==")).is_err());
+        let nothing = save_automations(&folder, export(0, "UEsFBg==")).expect("nothing");
+        assert_eq!(nothing.path, None);
+        assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn only_a_full_path_to_a_regular_bounded_zip_is_read_as_a_file() {
+        assert!(saved_file_payload(r#"{"automations":[]}"#).is_none());
+        assert!(saved_file_payload("automations.zip").is_none());
+        assert!(matches!(
+            saved_file_payload("/no/such/automations.zip"),
+            Some(Err(reason)) if reason.contains("/no/such/automations.zip")
+        ));
+        let folder = folder("import-guard");
+        let big = folder.join("big.zip");
+        std::fs::write(&big, vec![0u8; (MAX_IMPORT_ZIP_BYTES as usize) + 1]).expect("big zip");
+        assert!(matches!(
+            saved_file_payload(big.to_str().expect("utf8")),
+            Some(Err(reason)) if reason.contains("1MB")
+        ));
+        let real = folder.join("real.zip");
+        std::fs::write(&real, b"PK\x05\x06").expect("real zip");
+        #[cfg(unix)]
+        {
+            let link = folder.join("link.zip");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink zip");
+            assert!(matches!(
+                saved_file_payload(link.to_str().expect("utf8")),
+                Some(Err(reason)) if reason.contains("일반 파일")
+            ));
+        }
+        assert_eq!(
+            saved_file_payload(real.to_str().expect("utf8")),
+            Some(Ok(json!({"zipBase64": encode_base64(b"PK\x05\x06")})))
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_import_that_made_nothing_is_not_a_success() {
+        let refused = json!({"created": [], "failed": [{"fileName": "a.md", "error": "no name"}]});
+        assert_eq!(
+            import_result(&refused),
+            Err("가져오지 못했어요: a.md (no name)".to_string())
+        );
+        let partly = json!({"created": [{}], "failed": [{"fileName": "a.md", "error": "no name"}]});
+        assert!(import_result(&partly).is_ok_and(|notice| notice.contains("a.md (no name)")));
+        assert_eq!(
+            import_result(&json!({"ok": true, "count": 1, "imported": [{}]})),
+            Ok("자동화 1개를 가져왔습니다.".to_string())
+        );
+    }
+}

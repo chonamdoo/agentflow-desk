@@ -1772,6 +1772,32 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let body = text.trim_end_matches('=');
+    let padding = text.len() - body.len();
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut held, mut bits) = (0u32, 0usize);
+    for byte in body.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        held = (held << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+            held &= (1 << bits) - 1;
+        }
+    }
+    (padding <= 2 && text.len().is_multiple_of(4) && bits == padding * 2 && held == 0)
+        .then_some(out)
+}
+
 pub fn build_protocol_attachments(
     attachments: &[ComposerAttachment],
 ) -> Result<Vec<MessageAttachment>, String> {
@@ -3021,6 +3047,17 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(decode_base64("").as_deref(), Some(b"".as_slice()));
+        assert_eq!(decode_base64("Zg==").as_deref(), Some(b"f".as_slice()));
+        assert_eq!(decode_base64("Zm8=").as_deref(), Some(b"fo".as_slice()));
+        assert_eq!(decode_base64("Zm9v").as_deref(), Some(b"foo".as_slice()));
+        assert_eq!(
+            decode_base64("Zm9vYmFy").as_deref(),
+            Some(b"foobar".as_slice())
+        );
+        assert_eq!(decode_base64("Zh=="), None);
+        assert_eq!(decode_base64("Zg==Zg=="), None);
+        assert_eq!(decode_base64("AB="), None);
     }
 
     #[test]
