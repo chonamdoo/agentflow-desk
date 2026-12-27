@@ -627,6 +627,84 @@ final class PhoneActionsRealServerTests: XCTestCase {
         return found
     }
 
+    private func shownTexts(in window: NSWindow) -> [String] {
+        _ = labels(in: window)
+        var found: [String] = []
+        var queue: [Any] = [window]
+        while !queue.isEmpty {
+            let next = queue.removeFirst() as AnyObject
+            let value: (() -> Any?)? = next.accessibilityValue
+            if let text = value?() as? String { found.append(text) }
+            queue += next.accessibilityChildren?() ?? []
+        }
+        return found
+    }
+
+    private func press(_ identifier: String, in window: NSWindow) -> Bool {
+        _ = labels(in: window)
+        var queue: [Any] = [window]
+        while !queue.isEmpty {
+            let next = queue.removeFirst() as AnyObject
+            if next.accessibilityIdentifier?() == identifier, next.isAccessibilityEnabled?() == true {
+                return next.accessibilityPerformPress?() ?? false
+            }
+            queue += next.accessibilityChildren?() ?? []
+        }
+        return false
+    }
+
+    func testQueueSheetCancelsOnServerAndLostComputerShowsOneLine() async throws {
+        let folder = try workFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let handle = try startServer()
+        let server = Desk(handle)
+        var stopped = false
+        do {
+            _ = try await owner(server, "POST", "/api/setup/complete", [:])
+            let project = try await owner(server, "POST", "/api/projects", ["name": "대기열 시트", "path": folder.path])
+            let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String)
+            let session = try await owner(server, "POST", "/api/sessions", [
+                "projectId": projectId, "cwd": folder.path, "title": "대기열 시트", "provider": "codex", "role": "worker", "autonomy": "supervised"
+            ])
+            let sessionId = try XCTUnwrap(session["sessionId"] as? String)
+            _ = try await owner(server, "POST", "/api/sessions/\(sessionId)/messages", ["input": ["text": "HOLD_TURN_MARKER"]])
+            try await wait("턴 실행") { FileManager.default.fileExists(atPath: server.holdingFile.path) }
+            for text in ["먼저 할 말", "나중 할 말"] {
+                _ = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", ["input": ["text": text]])
+            }
+            let phone = try await pair(server, scope: .standard)
+            let (stores, router, window) = openApp(phone)
+            defer { closeApp(window) }
+            try await wait("컴퓨터 연결") { stores.projects.state.loadedRevision > 0 && stores.connection.state.hasCheckedDevices }
+            router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://session?sessionId=\(sessionId)")))
+            try await wait("대기열 줄") { self.labels(in: window).contains("기다리는 말 2") }
+            let state = stores.projectSession.state
+            XCTAssertNotNil(state.session?.isActiveTurn == true ? state.turnStartedAt : nil)
+
+            let first = try XCTUnwrap(state.queuedMessages.first { $0.text == "먼저 할 말" }?.id)
+            XCTAssertTrue(press("session-queue-earlier-toggle", in: window))
+            try await wait("대기열 시트에서 첫 말 취소") {
+                NSApp.windows.contains { $0 !== window && self.press("session-queue-sheet-cancel-\(first)", in: $0) }
+            }
+            try await wait("서버에서 첫 말만 취소") {
+                try await phone.repository.fetchSessionDetail(sessionId: sessionId).queuedMessages.map(\.text) == ["나중 할 말"]
+            }
+            router.sheetCoordinator.dismissSheet()
+
+            try await wait("컴퓨터 이름") { stores.hostResources.state.hostResources?.hostName?.isEmpty == false }
+            let hostName = try XCTUnwrap(stores.hostResources.state.hostResources?.hostName)
+
+            await handle.stop()
+            stopped = true
+            let line = "\(hostName)에 다시 연결하는 중"
+            try await wait("끊김 한 줄") { self.shownTexts(in: window).filter { $0 == line }.count == 1 }
+            XCTAssertFalse(shownTexts(in: window).contains { $0.hasPrefix("연결이 끊겼어요") })
+        } catch {
+            if !stopped { await handle.stop() }
+            throw error
+        }
+    }
+
     private static func editingCLI(replyLog: String) -> String {
         """
         #!/usr/bin/env python3

@@ -1975,19 +1975,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
         guard let afRun = detail.session.afRun, !afRun.isEmpty else {
-            return ProjectSessionDetail(
-                session: detail.session,
-                messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil,
-                reportedTodoLists: detail.reportedTodoLists,
-                activeTodoPlan: detail.activeTodoPlan,
-                observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions,
-                followups: detail.followups,
-                queuedMessages: detail.queuedMessages,
-                completionChecks: detail.completionChecks,
-                automaticReturns: detail.automaticReturns
-            )
+            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
         }
         do {
             let snapshot: SnapshotResponseDTO = try await apiClient.get(
@@ -1996,35 +1984,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 bearerToken: token
             )
             let resolvedCardState = DtoMapper.mapAfRunStates(snapshot.af).byRun[afRun]
-            return ProjectSessionDetail(
-                session: detail.session.withLinkedCardState(resolvedCardState),
-                messages: detail.messages,
-                hasResolvedCardState: true,
-                reportedTodoLists: detail.reportedTodoLists,
-                activeTodoPlan: detail.activeTodoPlan,
-                observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions,
-                followups: detail.followups,
-                queuedMessages: detail.queuedMessages,
-                completionChecks: detail.completionChecks,
-                automaticReturns: detail.automaticReturns
-            )
+            return detail.resolvingCardState(session: detail.session.withLinkedCardState(resolvedCardState), isResolved: true)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return ProjectSessionDetail(
-                session: detail.session,
-                messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil,
-                reportedTodoLists: detail.reportedTodoLists,
-                activeTodoPlan: detail.activeTodoPlan,
-                observedSubagents: detail.observedSubagents,
-                userQuestions: detail.userQuestions,
-                followups: detail.followups,
-                queuedMessages: detail.queuedMessages,
-                completionChecks: detail.completionChecks,
-                automaticReturns: detail.automaticReturns
-            )
+            return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)
         }
     }
 

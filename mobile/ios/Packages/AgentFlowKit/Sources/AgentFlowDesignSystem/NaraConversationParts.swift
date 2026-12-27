@@ -499,9 +499,7 @@ public struct NaraRun<Detail: View>: View {
     private func statusMark(_ palette: AgentFlowPalette) -> some View {
         switch state {
         case .running:
-            ProgressView()
-                .controlSize(.small)
-                .tint(palette.fg2)
+            NaraProgressMark()
         case .waiting:
             Circle()
                 .fill(palette.needs)

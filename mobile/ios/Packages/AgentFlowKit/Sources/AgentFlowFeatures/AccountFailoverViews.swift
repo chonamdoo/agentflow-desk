@@ -338,7 +338,7 @@ private struct ConnectedAccountDetailSheet: View {
                                 .font(AgentFlowFont.body)
                                 .foregroundStyle(win.isLimited ? palette.failed : palette.fg2)
                             if let reset = win.resetsAt, !reset.isEmpty {
-                                Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                                resetLine(reset, palette: palette)
                             }
                         }
                     }
@@ -347,7 +347,7 @@ private struct ConnectedAccountDetailSheet: View {
                         .font(AgentFlowFont.body)
                         .foregroundStyle(account.isLimited ? palette.failed : palette.fg2)
                     if let reset = account.resetsAt, !reset.isEmpty {
-                        Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                        resetLine(reset, palette: palette)
                     }
                 }
                 if let usageChecked = account.usageCheckedAt, !usageChecked.isEmpty {
@@ -366,6 +366,15 @@ private struct ConnectedAccountDetailSheet: View {
             }
         }
         .accessibilityIdentifier(canSwitch ? "mobile-pick-conversation-account" : "connected-account-detail-sheet")
+    }
+
+    @ViewBuilder
+    private func resetLine(_ raw: String, palette: AgentFlowPalette) -> some View {
+        if let reset = HostResourcesFormatter.parseSampledAt(raw) {
+            ResetCountdown(reset) { label, _ in
+                Text(label ?? "").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
+        }
     }
 }
 

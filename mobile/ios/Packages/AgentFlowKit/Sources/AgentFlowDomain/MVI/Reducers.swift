@@ -3741,7 +3741,9 @@ public struct ProjectSessionReducer: MviReducer {
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil
                 next.awaitingReplyIdlePolls = 0
-                if next.turnStartedAt == nil {
+                if let startedAt = detail.activeTurnStartedAt {
+                    next.turnStartedAt = startedAt
+                } else if next.turnStartedAt == nil {
                     let latestUserDate = sentMessages.last?.role == .user ? sentMessages.last?.createdAt : nil
                     next.turnStartedAt = latestUserDate ?? Date()
                 }
@@ -4543,7 +4545,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isRealtimeConnected = true
             let candidate = Self.applyControlEligibility(to: incoming, in: next)
             if let existingIndex = next.observedSubagents.firstIndex(where: { $0.id == candidate.id }) {
-                next.observedSubagents[existingIndex] = candidate
+                next.observedSubagents[existingIndex] = candidate.keepingStart(of: next.observedSubagents[existingIndex])
             } else {
                 next.observedSubagents.append(candidate)
             }

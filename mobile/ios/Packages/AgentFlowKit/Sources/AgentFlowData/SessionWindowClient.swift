@@ -164,7 +164,8 @@ extension WorkspaceClient {
             reportedTodoLists: detail.reportedTodoLists,
             observedSubagents: detail.observedSubagents,
             userQuestions: detail.userQuestions,
-            queuedMessages: detail.queuedMessages
+            queuedMessages: detail.queuedMessages,
+            activeTurnStartedAt: detail.activeTurnStartedAt
         )
     }
 }

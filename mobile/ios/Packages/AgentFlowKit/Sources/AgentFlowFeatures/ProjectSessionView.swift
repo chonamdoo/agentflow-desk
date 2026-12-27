@@ -16,6 +16,7 @@ public struct ProjectSessionView: View {
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
+    @Environment(\.naraMotionPausedAt) private var linkPausedAt
     @State private var checkUsage = CompletionCheckUsageReading()
     private let sessionId: String
     private let projectName: String
@@ -248,13 +249,33 @@ public struct ProjectSessionView: View {
     @State private var hasProposedSwarmBatch = false
     @State private var activeMaterialSheetId: String?
     @State private var cardDeckExpanded = false
-    @State private var earlierQueueExpanded = false
+    @State private var detailSheet: DetailSheet?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
+
+    private enum DetailSheet: String, Identifiable {
+        case queue = "session-queue"
+        case subagents = "session-subagents"
+
+        var id: String { rawValue }
+    }
 
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
     private static let materialPickerSheetId = "session-material-picker"
+
+    private func openDetailSheet(_ sheet: DetailSheet) {
+        composerFocused = false
+        guard sheetCoordinator?.presentSheet(id: sheet.id) == true else { return }
+        detailSheet = sheet
+    }
+
+    private func closeDetailSheet() {
+        detailSheet = nil
+        for sheet in [DetailSheet.queue, .subagents] {
+            sheetCoordinator?.dismissSheet(id: sheet.id)
+        }
+    }
 
     private func openRecallSearch() {
         guard let coordinator = sheetCoordinator,
@@ -533,41 +554,15 @@ public struct ProjectSessionView: View {
                 }
 
                 if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
-                    let connectionAllowsControl = connectionStore.map {
-                        $0.state.activeProfile != nil && !$0.state.requiresRepair
-                    } ?? true
-                    SessionProgressObservationCard(
-                        reportedTodoLists: state.reportedTodoLists,
-                        activeTodoPlan: state.activeTodoPlan,
-                        observedSubagents: state.observedSubagents,
-                        subagentStopPhases: state.subagentStopPhases,
-                        canStopSubagent: { child in
-                            state.canStopSubagent(
-                                child,
-                                sessionScope: sessionScope,
-                                estopActive: estopActive,
-                                hostMode: hostMode,
-                                connectionAllowsControl: connectionAllowsControl
-                            )
-                        },
-                        onStopSubagent: { child in
-                            store.send(
-                                .stopSubagent(
-                                    itemId: child.id,
-                                    sessionScope: sessionScope,
-                                    estopActive: estopActive,
-                                    hostMode: hostMode,
-                                    connectionAllowsControl: connectionAllowsControl
-                                )
-                            )
-                        }
-                    )
+                    progressCard(state: state)
                 }
 
                 if state.isOffline, state.errorMessage != nil, !state.accessState.isUnavailable {
-                    ConversationDisconnectedNote {
-                        store.send(.refresh)
-                        workItemsRefreshToken &+= 1
+                    if linkPausedAt == nil {
+                        ConversationDisconnectedNote {
+                            store.send(.refresh)
+                            workItemsRefreshToken &+= 1
+                        }
                     }
                 } else if let errorMessage = state.errorMessage, !state.accessState.isUnavailable {
                     NaraNote(
@@ -746,7 +741,13 @@ public struct ProjectSessionView: View {
             dismissStopConfirmation()
             closeRecallSearch()
             closeMaterialPicker()
+            closeDetailSheet()
             invalidateAnswerSideActions()
+        }
+        .onChange(of: linkPausedAt) { pausedAt, resumed in
+            guard pausedAt != nil, resumed == nil else { return }
+            store.send(.refresh)
+            workItemsRefreshToken &+= 1
         }
         .onChange(of: turnTransitionKey) { _, _ in
             dismissStopConfirmation()
@@ -766,6 +767,7 @@ public struct ProjectSessionView: View {
         .onChange(of: hostId) { _, _ in
             closeRecallSearch()
             closeMaterialPicker()
+            closeDetailSheet()
             dismissStopConfirmation()
             invalidateAnswerSideActions()
             isVerifyingQuotes = false
@@ -775,6 +777,7 @@ public struct ProjectSessionView: View {
         .onChange(of: sessionId, initial: true) { oldValue, newValue in
             activeSessionId = newValue
             if oldValue != newValue {
+                closeDetailSheet()
                 invalidateAnswerSideActions()
             }
         }
@@ -808,6 +811,9 @@ public struct ProjectSessionView: View {
                 )
                 .environment(\.searchHitHost, nil)
             }
+        }
+        .sheet(item: $detailSheet, onDismiss: closeDetailSheet) { sheet in
+            detailSheetContent(sheet)
         }
         .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
@@ -1064,10 +1070,8 @@ public struct ProjectSessionView: View {
     }
 
     private func turnProgressContent(date: Date, state: ProjectSessionState, session: ProjectSessionSummary?) -> some View {
-        let fallbackStart = state.lastSentMessage?.role == .user ? state.lastSentMessage?.createdAt : nil
-        let start = state.turnStartedAt ?? fallbackStart ?? date
-        let secs = max(0, Int(date.timeIntervalSince(start)))
-        let elapsed = secs < 60 ? "\(secs)초" : "\(secs / 60)분 \(secs % 60)초"
+        let shownAt = min(date, linkPausedAt ?? date)
+        let seconds = shownAt.timeIntervalSince(Self.turnStart(state: state) ?? shownAt)
         let waitsForAnswer = state.userQuestions.contains(where: state.acceptsQuestionInput)
         let baseLabel: String = waitsForAnswer
             ? "답을 기다리고 있어요"
@@ -1077,7 +1081,7 @@ public struct ProjectSessionView: View {
         return NaraRun(
             actor: actor,
             summary: baseLabel,
-            timestamp: secs > 0 ? elapsed : "방금",
+            timestamp: seconds >= 1 ? DurationCopy.elapsed(seconds: seconds) : "방금",
             state: runState,
             detail: { EmptyView() }
         )
@@ -1116,6 +1120,8 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private static let subagentsEntryId = "subagents"
+
     struct DeckEntry: Identifiable, Equatable {
         let id: String
         let icon: String
@@ -1123,15 +1129,31 @@ public struct ProjectSessionView: View {
         let detail: String?
     }
 
-    static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool) -> [DeckEntry] {
+    static func turnStart(state: ProjectSessionState) -> Date? {
+        state.turnStartedAt ?? (state.lastSentMessage?.role == .user ? state.lastSentMessage?.createdAt : nil)
+    }
+
+    static func currentSubagents(state: ProjectSessionState) -> [SessionObservedSubagent] {
+        let observed = state.observedSubagents
+        guard let latest = observed.last(where: { $0.status == .running }) ?? observed.last else { return [] }
+        return observed.filter { $0.turnId == latest.turnId }
+    }
+
+    static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool, now: Date = Date()) -> [DeckEntry] {
         var entries: [DeckEntry] = []
+        let runningSubagent = state.observedSubagents.first { $0.status == .running }
+        let subagentLabel = runningSubagent.map { _ in "하위 작업 \(currentSubagents(state: state).count)" }
         if isTurnInFlight {
+            let runDetail = [
+                turnStart(state: state).map { DurationCopy.elapsed(seconds: now.timeIntervalSince($0)) },
+                subagentLabel
+            ].compactMap { $0 }.joined(separator: " · ")
             entries.append(
                 DeckEntry(
                     id: "run",
                     icon: "sparkles",
                     title: state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요",
-                    detail: nil
+                    detail: runDetail.isEmpty ? nil : runDetail
                 )
             )
         }
@@ -1159,14 +1181,13 @@ public struct ProjectSessionView: View {
                 )
             }
         }
-        let runningSubagents = state.observedSubagents.filter { $0.status == .running }
-        if !runningSubagents.isEmpty {
+        if let subagentLabel {
             entries.append(
                 DeckEntry(
-                    id: "subagents",
+                    id: subagentsEntryId,
                     icon: "person.2",
-                    title: "함께 하는 작업 \(runningSubagents.count)",
-                    detail: runningSubagents.first?.description
+                    title: subagentLabel,
+                    detail: runningSubagent?.description
                 )
             )
         }
@@ -1182,62 +1203,86 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
         if !disconnected && !hasPendingQuestion {
-            let entries = Self.deckEntries(state: state, isTurnInFlight: isTurnInFlight)
-            if let head = entries.first {
-                let extra = entries.count - 1
-                let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    if cardDeckExpanded && extra > 0 {
-                        HStack {
-                            Text("지금 \(entries.count)")
-                                .font(AgentFlowFont.xxs.weight(.semibold))
-                                .foregroundStyle(palette.fg)
-                            Spacer(minLength: 0)
-                            Button {
-                                cardDeckExpanded = false
-                            } label: {
-                                Text("접기")
-                                    .font(AgentFlowFont.xxs.weight(.semibold))
-                                    .foregroundStyle(palette.fg2)
-                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("session-card-deck-collapse")
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u3)
-                        ForEach(entries) { entry in
-                            NaraRow(title: entry.title, subtitle: entry.detail, state: .normal) {
-                                Image(systemName: entry.icon)
-                                    .font(.system(size: AgentFlowComponentSize.iconMd))
-                                    .foregroundStyle(palette.fg2)
-                            }
-                        }
-                    } else {
+            if isTurnInFlight {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    cardDeck(
+                        entries: Self.deckEntries(state: state, isTurnInFlight: true, now: context.date),
+                        palette: palette
+                    )
+                }
+            } else {
+                cardDeck(entries: Self.deckEntries(state: state, isTurnInFlight: false), palette: palette)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cardDeck(entries: [DeckEntry], palette: AgentFlowPalette) -> some View {
+        if let head = entries.first {
+            let extra = entries.count - 1
+            let opensSubagents = extra == 0 && head.id == Self.subagentsEntryId
+            let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                if cardDeckExpanded && extra > 0 {
+                    HStack {
+                        Text("지금 \(entries.count)")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
                         Button {
-                            if extra > 0 { cardDeckExpanded = true }
+                            cardDeckExpanded = false
                         } label: {
-                            NaraRow(
-                                title: head.title,
-                                subtitle: head.detail,
-                                trailingText: extra > 0 ? "외 \(extra)" : nil,
-                                state: .normal
-                            ) {
-                                Image(systemName: head.icon)
-                                    .font(.system(size: AgentFlowComponentSize.iconMd))
-                                    .foregroundStyle(palette.fg2)
-                            }
+                            Text("접기")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(extra == 0)
-                        .accessibilityIdentifier("session-card-deck-summary")
+                        .accessibilityIdentifier("session-card-deck-collapse")
                     }
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    ForEach(entries) { entry in
+                        NaraRow(
+                            title: entry.title,
+                            subtitle: entry.detail,
+                            state: .normal,
+                            action: entry.id == Self.subagentsEntryId ? { openDetailSheet(.subagents) } : nil
+                        ) {
+                            Image(systemName: entry.icon)
+                                .font(.system(size: AgentFlowComponentSize.iconMd))
+                                .foregroundStyle(palette.fg2)
+                        }
+                        .accessibilityIdentifier("session-card-deck-\(entry.id)")
+                    }
+                } else {
+                    Button {
+                        if opensSubagents {
+                            openDetailSheet(.subagents)
+                        } else {
+                            cardDeckExpanded = true
+                        }
+                    } label: {
+                        NaraRow(
+                            title: head.title,
+                            subtitle: head.detail,
+                            trailingText: extra > 0 ? "외 \(extra)" : nil,
+                            state: .normal
+                        ) {
+                            Image(systemName: head.icon)
+                                .font(.system(size: AgentFlowComponentSize.iconMd))
+                                .foregroundStyle(palette.fg2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(extra == 0 && !opensSubagents)
+                    .accessibilityIdentifier("session-card-deck-summary")
                 }
-                .background(shape.fill(palette.hov))
-                .padding(.horizontal, AgentFlowSpace.u4)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("session-card-deck")
             }
+            .background(shape.fill(palette.hov))
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("session-card-deck")
         }
     }
 
@@ -1329,7 +1374,7 @@ public struct ProjectSessionView: View {
                     .disabled(!canAct)
                     .accessibilityIdentifier("session-queue-cancel")
                 }
-                Text("지금 보내면 하던 답을 멈춰요")
+                Text(SessionQueueSheet.stopWarning)
                     .font(AgentFlowFont.xxxs)
                     .foregroundStyle(palette.fg3)
                     .accessibilityIdentifier("session-queue-stop-warning")
@@ -1338,6 +1383,77 @@ public struct ProjectSessionView: View {
             Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
                 .font(AgentFlowFont.xxxs)
                 .foregroundStyle(palette.fg3)
+        }
+    }
+
+    private func canActOnQueue(state: ProjectSessionState, session: ProjectSessionSummary?, disconnected: Bool) -> Bool {
+        canCompose
+            && !disconnected
+            && !state.accessState.isUnavailable
+            && session?.isArchived != true
+            && state.queueActionMessageId == nil
+    }
+
+    private func progressCard(state: ProjectSessionState, isSubagentSheet: Bool = false) -> some View {
+        let connectionAllowsControl = connectionStore.map {
+            $0.state.activeProfile != nil && !$0.state.requiresRepair
+        } ?? true
+        return SessionProgressObservationCard(
+            reportedTodoLists: isSubagentSheet ? [] : state.reportedTodoLists,
+            activeTodoPlan: isSubagentSheet ? nil : state.activeTodoPlan,
+            observedSubagents: isSubagentSheet ? Self.currentSubagents(state: state) : state.observedSubagents,
+            isSubagentSheet: isSubagentSheet,
+            subagentStopPhases: state.subagentStopPhases,
+            canStopSubagent: { child in
+                state.canStopSubagent(
+                    child,
+                    sessionScope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    connectionAllowsControl: connectionAllowsControl
+                )
+            },
+            onStopSubagent: { child in
+                store.send(
+                    .stopSubagent(
+                        itemId: child.id,
+                        sessionScope: sessionScope,
+                        estopActive: estopActive,
+                        hostMode: hostMode,
+                        connectionAllowsControl: connectionAllowsControl
+                    )
+                )
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func detailSheetContent(_ sheet: DetailSheet) -> some View {
+        let state = store.state
+        switch sheet {
+        case .queue:
+            let queued = Self.visibleQueuedMessages(queuedMessages: state.queuedMessages, messages: state.messages)
+            SessionQueueSheet(
+                messages: queued,
+                showsActions: !isReadonlyScope,
+                canAct: canActOnQueue(
+                    state: state,
+                    session: state.session ?? cachedSession,
+                    disconnected: isDisconnected(state: state)
+                ),
+                onSendNow: { store.send(.sendQueuedMessageNow(messageId: $0)) },
+                onCancel: { store.send(.cancelQueuedMessage(messageId: $0)) },
+                onClose: closeDetailSheet
+            )
+            .onChange(of: queued.isEmpty) { _, isEmpty in
+                if isEmpty { closeDetailSheet() }
+            }
+        case .subagents:
+            NaraSheet(title: "하위 작업 \(Self.currentSubagents(state: state).count)", onClose: closeDetailSheet) {
+                progressCard(state: state, isSubagentSheet: true)
+                    .padding(.top, AgentFlowSpace.u2)
+            }
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -1353,21 +1469,15 @@ public struct ProjectSessionView: View {
             messages: state.messages
         )
         if let latest = visibleQueued.last {
-            let earlier = Array(visibleQueued.dropLast())
             let isHeld = state.heldQueuedMessageIds.contains(latest.id)
-            let isBusy = state.queueActionMessageId != nil
-            let canAct = canCompose
-                && !disconnected
-                && !state.accessState.isUnavailable
-                && session?.isArchived != true
-                && !isBusy
+            let canAct = canActOnQueue(state: state, session: session, disconnected: disconnected)
             let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
-                if !earlier.isEmpty {
+                if visibleQueued.count > 1 {
                     Button {
-                        earlierQueueExpanded.toggle()
+                        openDetailSheet(.queue)
                     } label: {
-                        Text(earlierQueueExpanded ? "기다리는 말 접기" : "기다리는 말 \(earlier.count)")
+                        Text("기다리는 말 \(visibleQueued.count)")
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                             .padding(.horizontal, AgentFlowSpace.u2_5)
@@ -1376,16 +1486,6 @@ public struct ProjectSessionView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("session-queue-earlier-toggle")
-                    if earlierQueueExpanded {
-                        ForEach(earlier) { item in
-                            Text(verbatim: item.text)
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                                .padding(.horizontal, AgentFlowSpace.u3)
-                                .padding(.vertical, AgentFlowSpace.u2)
-                                .background(bubbleShape.fill(palette.hov))
-                        }
-                    }
                 }
                 VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
                     Text(verbatim: latest.text.isEmpty ? "대기 중인 말" : latest.text)
@@ -2084,9 +2184,11 @@ public struct ProjectSessionView: View {
 
 public struct SessionProgressObservationCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraMotionPausedAt) private var pausedAt
     private let reportedTodoLists: [SessionReportedTodoList]
     private let activeTodoPlan: ActiveTodoPlan?
     private let observedSubagents: [SessionObservedSubagent]
+    private let isSubagentSheet: Bool
     private let subagentStopPhases: [String: SubagentStopPhase]
     private let canStopSubagent: (SessionObservedSubagent) -> Bool
     private let onStopSubagent: ((SessionObservedSubagent) -> Void)?
@@ -2095,6 +2197,7 @@ public struct SessionProgressObservationCard: View {
         reportedTodoLists: [SessionReportedTodoList],
         activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent],
+        isSubagentSheet: Bool = false,
         subagentStopPhases: [String: SubagentStopPhase] = [:],
         canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
         onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
@@ -2102,6 +2205,7 @@ public struct SessionProgressObservationCard: View {
         self.reportedTodoLists = reportedTodoLists
         self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
+        self.isSubagentSheet = isSubagentSheet
         self.subagentStopPhases = subagentStopPhases
         self.canStopSubagent = canStopSubagent
         self.onStopSubagent = onStopSubagent
@@ -2205,7 +2309,15 @@ public struct SessionProgressObservationCard: View {
                 .accessibilityIdentifier("session-reported-todo-section")
             }
 
-            if !observedSubagents.isEmpty {
+            if isSubagentSheet {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        ForEach(observedSubagents) { child in
+                            subagentRow(child, now: pausedAt ?? context.date, palette: palette)
+                        }
+                    }
+                }
+            } else if !observedSubagents.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Text("제공자 관찰 하위 에이전트")
@@ -2251,42 +2363,7 @@ public struct SessionProgressObservationCard: View {
                                         .foregroundStyle(palette.fg3)
                                 }
                             }
-                            let stopPhase = subagentStopPhases[child.id]
-                            if let onStopSubagent, canStopSubagent(child) {
-                                Button("이 작업 멈추기") {
-                                    onStopSubagent(child)
-                                }
-                                .buttonStyle(SurfaceSecondaryButtonStyle())
-                                .accessibilityIdentifier("session-subagent-stop-\(child.childThreadId)")
-                            } else if case .stopping = stopPhase {
-                                HStack(spacing: AgentFlowSpace.u1_5) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("멈춤 요청 중…")
-                                        .font(AgentFlowFont.xxs)
-                                        .foregroundStyle(palette.fg2)
-                                }
-                                .accessibilityIdentifier("session-subagent-stopping-\(child.childThreadId)")
-                            } else if case .requested = stopPhase {
-                                StatusPill(text: "멈춤 요청됨", tone: .needs)
-                                    .accessibilityIdentifier("session-subagent-stop-requested-\(child.childThreadId)")
-                            } else if case .unknown = stopPhase {
-                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                    StatusPill(text: "전달 결과 불명", tone: .needs)
-                                    Text("자동 재시도하지 않습니다. 최신 상태를 확인해 주세요.")
-                                        .font(AgentFlowFont.xxxs)
-                                        .foregroundStyle(palette.fg3)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .accessibilityIdentifier("session-subagent-stop-unknown-\(child.childThreadId)")
-                            }
-                            if case .notice(let noticeText) = stopPhase {
-                                Text(noticeText)
-                                    .font(AgentFlowFont.xxxs)
-                                    .foregroundStyle(palette.fg2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .accessibilityIdentifier("session-subagent-stop-notice-\(child.childThreadId)")
-                            }
+                            subagentStopControls(child, palette: palette)
                         }
                         .padding(AgentFlowSpace.u2_5)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2302,6 +2379,79 @@ public struct SessionProgressObservationCard: View {
                 .agentFlowCard()
                 .accessibilityIdentifier("session-observed-subagents-section")
             }
+        }
+    }
+
+    private func subagentRow(_ child: SessionObservedSubagent, now: Date, palette: AgentFlowPalette) -> some View {
+        let name = [child.description, child.agentType].compactMap { $0 }.first { !$0.isEmpty } ?? "하위 작업"
+        let detail = [
+            child.elapsedSeconds(at: now).map { DurationCopy.elapsed(seconds: $0) },
+            Self.sheetStatusLabel(child.status)
+        ].compactMap { $0 }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Text(verbatim: name)
+                .font(AgentFlowFont.body)
+                .foregroundStyle(palette.fg)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: detail)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .accessibilityIdentifier("session-subagent-sheet-detail-\(child.id)")
+            subagentStopControls(child, palette: palette)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                .fill(palette.hov)
+        )
+    }
+
+    private static func sheetStatusLabel(_ status: SessionSubagentLifecycleStatus) -> String {
+        switch status {
+        case .running: return "하는 중"
+        case .completed: return "끝남"
+        default: return status.labelKo
+        }
+    }
+
+    @ViewBuilder
+    private func subagentStopControls(_ child: SessionObservedSubagent, palette: AgentFlowPalette) -> some View {
+        let stopPhase = subagentStopPhases[child.id]
+        if let onStopSubagent, canStopSubagent(child) {
+            Button("이 작업 멈추기") {
+                onStopSubagent(child)
+            }
+            .buttonStyle(SurfaceSecondaryButtonStyle())
+            .accessibilityIdentifier("session-subagent-stop-\(child.childThreadId)")
+        } else if case .stopping = stopPhase {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("멈춤 요청 중…")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+            }
+            .accessibilityIdentifier("session-subagent-stopping-\(child.childThreadId)")
+        } else if case .requested = stopPhase {
+            StatusPill(text: "멈춤 요청됨", tone: .needs)
+                .accessibilityIdentifier("session-subagent-stop-requested-\(child.childThreadId)")
+        } else if case .unknown = stopPhase {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                StatusPill(text: "전달 결과 불명", tone: .needs)
+                Text("자동 재시도하지 않습니다. 최신 상태를 확인해 주세요.")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("session-subagent-stop-unknown-\(child.childThreadId)")
+        }
+        if case .notice(let noticeText) = stopPhase {
+            Text(noticeText)
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session-subagent-stop-notice-\(child.childThreadId)")
         }
     }
 }

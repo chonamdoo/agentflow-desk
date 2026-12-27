@@ -131,17 +131,24 @@ public struct HostResourcesComposerCardSlot: View {
 }
 
 public struct HostResourcesSheetView: View {
+    @Environment(\.colorScheme) private var colorScheme
     private let state: HostResourcesState
     private let currentProjectId: String?
+    private let onSnooze: (HostPressureSnoozeChoice) -> Void
+    private let onShowAgain: () -> Void
     private let onClose: () -> Void
 
     public init(
         state: HostResourcesState,
         currentProjectId: String?,
+        onSnooze: @escaping (HostPressureSnoozeChoice) -> Void,
+        onShowAgain: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.state = state
         self.currentProjectId = currentProjectId
+        self.onSnooze = onSnooze
+        self.onShowAgain = onShowAgain
         self.onClose = onClose
     }
 
@@ -162,6 +169,9 @@ public struct HostResourcesSheetView: View {
                         tone: .neutral
                     )
                     .accessibilityIdentifier("host-resource-detail-note")
+                    if alert.kind != .disk {
+                        snoozeSection
+                    }
                 }
                 HostServersSectionView(
                     servers: state.servers,
@@ -171,6 +181,29 @@ public struct HostResourcesSheetView: View {
             .padding(.top, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("host-resources-sheet")
+        }
+    }
+
+    @ViewBuilder
+    private var snoozeSection: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        if state.isPressureSnoozed() {
+            Button("숨긴 알림 다시 보기", action: onShowAgain)
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .accessibilityIdentifier("host-pressure-snooze-clear")
+        } else {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                Text("이 기기에서 이 알림 숨기기")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(HostPressureSnoozeChoice.allCases, id: \.self) { choice in
+                        Button(choice.labelKo) { onSnooze(choice) }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .accessibilityIdentifier("host-pressure-snooze-\(choice.rawValue)")
+                    }
+                }
+            }
         }
     }
 }
@@ -330,6 +363,8 @@ public struct HostResourcesSheetHostView: View {
                 HostResourcesSheetView(
                     state: store.state,
                     currentProjectId: currentProjectId,
+                    onSnooze: { store.send(.snoozePressure($0)) },
+                    onShowAgain: { store.send(.showPressureAgain) },
                     onClose: {
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)

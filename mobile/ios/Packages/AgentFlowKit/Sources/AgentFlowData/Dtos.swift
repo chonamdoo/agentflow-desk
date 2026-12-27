@@ -613,17 +613,41 @@ public struct SessionTurnDTO: Decodable, Sendable {
     public let status: String?
     public let kind: String?
     public let stopReason: String?
+    public let threadId: String?
+    public let startedAt: FlexibleTimestamp?
+    public let completedAt: FlexibleTimestamp?
 
     public init(
         id: String? = nil,
         status: String? = nil,
         kind: String? = nil,
-        stopReason: String? = nil
+        stopReason: String? = nil,
+        threadId: String? = nil,
+        startedAt: FlexibleTimestamp? = nil,
+        completedAt: FlexibleTimestamp? = nil
     ) {
         self.id = id
         self.status = status
         self.kind = kind
         self.stopReason = stopReason
+        self.threadId = threadId
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+    }
+
+    private var normalizedStatus: String {
+        status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    }
+
+    static func activeStart(in turns: [SessionTurnDTO]) -> Date? {
+        turns.filter { ["running", "starting"].contains($0.normalizedStatus) }.compactMap { running -> Date? in
+            guard let started = running.startedAt?.date else { return nil }
+            let previousEnds = turns.filter {
+                $0.threadId == running.threadId
+                    && !["running", "starting", "queued", "cancelled", "canceled"].contains($0.normalizedStatus)
+            }.compactMap { $0.completedAt?.date }
+            return previousEnds.reduce(started, max)
+        }.min()
     }
 }
 
@@ -2307,7 +2331,8 @@ extension DtoMapper {
                 messageIds: sentMessageIds,
                 automaticTurnIds: automaticTurnIds,
                 sessionId: session.id
-            )
+            ),
+            activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? [])
         )
     }
 
@@ -2647,13 +2672,14 @@ extension DtoMapper {
 
     private static func mapSessionSubagent(_ entry: SessionItemDTO) -> SessionObservedSubagent? {
         guard let obj = entry.item?.objectValue else { return nil }
-        return mapSessionSubagent(itemObj: obj, turnId: entry.turnId, position: entry.position)
+        return mapSessionSubagent(itemObj: obj, turnId: entry.turnId, position: entry.position, startedAt: entry.createdAt?.date)
     }
 
     package static func mapSessionSubagent(
         itemObj obj: [String: JsonValue],
         turnId rawTurnId: String?,
-        position: Int?
+        position: Int?,
+        startedAt: Date? = nil
     ) -> SessionObservedSubagent? {
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard kind == "subagent" else { return nil }
@@ -2695,7 +2721,8 @@ extension DtoMapper {
             summary: (summary?.isEmpty == false) ? summary : nil,
             stats: stats,
             controllable: rawControllable,
-            controlId: rawControlId
+            controlId: rawControlId,
+            startedAt: startedAt
         )
     }
 }

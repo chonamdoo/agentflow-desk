@@ -23,8 +23,9 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
         XCTAssertFalse(UsageView.limitLoadState(window: limitedWindow, isStale: false).isFailed)
         XCTAssertEqual(UsageView.limitLoadState(window: limitedWindow, isStale: true), .offline)
         XCTAssertEqual(UsageView.limitStatusLabel(limitedWindow.status), "한도 도달")
-        XCTAssertEqual(UsageView.limitPresentation(for: limitedWindow).trailing, "100%")
-        XCTAssertEqual(UsageView.limitPresentation(for: limitedWindow).fraction, 1.0)
+        XCTAssertEqual(UsageView.limitPresentation(for: limitedWindow).trailing, "0% 남음")
+        XCTAssertEqual(UsageView.limitPresentation(for: limitedWindow).fraction, 0)
+        XCTAssertEqual(UsageView.limitStatusTone(for: limitedWindow), .failed)
         XCTAssertEqual(NaraNum.displayText(value: "100", failed: UsageView.limitLoadState(window: limitedWindow).isFailed), "100")
 
         let exceededBudget = UsageBudgetRow(
@@ -52,6 +53,21 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
         XCTAssertEqual(UsageView.limitStatusLabel(for: unknownWindow), "미확인")
         XCTAssertEqual(UsageView.limitStatusTone(for: unknownWindow), .idle)
         XCTAssertEqual(NaraNum.displayText(value: nil, failed: true), NaraCopy.loadFailed)
+    }
+
+    func testElapsedAndResetLabelsSwitchUnitsAtTheirBoundaries() {
+        XCTAssertEqual(
+            [40, 59.9, 60, 760, 3_599, 3_600, 20_820].map(DurationCopy.elapsed),
+            ["40초", "59초", "1분 0초", "12분 40초", "59분 59초", "1시간 0분", "5시간 47분"]
+        )
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(
+            [-1, 0, 30, 60, 3_600, 27_660, 86_400, 212_400].map { DurationCopy.untilReset(now.addingTimeInterval($0), now: now) },
+            [
+                "초기화 시각이 지났어요", "초기화 시각이 지났어요", "곧 초기화", "1분 뒤 초기화",
+                "1시간 뒤 초기화", "7시간 41분 뒤 초기화", "1일 뒤 초기화", "2일 11시간 뒤 초기화"
+            ]
+        )
     }
 
     func testCompactionSettingsDTODecodesDefaultsAndOmitsMissingSection() throws {
