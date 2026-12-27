@@ -47,7 +47,7 @@ it("says the check was partial without claiming zero hidden overlaps", async () 
   await userEvent.click(await screen.findByRole("button", { name: "펼치기" }));
   const text = screen.getByTestId("worktree-conflict-notice").textContent;
   expect(text).toContain("서버가 일부만 확인해서");
-  expect(text).not.toContain("0건 생략");
+  expect(text).not.toContain("건 생략");
 });
 
 it("drops an earlier warning on 404 and stops polling", async () => {
