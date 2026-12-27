@@ -21,7 +21,8 @@ extension ProviderDirectory {
                 id: ProviderId(id),
                 displayName: name.isEmpty ? id : name,
                 aliases: descriptor.aliases ?? [],
-                usesLogin: !login.isEmpty
+                usesLogin: !login.isEmpty,
+                supportsReadOnly: descriptor.capabilities?.readOnly
             )
         }
         self.init(entries, isReceived: true)

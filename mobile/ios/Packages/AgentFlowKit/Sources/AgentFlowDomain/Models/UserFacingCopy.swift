@@ -284,6 +284,10 @@ public enum UserFacingCopy {
             return "봇을 찾을 수 없습니다. 삭제됐거나 다른 컴퓨터에 있는 봇일 수 있습니다."
         case "session_archived":
             return "보관된 대화에서는 처리할 수 없습니다."
+        case "held_messages_pending":
+            return "멈춘 말이 남아 있어 보관할 수 없습니다. 연결된 컴퓨터에서 보내거나 지운 뒤 다시 시도해 주세요."
+        case "turn_not_found":
+            return "고른 답변을 찾을 수 없습니다. 대화를 다시 불러온 뒤 시도해 주세요."
         case "invalid_question_answer", "invalid_runtime_response":
             return "서버가 이 답을 받지 않았습니다. 답을 고쳐 다시 보내 주세요."
         case "unauthorized", "sign_in_required", "token_revoked", "http_401":
