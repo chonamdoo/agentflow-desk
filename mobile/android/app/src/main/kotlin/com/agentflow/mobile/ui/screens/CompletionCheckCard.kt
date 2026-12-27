@@ -43,12 +43,14 @@ internal fun sessionTranscriptRows(
     checks: List<CompletionCheck>,
     returns: List<AutomaticReturn>,
     settledSecrets: List<SecretRequest> = emptyList(),
+    hasEarlierTurns: Boolean = false,
 ): List<SessionTranscriptRow> {
     val messageIds = messages.mapTo(mutableSetOf()) { it.messageId }
     val anchored = checks.map { it.afterMessageId to SessionTranscriptRow("completion-check-${it.id}", check = it) } +
         returns.map { it.afterMessageId to SessionTranscriptRow("automatic-return-${it.id}", sent = it) } +
-        settledSecrets.sortedBy { it.createdAtEpochMs }.map { request ->
+        settledSecrets.sortedBy { it.createdAtEpochMs }.mapNotNull { request ->
             val anchor = messages.lastOrNull { it.createdAtEpochMs <= request.createdAtEpochMs }?.messageId
+            if (anchor == null && hasEarlierTurns) return@mapNotNull null
             anchor to SessionTranscriptRow("secret-request-${request.requestId}", secret = request)
         }
     val byMessage = anchored.groupBy({ it.first }, { it.second })

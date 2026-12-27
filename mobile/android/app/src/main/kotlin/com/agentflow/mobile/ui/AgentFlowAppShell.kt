@@ -1324,6 +1324,7 @@ fun AgentFlowAppShell(
                             onRetry = {
                                 homeViewModel.refresh()
                                 projectSessionViewModel.refresh()
+                                secretRequestViewModel.refresh()
                                 liveSurfaceViewModel.refreshSurfaces()
                             },
                             onBack = ::pop,

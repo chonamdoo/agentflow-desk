@@ -413,7 +413,7 @@ private fun SecretField(
                 Box(
                     modifier = Modifier
                         .size(AgentFlowComponentSize.controlLg)
-                        .toggleable(value = revealed, role = Role.Button, onValueChange = { revealed = it })
+                        .toggleable(value = revealed, enabled = enabled, role = Role.Button, onValueChange = { revealed = it })
                         .testTag("secret-request-reveal-$requestId-${field.name}")
                         .semantics { contentDescription = "${field.label} 보기" },
                     contentAlignment = Alignment.Center,

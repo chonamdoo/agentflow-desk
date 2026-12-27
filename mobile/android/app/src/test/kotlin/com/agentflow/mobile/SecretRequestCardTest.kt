@@ -38,9 +38,11 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SecretRequest
 import com.agentflow.mobile.core.model.SecretRequestCopy
@@ -57,6 +59,7 @@ import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.SecretDrafts
 import com.agentflow.mobile.ui.screens.SecretRequestCard
 import com.agentflow.mobile.ui.screens.SecureWindows
+import com.agentflow.mobile.ui.screens.sessionTranscriptRows
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SecretRequestViewModel
 import java.io.File
@@ -195,6 +198,11 @@ class SecretRequestCardTest {
         compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
     }
 
+    private fun assertNoAnswerError() {
+        compose.onAllNodesWithTag("secret-request-error-sr_1").assertCountEquals(0)
+        assertEquals(emptyMap<String, String>(), vm.state.value.answerErrors)
+    }
+
     private fun shownText(node: SemanticsNodeInteraction): String =
         node.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
 
@@ -202,7 +210,7 @@ class SecretRequestCardTest {
     fun savingMasksProtectsSendsOnceAndForgetsTheValue() {
         answerReply = {
             status = "saved"
-            MockResponse().setBody("""{"status":"saved"}""")
+            MockResponse().setBody("""{"status":"saved","answeredAt":"2026-12-28T01:03:00+00:00"}""")
         }
         show()
         awaitText("배포 키를 넣어 주세요")
@@ -220,6 +228,7 @@ class SecretRequestCardTest {
         offline = true
         tag("save-sr_1").assertIsNotEnabled()
         tag("decline-sr_1").assertIsNotEnabled()
+        tag("reveal-sr_1-key").assertIsNotEnabled()
         offline = false
         tag("save-sr_1").performScrollTo().assertIsEnabled().performClick()
         awaitText("보안 저장됨 · 원문 비공개")
@@ -227,6 +236,7 @@ class SecretRequestCardTest {
         assertEquals(listOf("""{"answer":{"type":"save","values":{"key":"$value"}}}"""), answers.toList())
         compose.onAllNodes(hasText(value, substring = true)).assertCountEquals(0)
         compose.onAllNodesWithTag("secret-request-sr_1").assertCountEquals(0)
+        assertNoAnswerError()
         assertFalse(value in vm.state.value.toString())
         assertFalse(isSecure())
     }
@@ -257,7 +267,7 @@ class SecretRequestCardTest {
     fun decliningAndLeavingTheScreenForgetTheTypedValue() {
         answerReply = {
             status = "declined"
-            MockResponse().setBody("""{"status":"declined"}""")
+            MockResponse().setBody("""{"status":"declined","answeredAt":"2026-12-28T01:03:00+00:00"}""")
         }
         show()
         awaitText("배포 키를 넣어 주세요")
@@ -273,6 +283,7 @@ class SecretRequestCardTest {
         tag("decline-sr_1").performScrollTo().performClick()
         awaitText("거절됨")
         assertEquals(listOf("""{"answer":{"type":"decline"}}"""), answers.toList())
+        assertNoAnswerError()
         assertFalse(isSecure())
     }
 
@@ -305,6 +316,7 @@ class SecretRequestCardTest {
         vm.refresh()
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("secret-request-save-sr_1").fetchSemanticsNodes().isNotEmpty() }
         assertEquals("", shownText(keyField()))
+        assertNoAnswerError()
     }
 
     @Test
@@ -313,6 +325,18 @@ class SecretRequestCardTest {
         awaitText(SecretRequestLock.READ_ONLY.reason)
         compose.onAllNodesWithTag("secret-request-save-sr_1").assertCountEquals(0)
         assertFalse(isSecure())
+    }
+
+    @Test
+    fun settledRequestsOlderThanAPartlyLoadedConversationAreLeftOut() {
+        val messages = listOf(100L, 200L).map { ProjectSessionMessage("m$it", BotChatRole.USER, "말", createdAtEpochMs = it) }
+        val settled = listOf(50L, 150L).map {
+            SecretRequest("sr$it", "s1", SecretRequestStatus.SAVED, createdAtEpochMs = it)
+        }
+        fun keys(hasEarlierTurns: Boolean) =
+            sessionTranscriptRows(messages, emptyList(), emptyList(), settled, hasEarlierTurns).map { it.key }
+        assertEquals(listOf("m100", "secret-request-sr150", "m200"), keys(hasEarlierTurns = true))
+        assertEquals(listOf("secret-request-sr50", "m100", "secret-request-sr150", "m200"), keys(hasEarlierTurns = false))
     }
 
     @Test

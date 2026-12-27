@@ -82,8 +82,8 @@ class SecretRequestRepositoryTest {
     fun answersUseTheServerShapeAndNeverPrintTheValue() = runTest {
         val host = host(MobileScope.MOBILE_STANDARD)
         val repository = repository(host)
-        server.enqueue(MockResponse().setBody("""{"requestId":"sr_1","sessionId":"s1","status":"saved","delivery":"secretRef","answeredAt":"x"}"""))
-        server.enqueue(MockResponse().setBody("""{"requestId":"sr_1","sessionId":"s1","status":"declined","delivery":"secretRef","answeredAt":"x"}"""))
+        server.enqueue(MockResponse().setBody("""{"status":"saved","answeredAt":"2026-12-28T01:03:00+00:00"}"""))
+        server.enqueue(MockResponse().setBody("""{"status":"declined","answeredAt":"2026-12-28T01:03:00+00:00"}"""))
 
         assertEquals(SecretRequestStatus.SAVED, repository.answer(host, "s1", "sr_1", save).getOrThrow())
         val sent = server.takeRequest()

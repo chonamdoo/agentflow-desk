@@ -146,12 +146,13 @@ class SecretRequestViewModel @Inject constructor(
             val code = (error as? ParityFailureException)?.code.orEmpty()
             val outcome = result.getOrNull() ?: SETTLED_BY_CODE[code]
             if (outcome != null) settled[requestId] = outcome
+            val lock = error?.let { lockFor(it, host) }
             _state.update {
                 it.copy(
                     requests = it.requests.withSettledStatus(),
-                    lock = error?.let { failure -> lockFor(failure, host) } ?: it.lock,
+                    lock = lock ?: it.lock,
                     answeringIds = (it.answeringIds - requestId).toImmutableSet(),
-                    answerErrors = if (error == null) {
+                    answerErrors = if (error == null || lock != null) {
                         it.answerErrors
                     } else {
                         (it.answerErrors + (requestId to SecretRequestCopy.answerFailure(code))).toImmutableMap()

@@ -242,12 +242,14 @@ fun ProjectSessionScreen(
         state.automaticReturns,
         showsCompletionChecks,
         secretRequests.requests,
+        state.hasEarlierTurns,
     ) {
         sessionTranscriptRows(
             state.messages,
             completionChecks,
             if (showsCompletionChecks) state.automaticReturns else emptyList(),
             secretRequests.requests.filterNot { it.isPending },
+            state.hasEarlierTurns,
         )
     }
     val effectiveOffline = isOffline ||
