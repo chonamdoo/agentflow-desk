@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfCompositionDisposition, AfCompositionItem, AfCompositionListResponse, AfCompositionSource,
-    AfStartRefusalDiagnostic, AfStartRunOutcome, ProviderCapabilitiesDto, ProviderDescriptorDto,
-    ProviderRegistry,
+    AfStartRefusalDiagnostic, AfStartRunOutcome, AfTeamCompositionPin, ProviderCapabilitiesDto,
+    ProviderDescriptorDto, ProviderRegistry,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -17,6 +17,8 @@ use crate::model_picker::{PickerModelOption, PickerProvider};
 
 const SOURCES: &[&str] = &["features/workflows/af_start_modal.rs"];
 const LONG_REFUSAL_ERR: &str = "https://ci.internal.example.com/projects/platform-core/af/compositions/release-gate-v2.yaml 검증에 실패했습니다. 실행 전 구성 파일을 확인해 주세요.";
+const LONG_TEAM_PIN_PATH: &str =
+    ".agent-flow/compositions/platform-release-gate-with-security-checks-v2.yaml";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 작업 시작", "기본 1단계", "Claude Sonnet 4.5", "시작하기"]), None;
@@ -28,6 +30,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfStartModal, SOURCES;
     "loading-model-badge-hidden", Empty, loading_model_badge_hidden, || sv(&["새 작업 시작", "기본 개발 흐름", "버그 수정", "!text:기본 개발 흐름 · Claude · Claude Sonnet 4.5"]), None;
     "dense", Dense, dense, || sv(&["새 작업 시작", "Claude", "Claude Sonnet 4.5", "높음", "이 실행에서 직접 변경됨", "custom-release (이 저장소) · Claude · Claude Sonnet 4.5"]), None;
     "blocked", Blocked, blocked, || sv(&["새 작업 시작", "실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다."]), None;
+    "team-pinned-path", Blocked, team_pinned_path, || sv(&["새 작업 시작", "실행 불가", "선택 불가", LONG_TEAM_PIN_PATH]), None;
     "long-text", LongText, long_text, || sv(&["새 작업 시작", "작업을 시작하지 못했습니다. 연결 상태와 프로젝트 설정을 확인해 주세요.", LONG_REFUSAL_ERR]), None;
 );
 
@@ -316,6 +319,53 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
         }));
         m.state.validation_error_ko =
             Some("실행 구성을 불러오지 못해 새 작업을 시작할 수 없습니다.".into());
+    })
+}
+
+fn team_pinned_path(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, "데모 저장소", |m| {
+        let blocked_item = |id: &str, label: &str| -> AfCompositionItem {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "selector": id,
+                "source": "builtin",
+                "readOnly": true,
+                "cloneable": true,
+                "label": label,
+                "summary": "팀 고정 경로와 충돌합니다.",
+                "disposition": "pr",
+                "valid": true,
+                "pinned": false,
+                "selectable": false,
+                "blockedReason": "path pin unsupported",
+                "teamPinConflict": {
+                    "code": "composition_conflicts_team_pin",
+                    "message": "path pin unsupported",
+                    "pinnedLabel": format!("the graph at {LONG_TEAM_PIN_PATH}"),
+                    "routable": false
+                }
+            }))
+            .unwrap()
+        };
+        m.state.apply_compositions(AfCompositionListResponse {
+            project: "proj-af".into(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Path {
+                path: LONG_TEAM_PIN_PATH.into(),
+                blob_digest: "abc123def456".into(),
+                label: format!("the graph at {LONG_TEAM_PIN_PATH}"),
+                routable: false,
+                reason: Some("path pin is not runnable from af start yet".into()),
+                source: ".agent-flow/team.yaml".into(),
+            }),
+            builtins: vec![
+                blocked_item("core-stage1", "기본 1단계"),
+                blocked_item("bugfix", "버그 수정"),
+            ],
+            customs: Vec::new(),
+        });
     })
 }
 

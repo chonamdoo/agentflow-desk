@@ -467,7 +467,16 @@ fn seed_project_and_verify_server_refusal(
             "expected invalid team pin from real server, got {:?}",
             invalid_list.pinned_composition
         );
-        let _ = std::fs::remove_file(&team_yaml_path);
+        std::fs::remove_file(&team_yaml_path).expect("remove temporary team.yaml");
+        let cleared_list = client
+            .list_af_compositions("proj-nav-1")
+            .await
+            .expect("list_af_compositions after removing team.yaml");
+        assert!(
+            cleared_list.pinned_composition.is_none(),
+            "expected no team pin after cleanup, got {:?}",
+            cleared_list.pinned_composition
+        );
         client
     })
 }

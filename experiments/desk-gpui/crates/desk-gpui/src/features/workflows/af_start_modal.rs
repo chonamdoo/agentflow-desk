@@ -42,6 +42,10 @@ use super::review_slots_panel::render_preflight_banner;
 
 actions!(desk_af_start_modal, [AfStartModalPaste]);
 
+fn is_managed_only_team_pin(id: &str, version: u64) -> bool {
+    matches!((id, version), ("parallel", 1) | ("orchestrate", 1))
+}
+
 pub type AfStartClickHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type AfStartClickProbe = Rc<RefCell<HashMap<&'static str, AfStartClickHandler>>>;
 
@@ -260,6 +264,8 @@ impl AfStartModalState {
             .filter(|id| supports_af_coding_delegation(&self.registry, id))
             .or_else(|| first_coding_delegation_provider(&self.registry))
             .unwrap_or_default();
+        self.builtins.clear();
+        self.customs.clear();
         self.selected_selector = "core-stage1".to_string();
         self.pinned_composition = None;
         self.active_field = AfStartInputField::Title;
@@ -884,23 +890,31 @@ impl AfStartModalState {
         }
     }
 
+    fn effective_managed_model(&self) -> Option<String> {
+        if self.needs_reselection || !self.manual_provider_available() {
+            return None;
+        }
+        self.selected_model
+            .as_deref()
+            .and_then(|id| self.listed_model_id(id))
+    }
+
     pub fn team_pin_block_reason_ko(&self) -> Option<String> {
         if let Some(pin) = &self.pinned_composition {
             match pin {
                 AfTeamCompositionPin::Path { path, source, .. } => {
                     return Some(format!(
-                        "{source}에서 파일 경로 흐름({path})으로 고정해 아직 이 창에서 시작할 수 없습니다. {source}의 composition을 바꾸거나 지워 주세요."
+                        "{source}에서 파일 경로 흐름으로 고정해 아직 이 창에서 시작할 수 없습니다. {source}의 composition을 바꾸거나 지워 주세요.\n고정 경로: {path}"
                     ));
                 }
                 AfTeamCompositionPin::Invalid { reason, source, .. } => {
+                    let base = format!(
+                        "{source}의 composition 고정을 확인할 수 없어 시작할 수 없습니다. 설정을 고치거나 지워 주세요."
+                    );
                     return Some(
                         match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(detail) => format!(
-                                "{source}의 composition 고정을 확인할 수 없어 시작할 수 없습니다({detail}). 설정을 고치거나 지워 주세요."
-                            ),
-                            None => format!(
-                                "{source}의 composition 고정을 확인할 수 없어 시작할 수 없습니다. 설정을 고치거나 지워 주세요."
-                            ),
+                            Some(detail) => format!("{base}\n{detail}"),
+                            None => base,
                         },
                     );
                 }
@@ -913,26 +927,54 @@ impl AfStartModalState {
                 AfTeamCompositionPin::Id { .. } => {}
             }
         }
-        let selected = self.selected_flow()?;
-        if !selected.is_blocked_by_team_pin() {
-            return None;
-        }
-        let pinned_label = selected
-            .team_pin_conflict
-            .as_ref()
-            .map(|c| c.pinned_label.as_str())
-            .or_else(|| {
-                self.pinned_composition
-                    .as_ref()
-                    .and_then(AfTeamCompositionPin::label)
+        if let Some(selected) = self.selected_flow()
+            && selected.is_blocked_by_team_pin()
+        {
+            let source = self
+                .pinned_composition
+                .as_ref()
+                .map_or(".agent-flow/team.yaml", AfTeamCompositionPin::source);
+            let pinned_label = selected
+                .team_pin_conflict
+                .as_ref()
+                .map(|c| c.pinned_label.as_str())
+                .or_else(|| {
+                    self.pinned_composition
+                        .as_ref()
+                        .and_then(AfTeamCompositionPin::label)
+                });
+            let pin_unavailable = matches!(
+                &self.pinned_composition,
+                Some(AfTeamCompositionPin::Id { selector: None, .. })
+            );
+            return Some(match (pin_unavailable, pinned_label) {
+                (true, Some(label)) => format!(
+                    "이 프로젝트는 팀이 {label} 흐름을 쓰도록 고정했지만, 이 프로젝트에서 찾을 수 없는 버전입니다. {source}의 composition을 바꾸거나 지워 주세요."
+                ),
+                (false, Some(label)) => format!(
+                    "이 프로젝트는 팀이 {label} 흐름을 쓰도록 고정해 두어 선택한 흐름({id})으로 시작할 수 없습니다. 고정된 흐름을 고르거나 {source}의 composition을 바꿔 주세요.",
+                    id = selected.id
+                ),
+                _ => format!(
+                    "선택한 작업 흐름이 팀 고정 설정과 충돌하여 시작할 수 없습니다. {source}의 composition을 확인해 주세요."
+                ),
             });
-        Some(match pinned_label {
-            Some(label) => format!(
-                "이 프로젝트는 팀이 {label} 흐름을 쓰도록 고정해 두어 선택한 흐름({id})으로 시작할 수 없습니다. 고정된 흐름을 고르거나 .agent-flow/team.yaml의 composition을 바꿔 주세요.",
-                id = selected.id
-            ),
-            None => "선택한 작업 흐름이 팀 고정 설정과 충돌하여 시작할 수 없습니다. .agent-flow/team.yaml의 composition을 확인해 주세요.".to_string(),
-        })
+        }
+        if let Some(AfTeamCompositionPin::Id {
+            id,
+            version,
+            label,
+            source,
+            ..
+        }) = &self.pinned_composition
+            && is_managed_only_team_pin(id, *version)
+            && self.effective_managed_model().is_none()
+        {
+            return Some(format!(
+                "{source}에서 고정한 {label} 흐름은 관리형 실행이 필요합니다. 실행 모델을 선택하거나 {source}의 composition을 바꿔 주세요."
+            ));
+        }
+        None
     }
 
     pub fn all_flows(&self) -> impl Iterator<Item = &AfCompositionItem> {
@@ -1899,26 +1941,77 @@ impl Render for AfStartTaskModal {
             );
 
         if let Some(pin) = &self.state.pinned_composition {
-            let (tone, badge_label, title_ko, raw_reason) = match pin {
+            let (tone, badge_label, title_ko, path_line, raw_reason) = match pin {
                 AfTeamCompositionPin::Id {
+                    id,
+                    version,
+                    selector,
                     label,
                     routable,
                     reason,
                     source,
                     ..
                 } => {
-                    if *routable {
+                    if is_managed_only_team_pin(id, *version) {
+                        if self.state.effective_managed_model().is_some() {
+                            (
+                                StatusTone::Running,
+                                "팀 고정",
+                                format!(
+                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 선택한 모델로 관리형 실행을 시작합니다."
+                                ),
+                                None,
+                                None,
+                            )
+                        } else {
+                            (
+                                StatusTone::Needs,
+                                "관리형 실행 필요",
+                                format!(
+                                    "{source}에서 작업 흐름을 {label}로 고정했습니다. 이 흐름은 관리형 실행이 필요해 모델을 선택해야 시작할 수 있습니다."
+                                ),
+                                None,
+                                None,
+                            )
+                        }
+                    } else if selector.is_none() {
+                        (
+                            StatusTone::Failed,
+                            "고정 흐름 없음",
+                            format!(
+                                "{source}에서 고정한 {label} 흐름을 이 프로젝트에서 찾을 수 없습니다. {source}의 composition을 바꾸거나 지워 주세요."
+                            ),
+                            None,
+                            reason.as_deref(),
+                        )
+                    } else if selector.as_deref() == Some("doc-stage1") && !*routable {
                         (
                             StatusTone::Running,
                             "팀 고정",
-                            format!("{source}에서 작업 흐름을 {label}로 고정했습니다. 다른 흐름은 선택할 수 없습니다."),
-                            reason.as_deref(),
+                            format!(
+                                "{source}에서 작업 흐름을 {label}로 고정했습니다. 이 창에서는 고정된 흐름으로 바로 시작할 수 있습니다."
+                            ),
+                            None,
+                            None,
+                        )
+                    } else if *routable {
+                        (
+                            StatusTone::Running,
+                            "팀 고정",
+                            format!(
+                                "{source}에서 작업 흐름을 {label}로 고정했습니다. 다른 흐름은 선택할 수 없습니다."
+                            ),
+                            None,
+                            None,
                         )
                     } else {
                         (
                             StatusTone::Needs,
                             "팀 고정 주의",
-                            format!("{source}에서 작업 흐름을 {label}로 고정했습니다. 기본 시작 대상이 아니거나 현재 프로젝트에서 실행할 수 없는지 확인해 주세요."),
+                            format!(
+                                "{source}에서 작업 흐름을 {label}로 고정했습니다. 현재 프로젝트에서 실행할 수 있는지 확인해 주세요."
+                            ),
+                            None,
                             reason.as_deref(),
                         )
                     }
@@ -1931,19 +2024,27 @@ impl Render for AfStartTaskModal {
                 } => (
                     StatusTone::Failed,
                     "실행 불가",
-                    format!("{source}에서 파일 경로 흐름({path})으로 고정했습니다. 이 창에서는 아직 경로 고정 흐름을 시작할 수 없습니다."),
+                    format!(
+                        "{source}에서 파일 경로 흐름으로 고정했습니다. 이 창에서는 아직 경로 고정 흐름을 시작할 수 없습니다."
+                    ),
+                    Some(path.as_str()),
                     reason.as_deref(),
                 ),
                 AfTeamCompositionPin::Invalid { reason, source, .. } => (
                     StatusTone::Failed,
                     "고정 설정 오류",
-                    format!("{source}의 composition 고정을 확인할 수 없습니다. 설정을 고치거나 지운 뒤 다시 시작해 주세요."),
+                    format!(
+                        "{source}의 composition 고정을 확인할 수 없습니다. 설정을 고치거나 지운 뒤 다시 시작해 주세요."
+                    ),
+                    None,
                     reason.as_deref(),
                 ),
                 AfTeamCompositionPin::Unknown => (
                     StatusTone::Needs,
                     "팀 고정 확인",
-                    ".agent-flow/team.yaml의 composition 고정을 해석할 수 없습니다. 앱을 업데이트하거나 설정을 확인해 주세요.".to_string(),
+                    ".agent-flow/team.yaml의 composition 고정을 해석할 수 없습니다. 앱을 업데이트하거나 설정을 확인해 주세요."
+                        .to_string(),
+                    None,
                     None,
                 ),
             };
@@ -1991,6 +2092,15 @@ impl Render for AfStartTaskModal {
                                 .child(title_ko),
                         ),
                 );
+            if let Some(path) = path_line.map(str::trim).filter(|s| !s.is_empty()) {
+                pin_box = pin_box.child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg2))
+                        .child(path.to_string()),
+                );
+            }
             if let Some(detail) = raw_reason.map(str::trim).filter(|s| !s.is_empty()) {
                 pin_box = pin_box.child(
                     div()
@@ -4115,7 +4225,8 @@ mod tests {
         state.apply_compositions(invalid_list);
         let invalid_err = state.build_request().expect_err("invalid pin blocks start");
         assert!(invalid_err.contains(".agent-flow/team.yaml"));
-        assert!(invalid_err.contains("symlink rejected"));
+        assert!(invalid_err.contains("\nsymlink rejected"));
+        assert!(!invalid_err.contains("(symlink rejected)"));
 
         let path_list = AfCompositionListResponse {
             project: "proj-1".to_string(),
@@ -4140,9 +4251,129 @@ mod tests {
         };
         state.apply_compositions(path_list);
         let path_err = state.build_request().expect_err("path pin blocks start");
-        assert!(path_err.contains(".agent-flow/compositions/team.yaml"));
+        assert!(path_err.contains("\n고정 경로: .agent-flow/compositions/team.yaml"));
 
+        let unavailable_list = AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Id {
+                id: "core-stage1".to_string(),
+                version: 2,
+                selector: None,
+                label: "core-stage1@2".to_string(),
+                routable: false,
+                reason: Some("not available".to_string()),
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![make_item(
+                "core-stage1",
+                false,
+                false,
+                Some("core-stage1@2"),
+            )],
+            customs: Vec::new(),
+        };
+        state.apply_compositions(unavailable_list);
+        let unavailable_err = state
+            .build_request()
+            .expect_err("unavailable pin version blocks start");
+        assert!(unavailable_err.contains("찾을 수 없는 버전"));
+        assert!(!unavailable_err.contains("고정된 흐름을 고르거나"));
+
+        for managed_id in ["parallel", "orchestrate"] {
+            let managed_list = AfCompositionListResponse {
+                project: "proj-1".to_string(),
+                kit: Default::default(),
+                has_live_runs: false,
+                active_run_count: 0,
+                pinned_composition: Some(AfTeamCompositionPin::Id {
+                    id: managed_id.to_string(),
+                    version: 1,
+                    selector: Some(managed_id.to_string()),
+                    label: format!("{managed_id}@1"),
+                    routable: false,
+                    reason: Some("requires managed run".to_string()),
+                    source: ".agent-flow/team.yaml".to_string(),
+                }),
+                builtins: vec![
+                    make_item(
+                        "core-stage1",
+                        false,
+                        false,
+                        Some(&format!("{managed_id}@1")),
+                    ),
+                    make_item(managed_id, true, true, None),
+                ],
+                customs: Vec::new(),
+            };
+            state.apply_compositions(managed_list);
+            assert_eq!(state.selected_selector, managed_id);
+            let managed_err = state
+                .build_request()
+                .expect_err("managed-only pin without model must block start");
+            assert!(managed_err.contains("관리형 실행이 필요"));
+        }
+
+        state.set_picker_providers(vec![PickerProvider {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            supports_effort: true,
+            models: vec![PickerModelOption {
+                id: "sonnet".to_string(),
+                label: "Sonnet".to_string(),
+                resolved_id: Some("claude-sonnet".to_string()),
+                is_default: true,
+                efforts: vec!["medium".to_string()],
+                default_effort: Some("medium".to_string()),
+                description: None,
+            }],
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+        }]);
+        state.apply_compositions(AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: Some(AfTeamCompositionPin::Id {
+                id: "parallel".to_string(),
+                version: 1,
+                selector: Some("parallel".to_string()),
+                label: "parallel@1".to_string(),
+                routable: false,
+                reason: Some("requires managed run".to_string()),
+                source: ".agent-flow/team.yaml".to_string(),
+            }),
+            builtins: vec![
+                make_item("core-stage1", false, false, Some("parallel@1")),
+                make_item("parallel", true, true, None),
+            ],
+            customs: Vec::new(),
+        });
+        state.select_model(Some("sonnet".to_string()));
+        assert_eq!(state.team_pin_block_reason_ko(), None);
+        let parallel_req = state
+            .build_request()
+            .expect("managed-only pin with selected model can start");
+        assert_eq!(parallel_req.composition.as_deref(), Some("parallel"));
+        assert_eq!(parallel_req.managed, Some(true));
+
+        state.apply_compositions(AfCompositionListResponse {
+            project: "proj-1".to_string(),
+            kit: Default::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: None,
+            builtins: vec![make_item("core-stage1", false, false, Some("stale-pin@1"))],
+            customs: vec![make_item("custom-old", false, false, Some("stale-pin@1"))],
+        });
+        assert!(state.team_pin_block_reason_ko().is_some());
         state.reset_for_project("proj-2".into(), "Proj 2".into(), "claude".into());
         assert_eq!(state.pinned_composition, None);
+        assert!(state.builtins.is_empty());
+        assert!(state.customs.is_empty());
+        assert_eq!(state.team_pin_block_reason_ko(), None);
     }
 }
