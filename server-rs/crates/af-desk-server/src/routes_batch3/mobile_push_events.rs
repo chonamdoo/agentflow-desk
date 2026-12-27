@@ -1,13 +1,15 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use af_desk_db::mobile_push::MobilePushTokenRecord;
-use af_desk_db::{DbError, DeskDb, SessionRecord, read_settings_json};
+use af_desk_db::{DbError, DeskDb, InboxItemRecord, SessionRecord, read_settings_json};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Semaphore, watch};
 
 use super::mobile_parity::{MobileParityState, PushMessage, clean_push_name};
+use crate::af_inbox_id::is_af_inbox_id;
 use crate::approved_recall::RecallProjectScope;
 use crate::batch2_state::Batch2State;
 use crate::event_hub::{Batch4State, RealtimeEvent};
@@ -16,13 +18,43 @@ use crate::http_primitives::{is_valid_mobile_scope, run_db};
 
 const MAX_PARALLEL_NOTICES: usize = 4;
 const DELIVERY_ID_MAX_CHARS: usize = 200;
+const MAX_SEEN_AF_KEYS: usize = 4096;
 
 struct Notice {
     category: Option<String>,
     text: &'static str,
     project_id: Option<String>,
     session_id: Option<String>,
-    subject_id: String,
+    delivery_id: String,
+}
+
+#[derive(Default)]
+struct SeenAfKeys {
+    order: VecDeque<String>,
+    keys: HashSet<String>,
+}
+
+impl SeenAfKeys {
+    fn claim(&mut self, key: String) -> bool {
+        if !self.keys.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_SEEN_AF_KEYS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.keys.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    fn release(&mut self, key: &str) {
+        if self.keys.remove(key)
+            && let Some(pos) = self.order.iter().position(|entry| entry == key)
+        {
+            self.order.remove(pos);
+        }
+    }
 }
 
 pub(super) fn spawn(
@@ -33,41 +65,85 @@ pub(super) fn spawn(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut events = realtime.subscribe();
+    let mut af_inbox = realtime.subscribe_computed_af_inbox();
     let seen_before_start = db.head_seq().unwrap_or_default();
     let slots = Arc::new(Semaphore::new(MAX_PARALLEL_NOTICES));
+    let seen_af = Arc::new(Mutex::new(SeenAfKeys::default()));
     tokio::spawn(async move {
         loop {
-            let received = tokio::select! {
+            tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                     continue;
                 }
-                received = events.recv() => received,
-            };
-            let event = match received {
-                Ok(event) => event,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
-            };
-            if event.seq <= seen_before_start
-                || !may_notify(&event.event_type)
-                || !parity.push_config().is_any_configured()
-            {
-                continue;
-            }
-            let (db, b2, parity, slots) = (
-                Arc::clone(&db),
-                Arc::clone(&b2),
-                Arc::clone(&parity),
-                Arc::clone(&slots),
-            );
-            tokio::spawn(async move {
-                if let Ok(_slot) = slots.acquire_owned().await {
-                    notify(&db, &b2, &parity, event).await;
+                received = events.recv() => {
+                    let event = match received {
+                        Ok(event) => event,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    if event.seq <= seen_before_start
+                        || !may_notify(&event.event_type)
+                        || !parity.push_config().is_any_configured()
+                    {
+                        continue;
+                    }
+                    let (db, b2, parity, slots) = (
+                        Arc::clone(&db),
+                        Arc::clone(&b2),
+                        Arc::clone(&parity),
+                        Arc::clone(&slots),
+                    );
+                    tokio::spawn(async move {
+                        if let Ok(_slot) = slots.acquire_owned().await {
+                            notify(&db, &b2, &parity, event).await;
+                        }
+                    });
                 }
-            });
+                received = af_inbox.recv() => {
+                    let items = match received {
+                        Ok(items) => items,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    if !parity.push_config().is_any_configured() {
+                        continue;
+                    }
+                    for item in items {
+                        if !is_af_inbox_id(&item.id) || item.status != "open" {
+                            continue;
+                        }
+                        let dedup_key = af_dedup_key(&item);
+                        let claimed = seen_af
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .claim(dedup_key.clone());
+                        if !claimed {
+                            continue;
+                        }
+                        let (db, b2, parity, slots, seen_af) = (
+                            Arc::clone(&db),
+                            Arc::clone(&b2),
+                            Arc::clone(&parity),
+                            Arc::clone(&slots),
+                            Arc::clone(&seen_af),
+                        );
+                        tokio::spawn(async move {
+                            if let Ok(_slot) = slots.acquire_owned().await {
+                                notify_computed_af(&db, &b2, &parity, &seen_af, dedup_key, item)
+                                    .await;
+                            } else {
+                                seen_af
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .release(&dedup_key);
+                            }
+                        });
+                    }
+                }
+            }
         }
     });
 }
@@ -82,14 +158,8 @@ fn may_notify(event_type: &str) -> bool {
     )
 }
 
-async fn notify(
-    db: &Arc<DeskDb>,
-    b2: &Batch2State,
-    parity: &MobileParityState,
-    event: RealtimeEvent,
-) {
-    let phones: HashMap<String, RecallProjectScope> = b2
-        .live_mobile_device_ids()
+fn live_phones(b2: &Batch2State) -> HashMap<String, RecallProjectScope> {
+    b2.live_mobile_device_ids()
         .into_iter()
         .filter_map(|id| b2.verified_mobile_session_by_id(&id))
         .filter(|phone| is_valid_mobile_scope(&phone.scope))
@@ -97,7 +167,16 @@ async fn notify(
             let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
             (phone.session_id, scope)
         })
-        .collect();
+        .collect()
+}
+
+async fn notify(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    parity: &MobileParityState,
+    event: RealtimeEvent,
+) {
+    let phones = live_phones(b2);
     if phones.is_empty() {
         return;
     }
@@ -113,6 +192,43 @@ async fn notify(
     }
 }
 
+async fn notify_computed_af(
+    db: &Arc<DeskDb>,
+    b2: &Batch2State,
+    parity: &MobileParityState,
+    seen_af: &Mutex<SeenAfKeys>,
+    dedup_key: String,
+    item: InboxItemRecord,
+) {
+    let phones = live_phones(b2);
+    if phones.is_empty() {
+        return;
+    }
+    match run_db(db, move |conn_db| {
+        let Some(notice) = notice_for_computed_af(&item) else {
+            return Ok(None);
+        };
+        plan_notice(conn_db, notice, &phones)
+    })
+    .await
+    {
+        Ok(Some((targets, message))) => {
+            parity
+                .dispatcher
+                .deliver(db, &parity.push_config(), targets, &message)
+                .await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            seen_af
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release(&dedup_key);
+            eprintln!("Phone af inbox notice skipped: {err}");
+        }
+    }
+}
+
 fn plan(
     db: &DeskDb,
     event: &RealtimeEvent,
@@ -121,12 +237,20 @@ fn plan(
     let Some(notice) = notice_for(db, event)? else {
         return Ok(None);
     };
+    plan_notice(db, notice, phones)
+}
+
+fn plan_notice(
+    db: &DeskDb,
+    notice: Notice,
+    phones: &HashMap<String, RecallProjectScope>,
+) -> Result<Option<(Vec<MobilePushTokenRecord>, PushMessage)>, DbError> {
     if let Some(category) = notice.category.as_deref()
         && !category_is_on(db, category)
     {
         return Ok(None);
     }
-    let aliases = Registry::aliases(db).unwrap_or_default();
+    let aliases = Registry::aliases(db)?;
     let mut newest_allowed = HashMap::new();
     let targets: Vec<_> = db
         .list_mobile_push_tokens()?
@@ -143,12 +267,12 @@ fn plan(
     if targets.is_empty() {
         return Ok(None);
     }
-    Ok(Some((targets, message(db, event.seq, notice))))
+    Ok(Some((targets, message(db, &aliases, notice))))
 }
 
 fn notice_for(db: &DeskDb, event: &RealtimeEvent) -> Result<Option<Notice>, DbError> {
     if event.event_type == "inbox.created" {
-        let Some(notice) = inbox_notice(&event.payload["item"]) else {
+        let Some(notice) = inbox_notice(event.seq, &event.payload["item"]) else {
             return Ok(None);
         };
         if let Some(session_id) = notice.session_id.as_deref() {
@@ -177,7 +301,7 @@ fn notice_for(db: &DeskDb, event: &RealtimeEvent) -> Result<Option<Notice>, DbEr
                 text: "승인을 기다려요",
                 project_id: session.project_id,
                 session_id: Some(session.id),
-                subject_id: approval_id,
+                delivery_id: event_delivery_id(event.seq, &approval_id),
             }),
         );
     }
@@ -214,34 +338,141 @@ fn turn_notice(
         text,
         project_id: session.project_id,
         session_id: Some(session.id),
-        subject_id: turn_id,
+        delivery_id: event_delivery_id(event.seq, &turn_id),
     }))
 }
 
-fn inbox_notice(item: &Value) -> Option<Notice> {
-    let category = text_field(item, "notify")?;
-    let over_budget = item["resolution"]["factoryInboxKind"]["reason"] == "item_budget";
-    let (always, text) = match item["kind"].as_str()? {
+fn inbox_notice_label(kind: &str, category: &str, over_budget: bool) -> (bool, &'static str) {
+    match kind {
         "question" => (true, "답을 기다리는 질문이 있어요"),
-        "approval" => (true, "승인을 기다려요"),
+        "approval" | "spec_approval" => (true, "승인을 기다려요"),
+        "attach_needs_interactive" => (false, "대화형으로 이어갈 일이 있어요"),
         _ if over_budget => (false, "예산을 넘어 멈춘 일이 있어요"),
         _ => (
             false,
-            match category.as_str() {
+            match category {
                 "failure" => "실패한 일이 있어요",
                 "factory" => "공장 소식이 있어요",
                 "automation" => "자동화 소식이 있어요",
                 _ => "확인할 일이 있어요",
             },
         ),
-    };
+    }
+}
+
+fn inbox_notice(seq: i64, item: &Value) -> Option<Notice> {
+    let category = text_field(item, "notify")?;
+    let over_budget = item["resolution"]["factoryInboxKind"]["reason"] == "item_budget";
+    let (always, text) = inbox_notice_label(item["kind"].as_str()?, &category, over_budget);
     Some(Notice {
         category: (!always).then_some(category),
         text,
         project_id: text_field(item, "projectId"),
         session_id: text_field(item, "sessionId"),
-        subject_id: text_field(item, "id")?,
+        delivery_id: event_delivery_id(seq, &text_field(item, "id")?),
     })
+}
+
+fn af_dedup_key(item: &InboxItemRecord) -> String {
+    let af = item.resolution.as_ref().and_then(|res| res.get("af"));
+    let run = af
+        .and_then(|value| value.get("run"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let action_token = af.and_then(|value| value.get("action")).and_then(|action| {
+        text_field(action, "approval_id")
+            .or_else(|| text_field(action, "token"))
+            .or_else(|| {
+                action
+                    .get("rev")
+                    .and_then(Value::as_i64)
+                    .map(|rev| rev.to_string())
+            })
+            .or_else(|| {
+                action
+                    .get("rev")
+                    .and_then(Value::as_u64)
+                    .map(|rev| rev.to_string())
+            })
+            .or_else(|| text_field(action, "decision"))
+    });
+    match (run, action_token) {
+        (Some(run), Some(token)) => format!("{}|run:{run}|act:{token}", item.id),
+        (Some(run), None) => format!("{}|run:{run}", item.id),
+        (None, Some(token)) => format!("{}|act:{token}", item.id),
+        (None, None) => item.id.clone(),
+    }
+}
+
+fn af_delivery_id(kind: &str, dedup_key: &str) -> String {
+    let clean_kind: String = kind
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let digest = Sha256::digest(dedup_key.as_bytes());
+    let mut hex = String::with_capacity(24);
+    for byte in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("af:{clean_kind}:{hex}")
+}
+
+fn notice_for_computed_af(item: &InboxItemRecord) -> Option<Notice> {
+    if !is_af_inbox_id(&item.id) || item.status != "open" {
+        return None;
+    }
+    let notify = item.notify.trim();
+    if notify.is_empty() {
+        return None;
+    }
+    let project_id = item
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string);
+    let session_id = item
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string);
+    let over_budget = item
+        .resolution
+        .as_ref()
+        .is_some_and(|res| res["factoryInboxKind"]["reason"] == "item_budget");
+    let (always, text) = inbox_notice_label(&item.kind, notify, over_budget);
+    let dedup_key = af_dedup_key(item);
+    Some(Notice {
+        category: (!always).then(|| notify.to_string()),
+        text,
+        project_id,
+        session_id,
+        delivery_id: af_delivery_id(&item.kind, &dedup_key),
+    })
+}
+
+fn event_delivery_id(seq: i64, subject_id: &str) -> String {
+    format!("{seq}:{subject_id}")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(DELIVERY_ID_MAX_CHARS)
+        .collect()
 }
 
 fn text_field(value: &Value, key: &str) -> Option<String> {
@@ -258,23 +489,18 @@ fn category_is_on(db: &DeskDb, category: &str) -> bool {
         .unwrap_or(category != "factory")
 }
 
-fn message(db: &DeskDb, seq: i64, notice: Notice) -> PushMessage {
+fn message(db: &DeskDb, aliases: &Registry, notice: Notice) -> PushMessage {
     let project_name = notice
         .project_id
-        .and_then(|id| db.get_project(&id).ok())
+        .and_then(|id| {
+            let mut stored = id.clone();
+            aliases.storage_id(&mut stored);
+            db.get_project(&stored)
+                .or_else(|_| db.get_project(&id))
+                .ok()
+        })
         .map(|project| clean_push_name(&project.name))
         .filter(|name| !name.is_empty());
-    let delivery_id: String = format!("{seq}:{}", notice.subject_id)
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, ':' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .take(DELIVERY_ID_MAX_CHARS)
-        .collect();
     let target = match notice.session_id {
         Some(session_id) => ("sessionId", session_id),
         None => ("targetKind", "notifications".to_string()),
@@ -284,7 +510,7 @@ fn message(db: &DeskDb, seq: i64, notice: Notice) -> PushMessage {
             Some(name) => format!("{name}: {}", notice.text),
             None => notice.text.to_string(),
         },
-        data: vec![("deliveryId", delivery_id), target],
+        data: vec![("deliveryId", notice.delivery_id), target],
     }
 }
 
@@ -1093,5 +1319,427 @@ mod tests {
             notice_for(&broken_db, &broken_inbox_event).is_err(),
             "DB error must fail closed instead of sending push notice"
         );
+    }
+
+    fn sample_af_item(
+        id: &str,
+        kind: &str,
+        notify: &str,
+        project_id: Option<&str>,
+        title: &str,
+        body: &str,
+        resolution: Option<Value>,
+    ) -> InboxItemRecord {
+        InboxItemRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            notify: notify.to_string(),
+            title: title.to_string(),
+            body: Some(body.to_string()),
+            project_id: project_id.map(ToString::to_string),
+            session_id: None,
+            thread_id: None,
+            item_id: None,
+            request_id: None,
+            issue: None,
+            pr: None,
+            automation_run_id: None,
+            attempts: 1,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+            resolved_at: None,
+            resolution,
+            questions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn computed_af_inbox_pushes_once_per_run_and_redacts_payload() {
+        let mut rig = Rig::new();
+        rig.db
+            .create_project(&json!({
+                "id": "proj-alpha",
+                "name": "Alpha",
+                "path": "/tmp/proj-alpha",
+            }))
+            .expect("create project");
+        let _running = rig.start();
+
+        let secret_stderr = "sk-secret-token-should-never-push";
+        let secret_reason = "gh-token-reason-should-never-push";
+        let secret_path = "src/internal_secret.rs";
+        let mut fail_tick_1 = sample_af_item(
+            "af:proj-alpha:card-1:attach_failed",
+            "attach_failed",
+            "failure",
+            Some("proj-alpha"),
+            "워커 붙이기 실패: card-1",
+            secret_stderr,
+            Some(json!({
+                "af": {
+                    "project": "proj-alpha",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                    "exitCode": 1,
+                    "stderrTail": secret_stderr,
+                    "backoffUntil": "2026-12-27T00:01:00Z",
+                }
+            })),
+        );
+        let mut fail_tick_2 = fail_tick_1.clone();
+        fail_tick_2.attempts = 2;
+        fail_tick_2.updated_at = "2026-12-27T00:02:00Z".to_string();
+        fail_tick_2.resolution = Some(json!({
+            "af": {
+                "project": "proj-alpha",
+                "cardKey": "card-1",
+                "run": "run-1",
+                "exitCode": 1,
+                "stderrTail": "sk-updated-secret-token",
+                "backoffUntil": "2026-12-27T00:03:00Z",
+            }
+        }));
+        let mut fail_new_run = fail_tick_1.clone();
+        fail_new_run.resolution = Some(json!({
+            "af": {
+                "project": "proj-alpha",
+                "cardKey": "card-1",
+                "run": "run-2",
+                "exitCode": 2,
+                "stderrTail": secret_stderr,
+            }
+        }));
+        let needs_interactive = sample_af_item(
+            "af:proj-alpha:card-2:attach_needs_interactive",
+            "attach_needs_interactive",
+            "needs_you",
+            Some("proj-alpha"),
+            "워커 붙이기 대기: card-2",
+            secret_reason,
+            Some(json!({
+                "af": {
+                    "project": "proj-alpha",
+                    "cardKey": "card-2",
+                    "run": "run-ni-1",
+                    "reason": "needs_interactive_session",
+                    "cause": "owner_cap",
+                }
+            })),
+        );
+        let conflict = sample_af_item(
+            "af:proj-alpha:card-3:conflict",
+            "conflict",
+            "needs_you",
+            Some("proj-alpha"),
+            "같은 파일을 고치는 작업: card-3",
+            secret_path,
+            Some(json!({
+                "af": {
+                    "project": "proj-alpha",
+                    "cardKey": "card-3",
+                    "run": "run-c-1",
+                    "overlappingPaths": [secret_path],
+                }
+            })),
+        );
+        let mut conflict_tick_2 = conflict.clone();
+        conflict_tick_2.resolution = Some(json!({
+            "af": {
+                "project": "proj-alpha",
+                "cardKey": "card-3",
+                "run": "run-c-1",
+                "overlappingPaths": [secret_path, "src/another.rs"],
+            }
+        }));
+        fail_tick_1.body = Some(secret_stderr.to_string());
+
+        rig.realtime
+            .publish_computed_af_inbox(vec![fail_tick_1, needs_interactive, conflict]);
+        rig.realtime
+            .publish_computed_af_inbox(vec![fail_tick_2, conflict_tick_2]);
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let push = tokio::time::timeout(Duration::from_secs(10), rig.pushes.recv())
+                .await
+                .expect("push received")
+                .expect("push payload");
+            received.push(push);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), rig.pushes.recv())
+                .await
+                .is_err(),
+            "repeated attach ticks must not emit duplicate pushes"
+        );
+        let mut bodies: Vec<&str> = received
+            .iter()
+            .map(|p| p["aps"]["alert"]["body"].as_str().expect("body"))
+            .collect();
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            vec![
+                "Alpha: 대화형으로 이어갈 일이 있어요",
+                "Alpha: 실패한 일이 있어요",
+                "Alpha: 확인할 일이 있어요",
+            ]
+        );
+        for push in &received {
+            let raw = push.to_string();
+            for forbidden in [
+                secret_stderr,
+                secret_reason,
+                secret_path,
+                "card-1",
+                "card-2",
+                "card-3",
+            ] {
+                assert!(!raw.contains(forbidden), "{forbidden} leaked in {raw}");
+            }
+            let delivery_id = push["deliveryId"].as_str().expect("deliveryId");
+            assert!(delivery_id.starts_with("af:"), "{delivery_id}");
+            assert!(!delivery_id.contains(['/', '\\', '.']), "{delivery_id}");
+            assert!(delivery_id.len() <= DELIVERY_ID_MAX_CHARS, "{delivery_id}");
+            assert_eq!(push["targetKind"], "notifications");
+        }
+
+        rig.realtime.publish_computed_af_inbox(vec![fail_new_run]);
+        let next_push = tokio::time::timeout(Duration::from_secs(10), rig.pushes.recv())
+            .await
+            .expect("new run emits push")
+            .expect("push payload");
+        assert_eq!(
+            next_push["aps"]["alert"]["body"],
+            "Alpha: 실패한 일이 있어요"
+        );
+        assert_ne!(
+            next_push["deliveryId"],
+            received
+                .iter()
+                .find(|p| p["aps"]["alert"]["body"] == "Alpha: 실패한 일이 있어요")
+                .expect("first failure")["deliveryId"]
+        );
+    }
+
+    #[test]
+    fn computed_af_inbox_respects_project_scope_shared_token_and_categories() {
+        let dir = std::env::temp_dir().join(format!("af-push-scope-cat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        db.create_project(&json!({
+            "id": "proj-allowed",
+            "name": "Allowed",
+            "path": "/tmp/proj-allowed",
+        }))
+        .expect("create allowed project");
+        db.create_project(&json!({
+            "id": "proj-secret",
+            "name": "Secret",
+            "path": "/tmp/proj-secret",
+        }))
+        .expect("create secret project");
+        for (device_id, token, updated_at) in [
+            ("dev-unrestricted", "tok-unrestricted", 10_i64),
+            ("dev-allowed", "tok-allowed", 10_i64),
+            ("dev-other", "tok-other", 10_i64),
+            ("dev-shared", "tok-shared", 10_i64),
+            ("dev-shared-new", "tok-shared", 20_i64),
+        ] {
+            db.upsert_mobile_push_token(device_id, "apns", token)
+                .expect("upsert token");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mobile_push_tokens SET updated_at = ?1 WHERE device_id = ?2",
+                    af_desk_db::rusqlite::params![updated_at, device_id],
+                )?;
+                Ok(())
+            })
+            .expect("set updated_at");
+        }
+        let phones = HashMap::from([
+            (
+                "dev-unrestricted".to_string(),
+                RecallProjectScope::from_allowed(None),
+            ),
+            (
+                "dev-allowed".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-allowed".to_string()])),
+            ),
+            (
+                "dev-other".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
+            ),
+            (
+                "dev-shared".to_string(),
+                RecallProjectScope::from_allowed(None),
+            ),
+            (
+                "dev-shared-new".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
+            ),
+        ]);
+
+        let target_ids = |item: &InboxItemRecord| -> Vec<String> {
+            let notice = notice_for_computed_af(item).expect("notice");
+            let Some((targets, _)) = plan_notice(&db, notice, &phones).expect("plan") else {
+                return Vec::new();
+            };
+            let mut ids: Vec<String> = targets.into_iter().map(|t| t.device_id).collect();
+            ids.sort();
+            ids
+        };
+
+        let allowed_item = sample_af_item(
+            "af:proj-allowed:card-1:attach_failed",
+            "attach_failed",
+            "failure",
+            Some("proj-allowed"),
+            "fail",
+            "stderr",
+            Some(json!({ "af": { "project": "proj-allowed", "cardKey": "card-1", "run": "r1" } })),
+        );
+        assert_eq!(
+            target_ids(&allowed_item),
+            vec!["dev-allowed", "dev-unrestricted"]
+        );
+
+        let secret_item = sample_af_item(
+            "af:proj-secret:card-2:attach_needs_interactive",
+            "attach_needs_interactive",
+            "needs_you",
+            Some("proj-secret"),
+            "ni",
+            "secret body",
+            Some(json!({ "af": { "project": "proj-secret", "cardKey": "card-2", "run": "r2" } })),
+        );
+        assert_eq!(target_ids(&secret_item), vec!["dev-unrestricted"]);
+
+        for project_id in [None, Some(""), Some("   ")] {
+            let projectless = sample_af_item(
+                "af:missing:card-3:attach_stalled",
+                "attach_stalled",
+                "needs_you",
+                project_id,
+                "stalled",
+                "body",
+                None,
+            );
+            assert_eq!(target_ids(&projectless), vec!["dev-unrestricted"]);
+        }
+
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({ "notifications": { "categories": { "needs_you": false, "failure": false } } })
+                .to_string(),
+        )
+        .expect("write settings");
+        assert!(target_ids(&allowed_item).is_empty());
+        assert!(target_ids(&secret_item).is_empty());
+
+        for (id, kind, expected_body) in [
+            (
+                "af:proj-allowed:card-4:approval:0",
+                "approval",
+                "Allowed: 승인을 기다려요",
+            ),
+            (
+                "af:proj-allowed:card-5:spec_approval:0",
+                "spec_approval",
+                "Allowed: 승인을 기다려요",
+            ),
+            (
+                "af:proj-allowed:card-6:question:0",
+                "question",
+                "Allowed: 답을 기다리는 질문이 있어요",
+            ),
+        ] {
+            let item = sample_af_item(
+                id,
+                kind,
+                "needs_you",
+                Some("proj-allowed"),
+                "title",
+                "body",
+                Some(json!({
+                    "af": {
+                        "project": "proj-allowed",
+                        "run": "r4",
+                        "action": { "approval_id": "tok-1" }
+                    }
+                })),
+            );
+            let notice = notice_for_computed_af(&item).expect("notice");
+            let (targets, msg) = plan_notice(&db, notice, &phones)
+                .expect("plan")
+                .expect("always-on notice");
+            assert_eq!(targets.len(), 2, "{kind}");
+            assert_eq!(msg.body, expected_body, "{kind}");
+        }
+
+        let mut approval_tok_1 = sample_af_item(
+            "af:proj-allowed:card-4:approval:0",
+            "approval",
+            "needs_you",
+            Some("proj-allowed"),
+            "title",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-allowed",
+                    "run": "r4",
+                    "action": { "approval_id": "tok-1" }
+                }
+            })),
+        );
+        let mut approval_tok_2 = approval_tok_1.clone();
+        approval_tok_2.resolution = Some(json!({
+            "af": {
+                "project": "proj-allowed",
+                "run": "r4",
+                "action": { "approval_id": "tok-2" }
+            }
+        }));
+        assert_ne!(af_dedup_key(&approval_tok_1), af_dedup_key(&approval_tok_2));
+        approval_tok_1.updated_at = "2026-12-27T01:00:00Z".to_string();
+        assert_eq!(
+            af_dedup_key(&approval_tok_1),
+            af_dedup_key(&sample_af_item(
+                "af:proj-allowed:card-4:approval:0",
+                "approval",
+                "needs_you",
+                Some("proj-allowed"),
+                "different title",
+                "different body",
+                Some(json!({
+                    "af": {
+                        "project": "proj-allowed",
+                        "run": "r4",
+                        "action": { "approval_id": "tok-1" }
+                    }
+                })),
+            ))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seen_af_keys_evicts_oldest_and_releases_cleanly() {
+        let mut seen = SeenAfKeys::default();
+        assert!(seen.claim("k0".to_string()));
+        assert!(!seen.claim("k0".to_string()));
+        seen.release("k0");
+        assert!(seen.claim("k0".to_string()));
+        for i in 1..=MAX_SEEN_AF_KEYS {
+            assert!(seen.claim(format!("k{i}")));
+        }
+        assert!(seen.claim("k0".to_string()));
     }
 }

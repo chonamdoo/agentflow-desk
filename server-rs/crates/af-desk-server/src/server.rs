@@ -2128,6 +2128,11 @@ impl RunningServer {
         self.state.batch4_state.publish_frame(frame);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn publish_computed_af_inbox(&self, items: Vec<af_desk_db::InboxItemRecord>) {
+        self.state.batch4_state.publish_computed_af_inbox(items);
+    }
+
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         self.state.set_test_qa_browser_bin(bin).await;
     }
