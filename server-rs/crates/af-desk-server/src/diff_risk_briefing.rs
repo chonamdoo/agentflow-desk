@@ -57,11 +57,23 @@ const SECRET_ENV_SUBSTRINGS: [&str; 12] = [
     "COOKIE",
 ];
 
-const SHELL_WRAPPERS: [&str; 9] = [
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh",
+const SHELL_WRAPPERS: [&str; 15] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "cmd",
+    "cmd.exe",
+    "pwsh",
+    "pwsh.exe",
+    "powershell",
+    "powershell.exe",
 ];
-
-const MAX_SHELL_WRAPPER_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,8 +278,7 @@ fn is_secret_path(path: &str) -> bool {
 
 fn is_unresolved_external_path(path: &str) -> bool {
     path.starts_with('/')
-        || path == ".."
-        || path.starts_with("../")
+        || path.split(['/', '\\']).any(|seg| seg == "..")
         || (path.len() >= 3 && path.as_bytes()[1] == b':' && path.as_bytes()[2] == b'/')
 }
 
@@ -393,35 +404,36 @@ fn is_sensitive_header_label(tok: &str) -> bool {
 }
 
 fn is_shell_wrapper_bin(tok: &str) -> bool {
-    let unquoted = strip_matching_quotes(tok);
-    let base = Path::new(unquoted)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(unquoted)
+    let base = tok
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(tok)
         .to_ascii_lowercase();
-    SHELL_WRAPPERS.contains(&base.as_str())
+    SHELL_WRAPPERS.contains(&base.as_str()) || base == "eval"
 }
 
-fn is_shell_command_flag(tok: &str) -> bool {
-    let unquoted = strip_matching_quotes(tok);
-    let Some(flags) = unquoted.strip_prefix('-') else {
-        return false;
-    };
-    !flags.is_empty()
-        && !flags.starts_with('-')
-        && flags.bytes().all(|b| b.is_ascii_alphabetic())
-        && flags.bytes().any(|b| b == b'c')
-}
-
-fn has_unsafe_nested_shell_syntax(script: &str) -> bool {
+fn has_shell_control_syntax(script: &str) -> bool {
     script.contains("$(")
         || script.contains('`')
         || script.contains(';')
         || script.contains("&&")
         || script.contains("||")
         || script.contains('|')
-        || script.contains('\n')
-        || script.contains('\r')
+}
+
+fn quoted_token_contains_sensitive_flag_or_key(unquoted: &str) -> bool {
+    if !unquoted.chars().any(char::is_whitespace) {
+        return false;
+    }
+    unquoted.split_whitespace().any(|part| {
+        let piece = strip_matching_quotes(part);
+        if is_sensitive_cli_flag(piece) || is_sensitive_header_label(piece) {
+            return true;
+        }
+        piece
+            .split_once('=')
+            .is_some_and(|(key, _)| is_sensitive_cli_flag(key) || is_secret_env_key(key))
+    })
 }
 
 fn redact_header_token(tok: &str) -> Option<String> {
@@ -464,45 +476,18 @@ fn redact_header_token(tok: &str) -> Option<String> {
 }
 
 pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
-    let sanitized = sanitize_command_for_display_depth(raw, 0)?;
-    Some(redact_sensitive_text_untruncated(&sanitized))
-}
-
-fn sanitize_command_for_display_depth(raw: &str, depth: usize) -> Option<String> {
-    if depth > MAX_SHELL_WRAPPER_DEPTH {
+    if raw.contains('\n') || raw.contains('\r') {
         return None;
     }
     let base = normalize_command_whitespace(raw);
-    if base.is_empty() {
+    if base.is_empty() || has_shell_control_syntax(&base) {
         return None;
     }
     let tokens = split_shell_tokens_checked(&base)?;
     let mut out = Vec::with_capacity(tokens.len());
     let mut redact_next = false;
-    let mut saw_shell_wrapper = false;
-    let mut expect_shell_script = false;
 
     for tok in tokens {
-        if expect_shell_script {
-            expect_shell_script = false;
-            saw_shell_wrapper = false;
-            let quote = tok
-                .chars()
-                .next()
-                .filter(|c| *c == '"' || *c == '\'')
-                .filter(|q| tok.ends_with(*q) && tok.len() >= 2);
-            let inner = strip_matching_quotes(&tok);
-            if has_unsafe_nested_shell_syntax(inner) {
-                return None;
-            }
-            let sanitized = sanitize_command_for_display_depth(inner, depth + 1)?;
-            if let Some(q) = quote {
-                out.push(format!("{q}{sanitized}{q}"));
-            } else {
-                out.push(sanitized);
-            }
-            continue;
-        }
         if redact_next {
             out.push("[REDACTED]".to_string());
             redact_next = false;
@@ -511,20 +496,8 @@ fn sanitize_command_for_display_depth(raw: &str, depth: usize) -> Option<String>
         let unquoted = strip_matching_quotes(&tok);
         let lower = unquoted.to_ascii_lowercase();
 
-        if lower == "eval" {
+        if is_shell_wrapper_bin(unquoted) {
             return None;
-        }
-
-        if saw_shell_wrapper && is_shell_command_flag(&tok) {
-            out.push(tok);
-            expect_shell_script = true;
-            continue;
-        }
-
-        if out.is_empty() && is_shell_wrapper_bin(&tok) {
-            saw_shell_wrapper = true;
-            out.push(tok);
-            continue;
         }
 
         if let Some(redacted_header) = redact_header_token(&tok) {
@@ -532,7 +505,7 @@ fn sanitize_command_for_display_depth(raw: &str, depth: usize) -> Option<String>
             continue;
         }
 
-        if is_sensitive_header_label(&tok) {
+        if is_sensitive_header_label(unquoted) {
             out.push(tok);
             redact_next = true;
             continue;
@@ -545,16 +518,20 @@ fn sanitize_command_for_display_depth(raw: &str, depth: usize) -> Option<String>
             continue;
         }
 
-        if is_sensitive_cli_flag(&tok) || lower == "bearer" {
+        if is_sensitive_cli_flag(unquoted) || lower == "bearer" {
             out.push(tok);
             redact_next = true;
             continue;
         }
 
+        if unquoted != tok && quoted_token_contains_sensitive_flag_or_key(unquoted) {
+            return None;
+        }
+
         out.push(tok);
     }
 
-    Some(out.join(" "))
+    Some(redact_sensitive_text_untruncated(&out.join(" ")))
 }
 
 fn parse_file_status(raw: Option<&str>) -> FileStatus {
@@ -1299,6 +1276,22 @@ mod tests {
                 (".github/workflows/release.yml", "ci_or_config_path"),
             ]
         );
+
+        for trav in [
+            "src/../../outside.rs",
+            "src/../.github/workflows/release.yml",
+        ] {
+            let trav_files = vec![json!({ "path": trav, "change": "modify", "binary": false })];
+            let trav_briefing = build_risk_briefing(&RiskBriefingInput {
+                repo_root: Some(Path::new("/repo")),
+                ..base_input(&trav_files, &[])
+            });
+            assert!(
+                trav_briefing.diff_incomplete,
+                "expected incomplete for {trav}"
+            );
+            assert_eq!(trav_briefing.risk_tier, RiskTier::HumanRequired);
+        }
     }
 
     #[test]
@@ -1324,6 +1317,14 @@ mod tests {
         });
         assert_eq!(passed.verified_scope.len(), 2);
         assert!(passed.unverified_scope.is_empty());
+        assert_eq!(
+            passed.verified_scope[0].command.as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            passed.verified_scope[1].command.as_deref(),
+            Some("cargo clippy")
+        );
 
         let code_changed = build_risk_briefing(&RiskBriefingInput {
             configured_hash: Some("hash-1"),
@@ -1567,12 +1568,45 @@ mod tests {
             None
         );
         assert_eq!(
-            sanitize_command_for_display("sh -c 'tool --password sample123'").as_deref(),
-            Some("sh -c 'tool --password [REDACTED]'")
+            sanitize_command_for_display("sh -c 'tool --password sample123'"),
+            None
         );
         assert_eq!(
-            sanitize_command_for_display("bash -lc \"deploy --token abc123\"").as_deref(),
-            Some("bash -lc \"deploy --token [REDACTED]\"")
+            sanitize_command_for_display("bash -lc \"deploy --token abc123\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("CI=1 bash -lc \"deploy --token abc123\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("sudo sh -c 'tool --password sample123'"),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("timeout 600 bash -c \"echo hi\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("cd app && sh -c 'echo hi'"),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("bash -c \"tool --password \\\"a b\\\"\""),
+            None
+        );
+        assert_eq!(sanitize_command_for_display("sh -c 'echo a\necho b'"), None);
+        assert_eq!(
+            sanitize_command_for_display("wrapper \"run --password secret\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool \"--password\" sample123").as_deref(),
+            Some("tool \"--password\" [REDACTED]")
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool \"--token=sample123\"").as_deref(),
+            Some("tool --token=[REDACTED]")
         );
         assert_eq!(
             sanitize_command_for_display("curl -H \"X-Api-Key: abc123\" https://x").as_deref(),
@@ -1583,10 +1617,7 @@ mod tests {
                 .expect("sanitized auth header");
         assert!(!auth_next.contains("secret_next_tok"), "{auth_next}");
         assert!(auth_next.contains("[REDACTED"), "{auth_next}");
-        assert_eq!(
-            sanitize_command_for_display("x\n--token abc123").as_deref(),
-            Some("x --token [REDACTED]")
-        );
+        assert_eq!(sanitize_command_for_display("x\n--token abc123"), None);
         assert_eq!(
             sanitize_command_for_display("tool\t--password\tabc123").as_deref(),
             Some("tool --password [REDACTED]")
