@@ -68,7 +68,8 @@ extension WorkspaceClient {
                     session: latest.session,
                     items: items,
                     turns: mergedTurns,
-                    queuedMessages: latest.queuedMessages
+                    queuedMessages: latest.queuedMessages,
+                    turnTiming: latest.turnTiming
                 ),
                 fallbackSessionId: sessionId
             )
@@ -166,7 +167,8 @@ extension WorkspaceClient {
             userQuestions: detail.userQuestions,
             queuedMessages: detail.queuedMessages,
             activeTurnStartedAt: detail.activeTurnStartedAt,
-            activeTurnId: detail.activeTurnId
+            activeTurnId: detail.activeTurnId,
+            supplements: detail.supplements
         )
     }
 }

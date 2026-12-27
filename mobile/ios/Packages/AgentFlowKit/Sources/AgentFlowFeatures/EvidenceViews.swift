@@ -683,6 +683,7 @@ public struct EvidenceDetailView: View {
     @State private var lockMessage: String?
     @State private var actionDiagnosticsExpanded = false
     @State private var zoomedImage: ZoomedVisual?
+    @State private var conflictSnapshot: WorktreeConflictSnapshot?
 
     private struct ZoomedVisual: Identifiable {
         let id: String
@@ -739,6 +740,7 @@ public struct EvidenceDetailView: View {
                 }
                 if unlocked, let item = state.evidence {
                     header(item, palette: palette)
+                    WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
                     diffSection(item, state: state, palette: palette)
                     visualSection(item, palette: palette)
                     factsSection(item, palette: palette)
@@ -752,6 +754,12 @@ public struct EvidenceDetailView: View {
         .screenBackground(palette)
         .navigationTitle(card.title)
         .task { await unlock() }
+        .worktreeConflicts(
+            projectId: state.evidence?.projectId,
+            sessionId: state.evidence?.sessionId,
+            isEnabled: unlocked,
+            into: $conflictSnapshot
+        )
         .overlay {
             if let zoomedImage {
                 NaraFullScreenImageOverlay(
@@ -770,9 +778,11 @@ public struct EvidenceDetailView: View {
     private func header(_ item: RunEvidence, palette: AgentFlowPalette) -> some View {
         HStack {
             CardStateBadge(state: item.cardState)
-            Text("+\(item.totalAdditions) −\(item.totalDeletions)")
-                .font(AgentFlowFont.monoSmall)
-                .foregroundStyle(palette.fg3)
+            if item.diffUnavailableReason == nil {
+                Text("+\(item.totalAdditions) −\(item.totalDeletions)")
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg3)
+            }
             Spacer(minLength: 0)
         }
     }
@@ -781,18 +791,29 @@ public struct EvidenceDetailView: View {
     private func diffSection(_ item: RunEvidence, state: EvidenceState, palette: AgentFlowPalette) -> some View {
         NaraView(
             title: "변경 내용",
-            emptyMessage: item.diffFiles.isEmpty ? "변경된 파일이 아직 없습니다." : nil
+            emptyMessage: item.diffFiles.isEmpty && item.diffUnavailableReason == nil && item.riskBriefing == nil
+                ? "변경된 파일이 아직 없습니다." : nil
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                HStack(spacing: AgentFlowSpace.u2) {
-                    ForEach(DiffLayout.allCases, id: \.self) { layout in
-                        FilterChip(title: layout.rawValue, isSelected: state.layout == layout) {
-                            evidence.send(.setLayout(layout))
+                if let briefing = item.riskBriefing {
+                    NaraNote(message: briefing.title, reason: briefing.lines.joined(separator: "\n"), tone: .neutral)
+                        .accessibilityIdentifier("evidence-risk-briefing")
+                }
+                if let reason = item.diffUnavailableReason {
+                    NaraNote(message: "변경 내용을 불러오지 못했어요", reason: reason, tone: .failed)
+                        .accessibilityIdentifier("evidence-diff-unavailable")
+                }
+                if !item.diffFiles.isEmpty {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        ForEach(DiffLayout.allCases, id: \.self) { layout in
+                            FilterChip(title: layout.rawValue, isSelected: state.layout == layout) {
+                                evidence.send(.setLayout(layout))
+                            }
+                            .accessibilityIdentifier("evidence-diff-layout-\(layout.rawValue.lowercased())")
                         }
-                        .accessibilityIdentifier("evidence-diff-layout-\(layout.rawValue.lowercased())")
+                        KindTag("\(item.diffFiles.count) files")
+                        Spacer(minLength: 0)
                     }
-                    KindTag("\(item.diffFiles.count) files")
-                    Spacer(minLength: 0)
                 }
                 ForEach(item.diffFiles) { file in
                     let diffShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)

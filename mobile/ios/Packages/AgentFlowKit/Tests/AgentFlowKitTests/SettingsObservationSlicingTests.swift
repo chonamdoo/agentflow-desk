@@ -177,24 +177,36 @@ final class SettingsObservationSlicingTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        for tab in ["accounts", "cli-updates"] {
+        func headerEvaluations(tab: String, focused: Bool) -> Int {
             defaults.set(tab, forKey: "desk.accountsSubTab")
+            let page = focused ? settings.focused(
+                on: .accounts,
+                router: AppRouter(),
+                images: ImagePreferences(outcome: nil, retry: {})
+            ) : settings
+            let counter = SettingsBodyEvalCounter()
+            let view = page
+                .defaultAppStorage(defaults)
+                .environment(\.accountFailoverBodyObserver, AccountFailoverBodyObserver { counter.record($0) })
+                .frame(width: 390, height: 2600)
+            let host = NSHostingController(rootView: view)
+            host.view.frame = NSRect(x: 0, y: 0, width: 390, height: 2600)
+            let window = NSWindow(contentRect: host.view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentViewController = host
+            defer { window.close() }
+            pumpRunLoop(controller: host, window: window)
+            failover.send(.load)
+            pumpRunLoop(controller: host, window: window)
+            return counter.value(for: "header")
+        }
+        for _ in 0..<20 where headerEvaluations(tab: "accounts", focused: true) != 1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        for tab in ["accounts", "cli-updates"] {
             for focused in [true, false] {
-                let page = focused ? settings.focused(
-                    on: .accounts,
-                    router: AppRouter(),
-                    images: ImagePreferences(outcome: nil, retry: {})
-                ) : settings
-                let counter = SettingsBodyEvalCounter()
-                let view = page
-                    .defaultAppStorage(defaults)
-                    .environment(\.accountFailoverBodyObserver, AccountFailoverBodyObserver { counter.record($0) })
-                    .frame(width: 390, height: 2600)
-                let host = NSHostingController(rootView: view)
-                host.view.frame = NSRect(x: 0, y: 0, width: 390, height: 2600)
-                host.view.layoutSubtreeIfNeeded()
                 let expected = focused && tab == "cli-updates" ? 0 : 1
-                XCTAssertEqual(counter.value(for: "header"), expected, "tab=\(tab), focused=\(focused)")
+                XCTAssertEqual(headerEvaluations(tab: tab, focused: focused), expected, "tab=\(tab), focused=\(focused)")
             }
         }
     }

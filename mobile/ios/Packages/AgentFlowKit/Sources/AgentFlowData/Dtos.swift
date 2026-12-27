@@ -457,6 +457,7 @@ public struct SessionDiffResponseDTO: Decodable, Sendable {
         public let patch: String?
     }
     public let files: [FileDTO]
+    public let riskBriefing: JsonValue?
 }
 
 public struct GithubIssuesResponseDTO: Decodable, Sendable {
@@ -525,6 +526,9 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let afRun: String?
         public let afRunSnake: String?
         public let forkedFrom: JsonValue?
+        public let autonomy: String?
+        public let effectiveAutonomy: String?
+        public let limitResume: JsonValue?
 
         public var isSideChat: Bool {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
@@ -544,8 +548,14 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             createdAt: FlexibleTimestamp?,
             afRun: String?,
             afRunSnake: String?,
-            forkedFrom: JsonValue? = nil
+            forkedFrom: JsonValue? = nil,
+            autonomy: String? = nil,
+            effectiveAutonomy: String? = nil,
+            limitResume: JsonValue? = nil
         ) {
+            self.autonomy = autonomy
+            self.effectiveAutonomy = effectiveAutonomy
+            self.limitResume = limitResume
             self.id = id
             self.projectId = projectId
             self.title = title
@@ -567,6 +577,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case afRun
             case afRunSnake = "af_run"
             case forkedFrom
+            case autonomy, effectiveAutonomy, limitResume
         }
     }
 
@@ -616,6 +627,7 @@ public struct SessionTurnDTO: Decodable, Sendable {
     public let threadId: String?
     public let startedAt: FlexibleTimestamp?
     public let completedAt: FlexibleTimestamp?
+    public let error: JsonValue?
 
     public init(
         id: String? = nil,
@@ -624,8 +636,10 @@ public struct SessionTurnDTO: Decodable, Sendable {
         stopReason: String? = nil,
         threadId: String? = nil,
         startedAt: FlexibleTimestamp? = nil,
-        completedAt: FlexibleTimestamp? = nil
+        completedAt: FlexibleTimestamp? = nil,
+        error: JsonValue? = nil
     ) {
+        self.error = error
         self.id = id
         self.status = status
         self.kind = kind
@@ -704,6 +718,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let turns: [SessionTurnDTO]?
     public let queuedMessages: [QueuedMessageDTO]?
     public let activeTodoPlan: ActiveTodoPlan?
+    public let turnTiming: JsonValue?
 
     private enum CodingKeys: String, CodingKey {
         case session
@@ -711,6 +726,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         case turns
         case queuedMessages
         case activeTodoPlan
+        case turnTiming
     }
 
     public init(
@@ -718,8 +734,10 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         items: [SessionItemDTO]?,
         turns: [SessionTurnDTO]? = nil,
         queuedMessages: [QueuedMessageDTO]?,
-        activeTodoPlan: ActiveTodoPlan? = nil
+        activeTodoPlan: ActiveTodoPlan? = nil,
+        turnTiming: JsonValue? = nil
     ) {
+        self.turnTiming = turnTiming
         self.session = session
         self.items = items
         self.turns = turns
@@ -738,6 +756,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         } catch {
             self.activeTodoPlan = nil
         }
+        self.turnTiming = try container.decodeIfPresent(JsonValue.self, forKey: .turnTiming)
     }
 
     static func isolatingGenuiBlocks(
@@ -756,7 +775,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             items: items,
             turns: turns,
             queuedMessages: queuedMessages,
-            activeTodoPlan: activeTodoPlan
+            activeTodoPlan: activeTodoPlan,
+            turnTiming: turnTiming
         )
     }
 }
@@ -2149,7 +2169,8 @@ extension DtoMapper {
             linkedCardState: linkedCardState,
             archivedAt: dto.archivedAt,
             createdAt: dto.createdAt?.text,
-            isSideChat: dto.isSideChat
+            isSideChat: dto.isSideChat,
+            autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy)
         )
     }
 
@@ -2348,7 +2369,8 @@ extension DtoMapper {
                 sessionId: session.id
             ),
             activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? []),
-            activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? [])
+            activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? []),
+            supplements: ServerMetaMapper.supplements(dto)
         )
     }
 

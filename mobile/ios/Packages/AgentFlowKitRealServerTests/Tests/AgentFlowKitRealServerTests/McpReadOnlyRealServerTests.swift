@@ -136,7 +136,8 @@ final class McpReadOnlyRealServerTests: XCTestCase {
                     ],
                     "secrets": [:],
                     "targetProviders": ["claude"],
-                    "targetBotIds": targets
+                    "targetBotIds": targets,
+                    "confirmedByOwner": true
                 ]
             )
             XCTAssertEqual(st, 201, "Install \(installId) failed: \(body)")

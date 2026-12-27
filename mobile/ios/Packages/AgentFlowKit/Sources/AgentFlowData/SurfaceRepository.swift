@@ -206,10 +206,12 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
             let actions = RunActionMapper.map(current?.actions ?? [])
 
             var diffFiles: [DiffFile] = []
+            var diffUnavailableReason: String?
+            var riskBriefing: DiffRiskBriefing?
             let snapshot: SnapshotSessionsDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token)
             try await profileStore.verifyContextActive(context)
-            if let sessionId = snapshot.sessions?.first(where: { $0.afRun == run })?.id,
-               let encoded = RemoteHostProfile.encodePathSegment(sessionId) {
+            let sessionId = snapshot.sessions?.first(where: { $0.afRun == run })?.id
+            if let sessionId, let encoded = RemoteHostProfile.encodePathSegment(sessionId) {
                 do {
                     let diff: SessionDiffResponseDTO = try await apiClient.post(
                         baseURL: context.profile.baseURL,
@@ -219,10 +221,13 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                     )
                     try await profileStore.verifyContextActive(context)
                     diffFiles = DtoMapper.mapDiffFiles(diff)
-                } catch DomainError.serverRefused(let code, _) where code == "session_file_evidence_unavailable" {
+                    riskBriefing = ServerMetaMapper.riskBriefing(diff.riskBriefing)
+                } catch {
                     try await profileStore.verifyContextActive(context)
-                    diffFiles = []
+                    diffUnavailableReason = try Self.diffFailureReason(error)
                 }
+            } else {
+                diffUnavailableReason = "이 작업에 연결된 대화를 찾지 못해 변경 내용을 불러오지 못했어요."
             }
 
             var visual: [VisualEvidenceItem] = []
@@ -255,8 +260,32 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 diffFiles: diffFiles,
                 visualItems: visual,
                 pullRequest: pullRequests.first { $0.run == run },
-                actions: actions
+                actions: actions,
+                sessionId: sessionId,
+                diffUnavailableReason: diffUnavailableReason,
+                riskBriefing: riskBriefing
             )
+        }
+    }
+
+    private static func diffFailureReason(_ error: Error) throws -> String? {
+        switch error {
+        case DomainError.serverRefused("session_file_evidence_unavailable", _):
+            return nil
+        case DomainError.serverRefused(let code, _)
+            where ["unauthorized", "sign_in_required", "token_revoked", "forbidden_origin"].contains(code):
+            throw error
+        case let refusal as DomainError:
+            switch refusal {
+            case .serverRefused, .networkFailure:
+                return refusal.userFacingMessageKo
+            default:
+                throw error
+            }
+        case let denied as SessionAccessDeniedError:
+            return denied.errorDescription
+        default:
+            throw error
         }
     }
 

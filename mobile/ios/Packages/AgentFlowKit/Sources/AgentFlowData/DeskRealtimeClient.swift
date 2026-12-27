@@ -262,6 +262,7 @@ public enum DeskRealtimeFrameParser {
             case deleted(DeskSessionEvent)
             case subagentUpdated(DeskSessionEvent)
             case followupsUpdated(DeskSessionEvent)
+            case autonomyUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -314,6 +315,12 @@ public enum DeskRealtimeFrameParser {
                       sessionObj["id"]?.stringValue == sessionId,
                       cursor.accept(envelope.seq, ephemeral: false) else {
                     continue
+                }
+                if let autonomy = ServerMetaMapper.autonomy(
+                    requested: sessionObj["autonomy"]?.stringValue,
+                    effective: sessionObj["effectiveAutonomy"]?.stringValue
+                ), autonomy.effective != nil {
+                    signals.append(.autonomyUpdated(.autonomyUpdated(sessionId: sessionId, autonomy: autonomy)))
                 }
                 if ProjectSessionSummary.isActiveTurnStatus(sessionObj["status"]?.stringValue) {
                     signals.append(.resyncSignal)
@@ -389,7 +396,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event):
+            case .progress(let event), .explicitTerminal(let event), .deleted(let event), .subagentUpdated(let event), .followupsUpdated(let event), .autonomyUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {

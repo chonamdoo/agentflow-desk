@@ -14,6 +14,7 @@ public struct ProjectSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
+    @State private var conflictSnapshot: WorktreeConflictSnapshot?
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
@@ -476,6 +477,12 @@ public struct ProjectSessionView: View {
                 proxy: proxy,
                 isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
             ))
+            .worktreeConflicts(
+                projectId: (store.state.session ?? cachedSession)?.projectId ?? projectId,
+                sessionId: sessionId,
+                isEnabled: (store.state.session ?? cachedSession)?.isArchived != true,
+                into: $conflictSnapshot
+            )
         }
     }
 
@@ -532,6 +539,16 @@ public struct ProjectSessionView: View {
                     }
                 }
 
+                SessionMetaNotes(
+                    autonomy: session?.autonomy,
+                    subagentNote: ProviderStreamNotes.subagent(providers.entry(session?.provider)?.liveSubagentStream),
+                    supplements: state.supplements,
+                    isArchived: session?.isArchived == true,
+                    isTurnInFlight: isTurnInFlight
+                )
+
+                WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
+
                 if workItemsRepository != nil || workItemsIsExpired {
                     SessionWorkItemsSectionView(
                         sessionId: sessionId,
@@ -546,7 +563,8 @@ public struct ProjectSessionView: View {
                             isConnected: hostId != nil && !workItemsIsExpired
                         ) && session?.isArchived != true,
                         refreshTrigger: workItemsRefreshToken,
-                        repository: workItemsRepository
+                        repository: workItemsRepository,
+                        streamNote: ProviderStreamNotes.todo(providers.entry(session?.provider)?.liveTodoStream)
                     )
                 }
 
@@ -899,6 +917,8 @@ public struct ProjectSessionView: View {
             store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
         case .followupsUpdated(let eventSessionId, let followups):
             store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
+        case .autonomyUpdated(let eventSessionId, let autonomy):
+            store.send(.realtimeAutonomyUpdated(sessionId: eventSessionId, autonomy: autonomy))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -1151,7 +1171,7 @@ public struct ProjectSessionView: View {
         }
         guard !submittedChoiceBlockIds.contains(latest.id) else { return false }
         return GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: latest.genuiBlocksJson, agentName: "어시스턴트").contains { core in
-            core.isSelectable || core.canSubmitForm
+            core.isSelectable || core.canSubmitForm || core.canSubmitCard
         }
     }
 
@@ -1540,6 +1560,12 @@ public struct ProjectSessionView: View {
             }
         case .subagents:
             NaraSheet(title: "하위 작업 \(Self.currentSubagents(state: state).count)", onClose: closeDetailSheet) {
+                if let note = ProviderStreamNotes.subagent(
+                    providers.entry((state.session ?? cachedSession)?.provider)?.liveSubagentStream
+                ) {
+                    NaraNote(message: note, tone: .neutral)
+                        .accessibilityIdentifier("subagent-sheet-stream-unsupported")
+                }
                 progressCard(state: state, isSubagentSheet: true)
                     .padding(.top, AgentFlowSpace.u2)
             }
@@ -1715,7 +1741,7 @@ public struct ProjectSessionView: View {
     @ViewBuilder
     private func coreBlockView(_ core: CoreGenUiBlock, messageId: String, canChoose: Bool) -> some View {
         let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
-        let enabled = active && (core.isSelectable || core.canSubmitForm)
+        let enabled = active && (core.isSelectable || core.canSubmitForm || core.canSubmitCard)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             GenUiFrameView(
                 block: core.block,
@@ -1729,6 +1755,10 @@ public struct ProjectSessionView: View {
                     guard let option = core.selectableOption(id: optionId) else { return }
                     pendingChoiceBlockId = messageId
                     store.send(.submitChoice(option.title))
+                } : nil,
+                onCardReply: core.canSubmitCard && active ? { text in
+                    pendingChoiceBlockId = messageId
+                    store.send(.submitChoice(text))
                 } : nil,
                 sessionInput: !core.block.isSubmitted
             )

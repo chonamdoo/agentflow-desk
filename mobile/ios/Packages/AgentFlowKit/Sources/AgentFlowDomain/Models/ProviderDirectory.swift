@@ -6,19 +6,25 @@ public struct ProviderEntry: Hashable, Sendable {
     public let aliases: [String]
     public let usesLogin: Bool
     public let supportsReadOnly: Bool?
+    public let liveTodoStream: Bool?
+    public let liveSubagentStream: Bool?
 
     public init(
         id: ProviderId,
         displayName: String,
         aliases: [String] = [],
         usesLogin: Bool = true,
-        supportsReadOnly: Bool? = nil
+        supportsReadOnly: Bool? = nil,
+        liveTodoStream: Bool? = nil,
+        liveSubagentStream: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
         self.aliases = aliases
         self.usesLogin = usesLogin
         self.supportsReadOnly = supportsReadOnly
+        self.liveTodoStream = liveTodoStream
+        self.liveSubagentStream = liveSubagentStream
     }
 }
 

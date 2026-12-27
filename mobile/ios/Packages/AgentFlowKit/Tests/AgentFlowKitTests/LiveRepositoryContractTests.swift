@@ -1439,6 +1439,15 @@ final class LiveRepositoryContractTests: XCTestCase {
                         Data(#"{"error":{"code":"session_file_evidence_unavailable","message":"이 대화에는 저장된 파일 기록이 없습니다."}}"#.utf8)
                     )
                 }
+                if diffStatus == 200 {
+                    return (
+                        try self.response(url),
+                        Data(#"{"files":[],"riskBriefing":{"schema":1,"riskTier":"human_required","hardestToUndoPaths":[{"path":"db/migrations/001.sql","category":"migration"}],"verifiedScope":[],"unverifiedScope":[],"diffIncomplete":false,"isRunDoneTruth":false}}"#.utf8)
+                    )
+                }
+                if diffStatus == 401 {
+                    return (try self.response(url, 401), Data(#"{"error":{"code":"unauthorized","message":"no"}}"#.utf8))
+                }
                 return (
                     try self.response(url, 500),
                     Data(#"{"error":{"code":"internal","message":"서버 오류"}}"#.utf8)
@@ -1465,19 +1474,31 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(evidence.visualItems.count, 1)
         XCTAssertEqual(evidence.visualItems.first?.id, "art-2")
 
+        XCTAssertNil(evidence.diffUnavailableReason)
+
         diffStatus = 500
+        let failed = try await surface.fetchEvidence(
+            project: "proj-1", run: "run-no-files", state: .readyToMerge, title: "Server error", pullRequests: []
+        )
+        XCTAssertEqual(failed.diffUnavailableReason, DomainError.serverRefused(code: "internal", message: "서버 오류").userFacingMessageKo)
+        XCTAssertEqual(failed.visualItems.map(\.id), ["art-2"])
+        XCTAssertEqual(failed.sessionId, "sess-no-files")
+
+        diffStatus = 200
+        let briefed = try await surface.fetchEvidence(
+            project: "proj-1", run: "run-no-files", state: .readyToMerge, title: "Briefed", pullRequests: []
+        )
+        XCTAssertNil(briefed.diffUnavailableReason)
+        XCTAssertEqual(briefed.riskBriefing?.title, "머지 전에 볼 것 · 사람 확인 필요")
+        XCTAssertEqual(briefed.riskBriefing.map { Array($0.lines.prefix(2)) }, ["되돌리기 어려운 파일 1개", "db/migrations/001.sql"])
+
+        diffStatus = 401
         do {
             _ = try await surface.fetchEvidence(
-                project: "proj-1",
-                run: "run-no-files",
-                state: .readyToMerge,
-                title: "Server error",
-                pullRequests: []
+                project: "proj-1", run: "run-no-files", state: .readyToMerge, title: "Signed out", pullRequests: []
             )
-            XCTFail("Expected non-409 diff failure to propagate")
-        } catch let DomainError.serverRefused(code, _) {
-            XCTAssertEqual(code, "internal")
-        }
+            XCTFail("로그인이 풀린 Diff 응답은 사유로 삼키지 않아야 합니다")
+        } catch DomainError.unauthorized {}
     }
 
     func testFetchEvidenceShowsTheStateTheServerHasNow() async throws {

@@ -32,6 +32,11 @@ public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
         return ([block.title] + zip(block.fields, entries).map { "\($0.label): \($1)" }).joined(separator: "\n")
     }
 
+    public var canSubmitCard: Bool {
+        guard !isReplayed, !block.isSubmitted, let card = block.card else { return false }
+        return !A2UiCardDocument.elements(of: card).flatMap(\.buttons).isEmpty
+    }
+
     public func selectableOption(id optionId: String) -> GenUiOption? {
         isSelectable ? block.options.first { $0.id == optionId } : nil
     }
@@ -141,6 +146,12 @@ public enum GenUiActivityMapper {
                 let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: stored, agentName: agentName)
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
             }
+            if string(content["kind"]) == GenUiBlock.fallbackSourceKind {
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: textBlock(id: blockId, content: content, agentName: agentName), isReplayed: true)
+            }
+            if isCompiledSurface(content) {
+                return compiledBlock(content, fenceIndex: fenceIndex, blockId: blockId, agentName: agentName)
+            }
             let presentation = string(entry.presentation)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if NaraInlineReportContract.isReportPresentation(presentation) {
                 if NaraInlineReportParser.hasForbiddenReportContent(
@@ -195,6 +206,32 @@ public enum GenUiActivityMapper {
         func isRejected(_ core: CoreGenUiBlock) -> Bool { core.block.rawKind.hasPrefix(rejectedKindPrefix) }
         let usedFences = Set(cores.filter { !isRejected($0) }.map(\.fenceIndex))
         return cores.filter { !isRejected($0) || !usedFences.contains($0.fenceIndex) }
+    }
+
+    private static func textBlock(id: String, content: [String: JsonValue], agentName: String) -> GenUiBlock {
+        let text = string(content["text"]) ?? string(content["fallback"]) ?? "카드를 불러오지 못했어요"
+        return GenUiBlock(
+            id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true
+        )
+    }
+
+    private static func isCompiledSurface(_ content: [String: JsonValue]) -> Bool {
+        content["kind"] == nil && content["components"] != nil && string(content["catalogId"]) == A2UiSpec.catalogId
+    }
+
+    private static func compiledBlock(
+        _ content: [String: JsonValue], fenceIndex: Int, blockId: String, agentName: String
+    ) -> CoreGenUiBlock {
+        guard case .ready(let surface, _) = A2UiSurfaceReader.read(content, blockId: blockId) else {
+            let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: content, agentName: agentName)
+            return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+        }
+        let bound = A2UiSurface(
+            surfaceId: blockId, root: surface.root, components: surface.components, dataModel: surface.dataModel
+        )
+        let block = A2UiSurfaceValidator.compiledCard(bound, id: blockId, agentName: agentName)
+        let closed = content["status"] != nil && string(content["status"])?.lowercased() != "open"
+        return CoreGenUiBlock(fenceIndex: fenceIndex, block: block, isReplayed: closed)
     }
 
     private static func rejectedStoredBlock(

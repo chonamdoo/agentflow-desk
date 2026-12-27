@@ -2068,6 +2068,9 @@ public struct RunEvidence: Sendable, Equatable {
     public let visualItems: [VisualEvidenceItem]
     public let pullRequest: RunPullRequest?
     public let actions: [RunAction]
+    public let sessionId: String?
+    public let diffUnavailableReason: String?
+    public let riskBriefing: DiffRiskBriefing?
 
     public init(
         runId: String,
@@ -2077,7 +2080,10 @@ public struct RunEvidence: Sendable, Equatable {
         diffFiles: [DiffFile],
         visualItems: [VisualEvidenceItem],
         pullRequest: RunPullRequest?,
-        actions: [RunAction]
+        actions: [RunAction],
+        sessionId: String? = nil,
+        diffUnavailableReason: String? = nil,
+        riskBriefing: DiffRiskBriefing? = nil
     ) {
         self.runId = runId
         self.projectId = projectId
@@ -2087,6 +2093,9 @@ public struct RunEvidence: Sendable, Equatable {
         self.visualItems = visualItems
         self.pullRequest = pullRequest
         self.actions = actions
+        self.sessionId = sessionId
+        self.diffUnavailableReason = diffUnavailableReason
+        self.riskBriefing = riskBriefing
     }
 
     public var isRunDoneVerified: Bool {
