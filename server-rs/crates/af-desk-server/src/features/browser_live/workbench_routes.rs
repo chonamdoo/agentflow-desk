@@ -120,6 +120,20 @@ async fn dispatch_session_browser(
     match (method, tail) {
         (&Method::POST, "/open") => Some(
             async {
+                let session_lock = ctx.state.session_lock(session_id);
+                let _guard = session_lock.lock().await;
+                let scope = crate::routes_batch3::request_read_scope(ctx);
+                if let Err((code, message)) =
+                    super::session_allows_browser_open(ctx.db, session_id, &scope).await
+                {
+                    return Err(match code {
+                        "session_not_found" => LiveBrowserError::not_found(code, message),
+                        "session_archived" | "project_archived" => {
+                            LiveBrowserError::conflict(code, message)
+                        }
+                        _ => LiveBrowserError::gateway(message),
+                    });
+                }
                 let body = parse_body()?;
                 let url = body
                     .get("url")

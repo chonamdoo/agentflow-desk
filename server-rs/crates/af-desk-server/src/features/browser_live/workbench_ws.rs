@@ -66,6 +66,7 @@ pub async fn serve_workbench_browser_ws(
     project_scope: crate::approved_recall::RecallProjectScope,
     db: Arc<DeskDb>,
     manager: Option<Arc<LiveBrowserManager>>,
+    session_locker: super::SessionLocker,
     raw_query: Option<String>,
 ) {
     let Some(manager) = manager else {
@@ -131,13 +132,25 @@ pub async fn serve_workbench_browser_ws(
     };
     let mut rx = slot.subscribe();
 
-    if open_on_connect
-        && slot.active_cdp().await.is_none()
-        && let Err(err) = manager
-            .open_workbench_session(&viewer.session_id, None)
-            .await
-    {
-        let _ = send_error(ws, err.code, &err.message).await;
+    if open_on_connect {
+        let lock = session_locker(&viewer.session_id);
+        let _guard = lock.lock().await;
+        if slot.active_cdp().await.is_none() {
+            match super::session_allows_browser_open(&db, &viewer.session_id, &project_scope).await
+            {
+                Ok(()) => {
+                    if let Err(err) = manager
+                        .open_workbench_session(&viewer.session_id, None)
+                        .await
+                    {
+                        let _ = send_error(ws, err.code, &err.message).await;
+                    }
+                }
+                Err((code, message)) => {
+                    let _ = send_error(ws, code, message).await;
+                }
+            }
+        }
     }
 
     if send_initial_snapshot(ws, &slot, &mut viewer).await.is_err() {
@@ -157,7 +170,8 @@ pub async fn serve_workbench_browser_ws(
                             }
                             continue;
                         };
-                        if handle_client_message(ws, &manager, &slot, &mut viewer, &msg).await.is_err() {
+                        let open_ctx = BrowserOpenContext { db: &db, project_scope: &project_scope, session_locker: &session_locker };
+                        if handle_client_message(ws, &open_ctx, &manager, &slot, &mut viewer, &msg).await.is_err() {
                             break;
                         }
                     }
@@ -318,8 +332,15 @@ async fn send_snapshot(
     Ok(())
 }
 
+struct BrowserOpenContext<'a> {
+    db: &'a Arc<DeskDb>,
+    project_scope: &'a crate::approved_recall::RecallProjectScope,
+    session_locker: &'a super::SessionLocker,
+}
+
 async fn handle_client_message(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+    open_ctx: &BrowserOpenContext<'_>,
     manager: &LiveBrowserManager,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
@@ -359,6 +380,17 @@ async fn handle_client_message(
             }
         }
         "open" => {
+            let lock = (open_ctx.session_locker)(&viewer.session_id);
+            let _guard = lock.lock().await;
+            if let Err((code, message)) = super::session_allows_browser_open(
+                open_ctx.db,
+                &viewer.session_id,
+                open_ctx.project_scope,
+            )
+            .await
+            {
+                return send_error(ws, code, message).await;
+            }
             let url = msg
                 .get("url")
                 .and_then(Value::as_str)

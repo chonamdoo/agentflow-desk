@@ -750,48 +750,121 @@ async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redac
 }
 
 fn ensure_skill_eval_loop_bin() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    let target_dir = exe
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("target profile dir");
-    let bin = target_dir.join("af-skill-eval-loop");
-    if bin.is_file() {
-        return bin;
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("server-rs root")
-        .join("Cargo.toml");
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.args([
-        "build",
-        "--locked",
-        "--manifest-path",
-        &manifest.display().to_string(),
-        "-p",
-        "af-desk-tools",
-        "--bin",
-        "af-skill-eval-loop",
-    ]);
-    if !cfg!(debug_assertions) {
-        cmd.arg("--release");
-    }
-    let status = cmd.status().expect("build af-skill-eval-loop");
-    assert!(status.success(), "af-skill-eval-loop build failed");
-    assert!(
-        bin.is_file(),
-        "af-skill-eval-loop binary missing after build"
-    );
-    bin
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(raw) = std::env::var_os("AF_SKILL_EVAL_LOOP_BIN")
+            && !raw.is_empty()
+        {
+            let bin = PathBuf::from(raw);
+            if bin.is_file() {
+                return bin;
+            }
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        if let Some(target_dir) = exe.parent().and_then(|p| p.parent()) {
+            let bin = target_dir.join("af-skill-eval-loop");
+            if bin.is_file() {
+                return bin;
+            }
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("server-rs root")
+            .join("Cargo.toml");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.args([
+            "build",
+            "--locked",
+            "--manifest-path",
+            &manifest.display().to_string(),
+            "-p",
+            "af-desk-tools",
+            "--bin",
+            "af-skill-eval-loop",
+            "--message-format=json",
+        ]);
+        if !cfg!(debug_assertions) {
+            cmd.arg("--release");
+        }
+        let output = cmd.output().expect("build af-skill-eval-loop");
+        assert!(
+            output.status.success(),
+            "af-skill-eval-loop build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let built = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|m| {
+                m["reason"] == "compiler-artifact" && m["target"]["name"] == "af-skill-eval-loop"
+            })
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .expect("af-skill-eval-loop binary missing after build");
+        assert!(
+            built.is_file(),
+            "af-skill-eval-loop binary missing after build: {}",
+            built.display()
+        );
+        built
+    })
+    .clone()
+}
+
+fn spawn_server_with_skill_eval_runner(
+    label: &str,
+    cli_bin: &Path,
+) -> (PathBuf, u16, SubprocessGuard) {
+    let root = temp_dir(label);
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    #[cfg(unix)]
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("AF_SKILL_EVAL_LOOP_BIN", cli_bin)
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("utf8 token"),
+            "--lock-home",
+            lock_dir.to_str().expect("utf8 lock"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8 data"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let guard = SubprocessGuard(Some(child));
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before printing ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready json");
+    let port = ready["port"].as_u64().expect("port") as u16;
+    (root, port, guard)
 }
 
 #[tokio::test]
 async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
     let cli_bin = ensure_skill_eval_loop_bin();
-    let (root, port, _state, task) =
-        spawn_server("hill-climb-real-journey", HostMode::Normal).await;
+    let (root, port, _guard) =
+        spawn_server_with_skill_eval_runner("hill-climb-real-journey", &cli_bin);
     let inputs_dir = root.join("data/skill-eval-loop/inputs");
     let eval_runs_dir = root.join("data/skill-eval-loop/runs");
     let ledger_path = root.join("data/skill-eval-loop/rounds-ledger.json");
@@ -1408,7 +1481,7 @@ async fn hill_climb_real_cli_journey_and_pin_swap_owner_gate() {
         "owner install-release must succeed: {own_rel_body}"
     );
 
-    task.abort();
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1527,7 +1600,7 @@ async fn hill_climb_packaged_app_bundle_resolves_runner_without_env_and_scripts_
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut child = cmd.spawn().expect("spawn packaged af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
     let _guard = SubprocessGuard(Some(child));
@@ -1629,8 +1702,8 @@ async fn hill_climb_packaged_app_bundle_resolves_runner_without_env_and_scripts_
 #[tokio::test]
 async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missing_reference() {
     let cli_bin = ensure_skill_eval_loop_bin();
-    let (root, port, _state, task) =
-        spawn_server("hill-climb-bundled-multifile", HostMode::Normal).await;
+    let (root, port, _guard) =
+        spawn_server_with_skill_eval_runner("hill-climb-bundled-multifile", &cli_bin);
     let inputs_dir = root.join("data/skill-eval-loop/inputs");
     let runs_dir = root.join("data/skill-eval-loop/runs");
     fs::create_dir_all(&inputs_dir).expect("mkdir inputs");
@@ -1749,7 +1822,7 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
         );
     }
 
-    task.abort();
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 

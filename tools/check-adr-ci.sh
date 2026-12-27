@@ -180,6 +180,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "account_failover_bot_e2e"
   "account_failover_session_e2e"
   "af_abort_target"
+  "af_attach_loop_e2e"
   "af_review_q2_e2e"
   "agent_config_unified_api"
   "agy_model_discovery"
@@ -254,6 +255,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "mobile_qa_contract"
   "model_switch_and_realtime_fixes"
   "no_comment_policy_e2e"
+  "oncall_repro_e2e"
   "pm_session_perf_and_display"
   "proc_profiles_hardening"
   "progress_heartbeats_e2e"
@@ -281,6 +283,7 @@ STAGE10_SERVER_ISOLATED_E2E_TARGETS=(
   "settings_g48_e2e"
   "settings_g49_e2e"
   "setup_onboarding_api"
+  "skill_mcp_bridge_e2e"
   "skills_auto_loader_e2e"
   "slash_commands_g54_e2e"
   "smalls_parity_e2e"
@@ -359,7 +362,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-vault|--test keychain_file --test vault_opt_a"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix --test agy_terms_rules_matrix --test arch_lint --test routing_boundary --test rust_module_graph_adapter --test secret_prefix_ssot_matrix"
-  "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"
+  "$DESK_SERVER_PKG|--lib --test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key --bin desk-doctor"
   "af-review-gate|--lib --bin af-review-gate --test attribute --test calibrate --test shadow_and_breaker --test eval_b8 --test golden_set --test metrics_breaker --test review_gate --test tier_eligibility"
   "af-factory-core|--test checks_limits_and_metrics --test regression --test state_machine_and_plan"
   "af-redact|--lib --test corpus --test png_corpus"
@@ -420,6 +423,7 @@ build_ci_test_args() {
   for target in "${STAGE10_SERVER_ISOLATED_E2E_TARGETS[@]}"; do
     STAGE10_SERVER_ISOLATED_E2E_ARGS+=(--test "$target")
   done
+  SKILLS_SYNC_TEST_ARGS=(--features skills-sync --test skills_sync_e2e)
   STAGE11_SERVER_TEST_ARGS=(--test "$G1_WIRING_TEST_TARGET")
   STAGE11_GPUI_TEST_ARGS=()
   for target in "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}"; do
@@ -440,6 +444,7 @@ build_ci_test_args() {
   done
   ci_test_run "$SERVER_MANIFEST_REL" "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}"
+  ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${SKILLS_SYNC_TEST_ARGS[@]}"
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" --test property_client
   ci_test_run "$GPUI_MANIFEST_REL" "$DESK_PROTOCOL_PKG" "${STAGE10_DESK_PROTOCOL_UNIT_ARGS[@]}"
   ci_test_run "$SERVER_MANIFEST_REL" "$DESK_SERVER_PKG" "${STAGE11_SERVER_TEST_ARGS[@]}"
@@ -456,7 +461,7 @@ CI_STAGE_INVENTORY=(
   "7|repo_guards|run_stage_7|Rust repo guards|${LINT_DIFF_REL}"
   "8|provider_conformance|run_stage_8|provider conformance + bot permission e2e suites|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${SERVER_TEST_TARGETS_SUMMARY}::${SERVER_LIB_TEST_FILTERS_SUMMARY}"
   "9|af_arch_lint|run_stage_9|af-arch-lint architecture boundary & meta-policy gate|${SERVER_MANIFEST_REL}:${ARCH_LINT_PKG},${ARCH_RULES_REL}"
-  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
+  "10|desk_tools_and_zero_python|run_stage_10|af-desk-tools offline deterministic self-tests, contract parity, model drift & zero-python gate|git:zero-python,${SERVER_MANIFEST_REL}:${STAGE10_PKGS_SUMMARY},${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}::${STAGE10_JOURNEY_RUNNER_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${STAGE10_SERVER_ISOLATED_E2E_SUMMARY},${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::skills_sync_e2e,${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::property_client+${STAGE10_DESK_PROTOCOL_UNIT_SUMMARY},app:vitest@codeden/web+@codeden/contracts,app/apps/web/e2e/property-marketplace.journey.ts,app/apps/web/e2e/bots-c55-memory-live.spec.ts,${GENERATED_CONTRACTS_REL},${SPACING_TOKENS_SPEC_REL},${COLORS_TOKENS_SPEC_REL},${PRIMITIVES_TOKENS_SPEC_REL},${MODEL_MANIFEST_REL}:check_model_drift"
   "11|release_wiring_ratchet|run_stage_11|Release wiring & audit ratchet (G1/G3/G5 --release) + desk-protocol real-server e2e|${SERVER_MANIFEST_REL}:${DESK_SERVER_PKG}::${G1_WIRING_TEST_TARGET}+${DESK_TOOLS_PKG},${GPUI_MANIFEST_REL}:${DESK_PROTOCOL_PKG}::lib+$(join_by '+' "${DESK_PROTOCOL_E2E_TEST_TARGETS[@]}")"
   "12|journeys_and_redlist|run_stage_12|Journeys (report-only) & red-list --expect-fail gate|${SERVER_MANIFEST_REL}:${JOURNEY_RUNNER_PKG}+${DESK_SERVER_PKG},tests/journeys,tests/journeys-redlist"
 )
@@ -1175,6 +1180,7 @@ run_stage_10() {
     AFDESK_SERVER_BIN="$desk_server_bin" \
       cargo test --locked --manifest-path "$SERVER_MANIFEST" -p "$JOURNEY_RUNNER_PKG" "${STAGE10_JOURNEY_RUNNER_E2E_ARGS[@]}" || return 1
     desk_server_test "${STAGE10_SERVER_ISOLATED_E2E_ARGS[@]}" || return 1
+    desk_server_test "${SKILLS_SYNC_TEST_ARGS[@]}" || return 1
   else
     echo "[stage 10/${TOTAL_STAGES}] skip substep server_e2e (no changed files match inputs)"
   fi

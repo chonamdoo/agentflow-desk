@@ -55,7 +55,6 @@ impl NormalizedTodoStatus {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub const fn to_protocol_status(self) -> af_protocol::session_todos::TodoStepStatus {
         match self {
             Self::Pending => af_protocol::session_todos::TodoStepStatus::Pending,
@@ -112,7 +111,6 @@ pub struct NormalizedTodoPlanChange {
     pub source_cursor: Option<String>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TodoEnvelopeContext<'a> {
     pub session_id: &'a str,
@@ -127,7 +125,6 @@ pub struct TodoEnvelopeContext<'a> {
     pub correlation_id: &'a str,
 }
 
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TodoEnvelopeError {
     Unconfirmed,
@@ -163,7 +160,6 @@ impl NormalizedTodoPlanChange {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn to_envelope(
         &self,
         ctx: &TodoEnvelopeContext<'_>,
@@ -402,6 +398,7 @@ pub enum NormalizedProgressEvent {
         status: NormalizedItemStatus,
         todos: Vec<NormalizedTodoEntry>,
     },
+    TodoPlanChange(Box<NormalizedTodoPlanChange>),
     Subagent {
         child_id: String,
         parent_child_id: Option<String>,
@@ -472,7 +469,14 @@ impl LiveProgressParser {
     }
 
     pub fn observe_value(&mut self, val: &Value) -> Vec<NormalizedProgressEvent> {
-        self.observe_value_into_plan_changes(val, None)
+        let mut plan_changes = Vec::new();
+        let mut out = self.observe_value_into_plan_changes(val, Some(&mut plan_changes));
+        out.extend(
+            plan_changes
+                .into_iter()
+                .map(|change| NormalizedProgressEvent::TodoPlanChange(Box::new(change))),
+        );
+        out
     }
 
     pub fn observe_value_into_plan_changes(
@@ -2280,8 +2284,17 @@ mod tests {
                 }]
             }
         }));
-        assert_eq!(applied.len(), 1);
-        match &applied[0] {
+        let todo_events: Vec<_> = applied
+            .iter()
+            .filter(|ev| matches!(ev, NormalizedProgressEvent::TodoList { .. }))
+            .collect();
+        assert_eq!(todo_events.len(), 1);
+        assert!(applied.iter().any(|ev| matches!(
+            ev,
+            NormalizedProgressEvent::TodoPlanChange(change)
+                if change.semantics == NormalizedTodoChangeSemantics::PatchById
+        )));
+        match todo_events[0] {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert_eq!(todos.len(), 2);
                 assert_eq!(todos[0].id.as_deref(), Some("1"));
@@ -2289,7 +2302,9 @@ mod tests {
                 assert_eq!(todos[1].id.as_deref(), Some("2"));
                 assert_eq!(todos[1].text, "Second task without id");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -2327,7 +2342,12 @@ mod tests {
                     }]
                 }
             }));
-            assert_eq!(evs.len(), 1);
+            assert_eq!(
+                evs.iter()
+                    .filter(|ev| matches!(ev, NormalizedProgressEvent::TodoList { .. }))
+                    .count(),
+                1
+            );
         }
 
         let _ = parser.observe_value(&json!({
@@ -2352,8 +2372,12 @@ mod tests {
                 }]
             }
         }));
-        assert_eq!(applied.len(), 1);
-        match &applied[0] {
+        let todo_events: Vec<_> = applied
+            .iter()
+            .filter(|ev| matches!(ev, NormalizedProgressEvent::TodoList { .. }))
+            .collect();
+        assert_eq!(todo_events.len(), 1);
+        match todo_events[0] {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert_eq!(todos.len(), 3);
                 assert_eq!(todos[0].id.as_deref(), Some(max_minus_one.as_str()));
@@ -2361,7 +2385,9 @@ mod tests {
                 assert_eq!(todos[2].id.as_deref(), Some("1"));
                 assert_eq!(todos[2].text, "Follow-up without id");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -2415,8 +2441,12 @@ mod tests {
                 }]
             }
         }));
-        assert_eq!(evs.len(), 1);
-        match &evs[0] {
+        let todo_events: Vec<_> = evs
+            .iter()
+            .filter(|ev| matches!(ev, NormalizedProgressEvent::TodoList { .. }))
+            .collect();
+        assert_eq!(todo_events.len(), 1);
+        match todo_events[0] {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert_eq!(todos.len(), 4);
                 let ids: Vec<Option<&str>> = todos.iter().map(|t| t.id.as_deref()).collect();
@@ -2432,7 +2462,9 @@ mod tests {
                     2
                 );
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -2477,7 +2509,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2520,7 +2554,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2548,7 +2584,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::Declined);
                 assert!(!child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2605,7 +2643,9 @@ mod tests {
                 NormalizedProgressEvent::Subagent { stats, .. } => {
                     assert!(stats.is_none());
                 }
-                NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                NormalizedProgressEvent::TodoList { .. }
+                | NormalizedProgressEvent::TodoPlanChange(_)
+                | NormalizedProgressEvent::ToolCall(_) => {
                     panic!("expected subagent")
                 }
             }
@@ -2708,7 +2748,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
                 assert!(*child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2734,7 +2776,9 @@ mod tests {
                 assert!(*child_started);
                 assert_eq!(summary.as_deref(), Some("Background audit finished"));
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2754,15 +2798,27 @@ mod tests {
                 ]
             }
         }));
-        assert_eq!(plan_evs.len(), 1);
-        match &plan_evs[0] {
+        let plan_todo_events: Vec<_> = plan_evs
+            .iter()
+            .filter(|ev| matches!(ev, NormalizedProgressEvent::TodoList { .. }))
+            .collect();
+        assert_eq!(plan_todo_events.len(), 1);
+        assert!(plan_evs.iter().any(|ev| matches!(
+            ev,
+            NormalizedProgressEvent::TodoPlanChange(change)
+                if change.semantics == NormalizedTodoChangeSemantics::ReplaceComplete
+                    && change.complete_input
+        )));
+        match plan_todo_events[0] {
             NormalizedProgressEvent::TodoList { todos, status, .. } => {
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
                 assert_eq!(todos.len(), 4);
                 assert_eq!(todos[0].status, NormalizedTodoStatus::Completed);
                 assert_eq!(todos[1].status, NormalizedTodoStatus::InProgress);
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -2784,7 +2840,9 @@ mod tests {
                 assert_eq!(*status, NormalizedItemStatus::InProgress);
                 assert!(*child_started);
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2808,7 +2866,9 @@ mod tests {
                 assert!(*child_started);
                 assert_eq!(summary.as_deref(), Some("Found 3 tests"));
             }
-            NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent")
             }
         }
@@ -2847,7 +2907,9 @@ mod tests {
                     assert!(description.is_none());
                     assert!(summary.is_none());
                 }
-                NormalizedProgressEvent::TodoList { .. } | NormalizedProgressEvent::ToolCall(_) => {
+                NormalizedProgressEvent::TodoList { .. }
+                | NormalizedProgressEvent::TodoPlanChange(_)
+                | NormalizedProgressEvent::ToolCall(_) => {
                     panic!("expected subagent")
                 }
             }
@@ -2898,6 +2960,7 @@ mod tests {
                 ..
             } => (d, s),
             NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
             | NormalizedProgressEvent::Subagent { .. }
             | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent with description and summary")
@@ -2910,6 +2973,7 @@ mod tests {
                 ..
             } => (d, s),
             NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::TodoPlanChange(_)
             | NormalizedProgressEvent::Subagent { .. }
             | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected subagent with description and summary")

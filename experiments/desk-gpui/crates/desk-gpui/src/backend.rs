@@ -18,10 +18,10 @@ use desk_protocol::{
     AfStartRunRequest, AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision,
     AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
-    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
-    BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
-    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotCreateOptionsResponse,
+    BotImportPreviewResponse, BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
+    BotSkillItem, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
     CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
     CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
     CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
@@ -147,6 +147,8 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub provider: String,
+    pub autonomy: Option<String>,
+    pub effective_autonomy: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -385,6 +387,7 @@ pub enum BackendMsg {
     SessionCompacted {
         connection: u64,
         session_id: String,
+        request_seq: u64,
         result: Result<(), String>,
     },
     SessionCompactionPolicyPatched {
@@ -708,6 +711,11 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
+    BotCreateOptionsLoaded {
+        request_seq: u64,
+        connection_cycle: u64,
+        result: Result<BotCreateOptionsResponse, String>,
+    },
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportApprovalCreated {
         intent_id: String,
@@ -2484,6 +2492,7 @@ pub struct BackendController {
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
     work_items_history_req_seq: AtomicU64,
+    create_options_req_seq: AtomicU64,
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
@@ -2845,6 +2854,7 @@ impl BackendController {
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
             work_items_history_req_seq: AtomicU64::new(0),
+            create_options_req_seq: AtomicU64::new(0),
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
@@ -3985,6 +3995,8 @@ impl BackendController {
                         }
                     }
                     let provider = snap.session.provider.clone();
+                    let autonomy = snap.session.autonomy.clone();
+                    let effective_autonomy = snap.session.effective_autonomy.clone();
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
                         .iter()
@@ -4008,6 +4020,8 @@ impl BackendController {
                         title,
                         status,
                         provider,
+                        autonomy,
+                        effective_autonomy,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -4246,12 +4260,13 @@ impl BackendController {
         });
     }
 
-    pub fn compact_session(&self, session_id: String) {
+    pub fn compact_session(&self, session_id: String, request_seq: u64) {
         let connection = self.connection_generation();
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
                 connection,
                 session_id,
+                request_seq,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -4289,6 +4304,7 @@ impl BackendController {
                 .send(BackendMsg::SessionCompacted {
                     connection,
                     session_id,
+                    request_seq,
                     result,
                 })
                 .await;
@@ -7434,6 +7450,24 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_connection_snapshot(&self, connection: u64) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            refresh_connection_snapshot(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((&active_connection, connection)),
+            )
+            .await;
+        });
+    }
+
     pub fn refresh_resolved_inbox(&self) {
         let Some((client, generation)) = self.tagged_client() else {
             return;
@@ -7893,6 +7927,46 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx.send(BackendMsg::BotTemplatesLoaded(res)).await;
         });
+    }
+
+    pub fn current_connection_cycle(&self) -> Option<u64> {
+        self.client_slot
+            .lock()
+            .expect("client")
+            .as_ref()
+            .map(|c| c.gate().connection_cycle())
+    }
+
+    pub fn invalidate_bot_create_options(&self) {
+        self.create_options_req_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn load_bot_create_options(&self) -> (u64, Option<u64>) {
+        let request_seq = self.create_options_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreateOptionsLoaded {
+                request_seq,
+                connection_cycle: 0,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return (request_seq, Some(0));
+        };
+        let connection_cycle = client.gate().connection_cycle();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_bot_create_options()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotCreateOptionsLoaded {
+                    request_seq,
+                    connection_cycle,
+                    result: res,
+                })
+                .await;
+        });
+        (request_seq, Some(connection_cycle))
     }
 
     pub fn preview_bot_template(&self, template_id: String, pack_version: u32) {
@@ -9549,11 +9623,19 @@ impl BackendController {
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let existing = client
-                .get_bot_detail(&bot_id)
-                .await
-                .map(|d| d.capabilities)
-                .unwrap_or_default();
+            let existing = match client.get_bot_detail(&bot_id).await {
+                Ok(detail) => detail.capabilities,
+                Err(err) => {
+                    if rt_gen_ref.load(Ordering::Acquire) == connection {
+                        decrement_bot_patch_counter(&active_ref, &bot_id);
+                    }
+                    let reason = err.refusal_message().unwrap_or_else(|| {
+                        "봇 정보를 읽지 못해 브라우저 권한을 저장하지 않았습니다.".to_string()
+                    });
+                    let _ = tx.send(BackendMsg::BotsActionResult(Err(reason))).await;
+                    return;
+                }
+            };
             let mut next_caps: Vec<BotCapabilityInput> = existing
                 .into_iter()
                 .filter(|cap| {
@@ -11703,20 +11785,12 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let active_qa_scope = self.active_qa_scope.clone();
         self.runtime.spawn(async move {
-            let commit_sha = match resolve_qa_commit_sha(&client, &project_id, &af_run).await {
-                Ok(sha) => sha,
-                Err(err) => {
-                    let _ = tx.send(BackendMsg::QaActionResult(Err(err))).await;
-                    return;
-                }
-            };
             submit_qa_request(
                 &client,
                 &active_qa_scope,
                 &tx,
                 project_id,
                 af_run,
-                commit_sha,
                 required_platforms,
             )
             .await;
@@ -12767,99 +12841,36 @@ async fn ensure_preset_bot(
     Ok((bot_id, true))
 }
 
-async fn resolve_git_head_sha(repo_path: &str) -> Result<String, String> {
-    let path = repo_path.to_string();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()
-    })
-    .await
-    .map_err(|err| format!("git rev-parse 태스크 오류: {err}"))?
-    .map_err(|err| format!("git rev-parse 실행 실패: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "git HEAD 커밋을 확인할 수 없습니다".to_string()
-        } else {
-            format!("git HEAD 조회 실패: {stderr}")
-        });
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !desk_protocol::qa::is_valid_qa_commit_sha(&sha) {
-        return Err("유효한 non-zero Git 커밋 SHA가 아닙니다".to_string());
-    }
-    Ok(sha.to_ascii_lowercase())
-}
-
-async fn resolve_qa_commit_sha(
-    client: &DeskClient,
-    project_id: &str,
-    af_run: &str,
-) -> Result<String, String> {
-    let snapshot = client
-        .get_snapshot()
-        .await
-        .map_err(|err| format!("프로젝트 커밋 정보를 불러오지 못했습니다: {err}"))?;
-
-    if let Some(af) = snapshot.af.as_ref()
-        && let Some(pr_sha) = af.pr_sha_for_run(af_run)
-        && desk_protocol::qa::is_valid_qa_commit_sha(&pr_sha)
-    {
-        return Ok(pr_sha.trim().to_ascii_lowercase());
-    }
-
-    let mut repo_candidates: Vec<String> = Vec::new();
-    let push_candidate = |candidates: &mut Vec<String>, path: &str| {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
-            candidates.push(trimmed.to_string());
+fn format_qa_request_error(err: &DeskError) -> String {
+    match err.api_error_code().as_deref() {
+        Some("commit_sha_unavailable") => match err.refusal_message() {
+            Some(detail) => format!("서버가 QA 대상 커밋을 확인하지 못했습니다: {detail}"),
+            None => "서버가 QA 대상 커밋을 확인하지 못했습니다.".to_string(),
+        },
+        Some("commit_sha_timeout") => {
+            "서버가 프로젝트의 Git HEAD 커밋을 찾는 중 시간이 초과되어 QA 요청을 만들지 못했습니다."
+                .to_string()
         }
-    };
-    if let Some(af) = snapshot.af.as_ref() {
-        if let Some(worktree) = af
-            .runs
-            .iter()
-            .find(|r| r.run == af_run && r.project.as_deref().is_none_or(|p| p == project_id))
-            .and_then(|r| r.worktree.as_deref())
-        {
-            push_candidate(&mut repo_candidates, worktree);
+        Some("commit_sha_resolution_failed") => {
+            "서버가 Git을 실행하지 못해 커밋 SHA를 확인하지 못했습니다. 서버의 Git 환경을 확인해 주세요."
+                .to_string()
         }
-        if let Some(path) = af
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .map(|p| p.path.as_str())
-        {
-            push_candidate(&mut repo_candidates, path);
+        Some("project_archived") => {
+            "보관된 프로젝트라 커밋 SHA를 확인할 수 없어 QA 요청을 만들지 못했습니다.".to_string()
         }
+        Some("project_not_found") => {
+            "서버에서 프로젝트를 찾을 수 없어 QA 요청을 만들지 못했습니다.".to_string()
+        }
+        Some("pr_required") => {
+            "이 실행에 연결된 PR 커밋이 없어 QA 요청을 만들지 못했습니다.".to_string()
+        }
+        Some("commit_sha_mismatch") => {
+            "PR 커밋 SHA가 일치하지 않아 QA 요청을 만들지 못했습니다.".to_string()
+        }
+        _ => err
+            .refusal_message()
+            .unwrap_or_else(|| "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요.".to_string()),
     }
-    if let Some(path) = snapshot
-        .projects
-        .iter()
-        .find(|p| p.id == project_id)
-        .map(|p| p.path.as_str())
-    {
-        push_candidate(&mut repo_candidates, path);
-    }
-
-    let mut last_err: Option<String> = None;
-    for candidate in repo_candidates {
-        if !std::path::Path::new(&candidate).exists() {
-            continue;
-        }
-        match resolve_git_head_sha(&candidate).await {
-            Ok(sha) => return Ok(sha),
-            Err(err) => last_err = Some(err),
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| {
-        "프로젝트의 유효한 Git HEAD 또는 PR 커밋 SHA를 확인할 수 없어 QA 요청을 만들 수 없습니다."
-            .to_string()
-    }))
 }
 
 async fn submit_qa_request(
@@ -12868,7 +12879,6 @@ async fn submit_qa_request(
     tx: &async_channel::Sender<BackendMsg>,
     project_id: String,
     af_run: String,
-    commit_sha: String,
     required_platforms: Vec<QaPlatform>,
 ) {
     let req_id = format!(
@@ -12882,7 +12892,7 @@ async fn submit_qa_request(
         request_id: req_id,
         project_id: project_id.clone(),
         af_run: af_run.clone(),
-        commit_sha,
+        commit_sha: None,
         suite_id: "af-mobile-smoke".to_string(),
         required_platforms,
     };
@@ -12894,7 +12904,9 @@ async fn submit_qa_request(
         }
         Err(err) => {
             let _ = tx
-                .send(BackendMsg::QaActionResult(Err(err.to_string())))
+                .send(BackendMsg::QaActionResult(Err(format_qa_request_error(
+                    &err,
+                ))))
                 .await;
         }
     }
@@ -16251,6 +16263,7 @@ mod tests {
             BackendMsg::SessionCompacted {
                 connection: 3,
                 session_id: "same-session-id".into(),
+                request_seq: 1,
                 result: Ok(()),
             },
             BackendMsg::SessionCompactionPolicyPatched {
@@ -17441,6 +17454,7 @@ mod tests {
             effort: None,
             account_id: None,
             autonomy: None,
+            effective_autonomy: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,
@@ -20838,6 +20852,15 @@ Idle: 2
         fs::create_dir_all(&unborn_dir).expect("mkdir unborn");
         run_git(&unborn_dir, &["init", "-b", "main"]);
 
+        let archived_dir = root.join("archived-repo");
+        fs::create_dir_all(&archived_dir).expect("mkdir archived");
+        run_git(&archived_dir, &["init", "-b", "main"]);
+        run_git(&archived_dir, &["config", "user.name", "QA Tester"]);
+        run_git(&archived_dir, &["config", "user.email", "qa@example.com"]);
+        fs::write(archived_dir.join("README.md"), "archived\n").expect("write archived readme");
+        run_git(&archived_dir, &["add", "."]);
+        run_git(&archived_dir, &["commit", "-m", "archived commit"]);
+
         let create_project = |name: &str, path: &Path| -> String {
             let body = serde_json::json!({
                 "name": name,
@@ -20866,6 +20889,28 @@ Idle: 2
 
         let pid_real = create_project("RealGitRepo", &repo_dir);
         let pid_unborn = create_project("UnbornGitRepo", &unborn_dir);
+        let pid_archived = create_project("ArchivedGitRepo", &archived_dir);
+
+        let archive_req = format!(
+            "DELETE /api/projects/{pid_archived} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n",
+            srv.port
+        );
+        let archive_resp = rt.block_on(async {
+            let mut stream = TcpStream::connect(("127.0.0.1", srv.port))
+                .await
+                .expect("connect");
+            stream
+                .write_all(archive_req.as_bytes())
+                .await
+                .expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            String::from_utf8(buf).expect("utf8")
+        });
+        assert!(
+            archive_resp.starts_with("HTTP/1.1 200"),
+            "archive project failed: {archive_resp}"
+        );
 
         let (tx, rx) = async_channel::unbounded();
         let backend = BackendController::new(rt.clone(), tx);
@@ -20931,7 +20976,8 @@ Idle: 2
         match unborn_msg {
             BackendMsg::QaActionResult(Err(err)) => {
                 assert!(
-                    err.contains("HEAD") || err.contains("Git"),
+                    err.starts_with("서버가 QA 대상 커밋을 확인하지 못했습니다: ")
+                        && err.contains("no commits"),
                     "unexpected error message: {err}"
                 );
             }
@@ -20942,20 +20988,249 @@ Idle: 2
             .expect("list unborn");
         assert!(unborn_reqs.is_empty());
 
-        rt.block_on(submit_qa_request(
-            &client,
-            &backend.active_qa_scope,
-            &backend.ui_tx,
-            pid_real,
-            "run-zero".to_string(),
-            "0000000".to_string(),
+        backend.create_qa_request(
+            pid_archived.clone(),
+            "run-archived".to_string(),
             vec![QaPlatform::Android],
+        );
+        let archived_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("archived timeout")
+            .expect("archived msg");
+        match archived_msg {
+            BackendMsg::QaActionResult(Err(err)) => {
+                assert_eq!(
+                    err,
+                    "보관된 프로젝트라 커밋 SHA를 확인할 수 없어 QA 요청을 만들지 못했습니다."
+                );
+            }
+            _ => panic!("expected QaActionResult(Err) for archived project"),
+        }
+        let archived_reqs = rt
+            .block_on(client.list_qa_requests(Some(&pid_archived), None))
+            .expect("list archived");
+        assert!(archived_reqs.is_empty());
+
+        backend.create_qa_request(
+            "missing-proj-3220".to_string(),
+            "run-missing".to_string(),
+            vec![QaPlatform::Android],
+        );
+        let missing_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("missing timeout")
+            .expect("missing msg");
+        match missing_msg {
+            BackendMsg::QaActionResult(Err(err)) => {
+                assert_eq!(
+                    err,
+                    "서버에서 프로젝트를 찾을 수 없어 QA 요청을 만들지 못했습니다."
+                );
+            }
+            _ => panic!("expected QaActionResult(Err) for missing project"),
+        }
+    }
+
+    #[test]
+    fn qa_create_request_omits_commit_sha_without_snapshot_and_formats_refusals() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (addr, req_rx) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let mut captured_post = None;
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.expect("read");
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let s = String::from_utf8_lossy(&buf);
+                        if let Some(idx) = s.find("\r\n\r\n") {
+                            let head = &s[..idx];
+                            let content_len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= idx + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /api/qa/requests ") {
+                        captured_post = Some(req);
+                        let resp_body = r#"{"request":{"requestId":"qa-1","projectId":"proj-remote","afRun":"run-remote","commitSha":"abcdef123456","suiteId":"af-mobile-smoke","requiredPlatforms":["android"],"payloadSha256":"sha","state":"draft","attempts":[]}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(resp.as_bytes()).await.expect("write");
+                    } else if first_line.starts_with("GET /api/qa/requests?") {
+                        let resp_body = r#"{"requests":[{"requestId":"qa-1","projectId":"proj-remote","afRun":"run-remote","commitSha":"abcdef123456","suiteId":"af-mobile-smoke","requiredPlatforms":["android"],"payloadSha256":"sha","state":"draft","attempts":[]}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(resp.as_bytes()).await.expect("write");
+                    } else {
+                        panic!("unexpected request while creating QA request: {first_line}");
+                    }
+                }
+                let _ = body_tx.send(captured_post.expect("POST /api/qa/requests captured"));
+            });
+            (addr, body_rx)
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt.clone(), tx);
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-tok").expect("cfg"))
+                .expect("client");
+        *backend.client_slot.lock().expect("client slot") = Some(client);
+
+        backend.create_qa_request(
+            "proj-remote".to_string(),
+            "run-remote".to_string(),
+            vec![QaPlatform::Android],
+        );
+
+        let mut saw_loaded = false;
+        let mut saw_ok = false;
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && (!saw_loaded || !saw_ok) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg {
+                        BackendMsg::QaRequestsLoaded {
+                            result: Ok(reqs), ..
+                        } => {
+                            assert_eq!(reqs.len(), 1);
+                            assert_eq!(reqs[0].commit_sha, "abcdef123456");
+                            saw_loaded = true;
+                        }
+                        BackendMsg::QaActionResult(res) => {
+                            res.expect("expected QaActionResult(Ok)");
+                            saw_ok = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert!(saw_loaded && saw_ok);
+
+        let raw_post = rt.block_on(req_rx).expect("captured post");
+        let raw_body = raw_post.split("\r\n\r\n").nth(1).expect("post body");
+        let parsed: serde_json::Value = serde_json::from_str(raw_body).expect("post json");
+        let obj = parsed.as_object().expect("json object");
+        assert!(!obj.contains_key("commitSha"));
+        assert_eq!(parsed["projectId"], "proj-remote");
+        assert_eq!(parsed["afRun"], "run-remote");
+
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"commit_sha_unavailable","message":"Project directory does not exist on server; cannot resolve commitSha"}}"#.to_string(),
+            }),
+            "서버가 QA 대상 커밋을 확인하지 못했습니다: Project directory does not exist on server; cannot resolve commitSha"
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"commit_sha_unavailable"}}"#.to_string(),
+            }),
+            "서버가 QA 대상 커밋을 확인하지 못했습니다."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 504,
+                message: r#"{"error":{"code":"commit_sha_timeout","message":"Timed out resolving git HEAD commit SHA for project"}}"#.to_string(),
+            }),
+            "서버가 프로젝트의 Git HEAD 커밋을 찾는 중 시간이 초과되어 QA 요청을 만들지 못했습니다."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 502,
+                message: r#"{"error":{"code":"commit_sha_resolution_failed","message":"Failed to execute git to resolve project HEAD"}}"#.to_string(),
+            }),
+            "서버가 Git을 실행하지 못해 커밋 SHA를 확인하지 못했습니다. 서버의 Git 환경을 확인해 주세요."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"project_archived","message":"Project is archived; cannot resolve commitSha"}}"#.to_string(),
+            }),
+            "보관된 프로젝트라 커밋 SHA를 확인할 수 없어 QA 요청을 만들지 못했습니다."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 404,
+                message: r#"{"error":{"code":"project_not_found","message":"Project not found"}}"#
+                    .to_string(),
+            }),
+            "서버에서 프로젝트를 찾을 수 없어 QA 요청을 만들지 못했습니다."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"pr_required","message":"No PR SHA"}}"#.to_string(),
+            }),
+            "이 실행에 연결된 PR 커밋이 없어 QA 요청을 만들지 못했습니다."
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"commit_sha_mismatch","message":"Mismatch"}}"#
+                    .to_string(),
+            }),
+            "PR 커밋 SHA가 일치하지 않아 QA 요청을 만들지 못했습니다."
+        );
+        let internal_err = format_qa_request_error(&DeskError::HttpStatus {
+            status: 500,
+            message:
+                r#"{"error":{"code":"internal","message":"projection corrupt secret-token-value"}}"#
+                    .to_string(),
+        });
+        assert_eq!(
+            internal_err,
+            "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요."
+        );
+        assert!(!internal_err.contains("projection corrupt"));
+        assert!(!internal_err.contains("secret-token-value"));
+        let transport_err = format_qa_request_error(&DeskError::Transport(
+            "http://127.0.0.1:9999?token=secret-token-value".to_string(),
         ));
-        let zero_msg = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
-            .expect("zero timeout")
-            .expect("zero msg");
-        assert!(matches!(zero_msg, BackendMsg::QaActionResult(Err(_))));
+        assert_eq!(
+            transport_err,
+            "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요."
+        );
+        assert!(!transport_err.contains("secret-token-value"));
     }
 
     fn old_result<T>() -> Result<T, String> {

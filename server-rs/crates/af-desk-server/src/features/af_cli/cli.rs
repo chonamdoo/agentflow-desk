@@ -849,7 +849,13 @@ pub async fn handle(
             ("project-remove", Ok(out)) => {
                 if mutated
                     && let Some(id) = removal_id
-                    && let Err(err) = run_db(ctx.db, move |db| db.archive_project(&id)).await
+                    && let Err(err) = crate::features::af_cli::context::archive_project_and_cleanup(
+                        ctx.db,
+                        &id,
+                        ctx.session_cleanup.as_deref(),
+                        None,
+                    )
+                    .await
                 {
                     db_error_response(err, &ctx.as_batch1())
                 } else {

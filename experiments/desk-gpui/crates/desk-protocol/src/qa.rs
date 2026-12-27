@@ -241,7 +241,8 @@ pub struct CreateQaRequestBody {
     pub request_id: String,
     pub project_id: String,
     pub af_run: String,
-    pub commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
     pub suite_id: String,
     pub required_platforms: Vec<QaPlatform>,
 }
@@ -387,10 +388,13 @@ impl DeskClient {
             || body.project_id.trim().is_empty()
             || body.af_run.trim().is_empty()
             || body.suite_id.trim().is_empty()
-            || !is_valid_qa_commit_sha(&body.commit_sha)
+            || !body
+                .commit_sha
+                .as_deref()
+                .is_none_or(is_valid_qa_commit_sha)
         {
             return Err(DeskError::InvalidConfig(
-                "create_qa_request requires non-empty request_id, project_id, af_run, suite_id, and valid non-zero commit_sha"
+                "create_qa_request requires non-empty request_id, project_id, af_run, suite_id, and optional valid non-zero commit_sha"
                     .to_string(),
             ));
         }
@@ -762,7 +766,7 @@ mod tests {
                 request_id: "req-1".to_string(),
                 project_id: "proj-1".to_string(),
                 af_run: "run-1".to_string(),
-                commit_sha: "0000000".to_string(),
+                commit_sha: Some("0000000".to_string()),
                 suite_id: "af-mobile-smoke".to_string(),
                 required_platforms: vec![QaPlatform::Android],
             })

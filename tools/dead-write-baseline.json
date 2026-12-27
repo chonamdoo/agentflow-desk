@@ -21,11 +21,7 @@
     "db_column:workflow_handoffs.token_sha256",
     "test_only_pub_fn:server-rs/crates/af-desk-db/src/af_delegations.rs::get_af_run_seal",
     "test_only_pub_fn:server-rs/crates/af-desk-db/src/channel_pairings.rs::verify_channel_pairing_token_hash",
-    "test_only_pub_fn:server-rs/crates/af-desk-db/src/factory.rs::list_factory_review_gate_reports",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs::set_push_config_override",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/routes_batch3/mod.rs::parked_turn_wake_count",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/routes_batch3/mod.rs::try_handle_batch3",
-    "test_only_pub_fn:server-rs/crates/af-desk-server/src/schedule.rs::run_scheduler_tick_sync"
+    "test_only_pub_fn:server-rs/crates/af-desk-db/src/factory.rs::list_factory_review_gate_reports"
   ],
   "schemaVersion": 1
 }

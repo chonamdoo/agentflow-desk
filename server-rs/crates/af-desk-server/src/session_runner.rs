@@ -8413,15 +8413,23 @@ async fn run_gated_session_turn_attempt(
         Some(interval) => tool_calls.with_running_output_interval(interval),
         None => tool_calls,
     };
-    let (live_progress_tx, live_progress_handle, handled) = spawn_live_progress_consumer(
-        Arc::clone(ctx.db),
-        Arc::clone(ctx.realtime),
-        ctx.session_id.to_string(),
-        ctx.thread_id.to_string(),
-        ctx.turn_id.to_string(),
-        tool_calls,
-        live_subagent_control,
-    );
+    let todo_plan_config = Some(LiveTodoPlanConfig {
+        data_dir: ctx.data_dir.to_path_buf(),
+        attempt_id: format!("att-{}", uuid::Uuid::new_v4().simple()),
+        authorized_estop_epoch: ctx.authorized_estop_epoch,
+        seed_entries: initial_todos.clone(),
+    });
+    let (live_progress_tx, live_progress_handle, handled) =
+        spawn_live_progress_consumer(LiveProgressConsumerCfg {
+            db: Arc::clone(ctx.db),
+            realtime: Arc::clone(ctx.realtime),
+            session_id: ctx.session_id.to_string(),
+            root_thread_id: ctx.thread_id.to_string(),
+            turn_id: ctx.turn_id.to_string(),
+            tool_calls,
+            live_control: live_subagent_control,
+            todo_plan_config,
+        });
     let expected_session_identity = match transport {
         TurnTransport::AcpSession { plan, .. } => {
             if let Some(resume_tok) = plan.resume_session_id.as_deref() {
@@ -9019,6 +9027,148 @@ struct LiveSubagentState {
     last_item_json: Option<Value>,
 }
 
+const LIVE_TODO_PLAN_QUEUE_CAP: usize = 64;
+const LIVE_TODO_PLAN_OP_TIMEOUT: Duration = Duration::from_secs(2);
+const LIVE_TODO_PLAN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct LiveTodoPlanConfig {
+    data_dir: PathBuf,
+    attempt_id: String,
+    authorized_estop_epoch: i64,
+    seed_entries: Vec<NormalizedTodoEntry>,
+}
+
+struct LiveTodoPlanWorker {
+    tx: tokio::sync::mpsc::Sender<crate::providers::live_progress::NormalizedTodoPlanChange>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct TodoPersistAbortGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl TodoPersistAbortGuard {
+    fn new(flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TodoPersistAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn spawn_live_todo_plan_worker(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    session_id: String,
+    root_thread_id: String,
+    turn_id: String,
+    cfg: LiveTodoPlanConfig,
+) -> LiveTodoPlanWorker {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(LIVE_TODO_PLAN_QUEUE_CAP);
+    let handle = tokio::spawn(async move {
+        let mut op_seq: u64 = 0;
+        while let Some(change) = rx.recv().await {
+            op_seq = op_seq.saturating_add(1);
+            let data_dir = cfg.data_dir.clone();
+            let attempt_id = cfg.attempt_id.clone();
+            let authorized_estop_epoch = cfg.authorized_estop_epoch;
+            let seed_entries = cfg.seed_entries.clone();
+            let sid = session_id.clone();
+            let tid = root_thread_id.clone();
+            let trid = turn_id.clone();
+            let db_for_op = Arc::clone(&db);
+            let op_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let op_aborted_for_db = Arc::clone(&op_aborted);
+            let mut abort_guard = TodoPersistAbortGuard::new(Arc::clone(&op_aborted));
+            let outcome = tokio::time::timeout(
+                LIVE_TODO_PLAN_OP_TIMEOUT,
+                run_db(&db_for_op, move |d| {
+                    Ok(crate::session_todos::persist_live_todo_plan_change_on_db(
+                        d,
+                        crate::session_todos::LiveTodoPlanPersistCtx {
+                            data_dir: &data_dir,
+                            actor: crate::session_todos::LIVE_SESSION_TODO_ACTOR,
+                            session_id: &sid,
+                            root_thread_id: &tid,
+                            turn_id: &trid,
+                            attempt_id: &attempt_id,
+                            authorized_estop_epoch,
+                            op_seq,
+                            seed_entries: &seed_entries,
+                            aborted: Some(&op_aborted_for_db),
+                        },
+                        &change,
+                    ))
+                }),
+            )
+            .await;
+            if outcome.is_ok() {
+                abort_guard.disarm();
+            } else {
+                drop(abort_guard);
+            }
+            match outcome {
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Persisted(applied))) => {
+                    if !applied.deduplicated {
+                        let _ = tokio::time::timeout(
+                            LIVE_TODO_PLAN_OP_TIMEOUT,
+                            sync_db_events_and_notify(&db, &realtime),
+                        )
+                        .await;
+                    }
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedConflict)) => {
+                    eprintln!(
+                        "Skipped live session todo plan after retry conflict for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedCapExceeded)) => {
+                    eprintln!(
+                        "Skipped live session todo plan seed merge past 256-entry cap for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedAborted)) => {
+                    eprintln!(
+                        "Skipped live session todo plan after abort/timeout for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Error(err))) => {
+                    eprintln!(
+                        "Failed to persist live session todo plan for {session_id}:{turn_id}: {err}"
+                    );
+                }
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "Failed to run live session todo plan task for {session_id}:{turn_id}: {err}"
+                    );
+                }
+                Err(_) => {
+                    eprintln!(
+                        "Timed out persisting live session todo plan for {session_id}:{turn_id}"
+                    );
+                }
+                Ok(Ok(
+                    crate::session_todos::LiveTodoPlanPersistOutcome::SkippedNoop
+                    | crate::session_todos::LiveTodoPlanPersistOutcome::SkippedDisabled
+                    | crate::session_todos::LiveTodoPlanPersistOutcome::SkippedIncompleteOrUnconfirmed
+                    | crate::session_todos::LiveTodoPlanPersistOutcome::SkippedStaleTurnOrEstop,
+                )) => {}
+            }
+        }
+    });
+    LiveTodoPlanWorker { tx, handle }
+}
+
 struct LiveTurnProgressProjector {
     session_id: String,
     root_thread_id: String,
@@ -9028,13 +9178,16 @@ struct LiveTurnProgressProjector {
     subagents: HashMap<String, LiveSubagentState>,
     live_control: Option<LiveSubagentControlConfig>,
     claude_version_supported: Option<bool>,
+    todo_plan_tx: Option<
+        tokio::sync::mpsc::Sender<crate::providers::live_progress::NormalizedTodoPlanChange>,
+    >,
 }
 
 impl LiveTurnProgressProjector {
     #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
         let tool_calls = LiveToolCalls::new(PathBuf::new(), KnownSecrets::default());
-        Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None)
+        Self::with_control(session_id, root_thread_id, turn_id, tool_calls, None, None)
     }
 
     fn with_control(
@@ -9043,6 +9196,9 @@ impl LiveTurnProgressProjector {
         turn_id: String,
         tool_calls: LiveToolCalls,
         live_control: Option<LiveSubagentControlConfig>,
+        todo_plan_tx: Option<
+            tokio::sync::mpsc::Sender<crate::providers::live_progress::NormalizedTodoPlanChange>,
+        >,
     ) -> Self {
         Self {
             session_id,
@@ -9053,6 +9209,7 @@ impl LiveTurnProgressProjector {
             subagents: HashMap::new(),
             live_control,
             claude_version_supported: None,
+            todo_plan_tx,
         }
     }
 
@@ -9151,6 +9308,17 @@ impl LiveTurnProgressProjector {
                         report.db_error_count = report.db_error_count.saturating_add(1);
                         report.last_db_error = Some(err.to_string());
                     }
+                }
+            }
+            NormalizedProgressEvent::TodoPlanChange(change) => {
+                let Some(tx) = self.todo_plan_tx.as_ref() else {
+                    return;
+                };
+                if let Err(err) = tx.try_send(*change) {
+                    eprintln!(
+                        "Dropped live session todo plan update for {}:{}: {err}",
+                        self.session_id, self.turn_id
+                    );
                 }
             }
             NormalizedProgressEvent::Subagent {
@@ -9680,7 +9848,7 @@ async fn finalize_open_todo_items_for_turn(
     Ok(())
 }
 
-fn spawn_live_progress_consumer(
+struct LiveProgressConsumerCfg {
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     session_id: String,
@@ -9688,21 +9856,51 @@ fn spawn_live_progress_consumer(
     turn_id: String,
     tool_calls: LiveToolCalls,
     live_control: Option<LiveSubagentControlConfig>,
+    todo_plan_config: Option<LiveTodoPlanConfig>,
+}
+
+fn spawn_live_progress_consumer(
+    cfg: LiveProgressConsumerCfg,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
     tokio::task::JoinHandle<LiveProgressDrainReport>,
     Arc<AtomicUsize>,
 ) {
+    let LiveProgressConsumerCfg {
+        db,
+        realtime,
+        session_id,
+        root_thread_id,
+        turn_id,
+        tool_calls,
+        live_control,
+        todo_plan_config,
+    } = cfg;
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
+        let todo_worker = todo_plan_config.map(|cfg| {
+            spawn_live_todo_plan_worker(
+                Arc::clone(&db),
+                Arc::clone(&realtime),
+                session_id.clone(),
+                root_thread_id.clone(),
+                turn_id.clone(),
+                cfg,
+            )
+        });
+        let (todo_plan_tx, mut todo_plan_handle) = match todo_worker {
+            Some(worker) => (Some(worker.tx), Some(worker.handle)),
+            None => (None, None),
+        };
         let mut projector = LiveTurnProgressProjector::with_control(
             session_id,
             root_thread_id,
             turn_id,
             tool_calls,
             live_control,
+            todo_plan_tx,
         );
         let mut report = LiveProgressDrainReport::default();
         let mut held = None;
@@ -9738,6 +9936,20 @@ fn spawn_live_progress_consumer(
         }
         projector.send_waiting_tool_output(&db, &mut report).await;
         projector.announce_tool_calls(&db, &realtime, false).await;
+        drop(projector.todo_plan_tx.take());
+        if let Some(worker_handle) = todo_plan_handle.take() {
+            let abort_handle = worker_handle.abort_handle();
+            if tokio::time::timeout(LIVE_TODO_PLAN_DRAIN_TIMEOUT, worker_handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+                eprintln!(
+                    "Timed out draining live session todo plan worker for {}:{}",
+                    projector.session_id, projector.turn_id
+                );
+            }
+        }
         report
     });
     (tx, handle, handled)

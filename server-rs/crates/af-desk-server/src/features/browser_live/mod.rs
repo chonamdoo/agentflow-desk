@@ -1191,19 +1191,20 @@ impl LiveBrowserManager {
 
     pub(crate) async fn close_workbench_session(&self, session_id: &str) -> LiveBrowserResult<()> {
         let slot = self.workbench_slot(session_id).await;
-        let inner = slot.running.lock().await.take();
-        if let Some(inner) = inner {
-            inner.relay_task.abort();
-            inner.cdp.close().await;
-            inner.process.stop().await;
-        }
-        slot.clear_latest_frame().await;
-        let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
-        let _ = slot.broadcast.send(WorkbenchBroadcast::State {
-            open: false,
-            tabs: Vec::new(),
-        });
+        close_workbench_slot(&slot).await;
         Ok(())
+    }
+
+    pub async fn close_workbench_session_if_open(&self, session_id: &str) {
+        let slot = self
+            .workbench_sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned();
+        if let Some(slot) = slot {
+            close_workbench_slot(&slot).await;
+        }
     }
 
     async fn workbench_cdp(&self, session_id: &str) -> LiveBrowserResult<Arc<LiveCdpClient>> {
@@ -1439,6 +1440,57 @@ pub(crate) fn is_safe_browser_id(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub type SessionLocker = Arc<dyn Fn(&str) -> Arc<tokio::sync::Mutex<()>> + Send + Sync>;
+
+pub(crate) async fn session_allows_browser_open(
+    db: &Arc<af_desk_db::DeskDb>,
+    session_id: &str,
+    project_scope: &crate::approved_recall::RecallProjectScope,
+) -> Result<(), (&'static str, &'static str)> {
+    let sid = session_id.to_owned();
+    let scope = project_scope.clone();
+    let check = crate::http_primitives::run_db(db, move |d| {
+        let session = match d.get_session(&sid) {
+            Ok(session) => session,
+            Err(af_desk_db::DbError::NotFound { .. }) => {
+                return Ok(Err(("session_not_found", "Session not found")));
+            }
+            Err(err) => return Err(err),
+        };
+        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+        if !crate::mobile_project_scope::session_in_scope(d, &aliases, &scope, &sid)? {
+            return Ok(Err(("session_not_found", "Session not found")));
+        }
+        if d.is_session_or_project_archived(&sid)? {
+            if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+                return Ok(Err(("session_archived", "Session is archived")));
+            }
+            return Ok(Err(("project_archived", "Project is archived")));
+        }
+        Ok(Ok(()))
+    })
+    .await;
+    match check {
+        Ok(inner) => inner,
+        Err(_) => Err(("db_unavailable", "Database unavailable")),
+    }
+}
+
+async fn close_workbench_slot(slot: &WorkbenchSessionSlot) {
+    let inner = slot.running.lock().await.take();
+    if let Some(inner) = inner {
+        inner.relay_task.abort();
+        inner.cdp.close().await;
+        inner.process.stop().await;
+    }
+    slot.clear_latest_frame().await;
+    let _ = slot.broadcast.send(WorkbenchBroadcast::Tabs(Vec::new()));
+    let _ = slot.broadcast.send(WorkbenchBroadcast::State {
+        open: false,
+        tabs: Vec::new(),
+    });
 }
 
 fn drain_lagged_cdp(rx: &mut broadcast::Receiver<CdpEvent>) -> bool {

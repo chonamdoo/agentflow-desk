@@ -791,6 +791,8 @@ pub struct Session {
     pub account_id: Option<String>,
     #[serde(default)]
     pub autonomy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_autonomy: Option<String>,
     pub status: SessionStatus,
     #[serde(default)]
     pub cwd: String,
@@ -1242,22 +1244,6 @@ pub struct AfState {
     pub requests: Vec<AfRequestRow>,
     #[serde(default)]
     pub attach: Option<AfAttachState>,
-}
-
-impl AfState {
-    /// Looks up the PR head commit SHA for a given `af` run strictly from the `af` projection.
-    pub fn pr_sha_for_run(&self, run_id: &str) -> Option<String> {
-        for proj in &self.projects {
-            for pr in proj.pr_rows() {
-                if pr.run.as_deref() == Some(run_id)
-                    && let Some(sha) = pr.sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    return Some(sha.to_string());
-                }
-            }
-        }
-        None
-    }
 }
 
 fn deserialize_event_ts<'de, D>(deserializer: D) -> Result<String, D::Error>

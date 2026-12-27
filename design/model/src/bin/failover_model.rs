@@ -22,7 +22,17 @@ const POL_ON_EMPTY: i32 = 1;
 const POL_ON_LISTED: i32 = 2;
 const POL_ON_CLASS_B_OFF: i32 = 3;
 const POL_BOT_NO_FAILOVER: i32 = 4;
+const POL_OWNER_OPTIN_LISTED: i32 = 5;
+const POL_OWNER_OPTIN_EMPTY: i32 = 6;
+const POL_OWNER_OPTIN_CLASS_B_OFF: i32 = 7;
+const POL_OWNER_OPTIN_NON_OWNER: i32 = 8;
+const POL_OWNER_OPTIN_UNVERIFIED: i32 = 9;
 const POL_NONE: i32 = -1;
+
+const FAIL_LIMIT: i32 = 0;
+const FAIL_AUTH: i32 = 1;
+const FAIL_CLIENT_BLOCKED: i32 = 2;
+const FAIL_POST_SIDE_EFFECT: i32 = 3;
 
 const PH_INIT: i32 = 0;
 const PH_PROACTIVE: i32 = 1;
@@ -145,7 +155,12 @@ struct FailoverCfg {
     ban_subscription_auto_failover: bool,
     enforce_opt_in_off: bool,
     enforce_class_b_off: bool,
+    enforce_owner_only_opt_in: bool,
+    enforce_isolated_verified_provider: bool,
+    forbid_billing_inactive_target: bool,
     block_non_limit_failover: bool,
+    block_client_blocked_cascade: bool,
+    block_post_side_effect_retry: bool,
     enforce_failover_on_limit: bool,
     enforce_allowlist: bool,
     defer_proactive_notice: bool,
@@ -164,7 +179,12 @@ impl Default for FailoverCfg {
             ban_subscription_auto_failover: true,
             enforce_opt_in_off: true,
             enforce_class_b_off: true,
+            enforce_owner_only_opt_in: true,
+            enforce_isolated_verified_provider: true,
+            forbid_billing_inactive_target: true,
             block_non_limit_failover: true,
+            block_client_blocked_cascade: true,
+            block_post_side_effect_retry: true,
             enforce_failover_on_limit: true,
             enforce_allowlist: true,
             defer_proactive_notice: true,
@@ -199,26 +219,80 @@ fn pol_opt_in(pol: i32, prov: i32) -> bool {
     if prov == PROV_CLAUDE {
         matches!(
             pol,
-            POL_ON_EMPTY | POL_ON_LISTED | POL_ON_CLASS_B_OFF | POL_BOT_NO_FAILOVER
+            POL_ON_EMPTY
+                | POL_ON_LISTED
+                | POL_ON_CLASS_B_OFF
+                | POL_BOT_NO_FAILOVER
+                | POL_OWNER_OPTIN_LISTED
+                | POL_OWNER_OPTIN_EMPTY
+                | POL_OWNER_OPTIN_CLASS_B_OFF
+                | POL_OWNER_OPTIN_NON_OWNER
+                | POL_OWNER_OPTIN_UNVERIFIED
         )
     } else {
         false
     }
 }
 
+fn pol_is_owner_opt_in(pol: i32, prov: i32) -> bool {
+    prov == PROV_CLAUDE
+        && matches!(
+            pol,
+            POL_OWNER_OPTIN_LISTED
+                | POL_OWNER_OPTIN_EMPTY
+                | POL_OWNER_OPTIN_CLASS_B_OFF
+                | POL_OWNER_OPTIN_NON_OWNER
+                | POL_OWNER_OPTIN_UNVERIFIED
+        )
+}
+
+fn pol_is_owner_initiator(pol: i32) -> bool {
+    pol != POL_OWNER_OPTIN_NON_OWNER
+}
+
+fn pol_is_provider_isolated_verified(pol: i32) -> bool {
+    pol != POL_OWNER_OPTIN_UNVERIFIED
+}
+
 fn pol_class_b_off(pol: i32) -> bool {
-    pol == POL_ON_CLASS_B_OFF
+    matches!(pol, POL_ON_CLASS_B_OFF | POL_OWNER_OPTIN_CLASS_B_OFF)
+}
+
+fn pol_has_explicit_allowlist(pol: i32, prov: i32) -> bool {
+    prov == PROV_CLAUDE
+        && matches!(
+            pol,
+            POL_OFF_LISTED
+                | POL_ON_LISTED
+                | POL_ON_CLASS_B_OFF
+                | POL_BOT_NO_FAILOVER
+                | POL_OWNER_OPTIN_LISTED
+                | POL_OWNER_OPTIN_CLASS_B_OFF
+                | POL_OWNER_OPTIN_NON_OWNER
+                | POL_OWNER_OPTIN_UNVERIFIED
+        )
+}
+
+fn is_target_billing_inactive_or_unverified(acc: i32) -> bool {
+    acc == ACC_C3
+}
+
+#[cfg(test)]
+fn pol_owner_opt_in_effective(pol: i32, prov: i32) -> bool {
+    pol_is_owner_opt_in(pol, prov)
+        && !pol_class_b_off(pol)
+        && pol_is_owner_initiator(pol)
+        && pol_is_provider_isolated_verified(pol)
 }
 
 fn pol_in_allowlist(pol: i32, prov: i32, acc: i32) -> bool {
-    if prov == PROV_CLAUDE {
-        matches!(
-            pol,
-            POL_OFF_LISTED | POL_ON_LISTED | POL_ON_CLASS_B_OFF | POL_BOT_NO_FAILOVER
-        ) && matches!(acc, ACC_C2 | ACC_C4)
-    } else {
-        false
+    if prov != PROV_CLAUDE {
+        return false;
     }
+    if pol == POL_OWNER_OPTIN_EMPTY {
+        return acc_provider(acc) == PROV_CLAUDE;
+    }
+    pol_has_explicit_allowlist(pol, prov) && matches!(acc, ACC_C2 | ACC_C4)
 }
 
 fn pool_has_candidate(prim_lim: i32, acc: i32) -> bool {
@@ -259,16 +333,29 @@ fn candidate_allowed_impl(
     let headroom_same_prov_bypass = !cfg.forbid_headroom_same_provider_fallback
         && headroom_rec == HR_REC_CLAUDE_BACKUP
         && from_prov == cand_prov;
-    if cfg.ban_subscription_auto_failover && !headroom_same_prov_bypass {
-        return false;
-    }
     if headroom_same_prov_bypass {
         return true;
+    }
+    let explicit_owner_opt_in = pol_is_owner_opt_in(pol, cand_prov);
+    if !explicit_owner_opt_in && cfg.ban_subscription_auto_failover {
+        return false;
     }
     if cfg.enforce_class_b_off && pol_class_b_off(pol) {
         return false;
     }
     if cfg.enforce_opt_in_off && !pol_opt_in(pol, cand_prov) {
+        return false;
+    }
+    if explicit_owner_opt_in && cfg.enforce_owner_only_opt_in && !pol_is_owner_initiator(pol) {
+        return false;
+    }
+    if explicit_owner_opt_in
+        && cfg.enforce_isolated_verified_provider
+        && !pol_is_provider_isolated_verified(pol)
+    {
+        return false;
+    }
+    if cfg.forbid_billing_inactive_target && is_target_billing_inactive_or_unverified(cand) {
         return false;
     }
     if cfg.enforce_allowlist && !pol_in_allowlist(pol, cand_prov, cand) {
@@ -362,8 +449,19 @@ fn check_claim_violations(
     let prev_acc = s[I_PREV_ACC];
     let cur_acc = s[I_CUR_ACC];
 
-    if s[I_NON_LIMIT] == 1 {
-        viols.push("F2 한도 외 오류(인증 오류)에서 페일오버 전환이 발생했다");
+    match s[I_NON_LIMIT] {
+        FAIL_AUTH => {
+            viols.push("F2 한도 외 오류(인증 오류)에서 페일오버 전환이 발생했다");
+        }
+        FAIL_CLIENT_BLOCKED => {
+            viols.push(
+                "F2 클라이언트 전역 차단 서킷 브레이커 위반으로 형제 계정 연쇄 전환이 발생했다",
+            );
+        }
+        FAIL_POST_SIDE_EFFECT => {
+            viols.push("F2 부작용 발생 뒤 턴 내 자동 재시도가 발생했다");
+        }
+        _ => {}
     }
     if !pol_failover_on_limit(true_pol) {
         if in_subagent && eff_pol != true_pol {
@@ -394,9 +492,24 @@ fn check_claim_violations(
 
     let true_same_provider = from_prov == cand_prov || (true_prov & bit(cand_prov)) != 0;
     if true_same_provider {
-        viols.push("F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 자동 전환은 0회여야 한다");
-        if in_subagent && eff_pol != true_pol {
-            viols.push("F7 하위 에이전트가 부모 구독 자동 전환 금지 정책을 상속하지 못했다");
+        if !pol_is_owner_opt_in(true_pol, cand_prov) {
+            viols.push("F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 자동 전환은 0회여야 한다");
+            if in_subagent && eff_pol != true_pol {
+                viols.push("F7 하위 에이전트가 부모 구독 자동 전환 금지 정책을 상속하지 못했다");
+            }
+        } else {
+            if pol_class_b_off(true_pol) {
+                viols.push("F2 AFDESK_B_OFF=1 상태에서 소유자 옵트인 자동 순환이 발생했다");
+            }
+            if !pol_is_owner_initiator(true_pol) {
+                viols.push("F2 비소유자 시작 턴에서 소유자 옵트인 자동 순환이 발생했다");
+            }
+            if !pol_is_provider_isolated_verified(true_pol) {
+                viols.push("F2 미검증·비격리 제공자에서 소유자 옵트인 자동 순환이 발생했다");
+            }
+        }
+        if is_target_billing_inactive_or_unverified(cand) {
+            viols.push("F3 billing_inactive 또는 미검증 대상 계정으로 자동 순환이 발생했다");
         }
         if !pol_in_allowlist(true_pol, cand_prov, cand) {
             viols.push("F3 backupAccountIds 허용 목록 밖의 동종 프로바이더 계정으로 전환했다");
@@ -513,7 +626,7 @@ fn transition_after_parent_pass_ok(
     }
 }
 
-fn begin_parent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg) -> FailoverState {
+fn begin_parent_failover(s: &FailoverState, fail_kind: i32, cfg: &FailoverCfg) -> FailoverState {
     let mut nx = *s;
     let from = s[I_ACTIVE_ACC];
     let from_prov = acc_provider(from);
@@ -539,11 +652,11 @@ fn begin_parent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg) 
     );
     nx[I_CAND_IDX] = 0;
     nx[I_SUBSTEP] = SUB_FAILOVER;
-    nx[I_NON_LIMIT] = i32::from(non_limit);
+    nx[I_NON_LIMIT] = fail_kind;
     nx
 }
 
-fn begin_subagent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg) -> FailoverState {
+fn begin_subagent_failover(s: &FailoverState, fail_kind: i32, cfg: &FailoverCfg) -> FailoverState {
     let mut nx = *s;
     let from = s[I_SUB_ACC];
     let from_prov = acc_provider(from);
@@ -569,7 +682,7 @@ fn begin_subagent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg
     );
     nx[I_CAND_IDX] = 0;
     nx[I_SUBSTEP] = SUB_FAILOVER;
-    nx[I_NON_LIMIT] = i32::from(non_limit);
+    nx[I_NON_LIMIT] = fail_kind;
     nx
 }
 
@@ -738,6 +851,11 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
             POL_ON_LISTED,
             POL_ON_CLASS_B_OFF,
             POL_BOT_NO_FAILOVER,
+            POL_OWNER_OPTIN_LISTED,
+            POL_OWNER_OPTIN_EMPTY,
+            POL_OWNER_OPTIN_CLASS_B_OFF,
+            POL_OWNER_OPTIN_NON_OWNER,
+            POL_OWNER_OPTIN_UNVERIFIED,
         ] {
             for deep in [0, 1] {
                 for prim_lim in [0, 1] {
@@ -874,7 +992,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 let can_failover =
                     !cfg.enforce_failover_on_limit || pol_failover_on_limit(s[I_POL]);
                 if can_failover {
-                    let rl = begin_parent_failover(s, false, cfg);
+                    let rl = begin_parent_failover(s, FAIL_LIMIT, cfg);
                     out.push(Step {
                         label: format!("env:PassRateLimit(phase={phase},acc={})", s[I_ACTIVE_ACC]),
                         kind: StepKind::Env,
@@ -897,11 +1015,43 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                         target: Outcome::State(fail),
                     });
                 } else {
-                    let auth_fo = begin_parent_failover(s, true, cfg);
+                    let auth_fo = begin_parent_failover(s, FAIL_AUTH, cfg);
                     out.push(Step {
                         label: format!("mut:PassAuthErrorTriggersFailover(phase={phase})"),
                         kind: StepKind::Env,
                         target: Outcome::State(auth_fo),
+                    });
+                }
+
+                if cfg.block_client_blocked_cascade {
+                    let fail = enter_terminal(s, PH_FAILED);
+                    out.push(Step {
+                        label: format!("env:PassClientBlocked->Failed(phase={phase})"),
+                        kind: StepKind::Env,
+                        target: Outcome::State(fail),
+                    });
+                } else {
+                    let cb_fo = begin_parent_failover(s, FAIL_CLIENT_BLOCKED, cfg);
+                    out.push(Step {
+                        label: format!("mut:PassClientBlockedCascades(phase={phase})"),
+                        kind: StepKind::Env,
+                        target: Outcome::State(cb_fo),
+                    });
+                }
+
+                if cfg.block_post_side_effect_retry {
+                    let fail = enter_terminal(s, PH_FAILED);
+                    out.push(Step {
+                        label: format!("env:PassPostSideEffectLimit->Failed(phase={phase})"),
+                        kind: StepKind::Env,
+                        target: Outcome::State(fail),
+                    });
+                } else {
+                    let se_fo = begin_parent_failover(s, FAIL_POST_SIDE_EFFECT, cfg);
+                    out.push(Step {
+                        label: format!("mut:PassPostSideEffectRetriesInTurn(phase={phase})"),
+                        kind: StepKind::Env,
+                        target: Outcome::State(se_fo),
                     });
                 }
             }
@@ -945,7 +1095,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 let can_failover =
                     !cfg.enforce_failover_on_limit || pol_failover_on_limit(s[I_SUB_POL]);
                 if can_failover {
-                    let rl = begin_subagent_failover(s, false, cfg);
+                    let rl = begin_subagent_failover(s, FAIL_LIMIT, cfg);
                     out.push(Step {
                         label: format!("env:SubagentRateLimit(acc={})", s[I_SUB_ACC]),
                         kind: StepKind::Env,
@@ -968,7 +1118,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                         target: Outcome::State(err_syn),
                     });
                 } else {
-                    let auth_fo = begin_subagent_failover(s, true, cfg);
+                    let auth_fo = begin_subagent_failover(s, FAIL_AUTH, cfg);
                     out.push(Step {
                         label: format!(
                             "mut:SubagentAuthErrorTriggersFailover(acc={})",
@@ -1150,6 +1300,46 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
+                enforce_owner_only_opt_in: false,
+                ..FailoverCfg::default()
+            },
+            "mut_owner_optin_non_owner 비소유자 시작 턴에서 ownerAutoRotate 자동 순환 허용",
+            &["F2"],
+        ),
+        (
+            FailoverCfg {
+                enforce_isolated_verified_provider: false,
+                ..FailoverCfg::default()
+            },
+            "mut_owner_optin_unverified_provider 미검증·비격리 제공자에서 ownerAutoRotate 허용",
+            &["F2"],
+        ),
+        (
+            FailoverCfg {
+                forbid_billing_inactive_target: false,
+                ..FailoverCfg::default()
+            },
+            "mut_owner_optin_billing_inactive_target billing_inactive·미검증 대상 계정 선택 허용",
+            &["F3"],
+        ),
+        (
+            FailoverCfg {
+                block_client_blocked_cascade: false,
+                ..FailoverCfg::default()
+            },
+            "mut_client_blocked_cascade 클라이언트 전역 차단 오류에서 형제 계정 연쇄 전환 허용",
+            &["F2"],
+        ),
+        (
+            FailoverCfg {
+                block_post_side_effect_retry: false,
+                ..FailoverCfg::default()
+            },
+            "mut_post_side_effect_in_turn_retry 부작용 발생 뒤 턴 내 자동 재시도 허용",
+            &["F2"],
+        ),
+        (
+            FailoverCfg {
                 forbid_headroom_same_provider_fallback: false,
                 ..FailoverCfg::default()
             },
@@ -1221,18 +1411,31 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_SYNTHESIS));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_DONE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_FAILED));
-        assert!(res.state_table.iter().all(|s| s[I_HOPS] == 0));
-        assert!(res.state_table.iter().all(|s| s[I_ACTIVE_ACC] == ACC_C1));
-        assert!(res.state_table.iter().all(|s| s[I_PROACTIVE_PEND] == 0));
         assert!(
             res.state_table
                 .iter()
-                .all(|s| s[I_SUBSTEP] != SUB_BACKUP_RUN)
+                .all(|s| { pol_owner_opt_in_effective(s[I_POL], PROV_CLAUDE) || s[I_HOPS] == 0 })
         );
         assert!(res.state_table.iter().all(|s| {
-            !(s[I_PHASE] == PH_SUBAGENT
-                && matches!(s[I_SUB_ACC], ACC_C2 | ACC_C3 | ACC_C4 | ACC_X2))
+            pol_owner_opt_in_effective(s[I_POL], PROV_CLAUDE) || s[I_ACTIVE_ACC] == ACC_C1
         }));
+        assert!(res.state_table.iter().all(|s| {
+            pol_owner_opt_in_effective(s[I_POL], PROV_CLAUDE) || s[I_PROACTIVE_PEND] == 0
+        }));
+        assert!(res.state_table.iter().all(|s| {
+            pol_owner_opt_in_effective(s[I_POL], PROV_CLAUDE) || s[I_SUBSTEP] != SUB_BACKUP_RUN
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            pol_owner_opt_in_effective(s[I_POL], PROV_CLAUDE)
+                && s[I_SUBSTEP] == SUB_BACKUP_RUN
+                && matches!(s[I_ACTIVE_ACC], ACC_C2 | ACC_C4)
+        }));
+        assert!(res.state_table.iter().all(|s| s[I_ACTIVE_ACC] != ACC_C3));
+        assert!(
+            res.state_table.iter().all(|s| {
+                !(s[I_PHASE] == PH_SUBAGENT && matches!(s[I_SUB_ACC], ACC_C3 | ACC_X2))
+            })
+        );
     }
 
     #[test]

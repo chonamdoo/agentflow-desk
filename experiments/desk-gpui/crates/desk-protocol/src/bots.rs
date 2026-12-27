@@ -1830,10 +1830,55 @@ pub struct CreateBotRequest {
     pub subagent_config: Option<BotSubagentConfig>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotExecHostOption {
+    pub host_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub selectable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCreateImportCandidate {
+    pub source_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub detected: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotCreateOptionsResponse {
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub autonomy_levels: Vec<u8>,
+    #[serde(default)]
+    pub hosts: Vec<BotExecHostOption>,
+    #[serde(default)]
+    pub import_candidates: Vec<BotCreateImportCandidate>,
+}
+
 impl DeskClient {
     /// Calls `GET /api/bots/status` to read E-Stop, run driver, and bridge status.
     pub async fn get_bots_status(&self) -> Result<BotsStatus, DeskError> {
         let url = self.config().http_url("api/bots/status")?;
+        self.bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn get_bot_create_options(&self) -> Result<BotCreateOptionsResponse, DeskError> {
+        let url = self.config().http_url("api/bots/create-options")?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
     }

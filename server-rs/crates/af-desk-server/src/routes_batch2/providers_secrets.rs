@@ -4543,6 +4543,9 @@ fn snapshot_to_auth_check_result(
         Some("usage_api_failed") => {
             Some(crate::account_auth_runtime::AccountFailureClass::UsageApiFailed)
         }
+        Some("billing_inactive") => {
+            Some(crate::account_auth_runtime::AccountFailureClass::BillingInactive)
+        }
         _ => None,
     };
     crate::account_auth_runtime::AuthCheckResult {

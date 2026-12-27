@@ -257,7 +257,7 @@ pub fn run() {
                 request_id: "req-zero".to_string(),
                 project_id: pid.clone(),
                 af_run: "run-zero".to_string(),
-                commit_sha: "0000000".to_string(),
+                commit_sha: Some("0000000".to_string()),
                 suite_id: "af-mobile-smoke".to_string(),
                 required_platforms: vec![QaPlatform::Android],
             })

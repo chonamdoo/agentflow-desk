@@ -248,6 +248,7 @@ pub struct Batch4WsParams<'a> {
     pub db: &'a Arc<DeskDb>,
     pub realtime: &'a Arc<Batch4State>,
     pub live_browser: Option<&'a Arc<LiveBrowserManager>>,
+    pub session_locker: crate::features::browser_live::SessionLocker,
     pub live_surfaces: &'a Arc<crate::live_surface_sessions::LiveSurfaceSessionManager>,
     pub live_surface_ticket: Option<crate::live_surface_sessions::VerifiedLiveSurfaceTicket>,
     pub live_surface_subscription: Option<crate::auth::SessionSubscription>,
@@ -325,6 +326,7 @@ pub fn try_handle_batch4_ws(
     let db = Arc::clone(params.db);
     let realtime = Arc::clone(params.realtime);
     let live_browser = params.live_browser.map(Arc::clone);
+    let session_locker = params.session_locker;
     let live_surfaces = Arc::clone(params.live_surfaces);
     let live_surface_ticket = params.live_surface_ticket;
     let live_surface_subscription = params.live_surface_subscription;
@@ -378,6 +380,7 @@ pub fn try_handle_batch4_ws(
                         project_scope,
                         db,
                         live_browser,
+                        session_locker,
                         raw_query,
                     )
                     .await;
