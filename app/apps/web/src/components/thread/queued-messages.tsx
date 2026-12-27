@@ -340,7 +340,9 @@ function QueuedRow({
             )}
           >
             {holdStatus ??
-              (afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting"))}
+              (afterTurn && running
+                ? t("thread.queue.statusAfterTurn")
+                : t("thread.queue.statusWaiting"))}
           </span>
           {sendNowShown && (
             <button

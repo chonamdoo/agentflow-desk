@@ -400,11 +400,25 @@ test("messages left by archiving are sent or deleted one at a time after unarchi
       .nth(1)
       .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
       .click();
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN"]);
+    await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible({
+      timeout: 30_000,
+    });
+    await page.reload();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("AFX-KEPT");
+    await expect(rows.nth(0).getByTestId("queued-status")).toHaveText(/^(Waiting|대기 중)$/);
+    expect(hits()).toEqual(["LEFTHOLD", "CHOSEN"]);
+
+    await rows
+      .nth(0)
+      .getByRole("button", { name: /^(Send now|지금 보내기)$/ })
+      .click();
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["LEFTHOLD", "CHOSEN", "KEPT"]);
     await expect(tray(page)).toHaveCount(0, { timeout: 30_000 });
-    for (const text of ["reply CHOSEN", "reply KEPT"]) {
-      await expect(page.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-    }
+    await expect(page.getByText("reply KEPT", { exact: true }).first()).toBeVisible({
+      timeout: 30_000,
+    });
     await page.reload();
     await expect(page.getByText("reply CHOSEN", { exact: true }).first()).toBeVisible();
     await expect(tray(page)).toHaveCount(0);
