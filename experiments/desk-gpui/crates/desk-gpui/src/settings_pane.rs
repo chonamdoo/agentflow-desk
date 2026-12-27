@@ -43,7 +43,7 @@ use crate::settings_code_review::{
 };
 use crate::theme::{
     ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
-    ThemePalette, border, danger_pill_colors, format_shortcut_for_os, kbd_chip,
+    ThemePalette, border, danger_pill_colors, format_shortcut_for_os, kbd_chip, opacity,
     primary_action_style, radius, space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
@@ -982,6 +982,7 @@ pub struct SettingsPane {
     pub active_tab: SettingsTab,
     pub(crate) grouped_navigation: bool,
     pub settings: SettingsDocument,
+    settings_loaded: bool,
     settings_sync: SettingsSyncState,
     personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
@@ -1023,6 +1024,7 @@ pub struct SettingsPane {
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
     pending_patch_is_idle_compaction: VecDeque<bool>,
+    pending_patch_is_mobile_account_mgmt: VecDeque<bool>,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -1060,6 +1062,7 @@ impl SettingsPane {
             active_tab: SettingsTab::General,
             grouped_navigation: false,
             settings: SettingsDocument::default(),
+            settings_loaded: false,
             settings_sync: SettingsSyncState::default(),
             personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
@@ -1112,6 +1115,7 @@ impl SettingsPane {
             },
             idle_compaction_error: None,
             pending_patch_is_idle_compaction: VecDeque::new(),
+            pending_patch_is_mobile_account_mgmt: VecDeque::new(),
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -1284,6 +1288,30 @@ impl SettingsPane {
         seq
     }
 
+    pub(crate) fn is_mobile_account_mgmt_saving(&self) -> bool {
+        self.pending_patch_is_mobile_account_mgmt.iter().any(|&v| v)
+    }
+
+    pub(crate) fn toggle_mobile_account_management(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.settings_loaded || self.is_mobile_account_mgmt_saving() {
+            return false;
+        }
+        let next = !self.settings.mobile.allow_account_management;
+        self.settings.mobile.allow_account_management = next;
+        let accepted = self.dispatch_settings_patch_with_flags(
+            json!({
+                "mobile": {
+                    "allowAccountManagement": next
+                }
+            }),
+            false,
+            true,
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
     fn dispatch_settings_patch(&mut self, patch: Value) -> bool {
         self.dispatch_settings_patch_kind(patch, false)
     }
@@ -1298,6 +1326,16 @@ impl SettingsPane {
         is_idle_compaction: bool,
         language_request: Option<NaraDisplayLang>,
     ) -> bool {
+        self.dispatch_settings_patch_with_flags(patch, is_idle_compaction, false, language_request)
+    }
+
+    fn dispatch_settings_patch_with_flags(
+        &mut self,
+        patch: Value,
+        is_idle_compaction: bool,
+        is_mobile_account_mgmt: bool,
+        language_request: Option<NaraDisplayLang>,
+    ) -> bool {
         let allocated_seq = language_request.map(|_| self.language_sync.next_seq());
         let dispatched = if let Some(cb) = &self.callbacks.on_patch_settings_with_lang_seq {
             cb(patch, allocated_seq)
@@ -1310,9 +1348,15 @@ impl SettingsPane {
         if accepted {
             self.pending_patch_is_idle_compaction
                 .push_back(is_idle_compaction);
+            self.pending_patch_is_mobile_account_mgmt
+                .push_back(is_mobile_account_mgmt);
             self.language_sync
                 .commit_dispatch(language_request, allocated_seq);
         } else {
+            if is_mobile_account_mgmt {
+                self.settings.mobile.allow_account_management =
+                    self.settings_sync.confirmed.mobile.allow_account_management;
+            }
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
             if self.language_sync.pending_language_patches.is_empty() {
@@ -1345,6 +1389,7 @@ impl SettingsPane {
         let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
         let incoming_style = incoming_doc.response_style.clone();
         let preserved_style = self.settings.response_style.clone();
+        self.settings_loaded = true;
         self.settings_sync
             .apply_snapshot(&mut self.settings, incoming_doc);
         if self.response_style_ui.pending_patch {
@@ -1512,6 +1557,7 @@ impl SettingsPane {
     ) {
         let incoming_style = doc.response_style.clone();
         let incoming_lang = NaraDisplayLang::from_code(Some(doc.effective_language()));
+        self.settings_loaded = true;
         self.settings_sync
             .apply_settings_document(&mut self.settings, doc, from_patch);
         let settled = self.settings_sync.pending_patches == 0;
@@ -1537,7 +1583,13 @@ impl SettingsPane {
                 .pending_patch_is_idle_compaction
                 .pop_front()
                 .unwrap_or(false);
+        let popped_mobile_mgmt = from_patch
+            && self
+                .pending_patch_is_mobile_account_mgmt
+                .pop_front()
+                .unwrap_or(false);
         let any_idle_remaining = self.pending_patch_is_idle_compaction.iter().any(|&v| v);
+        let any_mobile_mgmt_remaining = self.is_mobile_account_mgmt_saving();
         if popped_idle && !any_idle_remaining {
             self.idle_compaction_error = None;
         }
@@ -1557,6 +1609,16 @@ impl SettingsPane {
             self.notice = Some((
                 UiCopyKey::SettingsIdleCompactionSaved
                     .text(self.display_lang)
+                    .to_string(),
+                false,
+            ));
+        } else if popped_mobile_mgmt && !any_mobile_mgmt_remaining {
+            self.notice = Some((
+                self.display_lang
+                    .text(
+                        "모바일 계정 관리 허용 설정을 저장했습니다.",
+                        "Saved mobile account management setting.",
+                    )
                     .to_string(),
                 false,
             ));
@@ -1588,6 +1650,14 @@ impl SettingsPane {
                 .pending_patch_is_idle_compaction
                 .pop_front()
                 .unwrap_or(false);
+            let rolled_back_mobile_mgmt = self
+                .pending_patch_is_mobile_account_mgmt
+                .pop_front()
+                .unwrap_or(false);
+            if rolled_back_mobile_mgmt && !self.is_mobile_account_mgmt_saving() {
+                self.settings.mobile.allow_account_management =
+                    self.settings_sync.confirmed.mobile.allow_account_management;
+            }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(
                 rolled_back_idle && self.settings_sync.pending_patches == 0,
@@ -2684,8 +2754,29 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_toggle_button_with_disabled(
+            id,
+            checked,
+            (on_label, off_label),
+            false,
+            palette,
+            on_click,
+            cx,
+        )
+    }
+
+    fn render_toggle_button_with_disabled(
+        id: impl Into<SharedString>,
+        checked: bool,
+        labels: (&'static str, &'static str),
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (on_label, off_label) = labels;
         let id_shared: SharedString = id.into();
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -2703,7 +2794,6 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| s.bg(rgb(palette.s3)))
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
@@ -2712,9 +2802,14 @@ impl SettingsPane {
             } else {
                 rgb(palette.fg3)
             })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(if checked { on_label } else { off_label })
+            .child(if checked { on_label } else { off_label });
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| s.bg(rgb(palette.s3)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     fn render_pill_button(
@@ -4318,6 +4413,42 @@ impl SettingsPane {
                         }
                     }));
                     cx.notify();
+                },
+                cx,
+            ),
+        ));
+        let mobile_mgmt_on = self.settings.mobile.allow_account_management;
+        let mobile_mgmt_loading = !self.settings_loaded;
+        let mobile_mgmt_saving = self.is_mobile_account_mgmt_saving();
+        let mobile_mgmt_disabled = mobile_mgmt_loading || mobile_mgmt_saving;
+        let mobile_mgmt_label = self
+            .display_lang
+            .text("모바일 계정 관리 허용", "Allow mobile account management");
+        let mobile_mgmt_help = self.display_lang.text(
+            "페어링된 모바일(mobile:standard)에서 호스트 구독 계정 로그인·수정·삭제·점검·로그아웃과 콜백 URL/코드 중계를 허용합니다. 읽기 전용 기기(mobile:readonly)와 API 키·비밀 계정·모바일 설정 변경은 항상 차단됩니다.",
+            "Lets paired mobile devices (mobile:standard) manage host subscription accounts, run probes, log out, and relay loopback callback URLs/codes. Read-only devices (mobile:readonly), API keys, secrets, and mobile policy changes remain blocked.",
+        );
+        let mobile_mgmt_state_label = if mobile_mgmt_loading {
+            self.display_lang.text("불러오는 중…", "Loading…")
+        } else if mobile_mgmt_saving {
+            self.display_lang.text("저장 중…", "Saving…")
+        } else if mobile_mgmt_on {
+            self.display_lang.text("켜짐", "On")
+        } else {
+            self.display_lang.text("꺼짐", "Off")
+        };
+        roles_card = roles_card.child(Self::render_setting_row(
+            palette,
+            mobile_mgmt_label,
+            Some(mobile_mgmt_help.to_string()),
+            Self::render_toggle_button_with_disabled(
+                "settings-mobile-account-management",
+                mobile_mgmt_on,
+                (mobile_mgmt_state_label, mobile_mgmt_state_label),
+                mobile_mgmt_disabled,
+                palette,
+                |this, _, cx| {
+                    this.toggle_mobile_account_management(cx);
                 },
                 cx,
             ),
@@ -8229,6 +8360,7 @@ mod tests {
         let defaults = SettingsDocument::default();
         assert!(!defaults.providers.auto_switch_on_limit);
         assert!(!defaults.mobile.allow_conversation_account_switch);
+        assert!(!defaults.mobile.allow_account_management);
 
         let parsed = SettingsDocument::from_snapshot_value(&json!({
             "providers": {
@@ -8242,13 +8374,15 @@ mod tests {
                 }
             },
             "mobile": {
-                "allowConversationAccountSwitch": true
+                "allowConversationAccountSwitch": true,
+                "allowAccountManagement": true
             }
         }));
         assert!(!parsed.providers.auto_switch_on_limit);
         assert_eq!(parsed.providers.default, "codex");
         assert_eq!(parsed.providers.disabled, vec!["agy".to_string()]);
         assert!(parsed.mobile.allow_conversation_account_switch);
+        assert!(parsed.mobile.allow_account_management);
 
         let serialized = serde_json::to_value(&parsed).expect("serialize settings document");
         let providers_obj = serialized
@@ -8272,6 +8406,7 @@ mod tests {
         }));
         assert!(!legacy_only.providers.auto_switch_on_limit);
         assert!(!legacy_only.mobile.allow_conversation_account_switch);
+        assert!(!legacy_only.mobile.allow_account_management);
     }
 
     #[test]
@@ -8686,5 +8821,47 @@ mod tests {
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
         assert_eq!(display_lang, NaraDisplayLang::En);
         assert_eq!(current.effective_language(), "en");
+    }
+
+    #[test]
+    fn settings_sync_rolls_back_mobile_account_management_and_ignores_stale_snapshot() {
+        let mut settings_sync = SettingsSyncState::default();
+        let mut current = SettingsDocument::default();
+        assert!(!current.mobile.allow_account_management);
+
+        current.mobile.allow_account_management = true;
+        assert!(!settings_sync.apply_patch_dispatch(&mut current, false));
+        assert_eq!(settings_sync.pending_patches, 0);
+        assert!(!current.mobile.allow_account_management);
+
+        current.mobile.allow_account_management = true;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        assert_eq!(settings_sync.pending_patches, 1);
+
+        let stale_snapshot = SettingsDocument::from_snapshot_value(&json!({
+            "mobile": {
+                "allowAccountManagement": false
+            }
+        }));
+        settings_sync.apply_snapshot(&mut current, stale_snapshot);
+        assert!(current.mobile.allow_account_management);
+
+        assert!(settings_sync.apply_settings_error(&mut current, true));
+        assert_eq!(settings_sync.pending_patches, 0);
+        assert!(!current.mobile.allow_account_management);
+
+        current.mobile.allow_account_management = true;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        let mut confirmed = SettingsDocument::default();
+        confirmed.mobile.allow_account_management = true;
+        settings_sync.apply_settings_document(&mut current, confirmed, true);
+        assert_eq!(settings_sync.pending_patches, 0);
+        assert!(current.mobile.allow_account_management);
+
+        current.mobile.allow_account_management = false;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        assert!(settings_sync.apply_settings_error(&mut current, true));
+        assert_eq!(settings_sync.pending_patches, 0);
+        assert!(current.mobile.allow_account_management);
     }
 }

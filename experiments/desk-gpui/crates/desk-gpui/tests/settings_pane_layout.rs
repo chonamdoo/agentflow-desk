@@ -974,6 +974,7 @@ fn measure_rendered_live_settings_pane(
                             SettingsTab::Models => &[
                                 "환경 및 상세 설정",
                                 "모바일 계정 전환 허용",
+                                "모바일 계정 관리 허용",
                                 "사용자 지정 모델",
                             ],
                             SettingsTab::General => &[
@@ -2856,6 +2857,9 @@ fn verify_live_language_layout_and_switching(
     Ok(())
 }
 
+#[path = "mobile_account_management_real_server_journey.rs"]
+mod mobile_account_management_real_server_journey;
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -2869,6 +2873,7 @@ impl Render for ProbeRoot {
                     verify_live_language_layout_and_switching(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
+                    mobile_account_management_real_server_journey::verify_mobile_allow_account_management_real_server_e2e(window, cx)?;
                     verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;
                     Ok::<_, String>(rows)
                 }));
