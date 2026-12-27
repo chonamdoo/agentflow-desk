@@ -2738,7 +2738,7 @@ async fn run_cloud_host_registry_journey(
                         this.args.remote_ssh
                     ));
                 }
-                if this.args.ssh_bin != PathBuf::from("/usr/bin/false") {
+                if this.args.ssh_bin.as_os_str() != "/usr/bin/false" {
                     return Err(format!(
                         "expected fake ssh_bin /usr/bin/false, got {:?}",
                         this.args.ssh_bin

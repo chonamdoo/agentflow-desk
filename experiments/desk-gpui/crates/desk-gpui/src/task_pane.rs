@@ -388,6 +388,37 @@ pub struct ProjectLiveBadge {
     pub tone: StatusTone,
 }
 
+pub(crate) fn sidebar_row_motion_enabled(connected: bool) -> bool {
+    connected
+}
+
+pub(crate) fn sidebar_row_status_presentation(
+    connected: bool,
+    tone: StatusTone,
+    label: &str,
+) -> (bool, StatusTone, String) {
+    if !connected && tone == StatusTone::Running {
+        return (
+            false,
+            StatusTone::Idle,
+            label.strip_prefix("● ").unwrap_or(label).trim().to_string(),
+        );
+    }
+    (
+        sidebar_row_motion_enabled(connected) && tone == StatusTone::Running,
+        tone,
+        label.to_string(),
+    )
+}
+
+fn calm_badge_when_disconnected(mut badge: ProjectLiveBadge, connected: bool) -> ProjectLiveBadge {
+    let (_, next_tone, next_label) =
+        sidebar_row_status_presentation(connected, badge.tone, &badge.label);
+    badge.tone = next_tone;
+    badge.label = next_label;
+    badge
+}
+
 pub fn project_live_status_badge(project: &ProjectSidebarItem) -> Option<ProjectLiveBadge> {
     if project.held {
         return Some(ProjectLiveBadge {
@@ -692,6 +723,7 @@ pub struct TaskListPane {
     on_open_update_notice: Option<NavClickHandler>,
     pub update_notice_version: Option<String>,
     pub capabilities: Option<Capabilities>,
+    pub connected: bool,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -724,6 +756,7 @@ impl TaskListPane {
             ws_state: "disconnected".to_string(),
             resync_count: 0,
             error_message: None,
+            connected: true,
             filter_composer: ComposerBuffer::new(),
             filter_focused: false,
             cursor_blink: CursorBlink::default(),
@@ -2425,7 +2458,13 @@ impl TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
-                        let row = render_sidebar_project_task_row(task, task_active, palette, cx);
+                        let row = render_sidebar_project_task_row(
+                            task,
+                            task_active,
+                            self.connected,
+                            palette,
+                            cx,
+                        );
                         let shown = self
                             .shown_session
                             .as_mut()
@@ -2537,7 +2576,8 @@ impl TaskListPane {
                 );
                 for (ix, bot) in visible_bots.iter().enumerate() {
                     let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
-                    let live_badge = bot_live_status_badge(bot);
+                    let live_badge = bot_live_status_badge(bot)
+                        .map(|b| calm_badge_when_disconnected(b, self.connected));
                     let bot_id = bot.bot_id.clone();
                     let del_bot_id = bot.bot_id.clone();
                     let on_bot = self.callbacks.on_select_bot.clone();
@@ -2661,7 +2701,10 @@ impl TaskListPane {
                             &self.active_selection,
                             SidebarSelection::Room(id) if id == &room.room_id
                         );
-                        let live_badge = room_live_status_badge(room);
+                        let live_badge = calm_badge_when_disconnected(
+                            room_live_status_badge(room),
+                            self.connected,
+                        );
                         let room_id = room.room_id.clone();
                         let on_room = self.callbacks.on_select_room.clone();
                         let member_avatars: Vec<(String, Option<String>)> = room
@@ -3697,15 +3740,21 @@ fn render_flat_entity_row(
 fn render_sidebar_project_task_row(
     task: &ProjectTaskSidebarItem,
     active: bool,
+    connected: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let spec = project_task_status_spec(task);
     let danger_bg = palette.danger_bg();
+    let (_, effective_tone, _) = sidebar_row_status_presentation(connected, spec.tone, spec.label);
     let dot_hex = if task.is_draft {
-        palette.ember
+        if connected {
+            palette.ember
+        } else {
+            palette.idle
+        }
     } else {
-        palette.tone_hex(spec.tone)
+        palette.tone_hex(effective_tone)
     };
     let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
     let delete_id = SharedString::from(format!(
@@ -4896,5 +4945,28 @@ mod tests {
 
         sync_session_unread_state(&updated, Some("s-idle"), &mut last_seen, &mut unread);
         assert!(!unread.contains("s-idle"));
+    }
+
+    #[test]
+    fn sidebar_rows_stop_motion_and_calm_running_badges_when_disconnected() {
+        assert!(sidebar_row_motion_enabled(true));
+        assert!(!sidebar_row_motion_enabled(false));
+        let (active_motion, active_tone, active_label) =
+            sidebar_row_status_presentation(true, StatusTone::Running, "● 작업 중");
+        assert!(active_motion);
+        assert_eq!(active_tone, StatusTone::Running);
+        assert_eq!(active_label, "● 작업 중");
+
+        let (off_motion, off_tone, off_label) =
+            sidebar_row_status_presentation(false, StatusTone::Running, "● 작업 중");
+        assert!(!off_motion);
+        assert_eq!(off_tone, StatusTone::Idle);
+        assert_eq!(off_label, "작업 중");
+
+        let (err_motion, err_tone, err_label) =
+            sidebar_row_status_presentation(false, StatusTone::Failed, "전체 정지");
+        assert!(!err_motion);
+        assert_eq!(err_tone, StatusTone::Failed);
+        assert_eq!(err_label, "전체 정지");
     }
 }

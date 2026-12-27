@@ -26,7 +26,8 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::{
-    quota_period_name, quota_reading, quota_reset_label, quota_reset_passed,
+    quota_measured_at_label_ko, quota_period_name, quota_reading, quota_reset_countdown_ko,
+    quota_reset_label, quota_reset_passed,
 };
 
 type AccountWindows<'a> = BTreeMap<(&'a str, Cow<'a, str>), Vec<&'a RateLimitWindow>>;
@@ -37,6 +38,8 @@ pub struct StatusBarQuotaWindow {
     pub window_label_ko: String,
     pub remaining_percent: Option<u8>,
     pub resets_at_short: Option<String>,
+    pub resets_countdown_ko: Option<String>,
+    pub measured_at_ko: Option<String>,
     pub severity_label_ko: Option<String>,
     pub is_warning: bool,
     pub is_limited: bool,
@@ -1402,6 +1405,11 @@ fn subscription_meter(
                 .resets_at
                 .as_deref()
                 .and_then(|raw| quota_reset_label(raw, offset)),
+            resets_countdown_ko: entry
+                .resets_at
+                .as_deref()
+                .and_then(|raw| quota_reset_countdown_ko(raw, now)),
+            measured_at_ko: None,
             is_limited,
             ..Default::default()
         }
@@ -1490,6 +1498,11 @@ fn build_status_bar_window(
             .resets_at
             .as_deref()
             .and_then(|t| quota_reset_label(t, offset)),
+        resets_countdown_ko: w
+            .resets_at
+            .as_deref()
+            .and_then(|t| quota_reset_countdown_ko(t, now)),
+        measured_at_ko: quota_measured_at_label_ko(&w.observed_at, offset),
         severity_label_ko,
         is_limited: tone == StatusTone::Failed,
         is_warning: tone == StatusTone::Needs,
@@ -1596,9 +1609,17 @@ pub(crate) fn account_quota_detail_with_mode(
         if let Some(reset) = w
             .resets_at
             .as_deref()
-            .and_then(|t| quota_reset_label(t, None))
+            .and_then(|t| quota_reset_countdown_ko(t, now).or_else(|| quota_reset_label(t, None)))
         {
-            text.push_str(&format!(" ({reset} 초기화)"));
+            let suffix = if reset.starts_with("초기화까지 ") {
+                reset
+            } else {
+                format!("{reset} 초기화")
+            };
+            text.push_str(&format!(" ({suffix})"));
+        }
+        if let Some(measured) = quota_measured_at_label_ko(&w.observed_at, None) {
+            text.push_str(&format!(" · {measured}"));
         }
         parts.push(text);
     }

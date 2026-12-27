@@ -31,8 +31,8 @@ pub use copy_labels::{
 pub use shell_parts::{
     NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,
     nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
-    nara_host_notice_box, nara_pip_frame, nara_rstack, nara_rstack_with_pip,
-    nara_running_servers_section, nara_sheet, nara_shell,
+    nara_host_notice_box, nara_host_notice_box_with_snooze, nara_pip_frame, nara_rstack,
+    nara_rstack_with_pip, nara_running_servers_section, nara_sheet, nara_shell,
 };
 pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
 pub use work_parts::{
@@ -344,6 +344,166 @@ pub struct HostResourcesSnapshot {
     pub waiting_tasks_count: Option<u64>,
 }
 
+pub const HOST_ALERT_CLEAR_HOLD_MS: i64 = 3 * 60_000;
+pub const HOST_ALERT_HOUR_MS: i64 = 60 * 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAlertSnoozeMode {
+    UntilClear { calm_since_ms: Option<i64> },
+    OneHour { until_ms: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAlertSnooze {
+    pub device_id: String,
+    pub kind: HostPressureKind,
+    pub mode: HostAlertSnoozeMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostAlertSnoozeStore {
+    entries: std::collections::BTreeMap<String, HostAlertSnooze>,
+}
+
+pub fn is_snoozable_host_pressure(kind: HostPressureKind) -> bool {
+    matches!(kind, HostPressureKind::Cpu | HostPressureKind::Memory)
+}
+
+pub fn is_snoozable_host_snapshot(snapshot: &HostResourcesSnapshot) -> bool {
+    !snapshot.disk_low
+        && snapshot
+            .pressure_kind
+            .or_else(|| snapshot.overloaded.then_some(HostPressureKind::Cpu))
+            .is_some_and(is_snoozable_host_pressure)
+}
+
+fn next_host_alert_snooze(
+    snooze: Option<HostAlertSnooze>,
+    kind: Option<HostPressureKind>,
+    disk_low: bool,
+    now_ms: i64,
+) -> Option<HostAlertSnooze> {
+    let mut active = snooze?;
+    if disk_low || kind == Some(HostPressureKind::Disk) {
+        return None;
+    }
+    if let Some(current_kind) = kind
+        && current_kind != active.kind
+    {
+        return None;
+    }
+    match &mut active.mode {
+        HostAlertSnoozeMode::OneHour { until_ms } => {
+            if now_ms < *until_ms && *until_ms - now_ms <= HOST_ALERT_HOUR_MS {
+                Some(active)
+            } else {
+                None
+            }
+        }
+        HostAlertSnoozeMode::UntilClear { calm_since_ms } => match calm_since_ms {
+            None => {
+                if kind != Some(active.kind) {
+                    *calm_since_ms = Some(now_ms);
+                }
+                Some(active)
+            }
+            Some(since) => {
+                if now_ms.saturating_sub(*since) >= HOST_ALERT_CLEAR_HOLD_MS {
+                    None
+                } else {
+                    if kind == Some(active.kind) {
+                        *calm_since_ms = None;
+                    }
+                    Some(active)
+                }
+            }
+        },
+    }
+}
+
+impl HostAlertSnoozeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snooze_until_clear(&mut self, device_id: &str, kind: HostPressureKind) -> bool {
+        if !is_snoozable_host_pressure(kind) {
+            self.entries.remove(device_id);
+            return false;
+        }
+        self.entries.insert(
+            device_id.to_owned(),
+            HostAlertSnooze {
+                device_id: device_id.to_owned(),
+                kind,
+                mode: HostAlertSnoozeMode::UntilClear {
+                    calm_since_ms: None,
+                },
+            },
+        );
+        true
+    }
+
+    pub fn snooze_for_hour(
+        &mut self,
+        device_id: &str,
+        kind: HostPressureKind,
+        now_ms: i64,
+    ) -> bool {
+        if !is_snoozable_host_pressure(kind) {
+            self.entries.remove(device_id);
+            return false;
+        }
+        self.entries.insert(
+            device_id.to_owned(),
+            HostAlertSnooze {
+                device_id: device_id.to_owned(),
+                kind,
+                mode: HostAlertSnoozeMode::OneHour {
+                    until_ms: now_ms.saturating_add(HOST_ALERT_HOUR_MS),
+                },
+            },
+        );
+        true
+    }
+
+    pub fn clear(&mut self, device_id: &str) {
+        self.entries.remove(device_id);
+    }
+
+    pub fn observe(
+        &mut self,
+        device_id: &str,
+        kind: Option<HostPressureKind>,
+        disk_low: bool,
+        now_ms: i64,
+    ) {
+        let current = self.entries.remove(device_id);
+        if let Some(next) = next_host_alert_snooze(current, kind, disk_low, now_ms) {
+            self.entries.insert(device_id.to_owned(), next);
+        }
+    }
+
+    pub fn is_suppressed(
+        &self,
+        device_id: &str,
+        kind: HostPressureKind,
+        disk_low: bool,
+        now_ms: i64,
+    ) -> bool {
+        if disk_low || !is_snoozable_host_pressure(kind) {
+            return false;
+        }
+        next_host_alert_snooze(
+            self.entries.get(device_id).cloned(),
+            Some(kind),
+            disk_low,
+            now_ms,
+        )
+        .is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostResourceNotice {
     pub kind: HostPressureKind,
@@ -352,6 +512,7 @@ pub struct HostResourceNotice {
     pub metrics: String,
     pub bar_metrics: String,
     pub can_free_disk: bool,
+    pub can_snooze: bool,
 }
 
 fn has_hangul_final_consonant(text: &str) -> Option<bool> {
@@ -434,6 +595,7 @@ pub fn host_resource_notice_copy(
                 bar_metrics: metrics.clone(),
                 metrics,
                 can_free_disk: false,
+                can_snooze: !snapshot.disk_low,
             })
         }
         HostPressureKind::Memory => {
@@ -460,6 +622,7 @@ pub fn host_resource_notice_copy(
                 bar_metrics: metrics.clone(),
                 metrics,
                 can_free_disk: false,
+                can_snooze: !snapshot.disk_low,
             })
         }
         HostPressureKind::Disk => {
@@ -477,9 +640,24 @@ pub fn host_resource_notice_copy(
                 bar_metrics: bar_parts.join(" · "),
                 metrics: parts.join(" · "),
                 can_free_disk: true,
+                can_snooze: false,
             })
         }
     }
+}
+
+pub fn host_resource_notice_copy_for_device(
+    snapshot: &HostResourcesSnapshot,
+    connected: bool,
+    device_id: &str,
+    snooze: &HostAlertSnoozeStore,
+    now_ms: i64,
+) -> Option<HostResourceNotice> {
+    let notice = host_resource_notice_copy(snapshot, connected)?;
+    if snooze.is_suppressed(device_id, notice.kind, snapshot.disk_low, now_ms) {
+        return None;
+    }
+    Some(notice)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,6 +1250,7 @@ mod tests {
                 metrics: "Free 4 GB".into(),
                 bar_metrics: "Free 4 GB".into(),
                 can_free_disk: true,
+                can_snooze: false,
             },
             NaraDisplayLang::En,
             palette,
@@ -1084,6 +1263,7 @@ mod tests {
                 metrics: "Free 4 GB".into(),
                 bar_metrics: "Free 4 GB".into(),
                 can_free_disk: false,
+                can_snooze: false,
             },
             NaraDisplayLang::En,
             palette,
@@ -1115,5 +1295,78 @@ mod tests {
             true,
         );
         assert!(user_collapsed.pip_collapsed);
+    }
+
+    #[test]
+    fn host_alert_snooze_forbids_disk_low_isolates_devices_and_reshows_on_kind_change() {
+        let mut store = HostAlertSnoozeStore::new();
+        assert!(!store.snooze_until_clear("mac-a", HostPressureKind::Disk));
+        assert!(!store.snooze_for_hour("mac-a", HostPressureKind::Disk, 1_000));
+        assert!(!store.is_suppressed("mac-a", HostPressureKind::Disk, true, 1_000));
+
+        assert!(store.snooze_until_clear("mac-a", HostPressureKind::Cpu));
+        assert!(store.is_suppressed("mac-a", HostPressureKind::Cpu, false, 1_000));
+        assert!(!store.is_suppressed("mac-b", HostPressureKind::Cpu, false, 1_000));
+        assert!(!store.is_suppressed("mac-a", HostPressureKind::Cpu, true, 1_000));
+        assert!(!store.is_suppressed("mac-a", HostPressureKind::Memory, false, 1_000));
+
+        store.observe("mac-a", None, false, 10_000);
+        assert!(store.is_suppressed("mac-a", HostPressureKind::Cpu, false, 10_000 + 60_000));
+        store.observe("mac-a", Some(HostPressureKind::Cpu), false, 10_000 + 60_000);
+        store.observe("mac-a", None, false, 100_000);
+        store.observe("mac-a", None, false, 100_000 + HOST_ALERT_CLEAR_HOLD_MS);
+        assert!(!store.is_suppressed(
+            "mac-a",
+            HostPressureKind::Cpu,
+            false,
+            100_000 + HOST_ALERT_CLEAR_HOLD_MS
+        ));
+
+        assert!(store.snooze_for_hour("mac-a", HostPressureKind::Cpu, 1_000));
+        assert!(store.is_suppressed(
+            "mac-a",
+            HostPressureKind::Cpu,
+            false,
+            1_000 + HOST_ALERT_HOUR_MS - 1
+        ));
+        assert!(!store.is_suppressed(
+            "mac-a",
+            HostPressureKind::Cpu,
+            false,
+            1_000 + HOST_ALERT_HOUR_MS
+        ));
+
+        store.observe("mac-a", Some(HostPressureKind::Memory), false, 2_000);
+        assert!(!store.is_suppressed("mac-a", HostPressureKind::Cpu, false, 2_000));
+        assert!(!store.is_suppressed("mac-a", HostPressureKind::Memory, false, 2_000));
+
+        let cpu_snap = HostResourcesSnapshot {
+            host_name: Some("작업실".into()),
+            cpu_busy_ratio: Some(0.92),
+            overloaded: true,
+            pressure_kind: Some(HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: Some(1),
+        };
+        assert!(store.snooze_for_hour("mac-a", HostPressureKind::Cpu, 5_000));
+        assert!(
+            host_resource_notice_copy_for_device(&cpu_snap, true, "mac-a", &store, 6_000).is_none()
+        );
+        assert!(
+            host_resource_notice_copy_for_device(&cpu_snap, true, "mac-b", &store, 6_000).is_some()
+        );
+        let cpu_with_disk_low = HostResourcesSnapshot {
+            disk_low: true,
+            disk_free_bytes: Some(2_000_000_000),
+            ..cpu_snap
+        };
+        let notice =
+            host_resource_notice_copy_for_device(&cpu_with_disk_low, true, "mac-a", &store, 6_000)
+                .expect("disk low must stay visible");
+        assert!(!notice.can_snooze);
+        assert!(!is_snoozable_host_snapshot(&cpu_with_disk_low));
     }
 }

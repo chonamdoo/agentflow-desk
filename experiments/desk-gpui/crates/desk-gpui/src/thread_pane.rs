@@ -2642,6 +2642,7 @@ pub struct ThreadPane {
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
     pub(crate) subagent_scroll_handle: ScrollHandle,
+    pub(crate) subtasks_sheet_open: bool,
     on_stop_subagent: Option<StopSubagentHandler>,
     subagents_connected: bool,
     subagent_auth_revoked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -2793,6 +2794,7 @@ impl ThreadPane {
             approvals_scroll_handle: ScrollHandle::new(),
             subagents: None,
             subagent_scroll_handle: ScrollHandle::new(),
+            subtasks_sheet_open: false,
             on_stop_subagent: None,
             subagents_connected: false,
             subagent_auth_revoked: None,
@@ -6331,6 +6333,9 @@ impl ThreadPane {
             now,
         )?;
         apply_progress_to_working_card(&mut card, &self.working_progress);
+        card.subtask_count = self
+            .visible_subagents()
+            .map_or(0, |coord| coord.projection().children.len());
         Some(card)
     }
 
@@ -6351,7 +6356,8 @@ impl ThreadPane {
         let pane_retry = pane.clone();
         let pane_toggle = pane.clone();
         let pane_relogin = pane.clone();
-        let pane_dismiss = pane;
+        let pane_dismiss = pane.clone();
+        let pane_subtasks = pane;
         let captured_provider = captured_provider
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -6390,6 +6396,12 @@ impl ThreadPane {
                         this.working_dismissed_note_key = Some(key);
                         cx.notify();
                     }
+                });
+            })),
+            on_open_subtasks: Some(Arc::new(move |cx| {
+                pane_subtasks.update(cx, |this, cx| {
+                    this.subtasks_sheet_open = !this.subtasks_sheet_open;
+                    cx.notify();
                 });
             })),
         }
@@ -10313,6 +10325,56 @@ impl Render for ThreadPane {
                         palette,
                         false,
                     )))
+                    .when(
+                        self.subtasks_sheet_open && working_card.subtask_count > 0,
+                        |col| {
+                            col.children(self.render_subagent_panel(palette, cx).map(|panel| {
+                                centered_reading_row(
+                                    div()
+                                        .id("thread-subtasks-sheet-drawer")
+                                        .w_full()
+                                        .mt(px(space::S1_5U))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(space::S1U))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(type_scale::XS2))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(palette.fg2))
+                                                        .child(format!(
+                                                            "하위 작업 {}",
+                                                            working_card.subtask_count
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("thread-subtasks-sheet-close")
+                                                        .px(px(space::S2U))
+                                                        .py(px(space::S0_5U))
+                                                        .rounded(px(radius::SM))
+                                                        .bg(rgb(palette.s2))
+                                                        .text_size(px(type_scale::XS3))
+                                                        .text_color(rgb(palette.fg2))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.subtasks_sheet_open = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("닫기"),
+                                                ),
+                                        )
+                                        .child(panel),
+                                )
+                            }))
+                        },
+                    )
                     .children(login.map(centered_reading_row)),
             );
         }
@@ -11075,8 +11137,20 @@ impl Render for ThreadPane {
             );
         }
 
+        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         if !self.queued_messages.is_empty() || self.queue_editing_message_id.is_some() {
             let q_busy = self.busy_queue_message_id.is_some();
+            let q_enabled = queue_actions_enabled(
+                q_busy,
+                self.send_ready,
+                self.is_session_archived(),
+                self.work_items_device_read_only,
+            );
+            let show_send_now_warning = should_show_queue_send_now_warning(
+                !self.queued_messages.is_empty(),
+                is_turn_active,
+                q_enabled,
+            );
             let mut tray = div()
                 .w_full()
                 .flex_shrink_0()
@@ -11103,6 +11177,15 @@ impl Render for ThreadPane {
                             .child(format!("대기 중인 메시지 {}건", self.queued_messages.len())),
                     ),
             );
+            if show_send_now_warning {
+                tray = tray.child(
+                    div()
+                        .id("thread-queue-send-now-warning")
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(QUEUE_SEND_NOW_WARNING_KO),
+                );
+            }
             if self.queue_editing_message_id.is_some() {
                 tray = tray.child(
                     div()
@@ -11150,14 +11233,14 @@ impl Render for ThreadPane {
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.action_fg))
-                                        .when(!q_busy, |d| {
+                                        .when(q_enabled, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 |this, _, _, cx| {
                                                     this.submit_queue_edit(cx);
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |d| {
+                                        .when(!q_enabled, |d| {
                                             d.opacity(crate::theme::opacity::DISABLED)
                                         })
                                         .child("수정 저장"),
@@ -11207,15 +11290,23 @@ impl Render for ThreadPane {
                                             .bg(rgb(palette.s3))
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg2))
-                                            .when(!q_busy, |b| {
+                                            .when(q_enabled, |b| {
                                                 b.cursor_pointer().on_click(cx.listener(
                                                     move |this, _, _, cx| {
+                                                        if !queue_actions_enabled(
+                                                            this.busy_queue_message_id.is_some(),
+                                                            this.send_ready,
+                                                            this.is_session_archived(),
+                                                            this.work_items_device_read_only,
+                                                        ) {
+                                                            return;
+                                                        }
                                                         this.begin_queue_edit(&qm_edit);
                                                         cx.notify();
                                                     },
                                                 ))
                                             })
-                                            .when(q_busy, |b| {
+                                            .when(!q_enabled, |b| {
                                                 b.opacity(crate::theme::opacity::DISABLED)
                                             })
                                             .child("수정"),
@@ -11230,10 +11321,15 @@ impl Render for ThreadPane {
                                         .bg(rgb(palette.s3))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg))
-                                        .when(!q_busy, |b| {
+                                        .when(q_enabled, |b| {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if this.busy_queue_message_id.is_some() {
+                                                    if !queue_actions_enabled(
+                                                        this.busy_queue_message_id.is_some(),
+                                                        this.send_ready,
+                                                        this.is_session_archived(),
+                                                        this.work_items_device_read_only,
+                                                    ) {
                                                         return;
                                                     }
                                                     if let (Some(sid), Some(cb)) = (
@@ -11249,10 +11345,10 @@ impl Render for ThreadPane {
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |b| {
+                                        .when(!q_enabled, |b| {
                                             b.opacity(crate::theme::opacity::DISABLED)
                                         })
-                                        .child("지금 보내기"),
+                                        .child(QUEUE_SEND_NOW_LABEL_KO),
                                 )
                                 .child(
                                     div()
@@ -11262,11 +11358,16 @@ impl Render for ThreadPane {
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
                                         .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.failed))
-                                        .when(!q_busy, |b| {
+                                        .text_color(rgb(palette.fg3))
+                                        .when(q_enabled, |b| {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if this.busy_queue_message_id.is_some() {
+                                                    if !queue_actions_enabled(
+                                                        this.busy_queue_message_id.is_some(),
+                                                        this.send_ready,
+                                                        this.is_session_archived(),
+                                                        this.work_items_device_read_only,
+                                                    ) {
                                                         return;
                                                     }
                                                     if let (Some(sid), Some(cb)) = (
@@ -11282,10 +11383,10 @@ impl Render for ThreadPane {
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |b| {
+                                        .when(!q_enabled, |b| {
                                             b.opacity(crate::theme::opacity::DISABLED)
                                         })
-                                        .child("삭제"),
+                                        .child(QUEUE_CANCEL_LABEL_KO),
                                 ),
                         ),
                 );
@@ -11305,8 +11406,6 @@ impl Render for ThreadPane {
         } else {
             root
         };
-
-        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         let compact_dismissed = self.session_id.as_deref().is_some_and(|sid| {
             self.compact_suggestion_dismissed_sessions
                 .iter()
@@ -13902,7 +14001,29 @@ pub(crate) fn build_thread_working_card_data(
         },
         details_expanded: working_details_expanded,
         waiting_in_room: false,
+        subtask_count: 0,
     })
+}
+
+pub(crate) const QUEUE_SEND_NOW_WARNING_KO: &str = "지금 보내면 하던 답을 멈춰요";
+pub(crate) const QUEUE_SEND_NOW_LABEL_KO: &str = "지금 보내기";
+pub(crate) const QUEUE_CANCEL_LABEL_KO: &str = "취소";
+
+pub(crate) fn queue_actions_enabled(
+    busy: bool,
+    connected: bool,
+    archived: bool,
+    read_only_device: bool,
+) -> bool {
+    !busy && connected && !archived && !read_only_device
+}
+
+pub(crate) fn should_show_queue_send_now_warning(
+    has_queued_messages: bool,
+    is_turn_active: bool,
+    actions_enabled: bool,
+) -> bool {
+    has_queued_messages && is_turn_active && actions_enabled
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -19421,5 +19542,21 @@ mod tests {
             )
             .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
         );
+    }
+
+    #[test]
+    fn queue_tray_shows_single_top_warning_and_respects_guards() {
+        assert_eq!(QUEUE_SEND_NOW_WARNING_KO, "지금 보내면 하던 답을 멈춰요");
+        assert_eq!(QUEUE_SEND_NOW_LABEL_KO, "지금 보내기");
+        assert_eq!(QUEUE_CANCEL_LABEL_KO, "취소");
+        assert!(queue_actions_enabled(false, true, false, false));
+        assert!(!queue_actions_enabled(true, true, false, false));
+        assert!(!queue_actions_enabled(false, false, false, false));
+        assert!(!queue_actions_enabled(false, true, true, false));
+        assert!(!queue_actions_enabled(false, true, false, true));
+        assert!(should_show_queue_send_now_warning(true, true, true));
+        assert!(!should_show_queue_send_now_warning(false, true, true));
+        assert!(!should_show_queue_send_now_warning(true, false, true));
+        assert!(!should_show_queue_send_now_warning(true, true, false));
     }
 }

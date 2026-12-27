@@ -26540,6 +26540,103 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let host_device_id = self
+            .connection_mode
+            .remote_destination()
+            .unwrap_or("local")
+            .to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.surface_state
+            .observe_host_resources(&host_device_id, now_ms);
+        if let Some(notice) = self
+            .surface_state
+            .visible_host_resource_notice(&host_device_id, now_ms)
+        {
+            let menu_open = self.surface_state.host_alert_menu_open;
+            let snooze_slot = notice.can_snooze.then(|| {
+                let device_clear = host_device_id.clone();
+                let device_hour = host_device_id.clone();
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .id("host-alert-more")
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.surface_state.host_alert_menu_open =
+                                    !this.surface_state.host_alert_menu_open;
+                                cx.notify();
+                            }))
+                            .child(if menu_open { "접기" } else { "더 보기" }),
+                    );
+                if menu_open {
+                    row = row
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("이 기기에서 숨기기"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-clear")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.surface_state
+                                        .snooze_host_alert_until_clear(&device_clear);
+                                    cx.notify();
+                                }))
+                                .child("풀릴 때까지"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-hour")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    this.surface_state
+                                        .snooze_host_alert_for_hour(&device_hour, now_ms);
+                                    cx.notify();
+                                }))
+                                .child("1시간"),
+                        );
+                }
+                row.into_any_element()
+            });
+            workspace_col =
+                workspace_col.child(div().w_full().flex_shrink_0().px(px(space::S4U)).child(
+                    ui_components::nara::nara_host_notice_box_with_snooze(
+                        &notice,
+                        self.display_lang,
+                        menu_open,
+                        snooze_slot,
+                        palette,
+                    ),
+                ));
+        }
+
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
             workspace_capabilities(
@@ -26951,7 +27048,9 @@ impl Render for DeskApp {
                         } else {
                             let strip =
                                 self.subscription_strip(&subscriptions, visible, palette, cx);
+                            let connected = self.surface_state.connection.connected;
                             self.task_pane.update(cx, |pane, cx| {
+                                pane.connected = connected;
                                 pane.render_sidebar(window, cx, Some(strip))
                                     .into_any_element()
                             })
@@ -30693,6 +30792,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30702,6 +30803,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30720,6 +30823,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30729,6 +30834,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30747,6 +30854,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(21),
                     resets_at_short: Some("12/3".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("적음".to_string()),
                     is_warning: true,
                     is_limited: false,
@@ -30757,6 +30866,8 @@ mod tests {
                         window_label_ko: "5시간 남음".to_string(),
                         remaining_percent: Some(74),
                         resets_at_short: Some("11/30 13:30".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: None,
                         is_warning: false,
                         is_limited: false,
@@ -30766,6 +30877,8 @@ mod tests {
                         window_label_ko: "주간 남음".to_string(),
                         remaining_percent: Some(21),
                         resets_at_short: Some("12/3".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: Some("적음".to_string()),
                         is_warning: true,
                         is_limited: false,
@@ -30818,6 +30931,8 @@ mod tests {
             remaining_percent: None,
             severity_label_ko: Some("사용 제한".into()),
             resets_at_short: None,
+            resets_countdown_ko: None,
+            measured_at_ko: None,
             is_warning: false,
             is_limited: true,
         });

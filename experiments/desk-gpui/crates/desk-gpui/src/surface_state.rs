@@ -190,6 +190,11 @@ impl Default for Model12Mutants {
     }
 }
 
+use desk_ui_kit::nara::{
+    HostAlertSnoozeStore, HostPressureKind, HostResourceNotice, HostResourcesSnapshot,
+    host_resource_notice_copy_for_device,
+};
+
 /// Pure Model 12 screen state machine and host-mode gatekeeper (zero GPUI dependencies).
 #[derive(Debug, Clone)]
 pub struct SurfaceState {
@@ -198,6 +203,9 @@ pub struct SurfaceState {
     pub abort_entries: HashMap<String, PinnedAbortEntry>,
     pub connection: ConnectionHealth,
     pub host_mode: HostModeState,
+    pub host_resources: Option<HostResourcesSnapshot>,
+    pub host_alert_snooze: HostAlertSnoozeStore,
+    pub host_alert_menu_open: bool,
     pub deadline_ms: u64,
     #[cfg(test)]
     mutants: Model12Mutants,
@@ -211,6 +219,9 @@ impl Default for SurfaceState {
             abort_entries: HashMap::new(),
             connection: ConnectionHealth::default(),
             host_mode: HostModeState::default(),
+            host_resources: None,
+            host_alert_snooze: HostAlertSnoozeStore::default(),
+            host_alert_menu_open: false,
             deadline_ms: DEFAULT_ABORT_REQUEST_DEADLINE_MS,
             #[cfg(test)]
             mutants: Model12Mutants::default(),
@@ -219,6 +230,92 @@ impl Default for SurfaceState {
 }
 
 impl SurfaceState {
+    pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
+        let (kind, disk_low) = match &self.host_resources {
+            Some(snap) => (
+                snap.pressure_kind.or(if snap.disk_low {
+                    Some(HostPressureKind::Disk)
+                } else if snap.overloaded {
+                    Some(HostPressureKind::Cpu)
+                } else {
+                    None
+                }),
+                snap.disk_low,
+            ),
+            None => (None, false),
+        };
+        self.host_alert_snooze
+            .observe(device_id, kind, disk_low, now_ms);
+    }
+
+    #[cfg(test)]
+    pub fn set_host_resources(
+        &mut self,
+        device_id: &str,
+        snapshot: Option<HostResourcesSnapshot>,
+        now_ms: i64,
+    ) {
+        self.host_resources = snapshot;
+        self.observe_host_resources(device_id, now_ms);
+    }
+
+    pub fn snooze_host_alert_until_clear(&mut self, device_id: &str) -> bool {
+        let Some(snap) = self.host_resources.as_ref() else {
+            return false;
+        };
+        if snap.disk_low {
+            return false;
+        }
+        let Some(kind) = snap
+            .pressure_kind
+            .or_else(|| snap.overloaded.then_some(HostPressureKind::Cpu))
+        else {
+            return false;
+        };
+        let hidden = self.host_alert_snooze.snooze_until_clear(device_id, kind);
+        if hidden {
+            self.host_alert_menu_open = false;
+        }
+        hidden
+    }
+
+    pub fn snooze_host_alert_for_hour(&mut self, device_id: &str, now_ms: i64) -> bool {
+        let Some(snap) = self.host_resources.as_ref() else {
+            return false;
+        };
+        if snap.disk_low {
+            return false;
+        }
+        let Some(kind) = snap
+            .pressure_kind
+            .or_else(|| snap.overloaded.then_some(HostPressureKind::Cpu))
+        else {
+            return false;
+        };
+        let hidden = self
+            .host_alert_snooze
+            .snooze_for_hour(device_id, kind, now_ms);
+        if hidden {
+            self.host_alert_menu_open = false;
+        }
+        hidden
+    }
+
+    pub fn visible_host_resource_notice(
+        &self,
+        device_id: &str,
+        now_ms: i64,
+    ) -> Option<HostResourceNotice> {
+        let snap = self.host_resources.as_ref()?;
+        host_resource_notice_copy_for_device(
+            snap,
+            self.connection.connected,
+            device_id,
+            &self.host_alert_snooze,
+            now_ms,
+        )
+    }
+
     #[cfg(test)]
     pub fn with_mutants(mutants: Model12Mutants) -> Self {
         Self {
@@ -1159,5 +1256,46 @@ mod tests {
             s.connection.disconnect_banner_text().as_deref(),
             Some("연결 끊김 — 09:41:12 기준")
         );
+    }
+
+    #[test]
+    fn surface_state_host_pressure_snooze_forbids_disk_low_and_reshows_on_kind_change() {
+        let mut s = SurfaceState::default();
+        let cpu = HostResourcesSnapshot {
+            host_name: Some("작업실".into()),
+            cpu_busy_ratio: Some(0.95),
+            overloaded: true,
+            pressure_kind: Some(HostPressureKind::Cpu),
+            memory_total_bytes: None,
+            memory_used_bytes: None,
+            disk_free_bytes: None,
+            disk_low: false,
+            waiting_tasks_count: Some(2),
+        };
+        s.set_host_resources("dev-a", Some(cpu.clone()), 1_000);
+        assert!(s.visible_host_resource_notice("dev-a", 1_000).is_some());
+        assert!(s.snooze_host_alert_for_hour("dev-a", 1_000));
+        assert!(s.visible_host_resource_notice("dev-a", 2_000).is_none());
+        assert!(s.visible_host_resource_notice("dev-b", 2_000).is_some());
+
+        let mem = HostResourcesSnapshot {
+            pressure_kind: Some(HostPressureKind::Memory),
+            memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+            memory_used_bytes: Some(30 * 1024_u64.pow(3)),
+            ..cpu.clone()
+        };
+        s.set_host_resources("dev-a", Some(mem), 3_000);
+        assert!(s.visible_host_resource_notice("dev-a", 3_000).is_some());
+
+        let disk = HostResourcesSnapshot {
+            pressure_kind: Some(HostPressureKind::Disk),
+            disk_low: true,
+            disk_free_bytes: Some(2_000_000_000),
+            ..cpu
+        };
+        s.set_host_resources("dev-a", Some(disk), 4_000);
+        assert!(!s.snooze_host_alert_until_clear("dev-a"));
+        assert!(!s.snooze_host_alert_for_hour("dev-a", 4_000));
+        assert!(s.visible_host_resource_notice("dev-a", 4_000).is_some());
     }
 }
