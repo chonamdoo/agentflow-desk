@@ -471,6 +471,7 @@ impl ServerState {
         let FromConfigOptions {
             isolated_discovery,
             publish_credential_override,
+            #[cfg(any(test, feature = "test-support"))]
             test_tailscale_bin,
             test_hooks,
         } = options;
@@ -898,6 +899,7 @@ impl ServerState {
                 None
             },
         ));
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(bin) = test_tailscale_bin {
             tailscale_serve.set_test_binary(Some(bin));
         }
@@ -2085,6 +2087,7 @@ impl RunningServer {
         self.state.host_resources.invalidate_cache();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_host_resources_snapshot(
         &self,
         snapshot: Option<af_protocol::host_mode::HostResourcesSnapshot>,
@@ -2094,18 +2097,12 @@ impl RunningServer {
             .set_test_snapshot_override(snapshot);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_local_servers(
         &self,
         servers: Option<Vec<af_protocol::host_mode::HostLocalServer>>,
     ) {
         self.state.host_resources.set_test_servers_override(servers);
-    }
-
-    pub async fn publish_host_resources_if_changed(&self) -> bool {
-        self.state
-            .host_resources
-            .publish_if_changed(self.state.db.as_ref(), &self.state.batch4_state)
-            .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2659,6 +2656,7 @@ struct FromConfigTestHooks {
 struct FromConfigOptions {
     isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
     publish_credential_override: Option<PublishCredentialOptions>,
+    #[cfg(any(test, feature = "test-support"))]
     test_tailscale_bin: Option<PathBuf>,
     test_hooks: FromConfigTestHooks,
 }

@@ -21,5 +21,6 @@ pub mod spacing_tokens;
 pub mod test_binaries;
 pub mod third_party_notices;
 pub mod token_codemod;
+mod token_common;
 pub mod ts_contracts;
 pub mod verify_change;

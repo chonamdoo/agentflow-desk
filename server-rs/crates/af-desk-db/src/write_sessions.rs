@@ -32,8 +32,6 @@ use crate::worktree_claims::{
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
 
-type StaleWorktreeRow = (String, Option<String>, String, String, Option<String>);
-
 const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,8 +683,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
 pub(crate) use af_desk_db_sessions::tool_call_items::finalize_aborted_subagents_on_conn;
 pub use af_desk_db_sessions::worktree_claims::worktree_path_covers_cwd;
 pub(crate) use af_desk_db_sessions::worktree_claims::{
-    has_open_pull_request, has_parent_dir_component, normalize_worktree_path_key,
-    project_path_covers_cwd,
+    has_parent_dir_component, normalize_worktree_path_key, project_path_covers_cwd,
 };
 
 fn worktree_path_matches_with_symlink_aliases(
@@ -3170,29 +3167,6 @@ fn record_fork_cutoff_on_tx(
     Ok(())
 }
 
-pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
-     FROM sessions AS s \
-     WHERE s.worktree_origin = 'desk_created' \
-       AND s.archived_at IS NOT NULL \
-       AND s.deleted_at IS NULL \
-       AND s.worktree_removed_at IS NULL \
-       AND s.worktree_retire_state = 'idle' \
-       AND s.project_id IS NOT NULL \
-       AND TRIM(COALESCE(s.project_id, '')) <> '' \
-       AND TRIM(COALESCE(s.worktree_path, '')) <> '' \
-       AND TRIM(COALESCE(s.af_run, '')) = '' \
-       AND s.id NOT GLOB 'af:*' \
-       AND s.updated_at <= ?1 \
-       AND LOWER(s.status) NOT IN ('running', 'queued', 'starting', 'waiting') \
-       AND NOT EXISTS ( \
-           SELECT 1 FROM turns AS t \
-           WHERE t.session_id = s.id \
-             AND LOWER(t.status) IN ('running', 'queued', 'starting', 'waiting') \
-       ) \
-       AND (?2 IS NULL OR (s.updated_at, s.id) > (?2, ?3)) \
-     ORDER BY s.updated_at ASC, s.id ASC \
-     LIMIT 200";
-
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn mark_session_worktree_removed_on_conn(
     tx: &Connection,
@@ -3939,61 +3913,6 @@ impl DeskDb {
             })
         })?;
         Ok((self.get_session(id)?, seq))
-    }
-
-    pub fn list_stale_inactive_session_worktrees(
-        &self,
-        cutoff_iso: &str,
-    ) -> Result<Vec<(String, Option<String>, String)>, DbError> {
-        const PAGE_SIZE: usize = 200;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(COMPAT_STALE_WORKTREES_SQL)?;
-            let mut candidates = Vec::new();
-            let mut last_updated: Option<String> = None;
-            let mut last_id: Option<String> = None;
-            while candidates.len() < PAGE_SIZE {
-                let page: Vec<StaleWorktreeRow> = stmt
-                    .query_map(
-                        params![cutoff_iso, last_updated.as_deref(), last_id.as_deref()],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<String>>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                            ))
-                        },
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let fetched = page.len();
-                let Some((_, _, _, page_last_updated, page_last_id)) = page.last().map(|r| {
-                    (
-                        r.0.clone(),
-                        r.1.clone(),
-                        r.2.clone(),
-                        r.3.clone(),
-                        r.0.clone(),
-                    )
-                }) else {
-                    break;
-                };
-                for (id, project_id, wt_path, _updated_at, pr_raw) in page {
-                    if !has_open_pull_request(pr_raw.as_deref()) {
-                        candidates.push((id, project_id, wt_path));
-                        if candidates.len() >= PAGE_SIZE {
-                            break;
-                        }
-                    }
-                }
-                if fetched < PAGE_SIZE {
-                    break;
-                }
-                last_updated = Some(page_last_updated);
-                last_id = Some(page_last_id);
-            }
-            Ok(candidates)
-        })
     }
 
     /// Marks a session's linked worktree as removed on disk.
@@ -5376,25 +5295,6 @@ impl DeskDb {
         provenance: &QueuedTurnProvenanceMove<'_>,
     ) -> Result<bool, DbError> {
         self.start_queued_turn_for(session_id, thread_id, turn_id, false, Some(provenance))
-    }
-
-    pub fn start_queued_bot_call(
-        &self,
-        session_id: &str,
-        thread_id: &str,
-        turn_id: &str,
-    ) -> Result<bool, DbError> {
-        self.start_queued_turn_for(session_id, thread_id, turn_id, true, None)
-    }
-
-    pub fn start_queued_bot_call_with_provenance(
-        &self,
-        session_id: &str,
-        thread_id: &str,
-        turn_id: &str,
-        provenance: &QueuedTurnProvenanceMove<'_>,
-    ) -> Result<bool, DbError> {
-        self.start_queued_turn_for(session_id, thread_id, turn_id, true, Some(provenance))
     }
 
     fn start_queued_turn_for(
@@ -6784,17 +6684,6 @@ impl DeskDb {
                     )?;
                 }
                 Ok(Some((get_session_on_conn(tx, session_id)?, next_version)))
-            })
-        })
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_session_account_reseed(&self, session_id: &str) -> Result<(), DbError> {
-        let key = format!("session_account_reseed:{session_id}");
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&key])?;
-                Ok(())
             })
         })
     }

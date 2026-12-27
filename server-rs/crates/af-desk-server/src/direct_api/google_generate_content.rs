@@ -1,6 +1,7 @@
 use af_desk_db::DirectApiTokenUsage;
 use serde_json::{Value, json};
 
+use super::required_non_negative_i64;
 use super::transport::{
     DirectApiHttpResponse, ValidatedDirectApiTarget, validate_google_model_segment, validate_target,
 };
@@ -107,22 +108,6 @@ pub(crate) fn encode_request(request: &DirectApiRequest) -> Result<Vec<u8>, Dire
     }
     serde_json::to_vec(&body)
         .map_err(|_| DirectApiError::invalid_request("Failed to serialize Google request"))
-}
-
-fn required_non_negative_i64(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<i64, DirectApiError> {
-    let raw = obj
-        .get(key)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| DirectApiError::invalid_response(format!("Missing usage field '{key}'")))?;
-    if raw < 0 {
-        return Err(DirectApiError::invalid_response(format!(
-            "Usage field '{key}' must be non-negative"
-        )));
-    }
-    Ok(raw)
 }
 
 fn optional_non_negative_i64(

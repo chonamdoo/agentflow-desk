@@ -84,6 +84,7 @@ impl QaBrowserManager {
         &self.mobile_baselines
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_binary(&self, binary: PathBuf) {
         *self.browser.write().await = Some(binary);
     }

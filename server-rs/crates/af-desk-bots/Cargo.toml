@@ -12,7 +12,7 @@ path = "../af-desk-server/src/bots_root.rs"
 workspace = true
 
 [features]
-test-support = ["af-desk-factory/test-support"]
+test-support = ["af-desk-factory/test-support", "af-desk-qa-browser/test-support"]
 synthetic-provider = ["af-desk-db/synthetic-provider", "af-protocol/synthetic-provider", "af-desk-factory/synthetic-provider"]
 skills-sync = ["af-desk-factory/skills-sync"]
 

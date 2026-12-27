@@ -2981,15 +2981,6 @@ pub fn filter_persisted_ws_event_for_viewer(
     }
 }
 
-pub async fn ephemeral_event_in_scope(
-    db: &Arc<DeskDb>,
-    scope: &RecallProjectScope,
-    event: &EphemeralEvent,
-) -> bool {
-    let mut cloned = event.clone();
-    filter_ephemeral_event_in_scope(db, scope, &mut cloned).await
-}
-
 pub async fn filter_ephemeral_event_in_scope(
     db: &Arc<DeskDb>,
     scope: &RecallProjectScope,

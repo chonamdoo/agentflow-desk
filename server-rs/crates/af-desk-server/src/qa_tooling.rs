@@ -67,7 +67,7 @@ pub(crate) fn wait_child_output_with_timeout(
     Some((status, output))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -242,43 +242,6 @@ pub fn ios_simctl_tooling_present_cached() -> bool {
     false
 }
 
-pub fn ios_simctl_tooling_present() -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
-    }
-    let xcrun = tool_path("xcrun");
-    if !is_executable_file(&xcrun) {
-        return false;
-    }
-    let meta = std::fs::metadata(&xcrun).ok();
-    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
-    let cache = IOS_SIMCTL_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_path, cached_mtime, cached_len, cached_ok)) = guard.as_ref()
-        && *cached_path == xcrun
-        && *cached_mtime == mtime
-        && *cached_len == len
-    {
-        return *cached_ok;
-    }
-    match ios_simctl_probe_outcome_with(true, &xcrun, TOOL_PROBE_TIMEOUT) {
-        ToolProbeOutcome::Available => {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((xcrun, mtime, len, true));
-            }
-            true
-        }
-        ToolProbeOutcome::Missing => {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((xcrun, mtime, len, false));
-            }
-            false
-        }
-        ToolProbeOutcome::Timeout => false,
-    }
-}
-
 pub fn ios_simctl_probe_outcome_with(
     is_macos: bool,
     xcrun: &Path,
@@ -301,10 +264,6 @@ pub fn ios_simctl_probe_outcome_with(
         Some(_) => ToolProbeOutcome::Missing,
         None => ToolProbeOutcome::Timeout,
     }
-}
-
-pub fn ios_simctl_tooling_present_with(is_macos: bool, xcrun: &Path, timeout: Duration) -> bool {
-    ios_simctl_probe_outcome_with(is_macos, xcrun, timeout) == ToolProbeOutcome::Available
 }
 
 pub fn tool_path(program: &str) -> PathBuf {

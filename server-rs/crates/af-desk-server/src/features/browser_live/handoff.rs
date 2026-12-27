@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
+use super::structured_error;
 use crate::auth::IngressMode;
 use crate::batch1_context::db_error_response;
 use crate::capability::{Capability, Reason};
@@ -125,31 +126,6 @@ struct HandoffLogoutRequest {
     account_id: Option<String>,
     #[serde(default)]
     attempt_remote_logout: bool,
-}
-
-fn structured_error(
-    ctx: &Batch3Context<'_>,
-    status: StatusCode,
-    code: &'static str,
-    outcome: &'static str,
-    message: &str,
-    extra: Value,
-) -> Response<Full<Bytes>> {
-    let mut payload = json!({
-        "ok": false,
-        "outcome": outcome,
-        "error": {
-            "code": code,
-            "message": message,
-        },
-        "observedAt": now_iso(),
-    });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 fn policy_error_response(

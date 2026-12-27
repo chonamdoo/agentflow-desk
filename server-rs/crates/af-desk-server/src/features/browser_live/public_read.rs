@@ -3,7 +3,7 @@ use bytes::Bytes;
 use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use url::Url;
 
 use crate::auth::IngressMode;
@@ -22,6 +22,7 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
 use super::bots_routes::{capture_and_save_redacted_screenshot, detect_wall_from_inspection};
+use super::structured_error;
 use super::workbench_routes::live_error_response;
 use super::{LiveBrowserError, LiveBrowserManager, LiveBrowserResult};
 
@@ -40,31 +41,6 @@ struct PublicWebReadRequest {
     include_screenshot: bool,
     #[serde(default)]
     run_id: Option<String>,
-}
-
-fn structured_error(
-    ctx: &Batch3Context<'_>,
-    status: StatusCode,
-    code: &'static str,
-    outcome: &'static str,
-    message: &str,
-    extra: Value,
-) -> Response<Full<Bytes>> {
-    let mut payload = json!({
-        "ok": false,
-        "outcome": outcome,
-        "error": {
-            "code": code,
-            "message": message,
-        },
-        "observedAt": now_iso(),
-    });
-    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 fn policy_error_response(

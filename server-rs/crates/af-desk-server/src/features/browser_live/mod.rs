@@ -43,6 +43,31 @@ use self::egress::{
 };
 
 const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn structured_error(
+    ctx: &crate::routes_batch3::Batch3Context<'_>,
+    status: StatusCode,
+    code: &'static str,
+    outcome: &'static str,
+    message: &str,
+    extra: Value,
+) -> http::Response<http_body_util::Full<bytes::Bytes>> {
+    let mut payload = json!({
+        "ok": false,
+        "outcome": outcome,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+        "observedAt": af_desk_db::write::now_iso(),
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    crate::routes_wave0::json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
+}
 const DEV_SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(180);
 
 pub type LiveBrowserResult<T> = Result<T, LiveBrowserError>;
@@ -836,6 +861,7 @@ impl LiveBrowserManager {
             .is_ok_and(|binary| binary.is_some())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn set_test_binary(&self, binary: Option<PathBuf>) {
         *self.browser_binary.write().await = binary;
     }

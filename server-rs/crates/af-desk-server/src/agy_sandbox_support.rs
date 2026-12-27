@@ -1,5 +1,6 @@
-use std::fs;
 use std::path::Path;
+
+use crate::qa_tooling::is_executable_file;
 
 pub const AGY_PM_SANDBOX_OPT_IN_ENV: &str = "AFDESK_AGY_PM_SANDBOX";
 
@@ -58,24 +59,6 @@ fn is_workaround_disabled_values(afdesk_b_off: Option<&str>, af_b_off: Option<&s
 
 pub fn is_agy_pm_sandbox_opted_in_value(raw: Option<&str>) -> bool {
     raw.is_some_and(|val| val.trim() == "1")
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn probe_host(

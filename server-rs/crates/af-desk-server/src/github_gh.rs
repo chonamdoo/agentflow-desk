@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,6 +13,7 @@ use tokio::process::Command;
 
 use crate::github_remote::{PortError, RepoRef};
 use crate::publish_credential::strip_publish_credential_env;
+use crate::qa_tooling::is_executable_file;
 
 pub const AFDESK_TEST_GH_BIN_ENV: &str = "AFDESK_TEST_GH_BIN";
 
@@ -1218,24 +1218,6 @@ pub fn resolve_gh_binary_with_env(
     }
 
     Err(PortError::GhNotFound)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn summarize_gh_error(stderr: &str, stdout: &str) -> String {

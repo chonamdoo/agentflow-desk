@@ -480,7 +480,7 @@ fn read_lock_owner(lock_path: &Path) -> Result<Option<LockOwnerInfo>, LockError>
     }))
 }
 
-fn parse_lock_pid(raw: &str) -> Option<u32> {
+pub fn parse_lock_pid(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('0')

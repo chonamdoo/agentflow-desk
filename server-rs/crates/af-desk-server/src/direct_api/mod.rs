@@ -461,6 +461,22 @@ pub mod transport;
 pub mod turn;
 pub mod types;
 
+pub(crate) fn required_non_negative_i64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<i64, DirectApiError> {
+    let raw = obj
+        .get(key)
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| DirectApiError::invalid_response(format!("Missing usage field '{key}'")))?;
+    if raw < 0 {
+        return Err(DirectApiError::invalid_response(format!(
+            "Usage field '{key}' must be non-negative"
+        )));
+    }
+    Ok(raw)
+}
+
 pub use activation::DirectApiRuntimeState;
 
 pub use executor::{
