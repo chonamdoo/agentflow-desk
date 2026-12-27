@@ -1627,6 +1627,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.gallery.rolePacks.title": "역할 번들 ({count})",
   "bots.gallery.rolePacks.subtitle": "검증된 스킬과 멈춤 상태 예약이 묶인 기본 역할 팩입니다",
   "bots.gallery.rolePacks.counts": "스킬 {skills}개 · 예약 {routines}개",
+  "bots.gallery.rolePacks.loading": "역할 번들을 불러오는 중…",
+  "bots.gallery.rolePacks.loadError": "역할 번들을 불러오지 못했습니다.",
+  "bots.gallery.rolePacks.retry": "다시 시도",
   "bots.skills.release.title": "검증된 스킬 릴리스 설치",
   "bots.skills.release.desc":
     "정확한 버전과 트리 SHA-256 해시로 고정된 검증 릴리스를 설치하거나 교체합니다.",

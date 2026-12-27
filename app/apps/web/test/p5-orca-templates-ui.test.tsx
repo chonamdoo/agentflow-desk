@@ -1271,4 +1271,48 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       fetchSpy.mockRestore();
     }
   });
+
+  it("shows alert and retries when role-packs fetch fails in BotPackGallery", async () => {
+    const payload = {
+      categories: [{ id: "all", labelKo: "전체" }],
+      templates: [],
+      rolePacks: [
+        {
+          packId: "qa_engineer",
+          packVersion: 1,
+          title: "QA Engineer Bot",
+          summary: "Verifies test reproduction read-only.",
+          category: "coding",
+          autonomyLevel: 0,
+          skills: [{ skillId: "bug-reproduction", name: "Bug repro" }],
+          routines: [{ routineId: "qa_hook" }],
+        },
+      ],
+    };
+    let attempts = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes("/api/bots/role-packs")) {
+        attempts += 1;
+        if (attempts === 1) {
+          return Response.json(
+            { error: { code: "internal_error", message: "role packs unavailable" } },
+            { status: 500 },
+          );
+        }
+        return Response.json(payload);
+      }
+      return Response.json({});
+    });
+    try {
+      render(<BotPackGallery packs={[]} onPreviewPack={vi.fn()} />, { wrapper: ClientWrapper });
+      const alert = await screen.findByTestId("bot-role-packs-error");
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(alert.textContent).toContain("role packs unavailable");
+      fireEvent.click(within(alert).getByTestId("bot-role-packs-retry-btn"));
+      expect(await screen.findByTestId("bot-role-pack-qa_engineer")).toBeTruthy();
+      expect(attempts).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

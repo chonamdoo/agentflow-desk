@@ -1633,6 +1633,9 @@ export const enPages = {
   "bots.gallery.rolePacks.title": "Role bundles ({count})",
   "bots.gallery.rolePacks.subtitle": "Built-in role packs with bundled skills and paused routines",
   "bots.gallery.rolePacks.counts": "{skills} skills · {routines} routines",
+  "bots.gallery.rolePacks.loading": "Loading role bundles…",
+  "bots.gallery.rolePacks.loadError": "Could not load role bundles.",
+  "bots.gallery.rolePacks.retry": "Retry",
   "bots.skills.release.title": "Install verified skill release",
   "bots.skills.release.desc":
     "Install or swap a reviewed release pinned to its exact version and tree SHA-256.",

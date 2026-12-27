@@ -432,7 +432,7 @@ export async function installBotSkillRelease(
     }
     const body = (await res.json().catch(() => null)) as unknown;
     const parsed = InstallBotSkillReleaseResponseSchema.safeParse(body);
-    if (!parsed.success || parsed.data.ok === false) {
+    if (!parsed.success) {
       return {
         ok: false,
         status: res.status,

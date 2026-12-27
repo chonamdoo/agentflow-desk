@@ -339,11 +339,11 @@ export const InstallBotSkillReleasePayloadSchema = z.object({
 export type InstallBotSkillReleasePayload = z.infer<typeof InstallBotSkillReleasePayloadSchema>;
 
 export const InstallBotSkillReleaseResponseSchema = z.object({
-  ok: z.boolean().optional(),
-  botId: optionalTrimmedString,
-  skillId: optionalTrimmedString,
-  version: optionalTrimmedString,
-  treeSha256: optionalTrimmedString,
+  ok: z.literal(true),
+  botId: nonEmptyTrimmedString,
+  skillId: nonEmptyTrimmedString,
+  version: nonEmptyTrimmedString,
+  treeSha256: nonEmptyTrimmedString,
   toolPolicy: z.unknown().optional(),
   installedAt: z.union([z.number(), z.string()]).optional(),
 });

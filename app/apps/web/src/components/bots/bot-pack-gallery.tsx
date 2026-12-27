@@ -58,6 +58,42 @@ function BotRolePacksSection({
     enabled: !hasProvided,
     retry: false,
   });
+  if (!hasProvided && rolePacksQuery.isPending) {
+    return (
+      <p
+        data-testid="bot-role-packs-loading"
+        className="px-[var(--s2u)] text-[length:var(--t-2xs)] text-fg3"
+      >
+        {t("bots.gallery.rolePacks.loading")}
+      </p>
+    );
+  }
+  if (!hasProvided && rolePacksQuery.isError) {
+    return (
+      <div
+        role="alert"
+        data-testid="bot-role-packs-error"
+        className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s2u)] text-[length:var(--t-2xs)] text-failed"
+      >
+        <span>
+          {rolePacksQuery.error instanceof Error && rolePacksQuery.error.message
+            ? rolePacksQuery.error.message
+            : t("bots.gallery.rolePacks.loadError")}
+        </span>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="bot-role-packs-retry-btn"
+          onClick={() => {
+            void rolePacksQuery.refetch();
+          }}
+        >
+          {t("bots.gallery.rolePacks.retry")}
+        </Button>
+      </div>
+    );
+  }
   const rolePacks = hasProvided ? (providedRolePacks ?? []) : (rolePacksQuery.data ?? []);
   if (rolePacks.length === 0) return null;
   return (

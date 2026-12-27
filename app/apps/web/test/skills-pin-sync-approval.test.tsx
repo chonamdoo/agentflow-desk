@@ -676,6 +676,8 @@ describe("CL-10 skills.sync capability gate (#2351)", () => {
     const validSha = "b".repeat(64);
     vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(jsonResponse({ ok: false, botId: "bot-rel" }, 201))
+      .mockResolvedValueOnce(jsonResponse({}, 201))
+      .mockResolvedValueOnce(jsonResponse({ skillId: 123 }, 200))
       .mockResolvedValueOnce(new Response("not-json", { status: 200 }))
       .mockResolvedValueOnce(
         jsonResponse({ error: { code: "tree_sha256_mismatch", message: "Digest mismatch" } }, 409),
@@ -690,6 +692,32 @@ describe("CL-10 skills.sync capability gate (#2351)", () => {
     ).resolves.toEqual({
       ok: false,
       status: 201,
+      code: "invalid_release_response",
+      message: "Invalid verified skill release response from server.",
+    });
+
+    await expect(
+      installBotSkillRelease("bot-rel", {
+        id: "qa-summary",
+        version: "1.0.0",
+        expectedTreeSha256: validSha,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 201,
+      code: "invalid_release_response",
+      message: "Invalid verified skill release response from server.",
+    });
+
+    await expect(
+      installBotSkillRelease("bot-rel", {
+        id: "qa-summary",
+        version: "1.0.0",
+        expectedTreeSha256: validSha,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 200,
       code: "invalid_release_response",
       message: "Invalid verified skill release response from server.",
     });
