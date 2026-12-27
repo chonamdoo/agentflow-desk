@@ -1183,6 +1183,7 @@ async fn run_real_server_g4_child(expect_enabled: bool, root: PathBuf) {
         instance_id: "agy-g4-test".into(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

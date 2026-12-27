@@ -162,6 +162,7 @@ pub struct ProbeCtx<'a> {
     human_checks_override: Option<State>,
     inline_reports_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
+    ssh_attach_enabled: bool,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -183,7 +184,19 @@ impl<'a> ProbeCtx<'a> {
             human_checks_override: None,
             inline_reports_override: None,
             direct_api: None,
+            ssh_attach_enabled: false,
         }
+    }
+
+    pub fn with_ssh_attach_enabled(self, enabled: bool) -> Self {
+        Self {
+            ssh_attach_enabled: enabled,
+            ..self
+        }
+    }
+
+    pub(crate) fn ssh_attach_enabled(&self) -> bool {
+        self.ssh_attach_enabled
     }
 
     pub fn with_direct_api(self, direct_api: DirectApiCapabilityProbe) -> Self {
@@ -405,6 +418,36 @@ fn automations_power_gate(_: &ProbeCtx<'_>) -> State {
     automations_power_gate_for_os(cfg!(target_os = "macos"))
 }
 
+fn host_managed_coding_worker_for_os(is_linux: bool) -> State {
+    if is_linux {
+        State::Available
+    } else {
+        State::Unavailable(Reason::UnsupportedPlatform)
+    }
+}
+
+fn host_managed_coding_worker(_: &ProbeCtx<'_>) -> State {
+    host_managed_coding_worker_for_os(cfg!(target_os = "linux"))
+}
+
+fn host_mobile_qa_for_os(is_macos: bool, tooling_present: bool) -> State {
+    if !is_macos {
+        return State::Unavailable(Reason::UnsupportedPlatform);
+    }
+    if tooling_present {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn host_mobile_qa(_: &ProbeCtx<'_>) -> State {
+    host_mobile_qa_for_os(
+        cfg!(target_os = "macos"),
+        crate::qa_tooling::device_tooling_present(),
+    )
+}
+
 fn computer_control(probe: &ProbeCtx<'_>) -> State {
     if !cfg!(target_os = "macos") {
         return State::Unavailable(Reason::UnsupportedPlatform);
@@ -524,6 +567,9 @@ pub fn snapshot_capabilities(probe: &ProbeCtx<'_>) -> Capabilities {
     Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items,
+        os: Some(std::env::consts::OS.to_string()),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        ssh_attach_enabled: Some(probe.ssh_attach_enabled()),
     }
 }
 
@@ -819,6 +865,45 @@ mod tests {
             State::Unavailable(Reason::UnsupportedPlatform)
         };
         assert_eq!(automations_power_gate(&ProbeCtx::default()), expected);
+    }
+
+    #[test]
+    fn host_execution_capabilities_and_meta_reflect_platform_and_ssh_attach() {
+        assert_eq!(host_managed_coding_worker_for_os(true), State::Available);
+        assert_eq!(
+            host_managed_coding_worker_for_os(false),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(host_mobile_qa_for_os(true, true), State::Available);
+        assert_eq!(
+            host_mobile_qa_for_os(true, false),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            host_mobile_qa_for_os(false, true),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        let default_caps = snapshot_capabilities(&ProbeCtx::default());
+        assert_eq!(default_caps.os.as_deref(), Some(std::env::consts::OS));
+        assert_eq!(default_caps.arch.as_deref(), Some(std::env::consts::ARCH));
+        assert_eq!(default_caps.ssh_attach_enabled, Some(false));
+        let ssh_caps = snapshot_capabilities(&ProbeCtx::default().with_ssh_attach_enabled(true));
+        assert_eq!(ssh_caps.ssh_attach_enabled, Some(true));
+        let expected_worker = if cfg!(target_os = "linux") {
+            CapabilityState::Available
+        } else {
+            CapabilityState::Unavailable {
+                reason: Reason::UnsupportedPlatform,
+            }
+        };
+        assert_eq!(
+            ssh_caps
+                .items
+                .get(Capability::HostManagedCodingWorker.id())
+                .copied(),
+            Some(expected_worker)
+        );
+        assert!(ssh_caps.items.contains_key(Capability::HostMobileQa.id()));
     }
 
     #[tokio::test]

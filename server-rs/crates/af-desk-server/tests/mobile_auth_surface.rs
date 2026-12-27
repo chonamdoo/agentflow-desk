@@ -70,6 +70,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         version: "0.7.10-mobile-auth".to_string(),
         host_mode: HostMode::Normal,
         headless_host: false,
+        enable_ssh_attach: false,
         instance_id: "inst-mobile-auth-test".to_string(),
         legacy_upstream: None,
         shadow_log: None,

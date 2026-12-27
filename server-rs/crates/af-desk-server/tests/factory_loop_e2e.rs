@@ -78,6 +78,7 @@ fn test_config(root: &Path, token: &str, host_mode: HostMode) -> Config {
         version: "0.2.0-test".to_string(),
         instance_id: "factory-e2e".to_string(),
         headless_host: host_mode == HostMode::BootHold,
+        enable_ssh_attach: false,
         host_mode,
         resume_cmd: None,
         attach_port: None,

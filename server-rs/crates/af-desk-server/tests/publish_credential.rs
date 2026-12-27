@@ -141,6 +141,7 @@ fn test_config(data_dir: PathBuf, lock_home: PathBuf, host_mode: HostMode) -> Co
         version: "0.7.10-cd5".to_string(),
         host_mode,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-cd5".to_string(),
         legacy_upstream: None,
         shadow_log: None,

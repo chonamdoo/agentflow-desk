@@ -19,6 +19,7 @@ pub const SSH_ATTACH_PORT_ENV_VAR: &str = "AFDESK_SSH_ATTACH_PORT";
 pub const DEFAULT_HOST_MODE_FILE: &str = "/run/afdesk/mode";
 pub const HOST_MODE_FILE_ENV_VAR: &str = "AFDESK_HOST_MODE_FILE";
 pub const HEADLESS_HOST_ENV_VAR: &str = "AFDESK_HEADLESS_HOST";
+pub const ENABLE_SSH_ATTACH_ENV_VAR: &str = "AFDESK_ENABLE_SSH_ATTACH";
 pub const LOCK_HOME_ENV_VAR: &str = "AFDESK_LOCK_HOME";
 pub const AFDESK_HOME_ENV_VAR: &str = "AFDESK_HOME";
 pub const CODEDEN_HOME_ENV_VAR: &str = "CODEDEN_HOME";
@@ -46,6 +47,7 @@ pub struct Config {
     pub version: String,
     pub host_mode: HostMode,
     pub headless_host: bool,
+    pub enable_ssh_attach: bool,
     pub instance_id: String,
     pub legacy_upstream: Option<String>,
     pub shadow_log: Option<PathBuf>,
@@ -121,6 +123,7 @@ impl Config {
         let mut explicit_host_mode: Option<HostMode> = None;
         let mut host_mode_file: Option<PathBuf> = None;
         let mut headless_host = false;
+        let mut enable_ssh_attach = false;
         let mut instance_id: Option<String> = None;
         let mut legacy_upstream: Option<String> = None;
         let mut shadow_log: Option<PathBuf> = None;
@@ -160,6 +163,7 @@ impl Config {
                     host_mode_file = Some(PathBuf::from(next_value(&mut iter, &arg)?));
                 }
                 "--headless-host" => headless_host = true,
+                "--enable-ssh-attach" => enable_ssh_attach = true,
                 "--instance-id" => instance_id = Some(next_value(&mut iter, &arg)?),
                 "--legacy-upstream" => legacy_upstream = Some(next_value(&mut iter, &arg)?),
                 "--shadow-log" => shadow_log = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
@@ -185,6 +189,11 @@ impl Config {
 
         let headless_host = headless_host
             || std::env::var(HEADLESS_HOST_ENV_VAR)
+                .ok()
+                .and_then(|v| parse_env_bool_flag(&v))
+                .unwrap_or(false);
+        let enable_ssh_attach = enable_ssh_attach
+            || std::env::var(ENABLE_SSH_ATTACH_ENV_VAR)
                 .ok()
                 .and_then(|v| parse_env_bool_flag(&v))
                 .unwrap_or(false);
@@ -255,6 +264,7 @@ impl Config {
             version,
             host_mode,
             headless_host,
+            enable_ssh_attach,
             instance_id: instance_id.unwrap_or_else(generate_instance_id),
             legacy_upstream,
             shadow_log,
@@ -269,6 +279,12 @@ impl Config {
 
     pub fn effective_attach_port(&self) -> u16 {
         resolve_attach_port(self.attach_port, None, self.port).unwrap_or(DEFAULT_ATTACH_PORT)
+    }
+
+    pub fn ssh_attach_enabled(&self) -> bool {
+        (self.headless_host || self.enable_ssh_attach)
+            && matches!(self.host_mode, HostMode::Normal | HostMode::BootHold)
+            && self.legacy_upstream.is_none()
     }
 }
 
@@ -1106,4 +1122,123 @@ fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_token_file(dir: &Path) -> PathBuf {
+        let path = dir.join("install.token");
+        fs::write(&path, "test-config-token-0123456789abcdef0123456789abcdef")
+            .expect("write token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        }
+        path
+    }
+
+    #[test]
+    fn enable_ssh_attach_decouples_from_headless_host_and_mode_file() {
+        let root = std::env::temp_dir().join(format!(
+            "af-config-ssh-attach-{}-{}",
+            std::process::id(),
+            generate_instance_id()
+        ));
+        let lock_dir = root.join("lock");
+        fs::create_dir_all(&lock_dir).expect("mkdir lock");
+        let token_file = write_test_token_file(&root);
+        let missing_mode_file = root.join("does-not-exist.mode");
+
+        let cfg = Config::from_args(vec![
+            "af-desk-server".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--token-file".to_string(),
+            token_file.display().to_string(),
+            "--lock-home".to_string(),
+            lock_dir.display().to_string(),
+            "--host-mode-file".to_string(),
+            missing_mode_file.display().to_string(),
+            "--enable-ssh-attach".to_string(),
+        ])
+        .expect("non-headless enable-ssh-attach must skip host mode file");
+        assert!(!cfg.headless_host);
+        assert!(cfg.enable_ssh_attach);
+        assert_eq!(cfg.host_mode, HostMode::Normal);
+        assert!(cfg.ssh_attach_enabled());
+
+        let mut legacy_cfg = cfg.clone();
+        legacy_cfg.legacy_upstream = Some("http://127.0.0.1:4399".to_string());
+        assert!(!legacy_cfg.ssh_attach_enabled());
+
+        let mut quarantine_cfg = cfg.clone();
+        quarantine_cfg.host_mode = HostMode::Quarantine;
+        assert!(!quarantine_cfg.ssh_attach_enabled());
+
+        let mut adopting_cfg = cfg.clone();
+        adopting_cfg.host_mode = HostMode::Adopting;
+        assert!(!adopting_cfg.ssh_attach_enabled());
+
+        let mut default_cfg = cfg.clone();
+        default_cfg.enable_ssh_attach = false;
+        assert!(!default_cfg.ssh_attach_enabled());
+
+        let boot_hold_err = Config::from_args(vec![
+            "af-desk-server".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--token-file".to_string(),
+            token_file.display().to_string(),
+            "--lock-home".to_string(),
+            lock_dir.display().to_string(),
+            "--host-mode".to_string(),
+            "boot-hold".to_string(),
+            "--enable-ssh-attach".to_string(),
+        ])
+        .expect_err("boot-hold must still require --headless-host");
+        assert!(matches!(
+            boot_hold_err,
+            ConfigError::BootHoldRequiresHeadless
+        ));
+
+        let headless_err = Config::from_args(vec![
+            "af-desk-server".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--token-file".to_string(),
+            token_file.display().to_string(),
+            "--lock-home".to_string(),
+            lock_dir.display().to_string(),
+            "--host-mode-file".to_string(),
+            missing_mode_file.display().to_string(),
+            "--headless-host".to_string(),
+        ])
+        .expect_err("headless-host must still require host mode file");
+        assert!(matches!(headless_err, ConfigError::ModeFileRead { .. }));
+
+        let mode_file = root.join("host.mode");
+        fs::write(&mode_file, "boot-hold\n").expect("write mode file");
+        let headless_cfg = Config::from_args(vec![
+            "af-desk-server".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--token-file".to_string(),
+            token_file.display().to_string(),
+            "--lock-home".to_string(),
+            lock_dir.display().to_string(),
+            "--host-mode-file".to_string(),
+            mode_file.display().to_string(),
+            "--headless-host".to_string(),
+        ])
+        .expect("headless-host with mode file");
+        assert!(headless_cfg.headless_host);
+        assert!(!headless_cfg.enable_ssh_attach);
+        assert_eq!(headless_cfg.host_mode, HostMode::BootHold);
+        assert!(headless_cfg.ssh_attach_enabled());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

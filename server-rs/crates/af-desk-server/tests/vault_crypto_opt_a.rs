@@ -56,6 +56,7 @@ async fn server_state_vault_uses_fake_keystore_in_tests_and_enforces_memory_defa
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-vault-opt-a".to_string(),
         legacy_upstream: None,
         shadow_log: None,

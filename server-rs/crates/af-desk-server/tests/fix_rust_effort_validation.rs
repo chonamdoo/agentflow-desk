@@ -155,6 +155,7 @@ async fn create_session_validates_effort_against_cached_model_capabilities() {
         instance_id: "effort-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -316,6 +317,7 @@ async fn unlisted_and_cold_cache_models_reject_non_canonical_effort_on_post_and_
         instance_id: "effort-cold-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

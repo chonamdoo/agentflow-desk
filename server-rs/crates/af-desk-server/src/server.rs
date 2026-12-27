@@ -910,9 +910,7 @@ impl ServerState {
         if let Some(bin) = test_tailscale_bin {
             tailscale_serve.set_test_binary(Some(bin));
         }
-        let ssh_attach_enabled = config.headless_host
-            && matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
-            && config.legacy_upstream.is_none();
+        let ssh_attach_enabled = config.ssh_attach_enabled();
         if ssh_attach_enabled {
             if let Some(manager) = &qa_browser {
                 manager.protect_port(config.effective_attach_port());
@@ -1386,12 +1384,7 @@ impl ServerState {
     }
 
     async fn start_ssh_attach(state: &Arc<Self>) -> Result<(), std::io::Error> {
-        let allow_ssh_attach = state.config.headless_host
-            && matches!(
-                state.config.host_mode,
-                HostMode::Normal | HostMode::BootHold
-            )
-            && state.config.legacy_upstream.is_none();
+        let allow_ssh_attach = state.config.ssh_attach_enabled();
         if !allow_ssh_attach {
             return Ok(());
         }
@@ -4864,6 +4857,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
             },
         )
+        .with_ssh_attach_enabled(state.ssh_attach.is_enabled())
         .with_human_checks_state(
             if state
                 .batch3_state
@@ -5767,6 +5761,7 @@ mod tests {
             web_dir: None,
             host_mode: HostMode::BootHold,
             headless_host: false,
+            enable_ssh_attach: false,
         };
         let state = ServerState::from_config_for_addr(
             cfg,
@@ -5855,6 +5850,7 @@ mod tests {
             web_dir: None,
             host_mode: HostMode::Normal,
             headless_host: false,
+            enable_ssh_attach: false,
         };
         let fake_browser = root.join("fake-browser");
         fs::write(&fake_browser, "#!/bin/sh\nexit 1\n").expect("write fake browser");

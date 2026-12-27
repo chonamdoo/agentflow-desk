@@ -127,6 +127,7 @@ impl GateHarness {
             instance_id: "g1-wiring-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -1736,6 +1737,9 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
     let snapshot = Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items,
+        os: None,
+        arch: None,
+        ssh_attach_enabled: None,
     };
 
     let make_resp = |status: StatusCode, body: Result<Value, String>| ProbeResponse {

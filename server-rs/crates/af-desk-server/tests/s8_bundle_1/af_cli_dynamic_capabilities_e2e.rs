@@ -196,6 +196,7 @@ impl DynHarness {
             host_mode: HostMode::Normal,
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: "inst-dyn".to_string(),
             legacy_upstream: None,
             shadow_log: None,

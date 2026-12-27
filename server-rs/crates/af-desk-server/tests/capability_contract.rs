@@ -114,6 +114,8 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.pm_work_tasks",
     "sessions.inline_reports",
     "sessions.results",
+    "host.managed_coding_worker",
+    "host.mobile_qa",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -407,6 +409,7 @@ impl Harness {
             instance_id: "capability-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

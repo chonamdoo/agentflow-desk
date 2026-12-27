@@ -97,6 +97,7 @@ fn test_config(label: &str, port: u16, lock_dir: PathBuf, data_dir: PathBuf) -> 
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: format!("inst-2616-{label}"),
         legacy_upstream: None,
         shadow_log: None,

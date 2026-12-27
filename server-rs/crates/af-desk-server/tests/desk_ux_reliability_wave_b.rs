@@ -155,6 +155,7 @@ async fn o1_project_remove_force_cleanup_and_structured_error_codes() {
         instance_id: "inst-o1".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -292,6 +293,7 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
         instance_id: "inst-o2-o9".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -674,6 +676,7 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
         instance_id: "inst-o10".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -872,6 +875,7 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
         instance_id: "inst-g17".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1021,6 +1025,7 @@ async fn g17_isolated_cli_rejects_traversal_symlink_mkdir_fail_and_recovers_on_l
         instance_id: "inst-g17-sec".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
