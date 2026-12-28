@@ -2,15 +2,15 @@ package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -200,7 +200,6 @@ internal fun projectWorkspaceSessions(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NaraConversationFilterCapsules(
     selectedFilter: ConversationFilter,
@@ -210,12 +209,13 @@ internal fun NaraConversationFilterCapsules(
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
-    FlowRow(
+    Row(
         modifier = modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .testTag("project-filter-capsules"),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         ConversationFilter.entries.forEach { filter ->
             val isSelected = filter == selectedFilter
@@ -226,7 +226,7 @@ internal fun NaraConversationFilterCapsules(
                 modifier = Modifier
                     .heightIn(min = NaraTouchMetrics.minTouchTarget)
                     .clip(shape)
-                    .background(if (isSelected) tokens.sel else tokens.s1, shape)
+                    .background(if (isSelected) tokens.action else tokens.s2, shape)
                     .naraFocusBorder(focused, shape)
                     .semantics { selected = isSelected }
                     .clickable(
@@ -234,7 +234,7 @@ internal fun NaraConversationFilterCapsules(
                         indication = null,
                         role = Role.Tab,
                     ) { onSelect(filter) }
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u)
                     .testTag("project-filter-${filter.tagSuffix}"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -244,15 +244,17 @@ internal fun NaraConversationFilterCapsules(
                     style = MaterialTheme.typography.labelLarge.copy(
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                     ),
-                    color = if (isSelected) tokens.fg else tokens.fg2,
+                    color = if (isSelected) tokens.actionInk else tokens.fg2,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = count.toString(),
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (isSelected) tokens.fg2 else tokens.fg3,
+                    color = if (isSelected) tokens.actionInk.copy(alpha = 0.78f) else tokens.fg3,
                     maxLines = 1,
+                    softWrap = false,
                 )
             }
         }

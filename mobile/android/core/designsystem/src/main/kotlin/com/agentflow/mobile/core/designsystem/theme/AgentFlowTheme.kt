@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
@@ -455,7 +456,10 @@ data class AgentFlowColors(
         get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)
 
     val menuScrim: Color
-        get() = Color.Transparent
+        get() = Color.Black.copy(alpha = 0.45f)
+
+    val ok: Color
+        get() = diffAdd
 
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2
@@ -599,21 +603,28 @@ val AgentFlowLightColors = AgentFlowColors(
 
 val LocalAgentFlowColors = staticCompositionLocalOf { AgentFlowDarkColors }
 
+private val KoreanPhraseLineBreak = LineBreak(
+    strategy = LineBreak.Strategy.Simple,
+    strictness = LineBreak.Strictness.Strict,
+    wordBreak = LineBreak.WordBreak.Phrase,
+)
+
 private val AgentFlowTypography = Typography(
-    displayLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.heroSize, lineHeight = GeneratedAgentFlowTypeScale.heroLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-1.0).sp),
-    displaySmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.displaySize, lineHeight = GeneratedAgentFlowTypeScale.displayLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-0.875).sp),
-    headlineSmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.h2Size, lineHeight = GeneratedAgentFlowTypeScale.h2LineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.57).sp),
-    titleMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.titleSize, lineHeight = GeneratedAgentFlowTypeScale.titleLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.35).sp),
-    bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, fontWeight = FontWeight.Normal, letterSpacing = (-0.32).sp),
-    bodyMedium = TextStyle(fontSize = 15.sp, lineHeight = 23.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.3).sp),
-    labelLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.uiSize, lineHeight = GeneratedAgentFlowTypeScale.uiLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.28).sp),
-    labelMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.xs2Size, lineHeight = GeneratedAgentFlowTypeScale.xs2LineHeight, fontWeight = FontWeight.Medium),
+    displayLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.heroSize, lineHeight = GeneratedAgentFlowTypeScale.heroLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-1.0).sp, lineBreak = KoreanPhraseLineBreak),
+    displaySmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.displaySize, lineHeight = GeneratedAgentFlowTypeScale.displayLineHeight, fontWeight = FontWeight.Bold, letterSpacing = (-0.875).sp, lineBreak = KoreanPhraseLineBreak),
+    headlineSmall = TextStyle(fontSize = GeneratedAgentFlowTypeScale.h2Size, lineHeight = GeneratedAgentFlowTypeScale.h2LineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.57).sp, lineBreak = KoreanPhraseLineBreak),
+    titleMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.titleSize, lineHeight = GeneratedAgentFlowTypeScale.titleLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.35).sp, lineBreak = KoreanPhraseLineBreak),
+    bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, fontWeight = FontWeight.Normal, letterSpacing = (-0.32).sp, lineBreak = KoreanPhraseLineBreak),
+    bodyMedium = TextStyle(fontSize = 15.sp, lineHeight = 23.sp, fontWeight = FontWeight.Normal, letterSpacing = (-0.3).sp, lineBreak = KoreanPhraseLineBreak),
+    labelLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.uiSize, lineHeight = GeneratedAgentFlowTypeScale.uiLineHeight, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.28).sp, lineBreak = KoreanPhraseLineBreak),
+    labelMedium = TextStyle(fontSize = GeneratedAgentFlowTypeScale.xs2Size, lineHeight = GeneratedAgentFlowTypeScale.xs2LineHeight, fontWeight = FontWeight.Medium, lineBreak = KoreanPhraseLineBreak),
     labelSmall = TextStyle(
         fontSize = GeneratedAgentFlowTypeScale.xs3Size,
         lineHeight = GeneratedAgentFlowTypeScale.xs3LineHeight,
         fontWeight = FontWeight.SemiBold,
         fontFamily = FontFamily.Monospace,
         letterSpacing = 0.2.sp,
+        lineBreak = KoreanPhraseLineBreak,
     ),
 )
 

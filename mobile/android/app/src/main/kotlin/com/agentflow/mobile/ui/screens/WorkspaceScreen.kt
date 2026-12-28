@@ -1,22 +1,38 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -30,30 +46,53 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.NotificationProjection
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -62,8 +101,10 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.HostConnectionLine
 import com.agentflow.mobile.ui.components.HostConnectionNotice
+import com.agentflow.mobile.ui.components.LocalProviderDirectory
 import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -870,6 +911,9 @@ internal fun ArchiveListContent(
     }
 }
 
+private const val PROJECTLESS_FILTER_ID = "__projectless__"
+private val SEARCH_WAITING_STATUSES = setOf("waiting", "needs_you", "waiting_approval")
+
 @Composable
 internal fun TranscriptSearchScreen(
     host: HostProfile,
@@ -878,72 +922,475 @@ internal fun TranscriptSearchScreen(
     onBack: () -> Unit,
     onSession: (String, String) -> Unit,
     modifier: Modifier = Modifier,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
+    notifications: List<NotificationEntry> = emptyList(),
+    approvals: List<BotApprovalItem> = emptyList(),
+    lastReadEpochMs: Long = 0L,
     onHit: (sessionId: String, projectName: String, itemId: String) -> Unit = { id, name, _ -> onSession(id, name) },
 ) {
+    val tokens = AgentFlowTokens.colors
+    val providerDirectory = LocalProviderDirectory.current
     var query by rememberSaveable { mutableStateOf("") }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
-    var picking by rememberSaveable { mutableStateOf(false) }
-    if (picking) {
-        BackHandler { picking = false }
-        ProjectTargetList(projects, projectId, { projectId = it; picking = false }, { picking = false }, modifier.fillMaxSize())
-        return
+    var statusFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
+    var filterSheetOpen by rememberSaveable { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
     }
     val term = query.trim()
-    val sessions = remember(projects, projectId) {
+    val sessions = remember(projects, projectlessSessions, projectId) {
         buildMap {
-            projects.forEach { p ->
-                if (projectId == null || p.projectId == projectId) p.sessions.forEach { put(it.sessionId, p.name to it) }
+            if (projectId != PROJECTLESS_FILTER_ID) {
+                projects.forEach { p ->
+                    if (projectId == null || p.projectId == projectId) {
+                        p.sessions.forEach { s ->
+                            val badge = if (s.projectId.isBlank()) {
+                                if (s.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+                            } else {
+                                p.name
+                            }
+                            put(s.sessionId, badge to s)
+                        }
+                    }
+                }
+            }
+            if (projectId == null || projectId == PROJECTLESS_FILTER_ID) {
+                projectlessSessions.forEach { s ->
+                    if (s.sessionId !in this) {
+                        val badge = if (s.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+                        put(s.sessionId, badge to s)
+                    }
+                }
             }
         }
     }
+    val openNeedIds = remember(notifications) {
+        notifications
+            .filter { it.isOpen && it.cardState == CardState.NEEDS_YOU && !it.sessionId.isNullOrBlank() }
+            .mapTo(mutableSetOf()) { it.sessionId.orEmpty() }
+    }
+    val approvalRuns = remember(approvals) {
+        approvals
+            .filter { it.runId.isNotBlank() && it.cardState == CardState.NEEDS_YOU }
+            .mapTo(mutableSetOf()) { it.runId }
+    }
+    val unreadIds = remember(notifications, lastReadEpochMs) {
+        notifications
+            .filter { !it.sessionId.isNullOrBlank() && NotificationProjection.isUnread(it, lastReadEpochMs) }
+            .mapTo(mutableSetOf()) { it.sessionId.orEmpty() }
+    }
+    fun matchesStatus(session: ProjectSessionSummary): Boolean = when (statusFilter) {
+        ConversationFilter.ALL -> true
+        ConversationFilter.RUNNING -> session.isActiveTurn
+        ConversationFilter.WAITING -> session.sessionId in openNeedIds ||
+            session.afRun?.let { it in approvalRuns } == true ||
+            session.linkedCardState == CardState.NEEDS_YOU ||
+            session.status.trim().lowercase() in SEARCH_WAITING_STATUSES
+        ConversationFilter.UNREAD -> session.sessionId in unreadIds
+    }
     val providers = remember(sessions) { sessions.values.mapNotNull { it.second.provider }.distinct() }
-    var result by remember(term, projectId) { mutableStateOf<WorkspacePage<TranscriptHit>?>(null) }
-    var cursor by remember(term, projectId) { mutableStateOf<String?>(null) }
-    var error by remember(term, projectId) { mutableStateOf<String?>(null) }
+    val remoteProjectId = projectId?.takeUnless { it == PROJECTLESS_FILTER_ID }
+    var result by remember(term, remoteProjectId) { mutableStateOf<WorkspacePage<TranscriptHit>?>(null) }
+    var cursor by remember(term, remoteProjectId) { mutableStateOf<String?>(null) }
+    var error by remember(term, remoteProjectId) { mutableStateOf<String?>(null) }
     var retry by remember { mutableStateOf(0) }
-    var loading by remember(term, projectId) { mutableStateOf(false) }
-    LaunchedEffect(term, projectId, cursor, retry) {
+    var loading by remember(term, remoteProjectId) { mutableStateOf(false) }
+    LaunchedEffect(term, remoteProjectId, cursor, retry) {
         if (term.isEmpty()) return@LaunchedEffect
         error = null
         loading = true
         if (cursor == null) delay(250)
-        workspace.search(host, term, projectId, cursor).onSuccess { page ->
+        workspace.search(host, term, remoteProjectId, cursor).onSuccess { page ->
             result = WorkspacePage((result?.records.orEmpty() + page.records).distinctBy { it.sessionId to it.itemId }, page.cursor)
         }.onFailure { error = it.message }
         loading = false
     }
-    val titles = remember(sessions, term, provider) {
-        if (term.isBlank()) emptyList() else sessions.values.filter { (_, s) -> (provider == null || s.provider == provider) && s.title.contains(term, true) }
+    val titles = remember(sessions, term, provider, statusFilter, openNeedIds, approvalRuns, unreadIds) {
+        sessions.values
+            .filter { (name, s) ->
+                (provider == null || s.provider == provider) &&
+                    matchesStatus(s) &&
+                    (term.isBlank() || s.title.contains(term, true) || name.contains(term, true))
+            }
+            .sortedByDescending { it.second.updatedAtEpochMs }
     }
-    val hits = remember(sessions, result, provider) {
-        result?.records.orEmpty().filter { hit -> sessions[hit.sessionId]?.second?.let { provider == null || it.provider == provider } == true }
+    val hits = remember(sessions, result, provider, statusFilter, openNeedIds, approvalRuns, unreadIds) {
+        result?.records.orEmpty().filter { hit ->
+            sessions[hit.sessionId]?.second?.let { s ->
+                (provider == null || s.provider == provider) && matchesStatus(s)
+            } == true
+        }
     }
-    ScreenList(modifier) {
-        item {
-            BackHeader(onBack = onBack, label = "뒤로")
-            ScreenTitle("전체 대화 검색")
-            SearchInput("제목 또는 대화 내용", query, { query = it })
-            TextButton({ picking = true }) { Text(projects.find { it.projectId == projectId }?.name ?: "모든 프로젝트") }
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
-                FilterPill("전체", provider == null, { provider = null })
-                providers.forEach { name -> FilterPill(name, provider == name, { provider = name }) }
+    val hasActiveFilter = statusFilter != ConversationFilter.ALL || projectId != null || provider != null
+    val hasProjectless = remember(projectlessSessions, projects) {
+        projectlessSessions.isNotEmpty() || projects.any { p -> p.sessions.any { it.projectId.isBlank() } }
+    }
+    val nowMs = remember { System.currentTimeMillis() }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(tokens.bg)
+            .statusBarsPadding()
+            .imePadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u)
+                .testTag("mobile-search-bar"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(AgentFlowComponentSize.controlMd).testTag("mobile-search-back"),
+            ) {
+                Icon(
+                    imageVector = DsIcons.Back,
+                    contentDescription = "뒤로",
+                    tint = tokens.fg,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                )
+            }
+            val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                    .clip(pillShape)
+                    .background(tokens.s2, pillShape)
+                    .padding(horizontal = AgentFlowSpacing.s3u),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                Icon(
+                    imageVector = DsIcons.Search,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "검색",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
+                        cursorBrush = SolidColor(tokens.fg),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {}),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                            .semantics { contentDescription = "검색" }
+                            .testTag("mobile-search-input"),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(AgentFlowSpacing.s6u)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = "검색어 지우기") { query = "" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = DsIcons.Close,
+                            contentDescription = "검색어 지우기",
+                            tint = tokens.fg3,
+                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(AgentFlowComponentSize.controlMd)
+                    .clip(CircleShape)
+                    .background(if (filterSheetOpen) tokens.s2 else tokens.bg, CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "필터") { filterSheetOpen = true }
+                    .testTag("mobile-search-filter-button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = DsIcons.Filter,
+                    contentDescription = "필터",
+                    tint = if (hasActiveFilter) tokens.fg else tokens.fg2,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                )
+                if (hasActiveFilter) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = AgentFlowSpacing.s2_5u, end = AgentFlowSpacing.s2_5u)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(tokens.accent)
+                            .testTag("mobile-search-filter-dot"),
+                    )
+                }
             }
         }
-        items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
-            NaraRow(title = session.title, subtitle = name, onClick = { onSession(session.sessionId, name) })
-        }
-        items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
-            val (name, session) = sessions.getValue(hit.sessionId)
-            NaraRow(title = "$name · ${session.title}", subtitle = hit.snippet, onClick = { onHit(session.sessionId, name, hit.itemId) })
-        }
-        item {
-            when {
-                loading -> Text("검색 중")
-                error != null -> NaraRow(title = error.orEmpty(), subtitle = "다시 시도", onClick = { retry++ }, state = NaraLoadState.FAILED)
-                result?.cursor != null -> TextButton({ cursor = result?.cursor }) { Text("더 보기") }
-                result != null && titles.isEmpty() && hits.isEmpty() -> Text("검색 결과가 없습니다")
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth().testTag("mobile-search-results"),
+            contentPadding = PaddingValues(vertical = AgentFlowSpacing.s1u),
+        ) {
+            items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
+                SearchSessionRow(
+                    projectBadge = name,
+                    title = session.title,
+                    snippet = null,
+                    session = session,
+                    isWaiting = session.sessionId in openNeedIds ||
+                        session.afRun?.let { it in approvalRuns } == true ||
+                        session.linkedCardState == CardState.NEEDS_YOU ||
+                        session.status.trim().lowercase() in SEARCH_WAITING_STATUSES,
+                    providerDisplayName = session.provider?.let(providerDirectory::nameOf).orEmpty(),
+                    nowMs = nowMs,
+                    combineTitleForHit = false,
+                    onClick = { onSession(session.sessionId, name) },
+                )
+            }
+            items(hits, key = { "hit:${it.sessionId}:${it.itemId}" }) { hit ->
+                val (name, session) = sessions.getValue(hit.sessionId)
+                SearchSessionRow(
+                    projectBadge = name,
+                    title = session.title,
+                    snippet = hit.snippet,
+                    session = session,
+                    isWaiting = session.sessionId in openNeedIds ||
+                        session.afRun?.let { it in approvalRuns } == true ||
+                        session.linkedCardState == CardState.NEEDS_YOU ||
+                        session.status.trim().lowercase() in SEARCH_WAITING_STATUSES,
+                    providerDisplayName = session.provider?.let(providerDirectory::nameOf).orEmpty(),
+                    nowMs = nowMs,
+                    combineTitleForHit = true,
+                    onClick = { onHit(session.sessionId, name, hit.itemId) },
+                )
+            }
+            item {
+                when {
+                    loading -> Text(
+                        "검색 중",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                    )
+                    error != null -> NaraRow(
+                        title = error.orEmpty(),
+                        subtitle = "다시 시도",
+                        onClick = { retry++ },
+                        state = NaraLoadState.FAILED,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+                    )
+                    result?.cursor != null -> TextButton(
+                        onClick = { cursor = result?.cursor },
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+                    ) { Text("더 보기") }
+                    titles.isEmpty() && hits.isEmpty() && (term.isEmpty() || result != null) -> Text(
+                        "검색 결과가 없습니다",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s4u),
+                    )
+                }
             }
         }
+    }
+
+    if (filterSheetOpen) {
+        NaraSheet(
+            title = "필터",
+            sheetId = "mobile-search-filters",
+            onDismiss = { filterSheetOpen = false },
+            headerActions = {
+                if (hasActiveFilter) {
+                    TextButton(onClick = {
+                        statusFilter = ConversationFilter.ALL
+                        projectId = null
+                        provider = null
+                    }) {
+                        Text("초기화", color = tokens.fg2)
+                    }
+                }
+            },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = AgentFlowSpacing.s3u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            ) {
+                SectionLabel("상태")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    ConversationFilter.entries.forEach { entry ->
+                        FilterPill(entry.label, statusFilter == entry, { statusFilter = entry })
+                    }
+                }
+                SectionLabel("프로젝트")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    FilterPill("모든 프로젝트", projectId == null, { projectId = null })
+                    if (hasProjectless) {
+                        FilterPill("일반 · 총괄", projectId == PROJECTLESS_FILTER_ID, { projectId = PROJECTLESS_FILTER_ID })
+                    }
+                    projects.forEach { p ->
+                        FilterPill(p.name, projectId == p.projectId, { projectId = p.projectId })
+                    }
+                }
+                if (providers.isNotEmpty()) {
+                    SectionLabel("프로바이더")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    ) {
+                        FilterPill("전체", provider == null, { provider = null })
+                        providers.forEach { name ->
+                            FilterPill(providerDirectory.nameOf(name), provider == name, { provider = name })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchSessionRow(
+    projectBadge: String,
+    title: String,
+    snippet: String?,
+    session: ProjectSessionSummary,
+    isWaiting: Boolean,
+    providerDisplayName: String,
+    nowMs: Long,
+    combineTitleForHit: Boolean,
+    onClick: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val statusText = when {
+        isWaiting -> "답 기다림"
+        session.isActiveTurn -> "진행 중"
+        session.updatedAtEpochMs > 0L -> UiFormat.relativeAgo(nowMs, session.updatedAtEpochMs)
+        else -> ""
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                if (combineTitleForHit) {
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = tokens.fg3, fontWeight = FontWeight.Medium)) {
+                                append(projectBadge)
+                                append(" · ")
+                            }
+                            withStyle(SpanStyle(color = tokens.fg, fontWeight = FontWeight.SemiBold)) {
+                                append(title)
+                            }
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AgentFlowRadius.sm))
+                                .background(tokens.s2)
+                                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s0_5u),
+                        ) {
+                            Text(
+                                text = projectBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg2,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.fg,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!snippet.isNullOrBlank()) {
+                    Text(
+                        text = snippet,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                if (statusText.isNotEmpty()) {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isWaiting) tokens.needs else if (session.isActiveTurn) tokens.running else tokens.fg3,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                val rawProvider = session.provider.orEmpty()
+                if (rawProvider.isNotBlank() || providerDisplayName.isNotBlank()) {
+                    ProviderBrandBadge(
+                        providerId = rawProvider,
+                        displayName = providerDisplayName.ifBlank { rawProvider },
+                        size = 20.dp,
+                    )
+                }
+            }
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(start = AgentFlowSpacing.s4u),
+            thickness = AgentFlowBorder.hairline,
+            color = tokens.line,
+        )
     }
 }

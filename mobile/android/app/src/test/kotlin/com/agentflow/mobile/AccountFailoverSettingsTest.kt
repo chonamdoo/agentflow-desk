@@ -223,7 +223,7 @@ class AccountFailoverSettingsTest {
             }
         }
 
-        composeRule.onNodeWithText("Studio Mac · 조회 전용").assertIsDisplayed()
+        composeRule.onNodeWithText("Studio Mac · 계정 전환은 데스크톱에서").assertIsDisplayed()
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
         composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
     }

@@ -1086,7 +1086,17 @@ fun AgentFlowAppShell(
                 entry<AppDestination.Search> {
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
-                            TranscriptSearchScreen(activeHost, snapshot.projects, workspace, ::pop, openSession) { id, name, item ->
+                            TranscriptSearchScreen(
+                                host = activeHost,
+                                projects = snapshot.projects,
+                                workspace = workspace,
+                                onBack = ::pop,
+                                onSession = openSession,
+                                projectlessSessions = snapshot.projectlessSessions,
+                                notifications = snapshot.notifications,
+                                approvals = snapshot.approvals,
+                                lastReadEpochMs = lastRead,
+                            ) { id, name, item ->
                                 push(AppDestination.ProjectSession(id, name, item))
                             }
                         }
@@ -1155,6 +1165,7 @@ fun AgentFlowAppShell(
                                 statusPill = null,
                                 initiallyRecent = initial == ProjectDrawer.RECENT,
                                 projects = workspaceDisplaySnapshot.projects,
+                                projectlessSessions = workspaceDisplaySnapshot.projectlessSessions,
                                 onSearch = { dismiss(); push(AppDestination.Search) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },

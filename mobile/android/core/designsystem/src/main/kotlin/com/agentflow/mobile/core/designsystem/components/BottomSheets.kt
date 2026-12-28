@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,6 +65,7 @@ fun AgentFlowModalBottomSheet(
         sheetGesturesEnabled = sheetGesturesEnabled,
         dragHandle = dragHandle,
         containerColor = containerColor,
+        contentWindowInsets = { WindowInsets(0) },
         shape = RoundedCornerShape(
             topStart = AgentFlowRadius.sheetTop,
             topEnd = AgentFlowRadius.sheetTop,

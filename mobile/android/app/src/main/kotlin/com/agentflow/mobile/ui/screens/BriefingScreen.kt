@@ -734,6 +734,7 @@ fun BriefingScreen(
     if (showQuickMenu) {
         MobileQuickMenuSheet(
             statusPill = topStatusPill,
+            projectlessSessions = home.snapshot?.projectlessSessions.orEmpty(),
             projects = projects,
             onSearch = { showQuickMenu = false; onOpenSearch() },
             onSession = { project, session ->
@@ -955,7 +956,7 @@ private fun FloatingConnectionStatusPill(
                         Modifier
                             .align(Alignment.BottomEnd)
                             .size(AgentFlowStartMetrics.statusDot)
-                            .background(toneColor, CircleShape)
+                            .background(tokens.ok, CircleShape)
                             .border(AgentFlowStartMetrics.statusBorder, tokens.s2, CircleShape),
                     )
                 }
@@ -1989,10 +1990,26 @@ private fun CompactSectionLink(
 
 private const val RECENT_DRAWER_LIMIT = 5
 
-internal fun recentDrawerSessions(projects: List<RegisteredProject>) =
-    projects.flatMap { project ->
-        project.sessions.filter { !it.isArchived && it.projectId == project.projectId }.map { project to it }
-    }.sortedByDescending { it.second.updatedAtEpochMs }.take(RECENT_DRAWER_LIMIT)
+internal fun recentDrawerSessions(
+    projects: List<RegisteredProject>,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
+): List<Pair<RegisteredProject, ProjectSessionSummary>> {
+    val fromProjects = projects.flatMap { project ->
+        project.sessions
+            .filter { !it.isArchived && (it.projectId == project.projectId || it.projectId.isBlank()) }
+            .map { project to it }
+    }
+    val seenIds = fromProjects.mapTo(mutableSetOf()) { it.second.sessionId }
+    val fromProjectless = projectlessSessions
+        .filter { !it.isArchived && it.sessionId !in seenIds }
+        .map { session ->
+            val label = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
+            RegisteredProject(projectId = "", name = label) to session
+        }
+    return (fromProjects + fromProjectless)
+        .sortedByDescending { it.second.updatedAtEpochMs }
+        .take(RECENT_DRAWER_LIMIT)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -2000,6 +2017,7 @@ internal fun MobileQuickMenuSheet(
     statusPill: HomeStatusPill?,
     initiallyRecent: Boolean = false,
     projects: List<RegisteredProject>,
+    projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     onOpenApprovals: () -> Unit,
     onSearch: () -> Unit,
     onSession: (RegisteredProject, ProjectSessionSummary) -> Unit,
@@ -2058,7 +2076,9 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects) { recentDrawerSessions(projects) }
+            val sessions = remember(projects, projectlessSessions) {
+                recentDrawerSessions(projects, projectlessSessions)
+            }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
                     SectionLabel("최근 대화 없음")

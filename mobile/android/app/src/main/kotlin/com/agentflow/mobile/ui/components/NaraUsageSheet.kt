@@ -6,8 +6,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -828,13 +830,14 @@ internal fun NaraUsageSheet(
         null
     }
 
+    val maxContentHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
     NaraSheet(
         title = "사용량",
         onDismiss = {
             filtersExpanded = false
             onDismiss()
         },
-        modifier = modifier.fillMaxHeight(0.88f).testTag("nara-usage-sheet"),
+        modifier = modifier.testTag("nara-usage-sheet"),
         sheetId = NARA_USAGE_SHEET_ID,
         containerColor = tokens.bg,
         headerActions = {
@@ -883,8 +886,9 @@ internal fun NaraUsageSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
+                .heightIn(max = maxContentHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = AgentFlowSpacing.s3u),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         ) {
             if (isOffline) {
@@ -1116,6 +1120,7 @@ internal fun NaraUsageSheet(
                     modifier = Modifier.testTag("nara-usage-settings-row"),
                 )
             }
+            Spacer(modifier = Modifier.height(AgentFlowSpacing.s2u))
         }
     }
 }
