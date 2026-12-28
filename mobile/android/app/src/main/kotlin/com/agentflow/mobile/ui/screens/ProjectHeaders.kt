@@ -5,6 +5,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
@@ -29,15 +31,28 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 
 internal enum class ProjectDrawer { MENU, RECENT }
 
 @Composable
-internal fun ProjectListHeader(onOpenDrawer: (ProjectDrawer) -> Unit) {
+internal fun ProjectListHeader(
+    onOpenDrawer: (ProjectDrawer) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val config = LocalConfiguration.current
+    val minHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
-        modifier = Modifier
+        modifier = modifier
+            .testTag("agentflow-top-bar")
             .fillMaxWidth()
-            .padding(start = AgentFlowSpacing.s2u),
+            .heightIn(min = minHeight)
+            .padding(
+                start = AgentFlowSpacing.s3u,
+                top = AgentFlowSpacing.s1u,
+                end = AgentFlowSpacing.s1u,
+                bottom = AgentFlowSpacing.s1u,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FloatingDrawerButton(

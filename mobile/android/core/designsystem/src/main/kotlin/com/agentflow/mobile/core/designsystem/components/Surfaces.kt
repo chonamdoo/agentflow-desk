@@ -587,7 +587,7 @@ fun HeaderActionButton(
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val horizontalPadding = if (label != null) AgentFlowSpacing.s3_5u else AgentFlowLegacySpacing.dp13
+    val iconOnly = label == null
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -602,7 +602,13 @@ fun HeaderActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = AgentFlowSpacing.s8u)
+            .then(
+                if (iconOnly) {
+                    Modifier.size(AgentFlowSpacing.s8u)
+                } else {
+                    Modifier.heightIn(min = AgentFlowSpacing.s8u)
+                },
+            )
             .clip(pillShape)
             .background(container, pillShape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
@@ -612,9 +618,9 @@ fun HeaderActionButton(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .padding(horizontal = horizontalPadding),
+            .padding(horizontal = if (iconOnly) AgentFlowSpacing.zero else AgentFlowSpacing.s3_5u),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.CenterHorizontally),
     ) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(18.dp))
         if (label != null) {

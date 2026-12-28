@@ -71,7 +71,7 @@ fun NaraNote(
             .clip(shape)
             .background(tokens.s1, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(AgentFlowSpacing.s3u)
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
     }
     Row(
         modifier = modifier

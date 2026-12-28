@@ -74,6 +74,7 @@ import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.ConversationFilter
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
@@ -94,6 +95,7 @@ import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import kotlin.math.abs
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -814,6 +816,55 @@ class NaraProjectsAndBotsTest {
         savePng("empty-project-sheet-conflict-light-320.png")
         compose.runOnIdle { darkTheme = true }
         savePng("empty-project-sheet-conflict-dark-320.png")
+    }
+
+    @Test
+    fun projectListTopBarMatchesSharedTabHeightAndStartsAtTop() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "2026-12-10T00:00:00Z",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("p1", "정산 앱", sessions = persistentListOf())),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = false,
+                    selected = null,
+                    onSelectProject = {},
+                    online = true,
+                    scope = host.scope,
+                    workspace = workspace,
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    lastReadEpochMs = 0L,
+                )
+            }
+        }
+        compose.waitForIdle()
+        val config = RuntimeEnvironment.getApplication().resources.configuration
+        val expectedHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp).value
+        val topBar = compose.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
+        assertTrue(abs(topBar.top.value) <= 0.5f)
+        assertTrue(abs((topBar.bottom - topBar.top).value - expectedHeight) <= 0.5f)
     }
 
     private class StubWorkspace(private val visionText: String = "") : Workspace {

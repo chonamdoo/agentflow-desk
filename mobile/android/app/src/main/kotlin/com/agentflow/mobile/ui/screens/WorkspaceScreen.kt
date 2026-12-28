@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -316,17 +317,22 @@ internal fun WorkspaceScreen(
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             if (splitProjects || selected == null) {
-                ScreenList(
-                    if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f),
-                    spacing = Dp.Hairline,
+                Column(
+                    modifier = (if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f))
+                        .fillMaxHeight(),
                 ) {
-                    item {
-                        if (start == ProjectStart.LIST) {
-                            ProjectListHeader(onOpenDrawer)
-                        } else {
-                            BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
-                        }
-                        connectionLine()
+                    if (start == ProjectStart.LIST) {
+                        ProjectListHeader(onOpenDrawer)
+                    }
+                    ScreenList(
+                        Modifier.weight(1f),
+                        spacing = Dp.Hairline,
+                    ) {
+                        item {
+                            if (start != ProjectStart.LIST) {
+                                BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
+                            }
+                            connectionLine()
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         NaraConversationFilterCapsules(
                             selectedFilter = conversationFilter,
@@ -460,6 +466,7 @@ internal fun WorkspaceScreen(
                                 }
                             },
                         )
+                    }
                     }
                 }
             }
