@@ -23,7 +23,7 @@ use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
 use crate::cli_output::{
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
     classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
-    inactivity_timeout_duration,
+    extract_claude_or_agy_tool_events, inactivity_timeout_duration,
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
@@ -2032,6 +2032,54 @@ pub fn parse_single_json_payload(stdout: &str) -> Option<Value> {
         }
     }
     None
+}
+
+pub fn parse_captured_json_output(
+    stdout: &str,
+    truncated: bool,
+    streamed_files: Option<bool>,
+) -> ParsedCliOutput {
+    let trimmed = stdout.trim();
+    let mut evidence = streamed_files.is_none().then(FileEvidence::default);
+    let values = parse_json_values_fwd(stdout);
+    let mut tool_events = Vec::new();
+    for val in &values {
+        if let Some(e) = &mut evidence {
+            e.cli_message(val);
+        }
+        extract_claude_or_agy_tool_events(val, &mut tool_events, 0);
+    }
+    let fallback_text = if streamed_files
+        .unwrap_or_else(|| evidence.as_ref().is_some_and(FileEvidence::has_records))
+        || (truncated && trimmed.starts_with(['{', '[']))
+    {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    };
+    if let Some(val) = parse_single_json_payload(stdout)
+        .or_else(|| values.iter().rev().find(|v| v.is_object()).cloned())
+    {
+        let resume_token = non_empty_trimmed(val.get("conversation_id"))
+            .or_else(|| non_empty_trimmed(val.get("session_id")));
+        let text = val
+            .get("result")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .or_else(|| non_empty_trimmed(val.get("response")))
+            .or_else(|| non_empty_trimmed(val.get("text")))
+            .unwrap_or(fallback_text);
+        return ParsedCliOutput {
+            text,
+            resume_token,
+            tool_events,
+        };
+    }
+    ParsedCliOutput {
+        text: fallback_text,
+        resume_token: None,
+        tool_events,
+    }
 }
 
 pub(crate) fn extract_codex_item_text(item: &Value) -> Option<String> {
