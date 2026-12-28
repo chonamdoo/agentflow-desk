@@ -926,6 +926,7 @@ impl AfStartModalState {
                 self.flow_reselection_needed = false;
             } else {
                 self.flow_reselection_needed = true;
+                self.clear_composition_detail();
             }
         } else if !keep_current {
             self.flow_reselection_needed = false;
@@ -4636,12 +4637,23 @@ mod tests {
             .title_composer
             .replace_text_in_range(None, "커스텀 보고서 테스트");
 
+        state.selected_detail = Some(desk_protocol::AfCompositionDetailResponse {
+            project: "proj-1".to_string(),
+            kit: AfCompositionKitStatus::default(),
+            has_live_runs: false,
+            active_run_count: 0,
+            pinned_composition: None,
+            item: make_custom("custom-report", "report"),
+        });
+        state.detail_loading = true;
+
         state.apply_compositions(make_list(AfCompositionKitStatus::default()));
         assert!(state.customs.is_empty());
         assert_eq!(state.hidden_custom_count, 2);
         assert_eq!(state.hidden_custom_report_count, 1);
         assert_eq!(state.selected_selector, "custom-report");
         assert!(state.flow_reselection_needed);
+        assert!(!state.detail_loading && state.selected_detail.is_none());
         assert!(state.build_request().is_err());
 
         state.apply_compositions(make_list(AfCompositionKitStatus {

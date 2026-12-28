@@ -532,6 +532,37 @@ fn seed_project_and_verify_server_refusal(
             cleared_list.kit.supports_custom_report_workflows,
             cleared_list.kit.capabilities.iter().any(|c| c == "afdesk/12")
         );
+        let mut delegate_state = crate::bot_delegate_af::DelegateAfState::default();
+        delegate_state.sync_projects(
+            vec![crate::bot_delegate_af::DelegateAfProjectOption {
+                id: "proj-nav-1".to_string(),
+                name: "Nav".to_string(),
+            }],
+            None,
+            false,
+        );
+        let (_, req_gen) = delegate_state.begin_compositions_load("proj-nav-1");
+        assert!(delegate_state.apply_compositions_result(
+            0,
+            req_gen,
+            "proj-nav-1",
+            Ok(cleared_list.clone()),
+        ));
+        let expected_customs = cleared_list
+            .customs
+            .iter()
+            .filter(|item| {
+                item.valid
+                    && cleared_list.kit.supports_custom_workflows
+                    && (item.disposition != Some(desk_protocol::AfCompositionDisposition::Report)
+                        || cleared_list.kit.supports_custom_report_workflows)
+            })
+            .count();
+        let expected_builtins = cleared_list.builtins.iter().filter(|item| item.valid).count();
+        assert_eq!(
+            delegate_state.compositions.len(),
+            expected_builtins + expected_customs
+        );
         client
     })
 }

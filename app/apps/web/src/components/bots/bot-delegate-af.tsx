@@ -158,9 +158,21 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
     enabled: Boolean(projectId),
     retry: false,
   });
-  const choices = compositions.data
-    ? [...compositions.data.builtins, ...compositions.data.customs].filter((item) => item.valid)
+  const supportsCustomReportWorkflows =
+    compositions.data?.kit.supportsCustomReportWorkflows === true;
+  const supportedCustoms = compositions.data?.kit.supportsCustomWorkflows
+    ? compositions.data.customs.filter(
+        (item) => item.disposition !== "report" || supportsCustomReportWorkflows,
+      )
     : [];
+  const choices = compositions.data
+    ? [...compositions.data.builtins, ...supportedCustoms].filter((item) => item.valid)
+    : [];
+  const effectiveComposition =
+    composition &&
+    choices.some((item) => item.selector === composition && item.selectable !== false)
+      ? composition
+      : "";
   const delegated = result?.kind === "delegated";
   const canSubmit =
     !pending &&
@@ -186,13 +198,13 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
         ? {
             task: task.trim(),
             projectId,
-            composition: composition || undefined,
+            composition: effectiveComposition || undefined,
             conversationId: target.conversationId,
           }
         : {
             task: task.trim(),
             projectId,
-            composition: composition || undefined,
+            composition: effectiveComposition || undefined,
             botId: selectedBotId,
           };
     setResult(await submitAfDelegation(target, body));
@@ -291,7 +303,7 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
           <select
             data-testid="bot-delegate-af-composition"
             className={FIELD_CLASS}
-            value={composition}
+            value={effectiveComposition}
             disabled={pending || delegated || roomTainted}
             onChange={(event) => setComposition(event.target.value)}
           >
