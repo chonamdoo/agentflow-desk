@@ -1131,6 +1131,38 @@ fun AgentFlowAppShell(
                             sessionParityViewModel.refreshGlobalToolApprovals(null)
                         }
                     }
+                    var approvalsDrawerOpen by remember { mutableStateOf(false) }
+                    if (approvalsDrawerOpen) {
+                        MobileQuickMenuSheet(
+                            statusPill = null,
+                            initiallyRecent = true,
+                            projects = snapshot?.projects.orEmpty(),
+                            projectlessSessions = snapshot?.projectlessSessions.orEmpty(),
+                            onSearch = { approvalsDrawerOpen = false; push(AppDestination.Search()) },
+                            onSession = { project, session -> approvalsDrawerOpen = false; openSession(session.sessionId, project.name) },
+                            onOpenApprovals = { approvalsDrawerOpen = false },
+                            onOpenBots = { approvalsDrawerOpen = false; push(AppDestination.Bots) },
+                            onSelect = { id ->
+                                approvalsDrawerOpen = false
+                                briefingViewModel.selectProjectTarget(id)
+                                selectTab(TopLevelTab.HOME)
+                            },
+                            disabled = briefingState.isSending,
+                            unreadCount = unread,
+                            pendingQaCount = qaState.pendingApprovalCount,
+                            estopActive = snapshot?.estop?.active == true,
+                            onDismiss = { approvalsDrawerOpen = false },
+                            onOpenProjects = { approvalsDrawerOpen = false; selectTab(TopLevelTab.PROJECTS) },
+                            onOpenQaList = { approvalsDrawerOpen = false; qaViewModel.loadRequests(); push(AppDestination.QaList) },
+                            onOpenNotifications = { approvalsDrawerOpen = false; push(AppDestination.Notifications) },
+                            onOpenHalt = { approvalsDrawerOpen = false; push(AppDestination.GlobalHalt) },
+                            onOpenSettings = { approvalsDrawerOpen = false; push(AppDestination.Settings()) },
+                            onOpenPairing = { approvalsDrawerOpen = false; push(AppDestination.Pairing) },
+                            onToggleSessionPin = toggleSessionPin,
+                            pinEnabled = pinAllowed,
+                            pendingConfirmCount = pendingConfirmCount,
+                        )
+                    }
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -1140,6 +1172,7 @@ fun AgentFlowAppShell(
                         onOpenSettings = { push(AppDestination.Settings()) },
                         onOpenNotifications = { push(AppDestination.Notifications) },
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
+                        onOpenDrawer = { approvalsDrawerOpen = true },
                         onOpenCard = { card ->
                             when {
                                 card.approvalId != null -> push(AppDestination.Approval(card.approvalId!!))

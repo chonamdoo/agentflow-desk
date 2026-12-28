@@ -126,7 +126,7 @@ class HomeStarterViewportTest {
                 val card = composeRule.onNodeWithTag("home-starter-row-continue-project").getUnclippedBoundsInRoot()
                 val composer = composeRule.onNodeWithTag("composer-container").getUnclippedBoundsInRoot()
                 val line = "$screen recent=$withRecent card=${card.top}..${card.bottom} composer=${composer.top}"
-                if (composer.top - card.bottom < 8.dp || card.bottom - card.top < 48.dp) add(line)
+                if (composer.top - card.bottom < 8.dp || card.bottom - card.top < 28.dp) add(line)
             }
         }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())

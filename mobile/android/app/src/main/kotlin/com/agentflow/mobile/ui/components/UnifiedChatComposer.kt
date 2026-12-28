@@ -553,7 +553,7 @@ internal fun UnifiedChatComposer(
                 val toolbarGap = when {
                     voiceMode -> AgentFlowSpacing.s1u
                     isTightWidth -> AgentFlowSpacing.s0_5u
-                    else -> AgentFlowSpacing.s2u
+                    else -> AgentFlowSpacing.zero
                 }
                 Box(
                     Modifier
@@ -799,7 +799,7 @@ internal fun UnifiedChatComposer(
                             ComposerPrimaryActionMode.SENDING,
                             ComposerPrimaryActionMode.STOPPING,
                             ComposerPrimaryActionMode.SEND_DISABLED,
-                            -> tokens.fg4
+                            -> tokens.fg3
                         }
                         Box(
                             modifier = Modifier
@@ -810,7 +810,6 @@ internal fun UnifiedChatComposer(
                                     scaleY = actionScale
                                 }
                                 .clip(CircleShape)
-                                .background(actionBg, CircleShape)
                                 .then(
                                     if (actionFocused) {
                                         Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
@@ -851,33 +850,41 @@ internal fun UnifiedChatComposer(
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            when (primaryAction) {
-                                ComposerPrimaryActionMode.SENDING,
-                                ComposerPrimaryActionMode.STOPPING,
-                                -> {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(AgentFlowSpacing.s4u),
-                                        strokeWidth = AgentFlowBorder.thick,
-                                        color = actionFg,
-                                    )
-                                }
-                                ComposerPrimaryActionMode.STOP -> {
-                                    Icon(
-                                        imageVector = DsIcons.Stop,
-                                        contentDescription = "멈추기",
-                                        tint = actionFg,
-                                        modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
-                                    )
-                                }
-                                ComposerPrimaryActionMode.SEND_ENABLED,
-                                ComposerPrimaryActionMode.SEND_DISABLED,
-                                -> {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ArrowUpward,
-                                        contentDescription = if (primaryAction == ComposerPrimaryActionMode.SEND_ENABLED) "보내기" else null,
-                                        tint = actionFg,
-                                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                                    )
+                            Box(
+                                modifier = Modifier
+                                    .size(AgentFlowComponentSize.composerButton)
+                                    .clip(CircleShape)
+                                    .background(actionBg, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                when (primaryAction) {
+                                    ComposerPrimaryActionMode.SENDING,
+                                    ComposerPrimaryActionMode.STOPPING,
+                                    -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(AgentFlowSpacing.s4u),
+                                            strokeWidth = AgentFlowBorder.thick,
+                                            color = actionFg,
+                                        )
+                                    }
+                                    ComposerPrimaryActionMode.STOP -> {
+                                        Icon(
+                                            imageVector = DsIcons.Stop,
+                                            contentDescription = "멈추기",
+                                            tint = actionFg,
+                                            modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
+                                        )
+                                    }
+                                    ComposerPrimaryActionMode.SEND_ENABLED,
+                                    ComposerPrimaryActionMode.SEND_DISABLED,
+                                    -> {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ArrowUpward,
+                                            contentDescription = if (primaryAction == ComposerPrimaryActionMode.SEND_ENABLED) "보내기" else null,
+                                            tint = actionFg,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -932,7 +939,7 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
             imageVector = DsIcons.Plus,
             contentDescription = "입력 도구",
             tint = tokens.fg2,
-            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
         )
     }
 }

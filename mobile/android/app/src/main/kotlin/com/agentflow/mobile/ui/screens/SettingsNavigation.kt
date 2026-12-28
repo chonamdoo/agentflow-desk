@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -51,6 +52,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.MaterialTheme
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -68,6 +71,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.naraFocusBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
@@ -83,21 +87,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
-internal enum class SettingsArea(val label: String) { PERSONAL("개인 설정"), WORKSPACE("작업 공간"), SYSTEM("시스템") }
+internal enum class SettingsArea(val label: String) { PERSONAL("나"), WORKSPACE("일하기"), CONNECT("연결"), SYSTEM("이 서버") }
 
 internal enum class SettingsPage(val area: SettingsArea, val title: String, val detail: String) {
-    GENERAL(SettingsArea.PERSONAL, "일반", "화면 테마, 표시 언어와 후속 제안"),
-    ALERTS(SettingsArea.PERSONAL, "알림 · 음성", "승인 알림, 음성 읽기와 조용한 시간"),
+    GENERAL(SettingsArea.PERSONAL, "화면과 언어", "화면 테마, 표시 언어와 후속 제안"),
+    ALERTS(SettingsArea.PERSONAL, "알림 · 말하기", "승인 알림, 음성 읽기와 조용한 시간"),
     KEYS(SettingsArea.PERSONAL, "단축키", "외부 키보드로 화면 이동"),
     MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델"),
-    ACCESS(SettingsArea.WORKSPACE, "권한 · 프로젝트", "권한 범위, 확인 기준과 프로젝트 환경"),
+    ACCESS(SettingsArea.WORKSPACE, "권한과 안전", "권한 범위, 확인 기준과 프로젝트 환경"),
     BOTS(SettingsArea.WORKSPACE, "봇 관리", "봇 프로필, 색상, 스킬과 자동화"),
-    CHANNELS(SettingsArea.WORKSPACE, "연결 · 채널", "외부 채널과 소셜 계정 상태"),
-    FLOW(SettingsArea.WORKSPACE, "작업 흐름 · 에이전트", "작업과 PR, 예약 작업, 운영 점검"),
+    FLOW(SettingsArea.WORKSPACE, "작업", "작업과 PR, 예약 작업, 운영 점검"),
     REVIEW(SettingsArea.WORKSPACE, "코드 리뷰", "병렬 리뷰, 계정별 리뷰어와 최대 라운드"),
     APPROVED_MEMORY(SettingsArea.WORKSPACE, "승인한 기억", "새 대화에서 재사용할 승인 기억 확인과 철회"),
     COST(SettingsArea.WORKSPACE, "사용량 · 예산", "비용, 구독 한도와 예산 알림"),
-    DEVICES(SettingsArea.SYSTEM, "기기 · 업데이트", "기기 연결, 지문 인증과 문제 해결 정보"),
+    CHANNELS(SettingsArea.CONNECT, "서비스 연결", "외부 채널과 소셜 계정 상태"),
+    DEVICES(SettingsArea.CONNECT, "기기", "기기 연결, 지문 인증과 문제 해결 정보"),
     INCIDENTS(SettingsArea.SYSTEM, "안전 · 장애 이력", "장애 기록과 대응"),
     ABOUT(SettingsArea.SYSTEM, "앱 정보", "앱과 서버 버전"),
 }
@@ -164,9 +168,11 @@ internal fun SettingsIndex(
     onClose: () -> Unit,
     open: (SettingsPage) -> Unit,
     modifier: Modifier = Modifier,
+    summaries: Map<SettingsPage, String> = emptyMap(),
 ) {
     val tokens = AgentFlowTokens.colors
     val focusManager = LocalFocusManager.current
+    var searchFocused by remember { mutableStateOf(false) }
     val groups = remember(query) {
         SettingsPage.entries.filter { page ->
             listOf(page.title, page.detail, page.area.label).any { it.contains(query.trim(), ignoreCase = true) }
@@ -176,18 +182,18 @@ internal fun SettingsIndex(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
-                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                .heightIn(min = NaraTouchMetrics.touchTarget)
+                .padding(start = AgentFlowSpacing.s2u, end = AgentFlowSpacing.s4u),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             IconButton(
                 onClick = onClose,
-                modifier = Modifier.size(AgentFlowComponentSize.controlMd),
+                modifier = Modifier.size(NaraTouchMetrics.touchTarget),
             ) {
                 Icon(
-                    imageVector = DsIcons.Close,
-                    contentDescription = "설정 닫기",
+                    imageVector = DsIcons.Back,
+                    contentDescription = "뒤로",
                     tint = tokens.fg,
                     modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                 )
@@ -196,9 +202,9 @@ internal fun SettingsIndex(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                    .heightIn(min = 44.dp)
                     .clip(pillShape)
-                    .background(tokens.s2, pillShape)
+                    .background(if (searchFocused) tokens.s2 else tokens.s1, pillShape)
                     .padding(horizontal = AgentFlowSpacing.s3u),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -228,6 +234,7 @@ internal fun SettingsIndex(
                         keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .onFocusChanged { searchFocused = it.isFocused }
                             .semantics { contentDescription = "설정 검색" },
                     )
                 }
@@ -252,66 +259,36 @@ internal fun SettingsIndex(
         ScreenList(modifier = Modifier.weight(1f), spacing = Dp.Hairline) {
             if (groups.isEmpty()) item { NaraRow(title = "검색 결과가 없습니다", state = NaraLoadState.EMPTY) }
             groups.forEach { (area, pages) ->
-                item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s2u)) }
+                item(key = area.name) {
+                    Text(
+                        text = area.label,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = AgentFlowTypeScale.uiSize,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        color = tokens.fg3,
+                        modifier = Modifier.padding(
+                            start = AgentFlowSpacing.s2u,
+                            top = AgentFlowSpacing.s4u,
+                            bottom = AgentFlowSpacing.s1u,
+                        ),
+                    )
+                }
                 pages.forEach { page ->
                     item(key = page.name) {
-                        if (page == SettingsPage.MODELS) {
-                            val shape = RoundedCornerShape(AgentFlowRadius.md)
-                            val interactionSource = remember { MutableInteractionSource() }
-                            val focused by interactionSource.collectIsFocusedAsState()
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
-                                    .clip(shape)
-                                    .naraFocusBorder(focused, shape)
-                                    .clickable(
-                                        interactionSource = interactionSource,
-                                        indication = null,
-                                        role = Role.Button,
-                                        onClick = { open(page) },
-                                    )
-                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                            ) {
+                        NaraRow(
+                            title = page.title,
+                            subtitle = summaries[page]?.takeIf { it.isNotBlank() },
+                            leading = {
                                 Icon(
                                     imageVector = page.icon,
                                     contentDescription = null,
                                     tint = tokens.fg3,
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                    modifier = Modifier.size(20.dp),
                                 )
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
-                                ) {
-                                    Text(
-                                        text = page.title,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                        color = tokens.fg2,
-                                    )
-                                    Text(
-                                        text = page.detail,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = tokens.fg3,
-                                    )
-                                }
-                            }
-                        } else {
-                            NaraRow(
-                                title = page.title,
-                                subtitle = page.detail,
-                                leading = {
-                                    Icon(
-                                        imageVector = page.icon,
-                                        contentDescription = null,
-                                        tint = tokens.fg3,
-                                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                                    )
-                                },
-                                onClick = { open(page) },
-                            )
-                        }
+                            },
+                            onClick = { open(page) },
+                        )
                     }
                 }
             }

@@ -272,47 +272,30 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithTag("project-drawer-button").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(listOf(ProjectDrawer.MENU), drawers) }
         compose.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
-        compose.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
-        compose.onNodeWithText("필터 및 작업").performClick()
-        compose.onNodeWithText("전체 대화 검색").assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals(1, searchClicks) }
-        compose.onNodeWithText("필터 및 작업").performClick()
-        compose.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
-        compose.onNodeWithTag("project-filter-all").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-running").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-waiting").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-unread").assertIsDisplayed()
-        compose.onNodeWithText("확인 필요 7").assertIsDisplayed()
+        compose.onNodeWithContentDescription("프로젝트 검색").assertIsDisplayed()
+        compose.onNodeWithTag("project-header-add-button").assertIsDisplayed()
+        compose.onNodeWithText("확인 필요").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you-toggle").assertIsDisplayed()
         compose.onNodeWithText("2개 더 보기").performClick()
         compose.onNodeWithText("접기").assertIsDisplayed()
         compose.onNodeWithTag("priority-need-need-7").performClick()
         compose.runOnIdle { assertEquals(listOf("need-7" to "정산 앱"), opened) }
 
-        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasSetTextAction())
-        compose.onNode(hasSetTextAction()).performImeAction()
+        compose.onNodeWithTag("project-header-search-input").performImeAction()
         compose.runOnIdle {
-            assertEquals(1, searchClicks)
             assertTrue(searchQueries.isEmpty())
         }
-        compose.onNode(hasSetTextAction()).performTextInput("승인 대화 3")
+        compose.onNodeWithTag("project-header-search-input").performTextInput("승인 대화 3")
         compose.onNodeWithText("전체 대화에서 '승인 대화 3' 찾기").assertIsDisplayed().performClick()
         compose.runOnIdle {
-            assertEquals(1, searchClicks)
             assertEquals(listOf("승인 대화 3"), searchQueries)
         }
-        compose.onNode(hasSetTextAction()).performImeAction()
+        compose.onNodeWithTag("project-header-search-input").performImeAction()
         compose.runOnIdle {
             assertEquals(listOf("승인 대화 3", "승인 대화 3"), searchQueries)
         }
-        compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
+        compose.onNodeWithText("확인 필요").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you-toggle").assertDoesNotExist()
-
-        compose.onNodeWithTag("project-filter-running").performClick()
-        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("맞는 대화가 없어요."))
-        compose.onNodeWithText("맞는 대화가 없어요.").assertIsDisplayed()
-        compose.onNodeWithText("전체 보기").performClick()
-        compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
 
         compose.onNodeWithTag("project-p1").performClick()
         compose.onNodeWithContentDescription("프로젝트 목록").assertIsDisplayed()
@@ -663,8 +646,7 @@ class NaraProjectsAndBotsTest {
             }
         }
 
-        compose.onNodeWithText("필터 및 작업").performClick()
-        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithTag("project-header-add-button").performClick()
         compose.waitForIdle()
         assertEquals(true, visibilityEvents.lastOrNull())
 
@@ -741,8 +723,7 @@ class NaraProjectsAndBotsTest {
             }
         }
 
-        compose.onNodeWithText("필터 및 작업").performClick()
-        compose.onNodeWithText("프로젝트 추가").performClick()
+        compose.onNodeWithTag("project-header-add-button").performClick()
         compose.onNodeWithTag("local-project-path-input")
             .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("/tmp/existing")) }
         compose.onNodeWithTag("local-project-submit").assertIsEnabled()
@@ -886,12 +867,11 @@ class NaraProjectsAndBotsTest {
             }
         }
         compose.waitForIdle()
-        val config = RuntimeEnvironment.getApplication().resources.configuration
-        val expectedHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp).value
         val topBar = compose.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
-        compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
+        compose.onNodeWithTag("project-header-search-input").assertIsDisplayed()
+        compose.onNodeWithTag("project-header-add-button").assertIsDisplayed()
         assertTrue(abs(topBar.top.value) <= 0.5f)
-        assertTrue(abs((topBar.bottom - topBar.top).value - expectedHeight) <= 0.5f)
+        assertTrue(abs((topBar.bottom - topBar.top).value - 48f) <= 0.5f)
     }
 
     @Test

@@ -227,9 +227,18 @@ internal fun buildUsageProviderGroups(
                 if (remaining != null && tick != null) {
                     hasAnyPaceTick = true
                 }
+                val rawLabel = row.rawLabel.ifBlank { row.label }
+                val localizedWindowLabel = when {
+                    rawLabel.equals("Weekly", ignoreCase = true) -> "이번 주"
+                    rawLabel.equals("Daily", ignoreCase = true) -> "오늘"
+                    rawLabel.equals("Monthly", ignoreCase = true) -> "이번 달"
+                    rawLabel.equals("Hourly", ignoreCase = true) -> "1시간"
+                    rawLabel.equals("Session", ignoreCase = true) -> "현재 세션"
+                    else -> rawLabel
+                }
                 NaraUsageLimitWindow(
                     id = row.key.ifBlank { "$providerId:${seeded.accountId}:${row.rawLabel}" },
-                    label = row.rawLabel.ifBlank { row.label },
+                    label = localizedWindowLabel,
                     remainingPercent = remaining,
                     resetsAtEpochMs = row.resetsAtEpochMs,
                     windowMinutes = row.windowMinutes,
@@ -865,7 +874,6 @@ internal fun NaraUsageSheet(
         if (controller != null) controller.closeSheet(NARA_USAGE_SHEET_ID) else currentOnDismiss()
     }
 
-    val maxContentHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp
     AgentFlowModalBottomSheet(
         onDismissRequest = dismissAction,
         modifier = modifier.testTag("nara-usage-sheet"),
@@ -878,30 +886,25 @@ internal fun NaraUsageSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = NaraTouchMetrics.touchTarget),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                Text(
-                    text = "사용량",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = tokens.fg,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.padding(start = AgentFlowSpacing.s1u).semantics { heading() },
-                )
                 NaraPillSegmentedTabs(
                     options = NaraUsageTab.entries.map { it to it.label },
                     selectedOption = selectedTab,
                     onSelect = { selectedTab = it },
                     modifier = Modifier.weight(1f),
                     optionTagPrefix = "nara-usage-tab",
+                    outerPadding = AgentFlowSpacing.s1u,
+                    itemMinHeight = 44.dp,
+                    compactTypography = true,
                 )
                 NaraUsageFilterToggleButton(
                     expanded = filtersExpanded,
@@ -950,10 +953,10 @@ internal fun NaraUsageSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = maxContentHeight)
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState())
                     .padding(bottom = AgentFlowSpacing.s2u),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
             if (isOffline) {
                 NaraReconnectionNote(
@@ -1127,8 +1130,6 @@ internal fun NaraUsageSheet(
             if (staleBannerMessage != null) {
                 NaraUsageStaleBanner(message = staleBannerMessage)
             }
-
-            HorizontalDivider(color = tokens.line)
 
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 UsageFooterActionRow(

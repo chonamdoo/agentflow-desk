@@ -507,7 +507,6 @@ class ConversationPinAndParityAuditTest {
         compose.onNodeWithText("확인 필요").assertIsDisplayed()
         compose.onNodeWithText("Desk · 배포 승인").assertIsDisplayed()
         compose.onNodeWithTag("nara-pin-button").assertIsDisplayed()
-        compose.onNodeWithTag("session-overflow-button").assertIsDisplayed()
     }
 
     @Test

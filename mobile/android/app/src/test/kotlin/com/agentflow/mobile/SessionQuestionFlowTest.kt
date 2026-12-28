@@ -171,7 +171,8 @@ class SessionQuestionFlowTest {
     fun choosingAnOptionPostsItsIdOnceAndRefreshesTheSession() {
         reply(MockResponse().setBody(accepted).setBodyDelay(300, TimeUnit.MILLISECONDS))
         show()
-        composeRule.onNodeWithContentDescription("대화 정보").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("nara-part-head").assertExists()
+        composeRule.onNodeWithText("배포").assertIsDisplayed().performClick()
         composeRule.onNodeWithText("unseen-provider").assertIsDisplayed()
         composeRule.onAllNodesWithText("unseen-model-1").onFirst().assertIsDisplayed()
         composeRule.onNodeWithContentDescription("닫기").performClick()

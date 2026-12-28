@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -355,7 +356,19 @@ internal fun WorkspaceScreen(
                         .background(tokens.bg),
                 ) {
                     if (start == ProjectStart.LIST) {
-                        ProjectListHeader(onOpenDrawer)
+                        val trimmedHeaderQuery = query.trim()
+                        ProjectListHeader(
+                            onOpenDrawer = onOpenDrawer,
+                            query = query,
+                            onQueryChange = { query = it },
+                            onSearch = if (trimmedHeaderQuery.isNotEmpty()) {
+                                { onSearchWithQuery(trimmedHeaderQuery) }
+                            } else {
+                                null
+                            },
+                            onAdd = { show(ProjectForm.ADD) },
+                            addEnabled = writable && !busy,
+                        )
                     }
                     ScreenList(
                         Modifier.weight(1f),
@@ -366,70 +379,26 @@ internal fun WorkspaceScreen(
                                 BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
                             }
                             connectionLine()
-                        val trimmedQuery = query.trim()
-                        SearchInput(
-                            label = "프로젝트 · 대화 이름 검색",
-                            query = query,
-                            onChange = { query = it },
-                            onSearch = if (trimmedQuery.isNotEmpty()) {
-                                { onSearchWithQuery(trimmedQuery) }
-                            } else {
-                                null
-                            },
-                        )
-                        if (trimmedQuery.isNotEmpty()) {
-                            NaraRow(
-                                title = "전체 대화에서 '$trimmedQuery' 찾기",
-                                leading = {
-                                    Icon(
-                                        imageVector = DsIcons.Search,
-                                        contentDescription = null,
-                                        tint = tokens.fg2,
-                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                    )
-                                },
-                                onClick = { onSearchWithQuery(trimmedQuery) },
-                                modifier = Modifier.testTag("project-global-search-action"),
-                            )
-                        }
-                        NaraConversationFilterCapsules(
-                            selectedFilter = conversationFilter,
-                            counts = projection.counts,
-                            onSelect = { conversationFilter = it },
-                            modifier = Modifier.padding(top = AgentFlowSpacing.s2u),
-                        )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(
-                                onClick = { showTools = !showTools },
-                                modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
-                            ) {
-                                Text(
-                                    text = if (filter == ProjectListFilter.ALL) "필터 및 작업" else "필터 · ${filter.label}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = tokens.fg3,
+                            val trimmedQuery = query.trim()
+                            if (trimmedQuery.isNotEmpty()) {
+                                NaraRow(
+                                    title = "전체 대화에서 '$trimmedQuery' 찾기",
+                                    leading = {
+                                        Icon(
+                                            imageVector = DsIcons.Search,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = { onSearchWithQuery(trimmedQuery) },
+                                    modifier = Modifier.testTag("project-global-search-action"),
                                 )
                             }
                         }
-                        if (showTools) {
-                            WorkspaceChoices(ProjectListFilter.entries, filter, { it.label }, { filter = it })
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
-                                TextButton(onSearch) { Text("전체 대화 검색") }
-                                TextButton(onAllWork) { Text("전체 작업 · PR") }
-                                if (onOpenQaList != null) {
-                                    val qaLabel = if (pendingQaCount > 0) "모바일 QA $pendingQaCount" else "모바일 QA"
-                                    TextButton(
-                                        onClick = onOpenQaList,
-                                        modifier = Modifier.testTag("projects-tool-mobile-qa"),
-                                    ) {
-                                        Text(qaLabel)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (projection.pinnedSessions.isNotEmpty()) {
-                        val pinnedCount = projection.pinnedSessions.size
+                    val projectPinnedSessions = projection.pinnedSessions.filter { it.projectId.isNotBlank() }
+                    if (projectPinnedSessions.isNotEmpty()) {
+                        val pinnedCount = projectPinnedSessions.size
                         val collapsible = pinnedCount >= PINNED_COLLAPSE_THRESHOLD
                         val isFiltering = query.trim().isNotEmpty() || conversationFilter != ConversationFilter.ALL
                         val showPinnedItems = !collapsible || pinnedExpanded || isFiltering
@@ -443,7 +412,7 @@ internal fun WorkspaceScreen(
                             )
                         }
                         if (showPinnedItems) {
-                            items(projection.pinnedSessions, key = { "pin:${it.session.sessionId}" }) { entry ->
+                            items(projectPinnedSessions, key = { "pin:${it.session.sessionId}" }) { entry ->
                                 val subtitle = when {
                                     entry.needsYou -> listOfNotNull(entry.projectName, entry.requestTitle)
                                         .joinToString(" · ")
@@ -461,7 +430,7 @@ internal fun WorkspaceScreen(
                                     else -> NaraLoadState.READY
                                 }
                                 PinnedSessionListRow(
-                                    title = entry.session.title,
+                                    title = entry.session.displayTitle,
                                     subtitle = subtitle,
                                     pinned = true,
                                     pinEnabled = writable && !busy && isPinEligible(entry.session),
@@ -477,12 +446,13 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    if (projection.needsYou.isNotEmpty()) {
-                        val shown = if (expandNeedsYou) projection.needsYou else projection.needsYou.take(PRIORITY_GROUP_LIMIT)
-                        val hiddenCount = projection.needsYou.size - shown.size
+                    val projectNeedsYou = projection.needsYou.filter { it.project.projectId.isNotBlank() }
+                    if (projectNeedsYou.isNotEmpty()) {
+                        val shown = if (expandNeedsYou) projectNeedsYou else projectNeedsYou.take(PRIORITY_GROUP_LIMIT)
+                        val hiddenCount = projectNeedsYou.size - shown.size
                         item(key = "group-needs-you-header") {
                             SectionLabel(
-                                "확인 필요 ${projection.needsYou.size}",
+                                "확인 필요",
                                 Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
                                     .testTag("project-group-needs-you"),
                             )
@@ -490,12 +460,12 @@ internal fun WorkspaceScreen(
                         items(shown, key = { "need:${it.session.sessionId}" }) { item ->
                             val subtitle = listOfNotNull(item.project.name, item.requestTitle).joinToString(" · ")
                             PinnedSessionListRow(
-                                title = item.session.title,
+                                title = item.session.displayTitle,
                                 subtitle = subtitle,
                                 pinned = item.session.isPinned,
                                 pinEnabled = writable && !busy && isPinEligible(item.session),
                                 showPinButton = isPinEligible(item.session),
-                                trailing = "확인 필요",
+                                trailing = "1",
                                 trailingIsWaitingCount = true,
                                 state = NaraLoadState.WAITING,
                                 onOpen = { onSession(item.session.sessionId, item.project.name) },
@@ -504,7 +474,7 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("priority-need-${item.session.sessionId}"),
                             )
                         }
-                        if (projection.needsYou.size > PRIORITY_GROUP_LIMIT) {
+                        if (projectNeedsYou.size > PRIORITY_GROUP_LIMIT) {
                             item(key = "group-needs-you-more") {
                                 TextButton(
                                     onClick = { expandNeedsYou = !expandNeedsYou },
@@ -515,19 +485,20 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    if (projection.running.isNotEmpty()) {
-                        val shown = if (expandRunning) projection.running else projection.running.take(PRIORITY_GROUP_LIMIT)
-                        val hiddenCount = projection.running.size - shown.size
+                    val projectRunning = projection.running.filter { it.project.projectId.isNotBlank() }
+                    if (projectRunning.isNotEmpty()) {
+                        val shown = if (expandRunning) projectRunning else projectRunning.take(PRIORITY_GROUP_LIMIT)
+                        val hiddenCount = projectRunning.size - shown.size
                         item(key = "group-running-header") {
                             SectionLabel(
-                                "진행 중 ${projection.running.size}",
+                                "진행 중",
                                 Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
                                     .testTag("project-group-running"),
                             )
                         }
                         items(shown, key = { "run:${it.session.sessionId}" }) { item ->
                             PinnedSessionListRow(
-                                title = item.session.title,
+                                title = item.session.displayTitle,
                                 subtitle = item.project.name,
                                 pinned = item.session.isPinned,
                                 pinEnabled = writable && !busy && isPinEligible(item.session),
@@ -540,7 +511,7 @@ internal fun WorkspaceScreen(
                                 modifier = Modifier.testTag("priority-run-${item.session.sessionId}"),
                             )
                         }
-                        if (projection.running.size > PRIORITY_GROUP_LIMIT) {
+                        if (projectRunning.size > PRIORITY_GROUP_LIMIT) {
                             item(key = "group-running-more") {
                                 TextButton(
                                     onClick = { expandRunning = !expandRunning },
@@ -551,31 +522,10 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    if (projection.generalSessions.isNotEmpty()) {
-                        item(key = "group-general-header") {
-                            SectionLabel(
-                                "일반 대화 ${projection.generalSessions.size}",
-                                Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s1u)
-                                    .testTag("projects-general-section-header"),
-                            )
+                    if (projects.isNotEmpty()) {
+                        item {
+                            SectionLabel("최근", Modifier.padding(top = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s1u))
                         }
-                        items(projection.generalSessions, key = { "general:${it.sessionId}" }) { session ->
-                            val openLabel = if (session.role.equals("orchestrator", ignoreCase = true)) "총괄" else "일반"
-                            PinnedSessionListRow(
-                                title = session.title,
-                                subtitle = null,
-                                pinned = session.isPinned,
-                                pinEnabled = writable && !busy && isPinEligible(session),
-                                showPinButton = isPinEligible(session),
-                                onOpen = { onSession(session.sessionId, openLabel) },
-                                onTogglePin = { togglePin(session) },
-                                onOverflow = { overflowSession = session },
-                                modifier = Modifier.testTag("projects-general-row-${session.sessionId}"),
-                            )
-                        }
-                    }
-                    item {
-                        SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
                     }
                     if (conversationFilter != ConversationFilter.ALL && projection.matchedSessionCount == 0) {
                         item(key = "empty-filtered-conversations") {
@@ -588,14 +538,25 @@ internal fun WorkspaceScreen(
                         }
                     } else if (
                         projects.isEmpty() &&
-                        projection.pinnedSessions.isEmpty() &&
-                        projection.needsYou.isEmpty() &&
-                        projection.running.isEmpty() &&
-                        projection.generalSessions.isEmpty()
+                        projectPinnedSessions.isEmpty() &&
+                        projectNeedsYou.isEmpty() &&
+                        projectRunning.isEmpty()
                     ) {
                         item {
                             if (snapshot.projects.isEmpty()) {
-                                Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s4u),
+                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                ) {
+                                    Text("등록된 프로젝트가 없습니다", color = tokens.fg3)
+                                    if (writable && !busy) {
+                                        TextButton(onClick = { show(ProjectForm.ADD) }) {
+                                            Text("프로젝트 추가")
+                                        }
+                                    }
+                                }
                             } else {
                                 NaraNote(
                                     title = "검색 결과가 없습니다",
@@ -609,14 +570,30 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    itemsIndexed(projects, key = { _, entry -> entry.first.projectId }) { index, (p, sessions) ->
-                        NavigationGroupRow(
+                    items(projects, key = { it.first.projectId }) { (p, sessions) ->
+                        val runningCount = sessions.count { it.isActiveTurn }
+                        val waitingCount = sessions.count { it.linkedCardState == CardState.NEEDS_YOU }
+                        val summary = when {
+                            waitingCount > 0 && runningCount > 0 -> "진행 중 $runningCount · 확인 대기 $waitingCount"
+                            waitingCount > 0 -> "확인 대기 $waitingCount"
+                            runningCount > 0 -> "진행 중 $runningCount"
+                            sessions.isNotEmpty() -> "대화 ${sessions.size}개"
+                            else -> "대기 중"
+                        }
+                        NaraRow(
                             title = p.name,
-                            subtitle = "${if (p.pinned) "고정 · " else ""}대화 ${sessions.size}개 · ${p.defaultModel ?: "기본 모델"}",
-                            icon = DsIcons.Folder,
-                            index = index,
-                            count = projects.size,
-                            isCurrent = selected == p.projectId,
+                            subtitle = summary,
+                            trailing = waitingCount.takeIf { it > 0 }?.toString(),
+                            trailingIsWaitingCount = waitingCount > 0,
+                            selected = selected == p.projectId,
+                            leading = {
+                                Icon(
+                                    imageVector = DsIcons.Folder,
+                                    contentDescription = null,
+                                    tint = tokens.fg3,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
                             modifier = Modifier.testTag("project-${p.projectId}"),
                             onClick = {
                                 open(p.projectId)
@@ -1217,10 +1194,11 @@ internal fun TranscriptSearchScreen(
         } else {
             sessions.values
                 .filter { (name, s) ->
-                    (includeArchived || !s.isArchived) &&
+                    !s.isEmptyInternalOrchestrator &&
+                        (includeArchived || !s.isArchived) &&
                         (provider == null || s.provider == provider) &&
                         matchesStatus(s) &&
-                        (term.isBlank() || s.title.contains(term, true) || name.contains(term, true))
+                        (term.isBlank() || s.displayTitle.contains(term, true) || name.contains(term, true))
                 }
                 .distinctBy { it.second.sessionId }
                 .sortedByDescending { it.second.updatedAtEpochMs }
@@ -1261,11 +1239,12 @@ internal fun TranscriptSearchScreen(
             .imePadding()
             .navigationBarsPadding(),
     ) {
+        var searchFocused by remember { mutableStateOf(false) }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
-                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u)
+                .heightIn(min = NaraTouchMetrics.touchTarget)
+                .padding(horizontal = AgentFlowSpacing.s2u)
                 .testTag("mobile-search-bar"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -1285,9 +1264,9 @@ internal fun TranscriptSearchScreen(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = AgentFlowComponentSize.controlMd - AgentFlowSpacing.s1u)
+                    .heightIn(min = 44.dp)
                     .clip(pillShape)
-                    .background(tokens.s2, pillShape)
+                    .background(if (searchFocused) tokens.s2 else tokens.s1, pillShape)
                     .padding(horizontal = AgentFlowSpacing.s3u),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -1318,6 +1297,7 @@ internal fun TranscriptSearchScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
+                            .onFocusChanged { searchFocused = it.isFocused }
                             .semantics { contentDescription = "검색" }
                             .testTag("mobile-search-input"),
                     )
@@ -1367,7 +1347,6 @@ internal fun TranscriptSearchScreen(
                 }
             }
         }
-        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("mobile-search-results"),
             contentPadding = PaddingValues(vertical = AgentFlowSpacing.s2u),
@@ -1376,7 +1355,7 @@ internal fun TranscriptSearchScreen(
             items(titles, key = { "title:${it.second.sessionId}" }) { (name, session) ->
                 SearchSessionRow(
                     projectBadge = name,
-                    title = session.title,
+                    title = session.displayTitle,
                     snippet = null,
                     session = session,
                     isWaiting = session.sessionId in openNeedIds ||
@@ -1402,7 +1381,7 @@ internal fun TranscriptSearchScreen(
                 )
                 SearchSessionRow(
                     projectBadge = name,
-                    title = rowSession.title,
+                    title = rowSession.displayTitle,
                     snippet = hit.snippet,
                     session = rowSession,
                     isWaiting = session != null && (
@@ -1581,7 +1560,7 @@ private fun SearchSessionRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = NaraTouchMetrics.touchTarget + AgentFlowSpacing.s2u)
-                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         ) {
@@ -1613,11 +1592,11 @@ private fun SearchSessionRow(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(AgentFlowRadius.sm))
                                 .background(tokens.s2)
-                                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s0_5u),
+                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
                         ) {
                             Text(
                                 text = projectBadge,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = tokens.fg2,
                                 maxLines = 1,
                                 softWrap = false,
@@ -1643,11 +1622,11 @@ private fun SearchSessionRow(
                     )
                 }
             }
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-            ) {
-                if (statusText.isNotEmpty() || session.isPinned) {
+            if (statusText.isNotEmpty() || session.isPinned) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -1663,7 +1642,7 @@ private fun SearchSessionRow(
                         if (statusText.isNotEmpty()) {
                             Text(
                                 text = statusText,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 color = if (isWaiting) tokens.needs else if (session.isActiveTurn) tokens.running else tokens.fg3,
                                 maxLines = 1,
                                 softWrap = false,
@@ -1671,15 +1650,15 @@ private fun SearchSessionRow(
                         }
                     }
                 }
-                val rawProvider = session.provider.orEmpty()
-                if (rawProvider.isNotBlank() || providerDisplayName.isNotBlank()) {
-                    ProviderBrandBadge(
-                        providerId = rawProvider,
-                        displayName = providerDisplayName.ifBlank { rawProvider },
-                        size = 18.dp,
-                        showTile = false,
-                    )
-                }
+            }
+            val rawProvider = session.provider.orEmpty()
+            if (rawProvider.isNotBlank() || providerDisplayName.isNotBlank()) {
+                ProviderBrandBadge(
+                    providerId = rawProvider,
+                    displayName = providerDisplayName.ifBlank { rawProvider },
+                    size = 20.dp,
+                    showTile = false,
+                )
             }
         }
     }

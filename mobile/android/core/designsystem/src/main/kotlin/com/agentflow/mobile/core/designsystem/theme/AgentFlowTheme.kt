@@ -68,7 +68,7 @@ object AgentFlowRadius {
     val xl = GeneratedAgentFlowRadius.xl
     val xxl = GeneratedAgentFlowRadius.xxl
     val checkbox = 6.dp
-    val sheetTop = 28.dp
+    val sheetTop = 20.dp
     val dock = 35.dp
     val dockTab = 29.dp
     val pill = GeneratedAgentFlowRadius.pill
@@ -200,7 +200,7 @@ object AgentFlowDrawerMetrics {
     )
 
     fun widthFor(viewport: Dp): Dp =
-        minOf(NaraResponsiveMetrics.drawerMaxWidth, viewport * 0.78f).coerceAtLeast(AgentFlowSpacing.zero)
+        minOf(NaraResponsiveMetrics.drawerMaxWidth, viewport - AgentFlowSpacing.s9u).coerceAtLeast(AgentFlowSpacing.zero)
 
     val contentInset = AgentFlowSpacing.s3u
     val headerInset = AgentFlowSpacing.s5u
@@ -260,14 +260,14 @@ object AgentFlowComposerMetrics {
     val topGap = AgentFlowSpacing.s2u
     fun horizontalInset(width: Int) = if (AgentFlowStartMetrics.stacked(width)) {
         BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
-    } else BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
-    val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
-    val compactMinHeight = 88.dp
+    } else AgentFlowSpacing.s2u
+    val minHeight = 96.dp
+    val compactMinHeight = 96.dp
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
     val compactControlInset = AgentFlowSpacing.s1u
-    val compactTopInset = AgentFlowSpacing.s1_5u
+    val compactTopInset = AgentFlowSpacing.s1u
     val imeTopInset = AgentFlowSpacing.s1u
-    val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
+    val bottomGap = 6.dp
     val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
     val sideInset = AgentFlowSpacing.s3u
     val textInset = AgentFlowSpacing.s4u
@@ -449,6 +449,9 @@ data class AgentFlowColors(
 
     val mobileSurface: Color
         get() = Color(if (isDark) BuildConfig.SHELL_S1_DARK else BuildConfig.SHELL_S1_LIGHT)
+
+    val mint: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_MINT_DARK else BuildConfig.SHELL_MINT_LIGHT)
 
     val mintSoft: Color
         get() = Color(if (isDark) BuildConfig.SHELL_MINT_SOFT_DARK else BuildConfig.SHELL_MINT_SOFT_LIGHT)

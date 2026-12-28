@@ -646,10 +646,11 @@ class NaraLiveActivityMirroringPolishTest {
             }
         }
 
-        compose.onNodeWithText("메시지 보내기").assertIsDisplayed()
-        compose.onAllNodesWithText("프로젝트 대화에 메시지 보내기").assertCountEquals(0)
+        compose.onNodeWithText("무엇을 할까요?").assertIsDisplayed()
+        compose.onAllNodesWithText("이어서 시키기").assertCountEquals(0)
 
-        compose.onNodeWithContentDescription("대화 정보").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
+        compose.onNodeWithText("일반 대화").assertIsDisplayed().performClick()
         listOf("이전 지시 찾기" to "project-session-recall-search-button", "세션 압축" to "project-session-compact-button").forEach { (label, tag) ->
             val node = compose.onNode(hasText(label) and hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true)
             val layoutResults = mutableListOf<TextLayoutResult>()
@@ -663,7 +664,7 @@ class NaraLiveActivityMirroringPolishTest {
                 session = ProjectSessionSummary("sess-general", projectId = "proj-1", title = "프로젝트 대화", status = "idle"),
             )
         }
-        compose.onNodeWithText("프로젝트 대화에 메시지 보내기").assertIsDisplayed()
+        compose.onNodeWithText("무엇을 할까요?").assertIsDisplayed()
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

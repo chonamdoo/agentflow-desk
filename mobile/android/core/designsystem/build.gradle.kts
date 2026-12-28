@@ -48,6 +48,9 @@ android {
             val canvas = (palette[theme] as Map<*, *>)["canvas"] as String
             require(canvas.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "SHELL_CANVAS_${theme.uppercase()}", "0xff${canvas.drop(1)}")
+            val mint = (palette[theme] as Map<*, *>)["mint"] as String
+            require(mint.matches(Regex("#[0-9a-fA-F]{6}")))
+            buildConfigField("int", "SHELL_MINT_${theme.uppercase()}", "0xff${mint.drop(1)}")
             val mintSoft = (palette[theme] as Map<*, *>)["mintSoft"] as String
             require(mintSoft.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "SHELL_MINT_SOFT_${theme.uppercase()}", "0xff${mintSoft.drop(1)}")

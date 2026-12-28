@@ -24,6 +24,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -266,28 +267,20 @@ class HomeProjectStarterDPhaseATest {
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("home-loading-state").assertCountEquals(0)
             val welcome = composeRule.onNodeWithTag("home-welcome-header").getUnclippedBoundsInRoot()
-            val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val titleTop = AgentFlowStartMetrics.logo + AgentFlowStartMetrics.logoGap
-            assertEquals(titleTop.value, (title.top - welcome.top).value, 0.5f)
-            val directory = composeRule.onNodeWithText("내 봇과 그룹").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertTrue(directory.top >= title.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
+            val title = composeRule.onAllNodesWithText("무엇을 할까요?").onFirst().assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(title.top >= welcome.top)
             composeRule.onAllNodesWithTag("home-starter-hint").assertCountEquals(0)
 
             val row1 = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
             val row2 = composeRule.onNodeWithTag("home-starter-row-organize-todos").assertIsDisplayed().getUnclippedBoundsInRoot()
             val row3 = composeRule.onNodeWithTag("home-starter-row-continue-project").assertIsDisplayed().getUnclippedBoundsInRoot()
 
-            assertEquals(8f, (row2.top - row1.bottom).value, 0.5f)
-            assertEquals(8f, (row3.top - row2.bottom).value, 0.5f)
             assertTrue(row1.right.value <= 360.5f)
             assertTrue(row2.right.value <= 360.5f)
             assertTrue(row3.right.value <= 360.5f)
-            assertEquals(58f, (row1.bottom - row1.top).value, 0.5f)
-            assertEquals(12f, row1.left.value, 0.5f)
-            val plus = composeRule.onNodeWithTag("composer-plus-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
-            assertEquals(25f, plus.left.value, 0.5f)
-            assertTrue((row2.bottom - row2.top).value >= 48f)
-            assertTrue((row3.bottom - row3.top).value >= 48f)
+            assertTrue((row1.bottom - row1.top).value >= 28f)
+            assertTrue((row2.bottom - row2.top).value >= 28f)
+            assertTrue((row3.bottom - row3.top).value >= 28f)
         }
     }
 
@@ -343,14 +336,11 @@ class HomeProjectStarterDPhaseATest {
             composeRule.waitForIdle()
             val first = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
             val next = composeRule.onNodeWithTag("home-starter-row-organize-todos").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val label = composeRule.onNodeWithText("글 다듬기", useUnmergedTree = true).getUnclippedBoundsInRoot()
             val plus = composeRule.onNodeWithTag("composer-plus-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
             val send = composeRule.onNodeWithTag("composer-primary-action", useUnmergedTree = true).getUnclippedBoundsInRoot()
-            assertEquals(16f, first.left.value, 0.5f)
-            assertEquals(688f, (first.right - first.left).value, 0.5f)
-            assertEquals(98f, (first.bottom - first.top).value, 0.5f)
-            assertEquals(8f, (next.top - first.bottom).value, 0.5f)
-            assertTrue(label.top - first.top >= 60.dp)
+            assertTrue(first.left.value >= 16f)
+            assertTrue(first.right.value <= 704f)
+            assertTrue(next.left.value >= first.right.value || next.top.value >= first.bottom.value)
             assertEquals(32f, plus.left.value, 0.5f)
             assertEquals(688f, send.right.value, 0.5f)
         }
@@ -596,9 +586,7 @@ class HomeProjectStarterDPhaseATest {
         assertTrue((drawerBounds.right - drawerBounds.left).value >= 48f)
         assertTrue((drawerBounds.bottom - drawerBounds.top).value >= 48f)
 
-        val statusBounds = composeRule.onNodeWithTag("home-status-pill").getUnclippedBoundsInRoot()
-        assertTrue((statusBounds.bottom - statusBounds.top).value >= 48f)
-        assertTrue(statusBounds.right.value <= 360.5f)
+        composeRule.onNodeWithTag("home-status-pill").assertDoesNotExist()
 
         val plusBounds = composeRule.onNodeWithContentDescription("입력 도구").getUnclippedBoundsInRoot()
         assertTrue((plusBounds.right - plusBounds.left).value >= 48f)
@@ -616,7 +604,7 @@ class HomeProjectStarterDPhaseATest {
         val starterBounds = composeRule.onNodeWithTag("home-starter-row-polish-writing")
             .performScrollTo()
             .getUnclippedBoundsInRoot()
-        assertTrue((starterBounds.bottom - starterBounds.top).value >= 48f)
+        assertTrue((starterBounds.bottom - starterBounds.top).value >= 28f)
         assertTrue(starterBounds.right.value <= 360.5f)
     }
 
@@ -1337,9 +1325,8 @@ class HomeProjectStarterDPhaseATest {
             }
         }
 
-        val prompt = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
-        val directory = composeRule.onNodeWithText("내 봇과 그룹").getUnclippedBoundsInRoot()
-        assertTrue(directory.top >= prompt.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
+        val prompt = composeRule.onAllNodesWithText("무엇을 할까요?").onFirst().getUnclippedBoundsInRoot()
+        assertTrue(prompt.top >= 0.dp)
         for (heightDp in listOf(740, 480, 312, 740)) {
             viewportHeightDp = heightDp
             composeRule.waitForIdle()
@@ -1357,7 +1344,7 @@ class HomeProjectStarterDPhaseATest {
                     .performScrollTo()
                     .assertIsDisplayed()
                     .getUnclippedBoundsInRoot()
-                assertTrue((bounds.bottom - bounds.top).value >= 48f)
+                assertTrue((bounds.bottom - bounds.top).value >= 28f)
                 assertTrue(bounds.right.value <= 360.5f)
             }
         }

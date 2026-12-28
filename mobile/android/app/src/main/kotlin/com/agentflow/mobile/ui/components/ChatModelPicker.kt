@@ -335,13 +335,30 @@ internal fun ChatModelPickerChips(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val selectedProviderName = selected?.let {
+                formatProviderDisplayName(it.provider, it.providerLabel, providers)
+            }
+            val modelDisplayTitle = if (selected != null && !selectedProviderName.isNullOrBlank()) {
+                displayLabel.removePrefix("$selectedProviderName · ").removePrefix("$selectedProviderName ")
+            } else {
+                displayLabel
+            }
+            val effortMeta = if (!showEffort && !selected?.effort.isNullOrBlank() && modelDisplayTitle != displayLabel) {
+                formatEffortLabelKo(selected?.effort)
+            } else {
+                null
+            }
             ComposerPickerChip(
-                label = displayLabel,
+                label = if (selectedProviderName != null && modelDisplayTitle == displayLabel) displayLabel else modelDisplayTitle,
                 accessibleLabel = labelText,
                 actionLabel = actionLabel,
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
+                providerId = selected?.provider,
+                providerName = selectedProviderName,
+                metaLabel = effortMeta,
+                showChevron = false,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,
             )

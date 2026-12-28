@@ -214,7 +214,7 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText("연결됨").assertIsDisplayed()
+        composeRule.onAllNodesWithText("연결됨").assertCountEquals(0)
         composeRule.onAllNodesWithText("연결 끊김").assertCountEquals(0)
     }
 

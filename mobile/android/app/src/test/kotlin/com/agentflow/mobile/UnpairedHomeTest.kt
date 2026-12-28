@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -144,9 +145,9 @@ class UnpairedHomeTest {
                 ),
             )
         }
-        compose.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed()
+        compose.onAllNodesWithText("무엇을 할까요?").onFirst().assertIsDisplayed()
         compose.onNodeWithText("연결한 뒤에 보낼 수 있어요.").assertDoesNotExist()
-        compose.onNodeWithTag("home-status-pill").performClick()
+        compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
         compose.runOnIdle { home = home.copy(connectionLost = true) }
         compose.onNodeWithText("Studio Mac에 다시 연결하는 중").assertIsDisplayed()
         compose.onNodeWithText("다시 연결").assertDoesNotExist()
@@ -160,6 +161,6 @@ class UnpairedHomeTest {
         compose.onNodeWithTag("home-status-pill").performClick()
         compose.runOnIdle { home = HomeUiState() }
         assertGuide()
-        compose.runOnIdle { assertEquals(listOf("settings", "retry", "pair"), actions) }
+        compose.runOnIdle { assertEquals(listOf("retry", "pair"), actions) }
     }
 }

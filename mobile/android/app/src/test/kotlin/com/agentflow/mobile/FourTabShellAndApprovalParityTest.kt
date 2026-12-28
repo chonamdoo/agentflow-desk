@@ -287,22 +287,21 @@ class FourTabShellAndApprovalParityTest {
         }
         composeRule.waitForIdle()
         val homeBar = composeRule.onNodeWithTag("home-top-chrome").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val expectedHeight = tabTopBarMinHeight(360, 740).value
         assertTrue(abs(homeBar.top.value) <= 0.5f)
-        assertTrue(abs((homeBar.bottom - homeBar.top).value - expectedHeight) <= 0.5f)
+        assertTrue(abs((homeBar.bottom - homeBar.top).value - 48f) <= 0.5f)
 
         composeRule.runOnIdle { showBoard = true }
         composeRule.waitForIdle()
-        val boardBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val boardBar = composeRule.onNodeWithTag("board-header").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(abs(boardBar.top.value - homeBar.top.value) <= 0.5f)
         assertTrue(abs((boardBar.bottom - boardBar.top).value - (homeBar.bottom - homeBar.top).value) <= 0.5f)
 
-        val settingsBounds = composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().getUnclippedBoundsInRoot()
-        val bellBounds = composeRule.onNodeWithContentDescription("알림함").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue(abs((settingsBounds.right - settingsBounds.left).value - 48f) <= 0.5f)
-        assertTrue(abs((settingsBounds.bottom - settingsBounds.top).value - 48f) <= 0.5f)
-        assertTrue(abs((bellBounds.right - bellBounds.left).value - (settingsBounds.right - settingsBounds.left).value) <= 0.5f)
-        assertTrue(abs((bellBounds.bottom - bellBounds.top).value - (settingsBounds.bottom - settingsBounds.top).value) <= 0.5f)
+        val drawerBounds = composeRule.onNodeWithTag("board-drawer-button").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val filterBounds = composeRule.onNodeWithTag("board-filter-button").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((drawerBounds.right - drawerBounds.left).value - 48f) <= 0.5f)
+        assertTrue(abs((drawerBounds.bottom - drawerBounds.top).value - 48f) <= 0.5f)
+        assertTrue(abs((filterBounds.right - filterBounds.left).value - 48f) <= 0.5f)
+        assertTrue(abs((filterBounds.bottom - filterBounds.top).value - 48f) <= 0.5f)
     }
 
     @Test
@@ -347,13 +346,13 @@ class FourTabShellAndApprovalParityTest {
             }
         }
         composeRule.waitForIdle()
-        val expectedHeight = 62f
+        val expectedHeight = 48f
         val homeBar = composeRule.onNodeWithTag("home-top-chrome").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(abs((homeBar.bottom - homeBar.top).value - expectedHeight) <= 0.5f)
 
         composeRule.runOnIdle { step = 1 }
         composeRule.waitForIdle()
-        val boardBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val boardBar = composeRule.onNodeWithTag("board-header").assertIsDisplayed().getUnclippedBoundsInRoot()
         assertTrue(abs((boardBar.bottom - boardBar.top).value - expectedHeight) <= 0.5f)
 
         composeRule.runOnIdle { step = 2 }

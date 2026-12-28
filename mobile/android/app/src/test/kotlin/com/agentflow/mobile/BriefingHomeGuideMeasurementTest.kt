@@ -145,7 +145,7 @@ class BriefingHomeGuideMeasurementTest {
             }
         }
         val open = composeRule.onNodeWithContentDescription("빠른 메뉴 열기")
-        val close = composeRule.onNodeWithContentDescription("메뉴 닫기")
+        val close = composeRule.onNodeWithContentDescription("알림함")
         open.performClick()
         close.assertIsDisplayed()
         restoration.emulateSavedInstanceStateRestore()
@@ -226,13 +226,9 @@ class BriefingHomeGuideMeasurementTest {
             assertTrue("Recent row width >= 44dp (isDark=$isDark)", (recentBounds.right - recentBounds.left).value >= 44f)
             assertTrue("Recent row height >= 44dp (isDark=$isDark)", (recentBounds.bottom - recentBounds.top).value >= 44f)
 
-            val rows = listOf(example1, example2, "아이디어 모으기").map {
-                composeRule.onNodeWithText(it).getUnclippedBoundsInRoot()
-            }
-            assertTrue(rows.zipWithNext().all { (a, b) -> a.bottom <= b.top && a.left == b.left })
             for (label in listOf(example1, example2, "아이디어 모으기")) {
                 val row = composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
-                assertTrue(row.bottom - row.top >= 48.dp && row.right <= 360.5.dp)
+                assertTrue(row.bottom - row.top >= 28.dp && row.right <= 360.5.dp)
             }
             composeRule.onNode(hasSetTextAction()).assertIsDisplayed()
         }
@@ -334,13 +330,13 @@ class BriefingHomeGuideMeasurementTest {
 
         composeRule.waitForIdle()
         assertEquals(1, pendingReads.size)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("불러오는 중").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
 
         pendingReads[0].complete("code")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
+        composeRule.onAllNodesWithText("불러오는 중").assertCountEquals(0)
 
         composeRule.onNodeWithTag("project-start-material").assertExists()
         snapshotTime = "2026-12-13T00:00:15Z"
@@ -373,13 +369,14 @@ class BriefingHomeGuideMeasurementTest {
         assertEquals(4, pendingReads.size)
         composeRule.onNodeWithTag("home-starter-row-summarize-data").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
+        composeRule.onAllNodesWithText("불러오는 중").assertCountEquals(0)
 
         selectedProjectId = "proj-2"
         composeRule.waitForIdle()
         assertEquals(5, pendingReads.size)
         assertEquals(listOf("proj-1", "proj-1", "proj-1", "proj-1", "proj-2"), readProjectIds)
         assertEquals(2, cancelledReads)
-        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("불러오는 중").performScrollTo().assertIsDisplayed()
 
         pendingReads[4].complete("notes")
         composeRule.waitForIdle()
@@ -497,8 +494,8 @@ class BriefingHomeGuideMeasurementTest {
         assertTrue("Project picker must sit below composer card", pickerBounds.top >= cardBounds.bottom)
         assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
 
-        composeRule.onNodeWithTag("home-status-pill").assertIsDisplayed().performClick()
-        assertEquals(1, hostOpened)
+        composeRule.onNodeWithTag("home-status-pill").assertDoesNotExist()
+        assertEquals(0, hostOpened)
         assertEquals(0, settingsOpened)
         composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
 

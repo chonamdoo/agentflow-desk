@@ -20,6 +20,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -354,7 +355,7 @@ class NaraParityR2Test {
         val optionsBounds = compose.onNodeWithTag("model-picker-options").getUnclippedBoundsInRoot()
         assertTrue("Portrait options must start at rail left: rail=$railBounds options=$optionsBounds", optionsBounds.left <= railBounds.left)
         assertTrue("Portrait options must sit below list: list=$listBounds options=$optionsBounds", optionsBounds.top >= listBounds.bottom)
-        compose.onNodeWithText("자동").assertIsDisplayed()
+        compose.onAllNodesWithText("자동").onFirst().assertIsDisplayed()
     }
 
     @Test
@@ -435,7 +436,7 @@ class NaraParityR2Test {
             .performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil(5_000) {
             compose.onAllNodesWithTag("model-picker-sheet").fetchSemanticsNodes().isNotEmpty() &&
-                compose.onAllNodesWithText("Alpha · alpha-1").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("alpha-1").fetchSemanticsNodes().isNotEmpty()
         }
         assertFalse(dismissed)
         assertEquals("project-editor:ENV", controller.activeSheetId)
@@ -450,9 +451,9 @@ class NaraParityR2Test {
         compose.onNodeWithContentDescription("모델 선택", substring = true)
             .performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil(5_000) {
-            compose.onAllNodesWithText("Alpha · alpha-1").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText("alpha-1").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("Alpha · alpha-1").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("alpha-1").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil(5_000) {
             compose.onAllNodesWithTag("model-picker-sheet").fetchSemanticsNodes().isEmpty() &&
                 compose.onAllNodesWithText("낮음").fetchSemanticsNodes().isNotEmpty()

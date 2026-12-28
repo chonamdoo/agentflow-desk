@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.recalculateWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -22,7 +23,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -52,6 +53,9 @@ internal fun MobileMenuDrawer(
     onDismiss: () -> Unit,
     onSettings: () -> Unit,
     title: @Composable () -> Unit,
+    onNotifications: (() -> Unit)? = null,
+    footerPrefix: (@Composable ColumnScope.() -> Unit)? = null,
+    usageHint: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
@@ -77,20 +81,22 @@ internal fun MobileMenuDrawer(
                 windowInsets = WindowInsets(0),
             ) {
                 Box(Modifier.fillMaxSize()) {
-                    VerticalDivider(Modifier.align(Alignment.CenterEnd), color = colors.line)
                     val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
                         Modifier.border(AgentFlowBorder.focus, colors.ring)
                     } else Modifier
                     BoxWithConstraints(
                         Modifier.fillMaxSize().recalculateWindowInsets().windowInsetsPadding(WindowInsets.safeDrawing)
-                            .then(focusRing).padding(end = AgentFlowBorder.hairline),
+                            .then(focusRing),
                     ) {
                         val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
                         val close = remember { FocusRequester() }
                         LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
-                        val footerInset = if (compact) metrics.footerInset - metrics.contentInset else metrics.footerInset
+                        val footerInset = if (compact) AgentFlowSpacing.s1u else metrics.footerInset
                         val footer: @Composable () -> Unit = {
-                            HorizontalDivider(color = colors.line)
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+                                color = colors.line,
+                            )
                             Column(
                                 Modifier
                                     .fillMaxWidth()
@@ -100,17 +106,18 @@ internal fun MobileMenuDrawer(
                                         bottom = AgentFlowSpacing.s3u,
                                     ),
                             ) {
+                                footerPrefix?.invoke(this)
                                 if (actions != null) {
                                     MobileActionRow(
                                         "사용량",
                                         DsIcons.Gauge,
                                         modifier = Modifier.testTag("drawer-usage-row"),
-                                        forward = true,
+                                        hint = usageHint,
+                                        compact = true,
                                         onClick = { onDismiss(); actions.onUsage() },
                                     )
                                 }
-                                MobileActionRow("설정", DsIcons.Settings, forward = true, onClick = onSettings)
-                                if (actions != null) CompactSubscriptionFooterLinks(actions, onDismiss)
+                                MobileActionRow("설정", DsIcons.Settings, compact = true, onClick = onSettings)
                             }
                         }
                         Column {
@@ -119,13 +126,27 @@ internal fun MobileMenuDrawer(
                                     start = metrics.headerInset,
                                     end = metrics.contentInset,
                                     top = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2_5u,
-                                    bottom = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s3u,
+                                    bottom = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2u,
                                 ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(Modifier.weight(1f)) { title() }
-                                IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
-                                    Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
+                                if (onNotifications != null) {
+                                    IconButton(
+                                        onClick = onNotifications,
+                                        modifier = Modifier.focusRequester(close).testTag("drawer-notifications-button"),
+                                    ) {
+                                        Icon(
+                                            DsIcons.Bell,
+                                            "알림함",
+                                            tint = colors.fg3,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
+                                        Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
+                                    }
                                 }
                             }
                             Column(

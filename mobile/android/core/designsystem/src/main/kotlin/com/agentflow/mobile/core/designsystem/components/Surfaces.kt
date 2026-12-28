@@ -29,7 +29,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -76,6 +79,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -724,6 +728,9 @@ fun AgentFlowTabBar(
     val edges = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
     val showDock = visible && !imeVisible
 
+    val capsuleShape = CircleShape
+    val capsuleBorderColor = tokens.line
+
     AnimatedVisibility(
         visible = showDock,
         enter = fadeIn(tween(150)) + expandVertically(expandFrom = Alignment.Bottom),
@@ -738,7 +745,6 @@ fun AgentFlowTabBar(
                 .padding(
                     start = AgentFlowDockMetrics.horizontalInset,
                     end = AgentFlowDockMetrics.horizontalInset,
-                    top = 0.dp,
                     bottom = AgentFlowDockMetrics.bottomGap,
                 ),
             contentAlignment = Alignment.Center,
@@ -746,6 +752,10 @@ fun AgentFlowTabBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .testTag("agentflow-tab-capsule")
+                    .clip(capsuleShape)
+                    .background(tokens.s2, capsuleShape)
+                    .border(AgentFlowBorder.hairline, capsuleBorderColor, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
                 verticalAlignment = Alignment.CenterVertically,
@@ -771,7 +781,7 @@ private fun FloatingDockTabItem(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val itemShape = RoundedCornerShape(AgentFlowRadius.dockTab)
+    val itemShape = CircleShape
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val focused by interactionSource.collectIsFocusedAsState()
@@ -781,6 +791,11 @@ private fun FloatingDockTabItem(
         label = "dock-tab-scale",
     )
     val contentColor = if (selected) tokens.fg else tokens.fg3
+    val pillBackground = when {
+        !selected -> Color.Transparent
+        tokens.isDark -> tokens.sel.compositeOver(tokens.s2)
+        else -> tokens.bg
+    }
     val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
         Modifier.border(AgentFlowBorder.focus, tokens.ring, itemShape)
     } else {
@@ -795,6 +810,7 @@ private fun FloatingDockTabItem(
             }
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
+            .background(pillBackground, itemShape)
             .then(focusRing)
             .semantics {
                 this.selected = selected
@@ -806,7 +822,8 @@ private fun FloatingDockTabItem(
                 role = Role.Tab,
                 onClick = onClick,
             )
-            .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
+            .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
+            .testTag(if (selected) "agentflow-tab-item-selected" else "agentflow-tab-item"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap, Alignment.CenterVertically),
     ) {
@@ -816,7 +833,7 @@ private fun FloatingDockTabItem(
             style = MaterialTheme.typography.labelMedium.copy(
                 fontSize = AgentFlowDockMetrics.labelSize,
                 lineHeight = AgentFlowDockMetrics.labelHeight,
-                fontWeight = FontWeight.Normal,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
             color = contentColor,
             maxLines = 1,
@@ -834,24 +851,31 @@ fun AgentFlowTabIcon(
 ) {
     val tokens = AgentFlowTokens.colors
     if (tab.badgeCount > 0) {
-        BadgedBox(
-            modifier = modifier,
-            badge = {
-                Badge(
-                    modifier = Modifier.clearAndSetSemantics {},
-                    containerColor = tokens.needs,
-                    contentColor = tokens.emberInk,
-                ) {
-                    Text(
-                        text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            },
-        ) {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Icon(
+                tab.icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = AgentFlowSpacing.s2_5u, y = -AgentFlowSpacing.s1u)
+                    .clearAndSetSemantics {},
+            ) {
+                Text(
+                    text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = AgentFlowDockMetrics.labelSize,
+                        lineHeight = AgentFlowDockMetrics.labelSize,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = tokens.needs,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     } else {
         Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(AgentFlowComponentSize.iconLg))
