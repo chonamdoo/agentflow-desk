@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use url::Url;
 
 use crate::error::DeskError;
@@ -35,10 +36,60 @@ impl fmt::Debug for AuthCredential {
     }
 }
 
-#[derive(Debug, Default)]
+type InvalidateListener = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct ListenerRegistry {
+    next_id: u64,
+    items: HashMap<u64, InvalidateListener>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionInvalidationSubscription {
+    gate: Arc<GateState>,
+    id: u64,
+}
+
+impl Drop for SessionInvalidationSubscription {
+    fn drop(&mut self) {
+        let removed = {
+            let mut guard = self
+                .gate
+                .invalidate_listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.items.remove(&self.id)
+        };
+        drop(removed);
+    }
+}
+
 struct GateState {
     revoked: AtomicBool,
     connection_cycle: AtomicU64,
+    invalidate_listeners: Mutex<ListenerRegistry>,
+}
+
+impl Default for GateState {
+    fn default() -> Self {
+        Self {
+            revoked: AtomicBool::new(false),
+            connection_cycle: AtomicU64::new(0),
+            invalidate_listeners: Mutex::new(ListenerRegistry::default()),
+        }
+    }
+}
+
+impl fmt::Debug for GateState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GateState")
+            .field("revoked", &self.revoked.load(Ordering::SeqCst))
+            .field(
+                "connection_cycle",
+                &self.connection_cycle.load(Ordering::Acquire),
+            )
+            .finish()
+    }
 }
 
 /// Immediate kill-switch gating all outgoing HTTP and WebSocket requests for a client.
@@ -58,9 +109,57 @@ impl SessionGate {
         Self(Arc::default())
     }
 
+    pub(crate) fn on_invalidate(
+        &self,
+        listener: impl Fn() + Send + Sync + 'static,
+    ) -> Option<SessionInvalidationSubscription> {
+        if self.is_revoked() {
+            listener();
+            return None;
+        }
+        let mut guard = self
+            .0
+            .invalidate_listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_revoked() {
+            drop(guard);
+            listener();
+            return None;
+        }
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1);
+        guard.items.insert(id, Arc::new(listener));
+        Some(SessionInvalidationSubscription {
+            gate: Arc::clone(&self.0),
+            id,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_listener_count(&self) -> usize {
+        self.0
+            .invalidate_listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .items
+            .len()
+    }
+
     /// Permanently revokes the gate, immediately rejecting all subsequent requests.
     pub fn revoke(&self) {
         self.0.revoked.store(true, Ordering::SeqCst);
+        let listeners = {
+            let mut guard = self
+                .0
+                .invalidate_listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut guard.items)
+        };
+        for (_, listener) in listeners {
+            listener();
+        }
     }
 
     /// Returns `true` after `revoke()` has been called.
@@ -74,6 +173,17 @@ impl SessionGate {
 
     pub fn advance_connection_cycle(&self) {
         self.0.connection_cycle.fetch_add(1, Ordering::AcqRel);
+        let listeners: Vec<_> = {
+            let guard = self
+                .0
+                .invalidate_listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.items.values().cloned().collect()
+        };
+        for listener in listeners {
+            listener();
+        }
     }
 }
 
@@ -365,4 +475,55 @@ fn ensure_same_loopback_origin(base: &Url, target: &Url) -> Result<(), DeskError
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionGate;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn session_gate_subscription_drop_unregisters_listener() {
+        let gate = SessionGate::open();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let subs: Vec<_> = (0..16)
+            .map(|_| {
+                let hits = Arc::clone(&hits);
+                gate.on_invalidate(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                })
+                .expect("open gate returns subscription")
+            })
+            .collect();
+        assert_eq!(gate.invalidate_listener_count(), 16);
+        drop(subs);
+        assert_eq!(gate.invalidate_listener_count(), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        gate.revoke();
+        let revoked_hits = Arc::clone(&hits);
+        let revoked_sub = gate.on_invalidate(move || {
+            revoked_hits.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(revoked_sub.is_none());
+        assert_eq!(gate.invalidate_listener_count(), 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn session_gate_subscription_drop_does_not_deadlock_when_callback_owns_nested_subscription() {
+        let gate = SessionGate::open();
+        let inner = gate
+            .on_invalidate(|| {})
+            .expect("open gate returns inner subscription");
+        let outer = gate
+            .on_invalidate(move || {
+                let _keep = &inner;
+            })
+            .expect("open gate returns outer subscription");
+        assert_eq!(gate.invalidate_listener_count(), 2);
+        drop(outer);
+        assert_eq!(gate.invalidate_listener_count(), 0);
+    }
 }
