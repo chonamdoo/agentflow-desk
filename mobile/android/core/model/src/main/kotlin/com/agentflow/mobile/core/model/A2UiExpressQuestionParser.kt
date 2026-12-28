@@ -222,11 +222,16 @@ object A2UiExpressQuestionParser {
             requestId = userQuestion.requestId,
         )
 
-    fun fromGenUiAllowed(block: GenUiGateResult.Allowed): NaraQuestionSource? {
+    fun fromGenUiAllowed(block: GenUiGateResult.Allowed, messageId: String? = null): NaraQuestionSource? {
         if (!block.isOpen) return null
+        val stableKey = if (!messageId.isNullOrBlank()) {
+            "a2ui:$messageId:${block.blockId}"
+        } else {
+            "a2ui:${block.id}"
+        }
         val composed = block.payload.composed
         if (block.kind == GenUiAllowedKind.COMPOSED && composed != null) {
-            return fromComposedCard(composed, sourceKey = "a2ui:${block.id}", blockId = block.blockId)
+            return fromComposedCard(composed, sourceKey = stableKey, blockId = block.blockId)
         }
         if (block.kind == GenUiAllowedKind.SELECT_LIST && block.payload.sessionInput && block.payload.options.isNotEmpty()) {
             val options = block.payload.options.map { option ->
@@ -239,7 +244,7 @@ object A2UiExpressQuestionParser {
                 )
             }
             return NaraQuestionSource(
-                key = "a2ui:${block.id}",
+                key = stableKey,
                 via = NaraQuestionVia.MESSAGES,
                 title = null,
                 questions = persistentListOf(

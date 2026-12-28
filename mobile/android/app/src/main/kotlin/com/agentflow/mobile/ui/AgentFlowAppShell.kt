@@ -767,6 +767,7 @@ fun AgentFlowAppShell(
         is AppDestination.RoomThread -> "room:${key.roomId}"
         else -> null
     }
+    val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
             currentKey,
@@ -785,35 +786,46 @@ fun AgentFlowAppShell(
         snackbarHostState = snackbarHostState,
         questionDockExpanded = questionDockExpanded,
         conversationKey = currentConversationKey,
-        navPane = { onCloseDrawer ->
-            NaraResponsiveNavPane(
-                activeKey = currentKey,
-                pendingConfirmCount = pendingConfirmCount,
-                unreadCount = unread,
-                projects = snapshot?.projects.orEmpty(),
-                onSelectTab = { tab ->
-                    if (tab == TopLevelTab.HOME && briefingState.selectedProjectId != null && !briefingState.isSending) {
-                        briefingViewModel.selectProjectTarget(null)
-                    }
-                    selectTab(tab)
-                },
-                onOpenDestination = ::push,
-                onOpenSession = openSession,
-                onOpenUsage = {
-                    showUsageSheet = true
-                    usageViewModel.load()
-                },
-                onCloseDrawer = onCloseDrawer,
-            )
+        navPane = if (showAdaptivePanes) {
+            { onCloseDrawer ->
+                NaraResponsiveNavPane(
+                    activeKey = currentKey,
+                    pendingConfirmCount = pendingConfirmCount,
+                    unreadCount = unread,
+                    projects = snapshot?.projects.orEmpty(),
+                    onSelectTab = { tab ->
+                        if (tab == TopLevelTab.HOME && briefingState.selectedProjectId != null && !briefingState.isSending) {
+                            briefingViewModel.selectProjectTarget(null)
+                        }
+                        selectTab(tab)
+                    },
+                    onOpenDestination = ::push,
+                    onOpenSession = openSession,
+                    onOpenUsage = {
+                        showUsageSheet = true
+                        usageViewModel.load()
+                    },
+                    onCloseDrawer = onCloseDrawer,
+                    onNewChat = {
+                        push(AppDestination.Projects(ProjectStart.NEW_CHAT))
+                    },
+                )
+            }
+        } else {
+            null
         },
-        rightPane = {
-            HostResourcesSheetBody(
-                state = hostResourcesState,
-                currentProjectId = currentHostProjectId,
-                onHidePressure = hostResourcesViewModel::hidePressure,
-                onShowPressure = hostResourcesViewModel::showPressure,
-                executionHost = activeHost?.let(::executionHostLabel),
-            )
+        rightPane = if (showAdaptivePanes) {
+            {
+                HostResourcesSheetBody(
+                    state = hostResourcesState,
+                    currentProjectId = currentHostProjectId,
+                    onHidePressure = hostResourcesViewModel::hidePressure,
+                    onShowPressure = hostResourcesViewModel::showPressure,
+                    executionHost = activeHost?.let(::executionHostLabel),
+                )
+            }
+        } else {
+            null
         },
         topNotice = if (showShellReconnectNotice) {
             {
@@ -1488,6 +1500,16 @@ fun AgentFlowAppShell(
                             secretRequests = secretRequestsState.takeIf { it.sessionId == key.sessionId } ?: SecretRequestsUiState(),
                             secretRequestActions = secretRequestViewModel.actions,
                             onQuestionDockExpandedChanged = { questionDockExpanded = it },
+                            onUpdateQuestionDockState = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::updateQuestionDockState
+                            } else {
+                                null
+                            },
+                            onExpressQuestionSubmitted = if (sessionParityState.sessionId == key.sessionId) {
+                                sessionParityViewModel::markExpressQuestionSubmitted
+                            } else {
+                                null
+                            },
                             parityState = sessionParityState,
                             onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                                 { requestId, answers ->

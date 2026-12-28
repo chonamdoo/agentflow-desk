@@ -3,20 +3,26 @@ package com.agentflow.mobile.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,7 +50,9 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -67,7 +75,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.LocalAgentFlowColors
-import com.agentflow.mobile.core.designsystem.theme.NaraResponsiveMetrics
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.ShellUiState
@@ -111,7 +118,8 @@ internal fun ShellScreen(
         val height = (maxHeight - insets.calculateTopPadding() - insets.calculateBottomPadding()).coerceAtLeast(0.dp)
         val widthDp = width.value.toInt()
         val heightDp = height.value.toInt()
-        val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
+        val density = LocalDensity.current
+        val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
         var internalFoldState by remember {
             mutableStateOf(NaraLayoutFoldState.initial(widthDp, heightDp))
@@ -137,7 +145,21 @@ internal fun ShellScreen(
 
         val sheetController = remember { NaraSheetController() }
         val hasAdaptiveChrome = navPane != null || rightPane != null
-        val hideBottomTabs = hasAdaptiveChrome && activeFold.viewport.hidesBottomTabs(questionDockExpanded) ||
+        val isAdaptiveActive = hasAdaptiveChrome && activeFold.tier != NaraLayoutTier.PHONE
+        val leftSidebarWidth = if (isAdaptiveActive && activeFold.tier.showsPersistentLeftList && navPane != null) {
+            activeFold.viewport.leftSidebarWidth + AgentFlowBorder.hairline
+        } else {
+            0.dp
+        }
+        val dockedRightWidth = if (isAdaptiveActive && activeFold.showsDockedRightPanel && rightPane != null) {
+            activeFold.viewport.rightPanelWidth() + AgentFlowBorder.hairline
+        } else {
+            0.dp
+        }
+        val centerPaneWidth = (width - leftSidebarWidth - dockedRightWidth).coerceAtLeast(0.dp)
+        val splitProjects = centerPaneWidth >= AgentFlowProjectMetrics.splitMinWidth
+        val hideBottomTabs = isImeVisible ||
+            (hasAdaptiveChrome && activeFold.viewport.hidesBottomTabs(questionDockExpanded)) ||
             (!hasAdaptiveChrome && activeFold.viewport.isCompactLandscape && questionDockExpanded)
 
         CompositionLocalProvider(
@@ -148,10 +170,11 @@ internal fun ShellScreen(
                 controller = sheetController,
                 backHandler = { enabled, onBack -> BackHandler(enabled = enabled, onBack = onBack) },
             ) {
-                if (hasAdaptiveChrome && activeFold.tier != NaraLayoutTier.PHONE) {
+                if (isAdaptiveActive) {
                     AdaptiveShellFrame(
                         foldState = activeFold,
                         onFoldChange = updateFold,
+                        onAction = onAction,
                         snackbarHostState = snackbarHostState,
                         topNotice = topNotice,
                         navPane = navPane,
@@ -173,10 +196,20 @@ internal fun ShellScreen(
     }
 }
 
+private fun Modifier.shellShortcuts(onAction: (ShellAction) -> Unit): Modifier =
+    onPreviewKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
+        if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
+        val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
+        onAction(action)
+        true
+    }
+
 @Composable
 private fun AdaptiveShellFrame(
     foldState: NaraLayoutFoldState,
     onFoldChange: (NaraLayoutFoldState) -> Unit,
+    onAction: (ShellAction) -> Unit,
     snackbarHostState: SnackbarHostState,
     topNotice: (@Composable () -> Unit)?,
     navPane: (@Composable (onCloseDrawer: () -> Unit) -> Unit)?,
@@ -186,10 +219,20 @@ private fun AdaptiveShellFrame(
 ) {
     val tokens = AgentFlowTokens.colors
     val tier = foldState.tier
+    BackHandler(enabled = foldState.navDrawerOpen || foldState.showsOverlayRightPanel) {
+        when {
+            foldState.navDrawerOpen -> onFoldChange(foldState.setNavDrawerOpen(false))
+            foldState.showsOverlayRightPanel -> onFoldChange(foldState.closeRightPanel())
+        }
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(tokens.bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .imePadding()
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                     when {
@@ -207,6 +250,7 @@ private fun AdaptiveShellFrame(
                     false
                 }
             }
+            .shellShortcuts(onAction)
             .testTag("nara-adaptive-shell-${tier.name.lowercase()}"),
     ) {
         Row(modifier = Modifier.fillMaxSize()) {
@@ -320,6 +364,7 @@ private fun AdaptiveShellFrame(
                     .width(foldState.viewport.drawerMaxWidth)
                     .fillMaxHeight()
                     .background(tokens.s1)
+                    .pointerInput(Unit) { detectTapGestures {} }
                     .align(Alignment.CenterStart)
                     .testTag("nara-nav-drawer"),
             ) {
@@ -339,8 +384,8 @@ private fun AdaptiveShellFrame(
                 modifier = Modifier
                     .width(foldState.viewport.rightPanelWidth())
                     .fillMaxHeight()
-                    .padding(bottom = NaraResponsiveMetrics.overlayGap)
                     .background(tokens.s1)
+                    .pointerInput(Unit) { detectTapGestures {} }
                     .align(Alignment.CenterEnd)
                     .testTag("nara-overlay-right-panel"),
             ) {
@@ -389,13 +434,7 @@ private fun ShellScaffold(
     val shellColors = remember(tokens) { tokens.mobileShell() }
     val contentColors = if (state.tab == TopLevelTab.HOME) shellColors else tokens
     Scaffold(
-        modifier = Modifier.fillMaxSize().background(contentColors.bg).onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
-            if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
-            val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
-            onAction(action)
-            true
-        },
+        modifier = Modifier.fillMaxSize().background(contentColors.bg).shellShortcuts(onAction),
         containerColor = contentColors.bg,
         contentColor = contentColors.fg,
         snackbarHost = {

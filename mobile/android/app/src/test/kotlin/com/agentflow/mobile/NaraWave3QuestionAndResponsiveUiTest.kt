@@ -11,6 +11,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -21,17 +23,25 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.runtime.collectAsState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.A2UiExpressQuestionParser
 import com.agentflow.mobile.core.model.BotChatRole
+import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiPayload
+import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.QueuedSessionMessage
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.shellUiState
@@ -43,6 +53,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -317,6 +328,241 @@ class NaraWave3QuestionAndResponsiveUiTest {
             assertTrue("r-turn-ended" in vm.state.value.settledRequestIds)
             assertTrue(vm.state.value.questionErrors["r-settled"].orEmpty().contains("이미 처리된 질문"))
             assertTrue(vm.state.value.questionErrors["r-turn-ended"].orEmpty().contains("대화가 이미 끝나"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h320dp-xhdpi")
+    fun imeOpenShortViewportKeepsComposerAndSubmitVisibleWithoutClipping() {
+        val source = A2UiExpressQuestionParser.parseFlatJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "version":"1.0","root":"root",
+                  "components":[
+                    {"id":"root","component":"Card","child":"c1"},
+                    {"id":"c1","component":"Column","children":["q","send"]},
+                    {"id":"q","component":"ChoicePicker","label":"선택하세요","options":[
+                      {"id":"a","label":"항목 A"},{"id":"b","label":"항목 B"},{"id":"c","label":"항목 C"},
+                      {"id":"d","label":"항목 D"},{"id":"e","label":"항목 E"},{"id":"f","label":"항목 F"}
+                    ],"value":{"@path":"/q"}},
+                    {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"choice.submit","context":{}}}}
+                  ],"dataModel":{"q":""}
+                }
+                """.trimIndent(),
+            ).jsonObject,
+            sourceKey = "ime-1",
+            blockId = "ime-1",
+        )!!
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                var dockState by remember { mutableStateOf(NaraQuestionDockState(source)) }
+                Box(Modifier.size(width = 360.dp, height = 320.dp)) {
+                    NaraQuestionDock(
+                        state = dockState,
+                        onStateChange = { dockState = it },
+                        onSubmit = {},
+                        availableHeight = 320.dp,
+                        errorMessage = "보내지 못했어요. 다시 시도해 주세요.",
+                    )
+                }
+            }
+        }
+        val composerBounds = compose.onNodeWithTag("nara-question-composer-ime-1").getUnclippedBoundsInRoot()
+        val submitBounds = compose.onNodeWithTag("nara-question-submit-ime-1").getUnclippedBoundsInRoot()
+        val inputBounds = compose.onNodeWithTag("nara-question-text-ime-1-q").getUnclippedBoundsInRoot()
+        assertTrue(composerBounds.bottom <= 320.dp)
+        assertTrue(submitBounds.bottom <= 320.dp)
+        assertTrue(inputBounds.bottom <= 320.dp)
+        compose.onNodeWithTag("nara-question-submit-ime-1").assertIsDisplayed()
+        compose.onNodeWithTag("nara-question-text-ime-1-q").assertIsDisplayed()
+    }
+
+    @Test
+    fun offlineOwnerEditsExpressCardWhileOfflineReadOnlyLocksEditingAndHidesSubmittedInline() {
+        val block = GenUiGateResult.Allowed(
+            id = "dup-id",
+            botDisplayName = "Nara",
+            kind = GenUiAllowedKind.SELECT_LIST,
+            title = "하나 고르기",
+            blockId = "b-express",
+            payload = GenUiPayload(
+                sessionInput = true,
+                options = persistentListOf(
+                    GenUiSelectOption("opt-a", "옵션 A"),
+                    GenUiSelectOption("opt-b", "옵션 B"),
+                ),
+            ),
+        )
+        var scope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var offline by mutableStateOf(true)
+        var submittedMessageId by mutableStateOf<String?>(null)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = ProjectSessionUiState(
+                        sessionId = "s-off",
+                        session = ProjectSessionSummary("s-off", "p1", "오프라인", "idle"),
+                        messages = persistentListOf(
+                            ProjectSessionMessage(
+                                messageId = "m1",
+                                role = BotChatRole.ASSISTANT,
+                                content = "이전 질문",
+                                genuiBlocks = persistentListOf(block),
+                            ),
+                            ProjectSessionMessage(
+                                messageId = "m2",
+                                role = BotChatRole.ASSISTANT,
+                                content = "현재 질문",
+                                genuiBlocks = persistentListOf(block),
+                            ),
+                        ),
+                        submittedChoiceMessageId = submittedMessageId,
+                        queuedMessages = persistentListOf(QueuedSessionMessage("q1", "기다리는 테스트")),
+                    ),
+                    scope = scope,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    isOffline = offline,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onChoiceSelected = { submittedMessageId = "m2" },
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("nara-question-option-b-express-opt-a").assertIsEnabled()
+        compose.onNodeWithTag("nara-question-submit-b-express").assertIsNotEnabled()
+        compose.onAllNodesWithText("기다리는 테스트").assertCountEquals(0)
+
+        compose.runOnIdle { scope = MobileScope.MOBILE_READONLY.wire }
+        compose.onNodeWithTag("nara-question-option-b-express-opt-a").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-question-submit-b-express").assertIsNotEnabled()
+
+        compose.runOnIdle {
+            scope = MobileScope.MOBILE_STANDARD.wire
+            offline = false
+        }
+        compose.onNodeWithTag("nara-question-option-b-express-opt-a").performClick()
+        compose.onNodeWithTag("nara-question-submit-b-express").assertIsEnabled().performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("nara-question-submit-b-express").assertCountEquals(0)
+        compose.onAllNodesWithTag("nara-question-dock-b-express").assertCountEquals(0)
+        compose.onAllNodesWithText("옵션 A").assertCountEquals(1)
+    }
+
+    @Test
+    @Config(qualifiers = "w1440dp-h900dp-xhdpi")
+    fun adaptiveShellPreservesDraftAcrossResizeBlocksScrimTapThroughAndSplitsByCenterPane() {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        try {
+            val host = com.agentflow.mobile.core.model.HostProfile(
+                id = "h1",
+                displayName = "desk",
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                transportKind = com.agentflow.mobile.core.model.TailscaleTransportKind.LAN_FALLBACK,
+                scope = MobileScope.MOBILE_STANDARD.wire,
+                isActive = true,
+            )
+            val registry = com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry()
+            val json = com.agentflow.mobile.core.network.di.NetworkModule.provideJson()
+            val client = com.agentflow.mobile.core.network.di.NetworkModule.provideOkHttpClient(
+                com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor(registry),
+            )
+            val api = com.agentflow.mobile.core.network.di.NetworkModule.provideRetrofit(client, json)
+                .create(com.agentflow.mobile.core.network.api.BotParityApi::class.java)
+            val vm = com.agentflow.mobile.viewmodel.SessionParityViewModel(
+                com.agentflow.mobile.data.repository.SessionParityRepositoryImpl(
+                    InMemoryHostRepository(listOf(host)),
+                    registry,
+                    api,
+                    com.agentflow.mobile.domain.repository.SessionExpiry(),
+                    json,
+                ),
+            )
+            vm.bind(host, "s-resize")
+            var width by mutableStateOf(1180.dp)
+            var observedSplit = true
+            var fold by mutableStateOf(NaraLayoutFoldState.initial(1180, 900))
+            val block = GenUiGateResult.Allowed(
+                id = "b-res",
+                botDisplayName = "Nara",
+                kind = GenUiAllowedKind.SELECT_LIST,
+                title = "크기 변경",
+                blockId = "b-res",
+                payload = GenUiPayload(
+                    sessionInput = true,
+                    options = persistentListOf(GenUiSelectOption("o1", "첫 선택")),
+                ),
+            )
+            compose.setContent {
+                val parity by vm.state.collectAsState()
+                AgentFlowTheme(darkTheme = false) {
+                    Box(Modifier.size(width = width, height = 900.dp)) {
+                        ShellScreen(
+                            state = shellUiState(AppDestination.Home, 0),
+                            onAction = {},
+                            snackbarHostState = remember { SnackbarHostState() },
+                            layoutFoldState = fold,
+                            onLayoutFoldStateChange = { fold = it },
+                            navPane = { Text("nav") },
+                            rightPane = { Text("right") },
+                        ) { splitProjects ->
+                            observedSplit = splitProjects
+                            ProjectSessionScreen(
+                                state = ProjectSessionUiState(
+                                    sessionId = "s-resize",
+                                    session = ProjectSessionSummary("s-resize", "p1", "세션", "idle"),
+                                    messages = persistentListOf(
+                                        ProjectSessionMessage(
+                                            messageId = "mr1",
+                                            role = BotChatRole.ASSISTANT,
+                                            content = "질문",
+                                            genuiBlocks = persistentListOf(block),
+                                        ),
+                                    ),
+                                ),
+                                scope = MobileScope.MOBILE_STANDARD.wire,
+                                estopActive = false,
+                                hostMode = HostMode.NORMAL,
+                                onEditInput = {},
+                                onSendMessage = {},
+                                onLoadModels = { Result.success(emptyList()) },
+                                onSelectModel = {},
+                                onRetry = {},
+                                onBack = {},
+                                parityState = parity,
+                                onUpdateQuestionDockState = vm::updateQuestionDockState,
+                                onExpressQuestionSubmitted = vm::markExpressQuestionSubmitted,
+                            )
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+            assertFalse(observedSplit)
+            compose.onNodeWithTag("nara-question-text-b-res-b-res").performTextInput("유지할 초안")
+            compose.runOnIdle { width = 1440.dp }
+            compose.waitForIdle()
+            assertTrue(observedSplit)
+            compose.runOnIdle { width = 390.dp }
+            compose.waitForIdle()
+            assertEquals("유지할 초안", vm.state.value.questionDockStates["a2ui:mr1:b-res"]?.currentTypedText)
+
+            compose.runOnIdle {
+                width = 680.dp
+                fold = NaraLayoutFoldState.initial(680, 900).setNavDrawerOpen(true)
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("nara-nav-drawer").performClick()
+            compose.waitForIdle()
+            assertTrue(fold.navDrawerOpen)
         } finally {
             server.shutdown()
         }

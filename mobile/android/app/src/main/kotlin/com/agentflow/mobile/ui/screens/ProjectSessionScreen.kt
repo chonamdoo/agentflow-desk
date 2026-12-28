@@ -178,6 +178,31 @@ internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReas
     ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
 }
 
+internal fun resolveQuestionDockDisabledReason(
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+    isOffline: Boolean,
+    isInaccessible: Boolean,
+    sessionSynced: Boolean,
+    isArchived: Boolean,
+    sessionLoaded: Boolean,
+    requiresRespondHandler: Boolean,
+    hasRespondHandler: Boolean,
+): String? = when {
+    isArchived -> "보관된 대화에서는 답할 수 없습니다."
+    estopActive -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.ESTOP)
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+        projectSessionLockNoticeText(ProjectSessionComposerLockReason.HOST_MAINTENANCE)
+    isInaccessible -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.INACCESSIBLE)
+    !MobileScope.isMobileOwner(scope) -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY)
+    !sessionSynced || !sessionLoaded -> projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+    isOffline -> null
+    requiresRespondHandler && !hasRespondHandler ->
+        projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
+    else -> null
+}
+
 @Composable
 fun ProjectSessionScreen(
     state: ProjectSessionUiState,
@@ -239,6 +264,8 @@ fun ProjectSessionScreen(
     secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
     secretRequestActions: SecretRequestActions = SecretRequestActions(),
     onQuestionDockExpandedChanged: (Boolean) -> Unit = {},
+    onUpdateQuestionDockState: ((String, NaraQuestionDockState) -> Unit)? = null,
+    onExpressQuestionSubmitted: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -310,15 +337,26 @@ fun ProjectSessionScreen(
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
     val lastSentMsg = state.messages.getOrNull(state.lastSentMessageIndex)
+    var localDockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
+    var localSubmittedExpressKeys by remember(state.sessionId) { mutableStateOf(emptySet<String>()) }
+    val storedDockStates = if (onUpdateQuestionDockState != null) parityState.questionDockStates else localDockStatesByKey
+    val submittedExpressKeys = if (onExpressQuestionSubmitted != null) {
+        parityState.submittedExpressBlockKeys
+    } else {
+        localSubmittedExpressKeys
+    }
     val pendingExpressPair = if (
         pendingRespondQuestion == null &&
-        canSendRole &&
+        !state.isDeleted &&
         state.canSubmitChoice &&
         lastSentMsg != null
     ) {
         lastSentMsg.genuiBlocks.firstNotNullOfOrNull { block ->
             val allowed = block as? GenUiGateResult.Allowed ?: return@firstNotNullOfOrNull null
-            A2UiExpressQuestionParser.fromGenUiAllowed(allowed)?.let { allowed.id to it }
+            val source = A2UiExpressQuestionParser.fromGenUiAllowed(allowed, messageId = lastSentMsg.messageId)
+                ?: return@firstNotNullOfOrNull null
+            if (source.key in submittedExpressKeys) return@firstNotNullOfOrNull null
+            allowed.id to source
         }
     } else {
         null
@@ -326,11 +364,13 @@ fun ProjectSessionScreen(
     val dockedQuestionSource = pendingRespondQuestion?.let(A2UiExpressQuestionParser::fromSessionUserQuestion)
         ?: pendingExpressPair?.second
     val dockedExpressBlockId = pendingExpressPair?.first
-    var dockStatesByKey by remember(state.sessionId) { mutableStateOf(emptyMap<String, NaraQuestionDockState>()) }
     val activeDockState = dockedQuestionSource?.let { source ->
-        dockStatesByKey[source.key] ?: NaraQuestionDockState(source = source)
+        storedDockStates[source.key]?.copy(source = source) ?: NaraQuestionDockState(source = source)
     }
-    val isQuestionDockExpanded = activeDockState != null && !activeDockState.collapsed
+    val canShowAskChrome = !state.isDeleted && lockReason != ProjectSessionComposerLockReason.AUTH_EXPIRED
+    val canShowQuestionDock = activeDockState != null && canShowAskChrome
+    val hasExpandedAskCard = canShowAskChrome && (showsSecretRequests || parityState.toolApprovals.isNotEmpty())
+    val isQuestionDockExpanded = (canShowQuestionDock && !activeDockState.collapsed) || hasExpandedAskCard
     LaunchedEffect(isQuestionDockExpanded) {
         onQuestionDockExpandedChanged(isQuestionDockExpanded)
     }
@@ -426,9 +466,9 @@ fun ProjectSessionScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
-    val availableScreenHeight = maxHeight
     val isPhoneFrame = maxWidth < NaraResponsiveMetrics.narrowMinWidth ||
         maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
+    val isPhoneLandscape = maxHeight < NaraResponsiveMetrics.phoneLandscapeMaxHeight
     val isCompactLandscape = maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -470,6 +510,13 @@ fun ProjectSessionScreen(
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
             )
         }
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+        val bodyAvailableHeight = maxHeight
+        Column(modifier = Modifier.fillMaxSize()) {
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
@@ -639,7 +686,7 @@ fun ProjectSessionScreen(
                             val errorMsg = parityState.questionErrors[requestId]
                             val answeredPairs = userQuestion.questions.mapNotNull { q ->
                                 val vals = userQuestion.answers[q.id]?.takeIf { it.isNotEmpty() }
-                                    ?: dockStatesByKey["respond:$requestId"]?.effectiveAnswers(userQuestion.questions.indexOf(q))
+                                    ?: storedDockStates["respond:$requestId"]?.effectiveAnswers(userQuestion.questions.indexOf(q))
                                         ?.takeIf { isSent && it.isNotEmpty() }
                                 vals?.let { q.question to q.displayAnswer(it) }
                             }
@@ -674,10 +721,24 @@ fun ProjectSessionScreen(
                             else -> null
                         }
                         val answerActionEnabled = canSendRole && session?.isArchived != true && !state.isDeleted
+                        val messageItem = state.messages[index]
+                        val hiddenBlockIds = buildSet {
+                            if (index == state.lastSentMessageIndex && dockedExpressBlockId != null) {
+                                add(dockedExpressBlockId)
+                            }
+                            messageItem.genuiBlocks.forEach { block ->
+                                val allowed = block as? GenUiGateResult.Allowed ?: return@forEach
+                                val expressKey = "a2ui:${messageItem.messageId}:${allowed.blockId}"
+                                if (expressKey in submittedExpressKeys) {
+                                    add(allowed.id)
+                                    add(allowed.blockId)
+                                }
+                            }
+                        }
                         SessionMessageRow(
-                            message = state.messages[index],
+                            message = messageItem,
                             onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
-                            hiddenChoiceBlockId = dockedExpressBlockId,
+                            hiddenChoiceBlockIds = hiddenBlockIds,
                             sessionId = state.sessionId,
                             isSideChat = session?.isSideChat == true,
                             projectId = session?.projectId,
@@ -956,8 +1017,10 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        val hideDeckForQuestion = activeDockState != null && isPhoneFrame && (!activeDockState.collapsed || isCompactLandscape)
-        if (!hideDeckForQuestion) {
+        val hideChromeForQuestion = canShowQuestionDock &&
+            (isPhoneFrame || isPhoneLandscape) &&
+            (!activeDockState.collapsed || isCompactLandscape)
+        if (!hideChromeForQuestion) {
             NaraConversationCardDeck(
                 entries = deckEntries,
                 offline = effectiveOffline,
@@ -965,42 +1028,50 @@ fun ProjectSessionScreen(
                 deckKey = state.sessionId,
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
             )
+            NaraPendingQueueBubble(
+                items = state.queuedMessages.map {
+                    NaraQueuedMessageItem(
+                        messageId = it.messageId,
+                        text = it.text,
+                        holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
+                        busy = it.messageId in state.busyQueuedMessageIds,
+                        held = it.held,
+                    )
+                },
+                offline = effectiveOffline,
+                controlsEnabled = canSendRole,
+                isRunning = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
+                noticeMessage = state.queueNoticeMessage,
+                onSendNow = queueActions.onSendNow,
+                onKeepAfterTurn = queueActions.onKeepAfterTurn,
+                onCancel = queueActions.onCancel,
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
+            )
         }
-        NaraPendingQueueBubble(
-            items = state.queuedMessages.map {
-                NaraQueuedMessageItem(
-                    messageId = it.messageId,
-                    text = it.text,
-                    holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
-                    busy = it.messageId in state.busyQueuedMessageIds,
-                    held = it.held,
-                )
-            },
-            offline = effectiveOffline,
-            controlsEnabled = canSendRole,
-            isRunning = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank(),
-            noticeMessage = state.queueNoticeMessage,
-            onSendNow = queueActions.onSendNow,
-            onKeepAfterTurn = queueActions.onKeepAfterTurn,
-            onCancel = queueActions.onCancel,
-            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-        )
-        if (activeDockState != null && !state.isDeleted && lockReason != ProjectSessionComposerLockReason.AUTH_EXPIRED) {
+        if (canShowQuestionDock) {
             val dockSource = activeDockState.source
-            val dockDisabledReason = when {
-                dockSource.via == NaraQuestionVia.RESPOND && effectiveOffline -> null
-                dockSource.via == NaraQuestionVia.RESPOND && session?.isArchived == true -> "보관된 대화에서는 답할 수 없습니다."
-                dockSource.via == NaraQuestionVia.RESPOND && lockReason != null -> projectSessionLockNoticeText(lockReason)
-                dockSource.via == NaraQuestionVia.RESPOND && onAnswerQuestion == null ->
-                    projectSessionLockNoticeText(ProjectSessionComposerLockReason.SYNCING)
-                else -> null
-            }
+            val dockDisabledReason = resolveQuestionDockDisabledReason(
+                scope = scope,
+                estopActive = estopActive,
+                hostMode = hostMode,
+                isOffline = effectiveOffline,
+                isInaccessible = isInaccessible,
+                sessionSynced = sessionSynced,
+                isArchived = session?.isArchived == true,
+                sessionLoaded = session != null,
+                requiresRespondHandler = dockSource.via == NaraQuestionVia.RESPOND,
+                hasRespondHandler = onAnswerQuestion != null,
+            )
             val dockErrorMessage = dockSource.requestId?.let { parityState.questionErrors[it] }
             val dockIsSending = dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
             NaraQuestionDock(
                 state = activeDockState,
                 onStateChange = { next ->
-                    dockStatesByKey = dockStatesByKey + (dockSource.key to next)
+                    if (onUpdateQuestionDockState != null) {
+                        onUpdateQuestionDockState(dockSource.key, next)
+                    } else {
+                        localDockStatesByKey = localDockStatesByKey + (dockSource.key to next)
+                    }
                 },
                 onSubmit = { outcome ->
                     when (outcome.source.via) {
@@ -1009,11 +1080,16 @@ fun ProjectSessionScreen(
                             onAnswerQuestion?.invoke(reqId, outcome.answersByQuestionId)
                         }
                         NaraQuestionVia.MESSAGES -> {
+                            if (onExpressQuestionSubmitted != null) {
+                                onExpressQuestionSubmitted(outcome.source.key)
+                            } else {
+                                localSubmittedExpressKeys = localSubmittedExpressKeys + outcome.source.key
+                            }
                             onChoiceSelected(outcome.formattedText)
                         }
                     }
                 },
-                availableHeight = availableScreenHeight,
+                availableHeight = bodyAvailableHeight,
                 isPhone = isPhoneFrame,
                 enabled = !state.isDeleted && session?.isArchived != true,
                 offline = effectiveOffline,
@@ -1263,6 +1339,8 @@ fun ProjectSessionScreen(
                 )
             }
         }
+        }
+        }
         if (state.sideChat.isOpen) {
             SideChatSheet(
                 draft = state.sideChat.draft,
@@ -1347,7 +1425,7 @@ internal fun appendUnsentTextToDraft(existingDraft: String, unsentText: String):
 internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
-    hiddenChoiceBlockId: String? = null,
+    hiddenChoiceBlockIds: Set<String> = emptySet(),
     sessionId: String = "",
     isSideChat: Boolean = false,
     projectId: String? = null,
@@ -1583,8 +1661,12 @@ internal fun SessionMessageRow(
                     )
                 }
                 otherBlocks.forEach { block ->
-                    val allowedId = (block as? GenUiGateResult.Allowed)?.id
-                    if (hiddenChoiceBlockId == null || allowedId != hiddenChoiceBlockId) {
+                    val allowed = block as? GenUiGateResult.Allowed
+                    val isHidden = allowed != null && (
+                        allowed.id in hiddenChoiceBlockIds ||
+                            allowed.blockId in hiddenChoiceBlockIds
+                        )
+                    if (!isHidden) {
                         SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                     }
                 }

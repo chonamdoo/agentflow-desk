@@ -1,6 +1,10 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
 import com.agentflow.mobile.core.model.A2UiExpressQuestionParser
+import com.agentflow.mobile.core.model.GenUiAllowedKind
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiPayload
+import com.agentflow.mobile.core.model.GenUiSelectOption
 import com.agentflow.mobile.core.model.NaraQuestionVia
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionQuestionOption
@@ -22,18 +26,27 @@ class NaraLayoutTierAndQuestionDockTest {
     fun widthFoldRestoresRightPanelAfterVisitingMediumAndNarrow() {
         val wide = NaraLayoutFoldState.initial(1440, 900)
         assertEquals(NaraLayoutTier.WIDE, wide.tier)
-        assertEquals(3, wide.tier.columnCount)
+        assertTrue(wide.tier.showsPersistentLeftList)
+        assertTrue(wide.tier.showsPersistentRightPanel)
+        assertFalse(wide.tier.showsBottomTabs)
         assertTrue(wide.showsDockedRightPanel)
+        assertFalse(wide.showsOverlayRightPanel)
 
         val medium = wide.onResize(960, 900)
         assertEquals(NaraLayoutTier.MEDIUM, medium.tier)
-        assertEquals(2, medium.tier.columnCount)
+        assertTrue(medium.tier.showsPersistentLeftList)
+        assertFalse(medium.tier.showsPersistentRightPanel)
+        assertTrue(medium.tier.showsRightPanelToggle)
+        assertFalse(medium.tier.showsNavToggle)
         assertFalse(medium.isRightPanelOpen)
         assertEquals("overview", medium.savedRightPanel)
 
         val narrow = medium.onResize(680, 900)
         assertEquals(NaraLayoutTier.NARROW, narrow.tier)
-        assertEquals(1, narrow.tier.columnCount)
+        assertFalse(narrow.tier.showsPersistentLeftList)
+        assertFalse(narrow.tier.showsPersistentRightPanel)
+        assertTrue(narrow.tier.showsNavToggle)
+        assertTrue(narrow.tier.showsRightPanelToggle)
         assertFalse(narrow.isRightPanelOpen)
         assertEquals("overview", narrow.savedRightPanel)
 
@@ -42,6 +55,56 @@ class NaraLayoutTierAndQuestionDockTest {
         assertTrue(backWide.showsDockedRightPanel)
         assertEquals("overview", backWide.activeRightPanel)
         assertNull(backWide.savedRightPanel)
+    }
+
+    @Test
+    fun unfoldingToWideAutoOpensUnlessExplicitlyClosedAndNarrowingAlwaysCollapses() {
+        val unfolded = NaraLayoutFoldState.initial(960, 900).onResize(1440, 900)
+        assertEquals(NaraLayoutTier.WIDE, unfolded.tier)
+        assertTrue(unfolded.showsDockedRightPanel)
+        assertEquals("overview", unfolded.activeRightPanel)
+
+        val mediumOpened = NaraLayoutFoldState.initial(960, 900).openRightPanel("host")
+        assertTrue(mediumOpened.showsOverlayRightPanel)
+        val mediumToNarrow = mediumOpened.onResize(680, 900)
+        assertEquals(NaraLayoutTier.NARROW, mediumToNarrow.tier)
+        assertNull(mediumToNarrow.activeRightPanel)
+        assertEquals("host", mediumToNarrow.savedRightPanel)
+
+        val narrowOpened = mediumToNarrow.openRightPanel("side")
+        assertTrue(narrowOpened.showsOverlayRightPanel)
+        val narrowToPhone = narrowOpened.onResize(390, 844)
+        assertEquals(NaraLayoutTier.PHONE, narrowToPhone.tier)
+        assertNull(narrowToPhone.activeRightPanel)
+        assertEquals("side", narrowToPhone.savedRightPanel)
+
+        val explicitlyClosed = unfolded.closeRightPanel()
+            .onResize(960, 900)
+            .onResize(1440, 900)
+        assertEquals(NaraLayoutTier.WIDE, explicitlyClosed.tier)
+        assertNull(explicitlyClosed.activeRightPanel)
+        assertFalse(explicitlyClosed.showsDockedRightPanel)
+    }
+
+    @Test
+    fun genUiExpressKeysIncludeMessageIdAndBlockIdForIsolation() {
+        val block = GenUiGateResult.Allowed(
+            id = "shared-id",
+            botDisplayName = "Nara",
+            kind = GenUiAllowedKind.SELECT_LIST,
+            title = "하나 고르기",
+            blockId = "b1",
+            payload = GenUiPayload(
+                sessionInput = true,
+                options = persistentListOf(GenUiSelectOption("a", "선택 A")),
+            ),
+        )
+        val first = A2UiExpressQuestionParser.fromGenUiAllowed(block, messageId = "m1")
+        val second = A2UiExpressQuestionParser.fromGenUiAllowed(block, messageId = "m2")
+        assertNotNull(first)
+        assertNotNull(second)
+        assertEquals("a2ui:m1:b1", first!!.key)
+        assertEquals("a2ui:m2:b1", second!!.key)
     }
 
     @Test

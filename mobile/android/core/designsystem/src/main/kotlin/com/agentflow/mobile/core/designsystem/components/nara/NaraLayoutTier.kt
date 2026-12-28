@@ -27,14 +27,6 @@ enum class NaraLayoutTier {
 
     val showsRightPanelToggle: Boolean
         get() = this != PHONE
-
-    val columnCount: Int
-        get() = when (this) {
-            PHONE -> 1
-            NARROW -> 1
-            MEDIUM -> 2
-            WIDE -> 3
-        }
 }
 
 @Immutable
@@ -98,9 +90,11 @@ fun resolveNaraLayoutTier(widthDp: Int, heightDp: Int): NaraLayoutTier = when {
 @Immutable
 data class NaraLayoutFoldState(
     val viewport: NaraViewport,
-    val activeRightPanel: String? = "overview",
+    val activeRightPanel: String? = DEFAULT_RIGHT_PANEL,
     val savedRightPanel: String? = null,
     val navDrawerOpen: Boolean = false,
+    val rightPanelExplicitlyClosed: Boolean = false,
+    val defaultRightPanel: String = DEFAULT_RIGHT_PANEL,
 ) {
     val tier: NaraLayoutTier
         get() = viewport.tier
@@ -126,7 +120,11 @@ data class NaraLayoutFoldState(
 
         return when {
             nextTier == NaraLayoutTier.WIDE && prevTier != NaraLayoutTier.WIDE -> {
-                val restored = activeRightPanel ?: savedRightPanel
+                val restored = activeRightPanel ?: savedRightPanel ?: if (!rightPanelExplicitlyClosed) {
+                    defaultRightPanel
+                } else {
+                    null
+                }
                 copy(
                     viewport = nextViewport,
                     activeRightPanel = restored,
@@ -134,7 +132,7 @@ data class NaraLayoutFoldState(
                     navDrawerOpen = false,
                 )
             }
-            prevTier == NaraLayoutTier.WIDE && nextTier != NaraLayoutTier.WIDE -> {
+            nextTier.ordinal < prevTier.ordinal -> {
                 val toSave = activeRightPanel ?: savedRightPanel
                 copy(
                     viewport = nextViewport,
@@ -152,19 +150,35 @@ data class NaraLayoutFoldState(
         }
     }
 
-    fun toggleRightPanel(defaultPanel: String = "overview"): NaraLayoutFoldState {
+    fun toggleRightPanel(panel: String = defaultRightPanel): NaraLayoutFoldState {
         return if (activeRightPanel != null) {
-            copy(activeRightPanel = null, savedRightPanel = null)
+            copy(
+                activeRightPanel = null,
+                savedRightPanel = null,
+                rightPanelExplicitlyClosed = true,
+            )
         } else {
-            copy(activeRightPanel = defaultPanel, savedRightPanel = null)
+            copy(
+                activeRightPanel = panel,
+                savedRightPanel = null,
+                rightPanelExplicitlyClosed = false,
+            )
         }
     }
 
     fun openRightPanel(panel: String): NaraLayoutFoldState =
-        copy(activeRightPanel = panel, savedRightPanel = null)
+        copy(
+            activeRightPanel = panel,
+            savedRightPanel = null,
+            rightPanelExplicitlyClosed = false,
+        )
 
     fun closeRightPanel(): NaraLayoutFoldState =
-        copy(activeRightPanel = null, savedRightPanel = null)
+        copy(
+            activeRightPanel = null,
+            savedRightPanel = null,
+            rightPanelExplicitlyClosed = true,
+        )
 
     fun setNavDrawerOpen(open: Boolean): NaraLayoutFoldState =
         copy(navDrawerOpen = open && tier.showsNavToggle)
@@ -173,16 +187,25 @@ data class NaraLayoutFoldState(
         copy(
             savedRightPanel = null,
             navDrawerOpen = false,
+            rightPanelExplicitlyClosed = true,
         )
 
     companion object {
-        fun initial(widthDp: Int, heightDp: Int, defaultRightPanel: String = "overview"): NaraLayoutFoldState {
+        const val DEFAULT_RIGHT_PANEL = "overview"
+
+        fun initial(
+            widthDp: Int,
+            heightDp: Int,
+            defaultRightPanel: String = DEFAULT_RIGHT_PANEL,
+        ): NaraLayoutFoldState {
             val viewport = NaraViewport(widthDp, heightDp)
             return NaraLayoutFoldState(
                 viewport = viewport,
                 activeRightPanel = if (viewport.tier.showsPersistentRightPanel) defaultRightPanel else null,
                 savedRightPanel = null,
                 navDrawerOpen = false,
+                rightPanelExplicitlyClosed = false,
+                defaultRightPanel = defaultRightPanel,
             )
         }
     }

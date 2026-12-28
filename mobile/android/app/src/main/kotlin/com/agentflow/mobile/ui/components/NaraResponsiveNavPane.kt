@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.TopLevelTab
 
 @Composable
@@ -43,6 +44,7 @@ internal fun NaraResponsiveNavPane(
     onOpenUsage: () -> Unit,
     onCloseDrawer: () -> Unit,
     modifier: Modifier = Modifier,
+    onNewChat: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     Column(
@@ -78,7 +80,11 @@ internal fun NaraResponsiveNavPane(
                 selected = activeKey == AppDestination.Home,
                 leading = { Icon(DsIcons.Compose, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
                 onClick = {
-                    onSelectTab(TopLevelTab.HOME)
+                    if (onNewChat != null) {
+                        onNewChat()
+                    } else {
+                        onOpenDestination(AppDestination.Projects(ProjectStart.NEW_CHAT))
+                    }
                     onCloseDrawer()
                 },
             )
