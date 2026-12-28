@@ -37,6 +37,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "nav.usage": "사용량",
   "nav.incidents": "안전·진단",
   "nav.projects": "프로젝트",
+  "nav.generalChats": "일반 대화",
   "nav.filterProjects": "목록 필터",
   "nav.showProjects": "전체 {count}개 보기",
   "nav.foldProjects": "목록 접기",

@@ -246,6 +246,30 @@ describe("scroll-to-end", () => {
     expect(calls).toEqual(["smooth", "auto"]);
   });
 
+  it("aborts scrollend auto-snap when scrollTop moves upward before scrollend", () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({ matches: false }) as MediaQueryList),
+    );
+    const scroller = document.createElement("div");
+    const box = setMetrics(scroller, { scrollHeight: 1600, clientHeight: 500, scrollTop: 900 });
+    const calls: ScrollBehavior[] = [];
+
+    jumpToEnd(scroller, (behavior) => {
+      calls.push(behavior);
+      if (behavior === "smooth") box.setScrollHeight(1600);
+    });
+    expect(calls).toEqual(["smooth"]);
+
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => 400,
+    });
+    scroller.dispatchEvent(new Event("scroll"));
+    scroller.dispatchEvent(new Event("scrollend"));
+    expect(calls).toEqual(["smooth"]);
+  });
+
   it("sets disabled, tabIndex, and responsive height on ScrollToEndPill", () => {
     const onSelect = vi.fn();
     const { rerender } = render(

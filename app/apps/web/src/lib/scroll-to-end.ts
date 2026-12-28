@@ -11,14 +11,29 @@ export function jumpToEnd(scroller: HTMLElement, scroll: (behavior: ScrollBehavi
   const controller = new AbortController();
   const { signal } = controller;
   const stop = () => controller.abort();
+  let lastTop = scroller.scrollTop;
   for (const input of ["wheel", "touchstart", "pointerdown", "keydown"]) {
     scroller.addEventListener(input, stop, { signal, passive: true });
   }
   scroller.addEventListener(
+    "scroll",
+    () => {
+      const current = scroller.scrollTop;
+      if (current < lastTop - 1) {
+        stop();
+        return;
+      }
+      lastTop = current;
+    },
+    { signal, passive: true },
+  );
+  scroller.addEventListener(
     "scrollend",
     () => {
       stop();
-      scroll("auto");
+      if (scroller.scrollTop >= lastTop - 1) {
+        scroll("auto");
+      }
     },
     { signal },
   );

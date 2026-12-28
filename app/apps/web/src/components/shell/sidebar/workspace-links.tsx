@@ -41,9 +41,11 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
 export function SidebarFilter({
   filter,
   setFilter,
+  hideShortcut = false,
 }: {
   filter: string;
   setFilter: (value: string) => void;
+  hideShortcut?: boolean;
 }) {
   const { t } = useI18n();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
@@ -74,10 +76,12 @@ export function SidebarFilter({
           }
         }}
       />
-      <Hotkey
-        keys={formatCombo(shortcut("filterSidebar").combo)}
-        className="mr-[var(--s2_5u)] shrink-0"
-      />
+      {!hideShortcut && (
+        <Hotkey
+          keys={formatCombo(shortcut("filterSidebar").combo)}
+          className="mr-[var(--s2_5u)] shrink-0 max-md:hidden pointer-coarse:hidden"
+        />
+      )}
     </div>
   );
 }
