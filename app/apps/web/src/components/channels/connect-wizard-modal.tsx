@@ -225,8 +225,19 @@ export function ConnectWizardModal({
   useEffect(() => {
     if (!open || !oauthKind || oauthMode !== "loopback" || !oauthState) return;
     let active = true;
-    const timer = window.setInterval(() => {
-      void fetchUnifiedConnectors()
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      timer = window.setTimeout(poll, 2000);
+    };
+
+    const poll = () => {
+      if (!active) return;
+      const currentController = new AbortController();
+      controller = currentController;
+      void fetchUnifiedConnectors(currentController.signal)
         .then(async (res) => {
           if (!active) return;
           const found = res.connectors.find((c) => c.id === connectorId);
@@ -242,11 +253,23 @@ export function ConnectWizardModal({
             await onConnected();
           }
         })
-        .catch(() => {});
-    }, 2000);
+        .catch(() => {})
+        .finally(() => {
+          if (controller === currentController) {
+            controller = undefined;
+          }
+          scheduleNext();
+        });
+    };
+
+    scheduleNext();
+
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      controller?.abort();
     };
   }, [open, oauthKind, oauthMode, oauthState, connectorId, onConnected]);
 

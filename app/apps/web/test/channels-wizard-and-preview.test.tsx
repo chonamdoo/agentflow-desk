@@ -1,6 +1,6 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
 import { BotConnectorBindings } from "@/components/channels/bot-connector-bindings";
@@ -492,6 +492,148 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
       });
     });
     expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps OAuth loopback polling single-in-flight and aborts cleanly on modal close", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(window, "open").mockImplementation(() => null);
+      let listCalls = 0;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const pollSignals: Array<AbortSignal | null | undefined> = [];
+      const pendingResolvers: Array<(res: Response) => void> = [];
+
+      const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/connectors/gmail-primary/oauth/start") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                state: "st-single-flight",
+                authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=st-single-flight",
+                redirectUri: "http://127.0.0.1:43211/oauth/callback",
+                expiresAt: "2026-11-27T12:00:00.000Z",
+                mode: "loopback",
+                scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+              }),
+              { status: 201, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.endsWith("/api/connectors")) {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  connectors: [],
+                  gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+                  mcpConnectors: [],
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              ),
+            );
+          }
+          pollSignals.push(init?.signal);
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          return new Promise<Response>((resolve) => {
+            pendingResolvers.push((res) => {
+              inFlight -= 1;
+              resolve(res);
+            });
+          });
+        }
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const onConnected = vi.fn(async () => {});
+      const props = {
+        initialKind: "gmail" as const,
+        gateBlocked: false,
+        oauthConfiguredProviders: ["gmail"],
+        onClose: vi.fn(),
+        onConnected,
+      };
+      const view = renderWithClient(<ConnectWizardModal open={true} {...props} />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("wizard-oauth-connect-btn"));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(listCalls).toBe(1);
+      expect(pollSignals).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(pollSignals).toHaveLength(1);
+      expect(inFlight).toBe(1);
+      expect(pollSignals[0]?.aborted).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(pollSignals).toHaveLength(1);
+      expect(maxInFlight).toBe(1);
+
+      await act(async () => {
+        pendingResolvers[0]?.(
+          new Response(
+            JSON.stringify({
+              connectors: [],
+              gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+              mcpConnectors: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(inFlight).toBe(0);
+      expect(pollSignals).toHaveLength(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(pollSignals).toHaveLength(2);
+      expect(inFlight).toBe(1);
+      expect(pollSignals[1]?.aborted).toBe(false);
+
+      view.rerender(<ConnectWizardModal open={false} {...props} />);
+      expect(pollSignals[1]?.aborted).toBe(true);
+
+      await act(async () => {
+        pendingResolvers[1]?.(
+          new Response(
+            JSON.stringify({
+              connectors: [
+                makeConnector({
+                  id: "gmail-primary",
+                  kind: "gmail",
+                  state: "connected",
+                  hasCredentials: true,
+                  updatedAt: "2026-11-27T12:05:00.000Z",
+                }),
+              ],
+              gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+              mcpConnectors: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(pollSignals).toHaveLength(2);
+      expect(onConnected).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("refetches bindings on bot.channel_binding.* and connector.* events while keeping draft inputs", async () => {
