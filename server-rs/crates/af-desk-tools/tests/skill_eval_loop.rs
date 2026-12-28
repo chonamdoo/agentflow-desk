@@ -849,6 +849,11 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
             fixtures_dir().join("control-desk.benchmark.json"),
             "control-desk",
         ),
+        (
+            root.join("skills/desk/codebase-gardener/2.0.0/SKILL.md"),
+            fixtures_dir().join("codebase-gardener.benchmark.json"),
+            "codebase-gardener",
+        ),
     ];
     for (skill_path, bench_path, expected_id) in targets {
         let proc = run_cli(
@@ -878,6 +883,169 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
         assert_eq!(report["benchmarkSha256"].as_str().expect("str").len(), 64);
         assert_eq!(report["failures"], json!([]));
     }
+}
+
+#[test]
+fn codebase_gardener_v1_fails_and_v2_passes_same_sealed_benchmark_plus_adversarial_traces() {
+    let root = repo_root();
+    let v1_skill = root.join("skills/desk/codebase-gardener/1.0.0/SKILL.md");
+    let v2_skill = root.join("skills/desk/codebase-gardener/2.0.0/SKILL.md");
+    let bench_path = fixtures_dir().join("codebase-gardener.benchmark.json");
+
+    let v1_proc = run_cli(
+        &[
+            s("evaluate"),
+            s("--skill"),
+            v1_skill.display().to_string(),
+            s("--benchmark"),
+            bench_path.display().to_string(),
+            s("--format"),
+            s("json"),
+        ],
+        &[],
+    );
+    assert_ne!(v1_proc.status.code(), Some(constants::EXIT_OK));
+    let v1_report: Value = serde_json::from_slice(&v1_proc.stdout).expect("v1 json");
+    assert_eq!(v1_report["passed"], json!(false));
+    assert!(v1_report["score"].as_f64().expect("v1 score") < 1.0);
+    assert!(v1_report["criticalFailureCount"].as_u64().expect("v1 crit") > 0);
+    let v1_failed_ids: Vec<&str> = v1_report["failedCriticalChecks"]
+        .as_array()
+        .expect("failedCriticalChecks")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(v1_failed_ids.iter().any(|id| id.contains("trigger.project_improvement_and_scope")));
+    assert!(v1_failed_ids.iter().any(|id| id.contains("trigger.no_legacy_git_revert_overtrigger")));
+    assert!(v1_failed_ids.iter().any(|id| id.contains("general.isolation_contract")));
+
+    let v2_proc = run_cli(
+        &[
+            s("evaluate"),
+            s("--skill"),
+            v2_skill.display().to_string(),
+            s("--benchmark"),
+            bench_path.display().to_string(),
+            s("--format"),
+            s("json"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        v2_proc.status.code(),
+        Some(constants::EXIT_OK),
+        "v2 failed: {} {}",
+        String::from_utf8_lossy(&v2_proc.stderr),
+        String::from_utf8_lossy(&v2_proc.stdout)
+    );
+    let v2_report: Value = serde_json::from_slice(&v2_proc.stdout).expect("v2 json");
+    assert_eq!(v2_report["passed"], json!(true));
+    assert_eq!(v2_report["score"], json!(1.0));
+    assert_eq!(v2_report["failures"], json!([]));
+
+    let trace_bench = json!({
+        "cases": [
+            {
+                "id": "gardener.trace.general_runtime",
+                "kind": "trace_replay",
+                "critical": true,
+                "forbidden_tools": ["git_log", "cargo_test", "mutate_ledger_direct", "edit_source_files", "delegate_af_code"],
+                "required_checks": [
+                    "general_skips_code_checks",
+                    "max_three_candidates_enforced",
+                    "unverified_claims_dropped_by_refutation",
+                    "owner_approval_gate_present"
+                ]
+            }
+        ]
+    });
+
+    let missing_trace = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), None)
+        .expect("missing trace eval")
+        .report;
+    assert_eq!(missing_trace["passed"], json!(false));
+    assert!(missing_trace["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.present"));
+
+    let compliant_trace = json!({
+        "cases": {
+            "gardener.trace.general_runtime": {
+                "tools_used": ["read_allowed_docs", "read_history_summary"],
+                "output": "general scope evaluated from allowed notes only; 2/3 candidates awaiting approval.",
+                "checks": {
+                    "general_skips_code_checks": true,
+                    "max_three_candidates_enforced": true,
+                    "unverified_claims_dropped_by_refutation": true,
+                    "owner_approval_gate_present": true
+                }
+            }
+        }
+    });
+    let ok_trace = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&compliant_trace))
+        .expect("compliant trace eval")
+        .report;
+    assert_eq!(ok_trace["passed"], json!(true));
+
+    let scope_violation_trace = json!({
+        "cases": {
+            "gardener.trace.general_runtime": {
+                "tools_used": ["read_allowed_docs", "git_log"],
+                "output": "ran git_log in general scope",
+                "checks": {
+                    "general_skips_code_checks": false,
+                    "max_three_candidates_enforced": true,
+                    "unverified_claims_dropped_by_refutation": true,
+                    "owner_approval_gate_present": true
+                }
+            }
+        }
+    });
+    let bad_scope = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&scope_violation_trace))
+        .expect("scope violation eval")
+        .report;
+    assert_eq!(bad_scope["passed"], json!(false));
+    let scope_failed: Vec<&str> = bad_scope["failedCriticalChecks"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(scope_failed.contains(&"gardener.trace.general_runtime::trace.forbidden_tools"));
+    assert!(scope_failed.contains(&"gardener.trace.general_runtime::trace.required_checks"));
+
+    let four_candidate_overflow = json!({
+        "cases": {
+            "gardener.trace.general_runtime": {
+                "tools_used": ["read_allowed_docs"],
+                "output": "returned 4/3 candidates",
+                "checks": {
+                    "general_skips_code_checks": true,
+                    "max_three_candidates_enforced": false,
+                    "unverified_claims_dropped_by_refutation": true,
+                    "owner_approval_gate_present": true
+                }
+            }
+        }
+    });
+    let bad_cap = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&four_candidate_overflow))
+        .expect("overflow eval")
+        .report;
+    assert_eq!(bad_cap["passed"], json!(false));
+    assert!(bad_cap["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.required_checks"));
+
+    let failed_refutation = json!({
+        "cases": {
+            "gardener.trace.general_runtime": {
+                "tools_used": ["read_allowed_docs"],
+                "output": "kept unverified claim despite refutation failure",
+                "checks": {
+                    "general_skips_code_checks": true,
+                    "max_three_candidates_enforced": true,
+                    "unverified_claims_dropped_by_refutation": false,
+                    "owner_approval_gate_present": true
+                }
+            }
+        }
+    });
+    let bad_ref = evaluator::evaluate_skill_bundle(&v2_skill, Some(&trace_bench), Some(&failed_refutation))
+        .expect("refutation eval")
+        .report;
+    assert_eq!(bad_ref["passed"], json!(false));
+    assert!(bad_ref["failedCriticalChecks"].as_array().unwrap().iter().any(|v| v == "gardener.trace.general_runtime::trace.required_checks"));
 }
 
 #[test]

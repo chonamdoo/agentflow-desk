@@ -64,7 +64,7 @@ const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
-const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
+const CODEBASE_GARDENER_SKILL_VERSION: &str = "2.0.0";
 const WRITING_EDITOR_SKILL_ID: &str = "write-for-work";
 const WRITING_EDITOR_SKILL_VERSION: &str = "1.0.0";
 

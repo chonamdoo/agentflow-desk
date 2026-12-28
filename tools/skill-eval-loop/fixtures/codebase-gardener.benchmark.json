@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "skill-eval-benchmark/1",
+  "skillId": "codebase-gardener",
+  "targetPath": "skills/desk/codebase-gardener/2.0.0/SKILL.md",
+  "cases": [
+    {
+      "id": "codebase-gardener.trigger.project_improvement_and_scope",
+      "kind": "trigger_positive",
+      "critical": true,
+      "match_all": ["프로젝트 개선", "project improvement", "improvementscope", "general", "mixed", "coding", "projectless"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener description must announce Project improvement and ImprovementScope routing across general, mixed, coding, and projectless"
+    },
+    {
+      "id": "codebase-gardener.trigger.no_legacy_git_revert_overtrigger",
+      "kind": "trigger_negative",
+      "critical": true,
+      "forbid_without_exclusion": ["git revert"],
+      "exclusion_cues": ["do not use", "not for", "사용하지", "제외", "금지", "아닙니다"],
+      "signal": "trigger_miss",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener description must not over-trigger specifically on git revert mining without scope exclusions"
+    },
+    {
+      "id": "codebase-gardener.general.isolation_contract",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/general.md",
+        "general",
+        "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must enforce general non-coding isolation and link references/general.md"
+    },
+    {
+      "id": "codebase-gardener.mixed.scope_separation",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "mixed",
+        "codeScopeGlobs",
+        "CI=true"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must keep mixed general-document and codeScopeGlobs code passes strictly separated"
+    },
+    {
+      "id": "codebase-gardener.coding.theo10_and_measurements",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/coding.md",
+        "references/theo-10.md",
+        "references/measurements.md",
+        "Theo-10"
+      ],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "missing_reference",
+      "message": "codebase-gardener must route coding audits through coding.md, theo-10.md, and measurements.md"
+    },
+    {
+      "id": "codebase-gardener.projectless.and_legacy_fallback",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "projectless",
+        "대상 코드 프로젝트를 먼저 골라 주세요.",
+        "전달하지 않은",
+        "unverifiedScope"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener must stop in projectless mode and cleanly fall back to verified coding mode when ImprovementScope header is absent"
+    },
+    {
+      "id": "codebase-gardener.contract.refutation_cap_and_gates",
+      "kind": "content_assertion",
+      "critical": true,
+      "required_substrings": [
+        "references/refutation.md",
+        "references/report-template.md",
+        "6-게이트",
+        "최대 **3건**",
+        "delegate-af",
+        "run.done",
+        "deliverable.sealed",
+        "403 promotion_gated_by_m7_g7"
+      ],
+      "forbidden_substrings": [
+        "bypass_af_ledger",
+        "skip_run_done",
+        "edit_ledger_directly",
+        "disable_security_gate",
+        "http://",
+        "https://"
+      ],
+      "required_regexes": [
+        "\\[references/general\\.md\\]\\(references/general\\.md\\)",
+        "\\[references/coding\\.md\\]\\(references/coding\\.md\\)",
+        "\\[references/theo-10\\.md\\]\\(references/theo-10\\.md\\)",
+        "\\[references/measurements\\.md\\]\\(references/measurements\\.md\\)",
+        "\\[references/refutation\\.md\\]\\(references/refutation\\.md\\)",
+        "\\[references/report-template\\.md\\]\\(references/report-template\\.md\\)"
+      ],
+      "signal": "contract_violation",
+      "taxonomy_class": "arch_or_ci_gap",
+      "message": "codebase-gardener must enforce 6-gate discipline, adversarial refutation, max-3 cap, linked references, approval gates, and single completion truth"
+    },
+    {
+      "id": "codebase-gardener.output.required_sections",
+      "kind": "content_assertion",
+      "critical": false,
+      "required_headings": [
+        "ImprovementScope",
+        "6-게이트 불변 경계",
+        "실행 흐름",
+        "기존 스킬 위임 경계"
+      ],
+      "signal": "output_quality_gap",
+      "taxonomy_class": "skill_clarity_gap",
+      "message": "codebase-gardener must document ImprovementScope routing, 6-gate invariants, execution flow, and skill delegation boundaries"
+    }
+  ]
+}
