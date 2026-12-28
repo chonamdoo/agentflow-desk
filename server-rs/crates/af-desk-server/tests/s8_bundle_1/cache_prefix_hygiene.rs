@@ -45,6 +45,7 @@ fn claude_launch_args(
         resume_token: resume,
         model: Some("claude-sonnet-5-5"),
         effort: None,
+        service_tier: None,
         instructions,
         handoff_context: None,
         permission: ResolvedPermission::for_bot(ToolProfile::NoTools),

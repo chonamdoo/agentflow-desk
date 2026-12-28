@@ -2004,6 +2004,7 @@ mod tests {
             account_id: None,
             model: None,
             effort: None,
+            service_tier: None,
             autonomy: "normal".to_string(),
             effective_autonomy: None,
             plan_mode: false,

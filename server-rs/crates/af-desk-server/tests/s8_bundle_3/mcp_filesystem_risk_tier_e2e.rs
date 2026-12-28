@@ -305,6 +305,7 @@ fn assert_launch_excludes_filesystem(
         resume_token: None,
         model: None,
         effort: None,
+        service_tier: None,
         instructions: &instructions,
         handoff_context: None,
         permission,

@@ -1462,6 +1462,7 @@ fn auto_update_disable_env_comes_from_descriptor_table_for_agy_only() {
         prompt: "hello",
         model: None,
         effort: None,
+        service_tier: None,
         resume_token: None,
         instructions: &instructions,
         handoff_context: None,

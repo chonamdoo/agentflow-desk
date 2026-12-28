@@ -1170,6 +1170,7 @@ async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_
             queued_prov_value: "owner:1",
             mark_owner_origin: true,
             effort_patch: &TurnEffortPatch::Set("high".to_string()),
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("promote owner")
     {
@@ -1244,6 +1245,7 @@ async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_
             queued_prov_value: "owner:1",
             mark_owner_origin: true,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("skip blank"),
         PromoteQueuedOutcome::SkippedAdvance
@@ -1298,6 +1300,7 @@ async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_
             queued_prov_value: "owner:1",
             mark_owner_origin: true,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("stale promote"),
         PromoteQueuedOutcome::Stale
@@ -1350,6 +1353,7 @@ async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_
             queued_prov_value: "mobile_standard:1",
             mark_owner_origin: true,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("hold disconnected mobile"),
         PromoteQueuedOutcome::Held
@@ -1523,6 +1527,7 @@ async fn queued_message_drain_preserves_visibility_archive_stop_fifo_toctou_and_
             queued_prov_value: "owner:1",
             mark_owner_origin: true,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("estop promote"),
         PromoteQueuedOutcome::Blocked
@@ -1773,6 +1778,7 @@ async fn queued_message_drain_r3_fifo_archive_effort_cmid_and_events() {
             queued_prov_value: "absent:0",
             mark_owner_origin: false,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("promote nested")
     {
@@ -1823,6 +1829,7 @@ async fn queued_message_drain_r3_fifo_archive_effort_cmid_and_events() {
             queued_prov_value: "absent:0",
             mark_owner_origin: false,
             effort_patch: &TurnEffortPatch::Unchanged,
+            service_tier_patch: &af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
         })
         .expect("skip conflict"),
         PromoteQueuedOutcome::SkippedAdvance

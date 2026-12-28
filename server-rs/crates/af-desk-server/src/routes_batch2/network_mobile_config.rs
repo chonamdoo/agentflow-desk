@@ -513,6 +513,7 @@ struct ResolvedAgentConfigTarget {
     rel_display: String,
     normalized_rel: String,
     target_path: PathBuf,
+    project_root: Option<PathBuf>,
     allow_create_parent: bool,
 }
 
@@ -829,6 +830,9 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 }
+                if let Some(ref root) = resolved.project_root {
+                    crate::project_materials::invalidate_project_materials_cache(root);
+                }
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
@@ -905,6 +909,9 @@ async fn handle_agent_config(
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ));
+                        }
+                        if let Some(ref root) = resolved.project_root {
+                            crate::project_materials::invalidate_project_materials_cache(root);
                         }
                         deleted = true;
                     }
@@ -1756,6 +1763,7 @@ async fn resolve_agentflow_config_target(
         rel_display: rel.to_string(),
         normalized_rel,
         target_path: target,
+        project_root: None,
         allow_create_parent: true,
     })
 }
@@ -1896,6 +1904,7 @@ async fn resolve_agent_config_file_target(
         rel_display: rel.to_string(),
         normalized_rel,
         target_path,
+        project_root: (root_name == "project").then_some(base),
         allow_create_parent: true,
     })
 }

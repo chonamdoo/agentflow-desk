@@ -841,7 +841,11 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
                     target.session_id.clone(),
                     "messages".to_string(),
                     send_body,
-                    (None, TurnEffortPatch::Unchanged),
+                    (
+                        None,
+                        TurnEffortPatch::Unchanged,
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged,
+                    ),
                     PendingUploads::default(),
                     (None, true, TurnOrigin::Owner),
                 )

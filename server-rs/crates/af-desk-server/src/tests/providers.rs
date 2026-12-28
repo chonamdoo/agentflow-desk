@@ -231,6 +231,8 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
                         account_id: None,
                         effort: None,
                         clear_effort: false,
+                        service_tier: None,
+                        clear_service_tier: false,
                         subscription_only: true,
                         preserve_account_if_same_provider: false,
                     }

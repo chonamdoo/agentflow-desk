@@ -2538,6 +2538,7 @@ struct BotCliTurn {
     auth_generation: Option<i64>,
     model: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
     extra_env: BTreeMap<String, String>,
     extra_env_remove: Vec<String>,
     agy_env: Option<BTreeMap<String, String>>,
@@ -2614,6 +2615,7 @@ pub fn try_build_bot_pass_invocation(
             resume_token: input.resume_token,
             model: input.model,
             effort: input.effort,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: input.handoff_context,
             permission: ResolvedPermission::for_bot(effective_profile),
@@ -2720,6 +2722,7 @@ struct BotCliSpec<'a> {
     model: Option<String>,
     account_id: Option<String>,
     effort: Option<String>,
+    service_tier: Option<String>,
     profile_dir: Option<String>,
     subscription_only: bool,
     context: Option<String>,
@@ -2854,6 +2857,7 @@ impl BotCliTurn {
             auth_generation,
             model: spec.model,
             effort: spec.effort,
+            service_tier: spec.service_tier,
             extra_env: runtime_env.env,
             extra_env_remove: runtime_env.env_remove,
             agy_env,
@@ -2905,112 +2909,115 @@ impl BotCliTurn {
         let policy_data_dir = runtime.data_dir.clone();
         let policy_host_mode = runtime.state.current_host_mode();
         let policy_provider_update = Arc::clone(&runtime.state.env.provider_update);
-        let (provider, model, account_id, effort, instructions, bot_tone_section, skill_events) =
-            run_db(&runtime.db, move |db| {
-                db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
-                let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
-                let (provider, raw_model, account_id, effort) = match selection {
-                    Some(selected) => (
-                        selected.provider,
-                        Some(selected.model),
-                        selected.account_id,
-                        selected.effort.or(effort_override),
-                    ),
-                    None => {
-                        let (provider, model, account_id) =
-                            resolve_bot_provider(db, &bot_id_for_db)?;
-                        (provider, model, account_id, effort_override)
-                    }
-                };
-                let policy_settings = af_desk_db::read_settings_json(&policy_data_dir);
-                let stored_grant =
-                    crate::policy_shadow::bot_write_mode_elevation_grant(db, &bot_id_for_db);
-                let bot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
-                    crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+        let (
+            provider,
+            model,
+            account_id,
+            effort,
+            service_tier,
+            instructions,
+            bot_tone_section,
+            skill_events,
+        ) = run_db(&runtime.db, move |db| {
+            db.ensure_bot_exec_host_local_ready(&bot_id_for_db)?;
+            let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
+            let (provider, raw_model, account_id, effort, service_tier) = match selection {
+                Some(selected) => (
+                    selected.provider,
+                    Some(selected.model),
+                    selected.account_id,
+                    selected.effort.or(effort_override),
+                    selected.service_tier,
+                ),
+                None => {
+                    let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+                    (provider, model, account_id, effort_override, None)
+                }
+            };
+            let policy_settings = af_desk_db::read_settings_json(&policy_data_dir);
+            let stored_grant =
+                crate::policy_shadow::bot_write_mode_elevation_grant(db, &bot_id_for_db);
+            let bot_autonomy = crate::policy_shadow::autonomy_input_for_kind(
+                crate::policy_shadow::ExecutionAutonomyKind::BotTurn,
+                &policy_settings,
+                crate::policy_shadow::narrow_elevation_grant(stored_grant, caller_grant),
+                crate::policy_shadow::is_blackbox_model(
                     &policy_settings,
-                    crate::policy_shadow::narrow_elevation_grant(stored_grant, caller_grant),
-                    crate::policy_shadow::is_blackbox_model(
-                        &policy_settings,
-                        &provider,
-                        raw_model.as_deref(),
-                    ),
-                );
-                let resolved = crate::policy_shadow::enforce_provider_policy(
-                    crate::policy_shadow::ProviderPolicyParams {
-                        db,
-                        data_dir: &policy_data_dir,
-                        host_mode: policy_host_mode,
-                        scope_paused: bot_paused,
-                        project_paused: false,
-                        requested_provider: &provider,
-                        requested_model: raw_model.as_deref(),
-                        requested_account: account_id.as_deref(),
-                        account_ready: true,
-                        backup_accounts: Vec::new(),
-                        write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-                        autonomy: bot_autonomy,
-                    },
-                )
-                .map_err(crate::policy_shadow::stop_deny_db_error)?;
-                if policy_provider_update.is_provider_id_updating(&resolved.resolved_model.provider)
-                {
-                    return Err(crate::provider_update::provider_update_in_progress_db_error());
-                }
-                let model = crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model);
-                let mut skill_events = Vec::new();
+                    &provider,
+                    raw_model.as_deref(),
+                ),
+            );
+            let resolved = crate::policy_shadow::enforce_provider_policy(
+                crate::policy_shadow::ProviderPolicyParams {
+                    db,
+                    data_dir: &policy_data_dir,
+                    host_mode: policy_host_mode,
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &provider,
+                    requested_model: raw_model.as_deref(),
+                    requested_account: account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
+                    autonomy: bot_autonomy,
+                },
+            )
+            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            if policy_provider_update.is_provider_id_updating(&resolved.resolved_model.provider) {
+                return Err(crate::provider_update::provider_update_in_progress_db_error());
+            }
+            let model = crate::policy_shadow::resolved_model_for_cli(&resolved.resolved_model);
+            let mut skill_events = Vec::new();
 
-                let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
-                let bot_tone_section = db
-                    .get_bot_tone_file(&bot_id_for_db)?
-                    .as_ref()
-                    .map(format_bot_tone_section);
-                let mut ordered_skills = Vec::new();
-                let mut seen_skill_labels = std::collections::BTreeSet::new();
-                if let Some((skill_label, skill_body)) = pinned_skill {
-                    let key = skill_label.trim().to_string();
-                    if !key.is_empty() && seen_skill_labels.insert(key) {
-                        ordered_skills.push((skill_label, skill_body));
-                    }
+            let base_instructions = db.get_bot_effective_instructions_md(&bot_id_for_db)?;
+            let bot_tone_section = db
+                .get_bot_tone_file(&bot_id_for_db)?
+                .as_ref()
+                .map(format_bot_tone_section);
+            let mut ordered_skills = Vec::new();
+            let mut seen_skill_labels = std::collections::BTreeSet::new();
+            if let Some((skill_label, skill_body)) = pinned_skill {
+                let key = skill_label.trim().to_string();
+                if !key.is_empty() && seen_skill_labels.insert(key) {
+                    ordered_skills.push((skill_label, skill_body));
                 }
-                for (skill_label, skill_body) in pinned_skills {
-                    let key = skill_label.trim().to_string();
-                    if !key.is_empty() && seen_skill_labels.insert(key) {
-                        ordered_skills.push((skill_label, skill_body));
-                    }
+            }
+            for (skill_label, skill_body) in pinned_skills {
+                let key = skill_label.trim().to_string();
+                if !key.is_empty() && seen_skill_labels.insert(key) {
+                    ordered_skills.push((skill_label, skill_body));
                 }
-                let instructions = if !ordered_skills.is_empty() {
-                    let mut sections = Vec::with_capacity(ordered_skills.len());
-                    for (skill_label, skill_body) in ordered_skills {
-                        push_activity_event(
-                            &mut skill_events,
-                            "skill",
-                            &skill_label,
-                            "고정 릴리스",
-                        );
-                        sections.push(format!(
-                            "[Active Pinned Skill: {skill_label}]\n{skill_body}"
-                        ));
-                    }
-                    let combined = sections.join("\n\n");
-                    Some(match base_instructions {
-                        Some(base) if !base.trim().is_empty() => format!("{base}\n\n{combined}"),
-                        _ => combined,
-                    })
-                } else {
-                    base_instructions
-                };
-                Ok((
-                    resolved.resolved_model.provider,
-                    model,
-                    account_id,
-                    effort,
-                    instructions,
-                    bot_tone_section,
-                    skill_events,
-                ))
-            })
-            .await
-            .map_err(bot_db_error)?;
+            }
+            let instructions = if !ordered_skills.is_empty() {
+                let mut sections = Vec::with_capacity(ordered_skills.len());
+                for (skill_label, skill_body) in ordered_skills {
+                    push_activity_event(&mut skill_events, "skill", &skill_label, "고정 릴리스");
+                    sections.push(format!(
+                        "[Active Pinned Skill: {skill_label}]\n{skill_body}"
+                    ));
+                }
+                let combined = sections.join("\n\n");
+                Some(match base_instructions {
+                    Some(base) if !base.trim().is_empty() => format!("{base}\n\n{combined}"),
+                    _ => combined,
+                })
+            } else {
+                base_instructions
+            };
+            Ok((
+                resolved.resolved_model.provider,
+                model,
+                account_id,
+                effort,
+                service_tier,
+                instructions,
+                bot_tone_section,
+                skill_events,
+            ))
+        })
+        .await
+        .map_err(bot_db_error)?;
         let usage_attribution =
             BotUsageAttribution::from_origin(&bot_id, origin, model_override.initiator_kind);
         let cwd_provenance = origin.cwd_provenance(&runtime.data_dir, &bot_id, is_bound_project);
@@ -3033,6 +3040,7 @@ impl BotCliTurn {
                 model,
                 account_id,
                 effort,
+                service_tier,
                 profile_dir: None,
                 subscription_only: explicit_subscription,
                 context,
@@ -3748,6 +3756,7 @@ impl BotCliTurn {
                         resume_token: pass.resume_token,
                         model: effective_model,
                         effort: self.effort.as_deref(),
+                        service_tier: self.service_tier.as_deref(),
                         instructions: &effective_instructions,
                         handoff_context: effective_context,
                         permission: effective_permission,
@@ -3895,6 +3904,7 @@ impl BotCliTurn {
                         resume_token: pass.resume_token,
                         model: effective_model,
                         effort: self.effort.as_deref(),
+                        service_tier: self.service_tier.as_deref(),
                         instructions: &effective_instructions,
                         handoff_context: effective_context,
                         permission: effective_permission,
@@ -5826,6 +5836,7 @@ async fn resolve_cli_for_slot(
             model: slot.model.clone(),
             account_id: slot.account_id.clone(),
             effort: slot.effort.clone(),
+            service_tier: None,
             profile_dir: slot.profile_dir.clone(),
             subscription_only: false,
             context: shared.context,
@@ -6257,6 +6268,7 @@ async fn run_pass_with_failover_and_evidence(
                 auth_generation: resolved_runtime_env.auth_generation,
                 model: primary_cli.model.clone(),
                 effort: primary_cli.effort.clone(),
+                service_tier: primary_cli.service_tier.clone(),
                 extra_env: resolved_runtime_env.env.env,
                 extra_env_remove: resolved_runtime_env.env.env_remove,
                 agy_env: backup_agy_env,
@@ -9572,6 +9584,7 @@ mod tests {
                 resume_token: None,
                 model: Some("claude-sonnet-5-5"),
                 effort: None,
+                service_tier: None,
                 instructions: &base_instructions,
                 handoff_context: None,
                 permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
@@ -10773,6 +10786,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 resume_token: None,
                 model: Some("gemini-4-neon"),
                 effort: Some("medium"),
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::resolve_bot_turn_permission(
@@ -14080,6 +14094,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             account_id: Some("acc-sc".to_string()),
             effort: None,
             clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
             subscription_only: true,
             preserve_account_if_same_provider: false,
         });
@@ -14095,6 +14111,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             account_id: Some("acc-sc".to_string()),
             effort: None,
             clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
             subscription_only: false,
             preserve_account_if_same_provider: false,
         });
@@ -14110,6 +14128,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             account_id: Some("acc-other".to_string()),
             effort: None,
             clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
             subscription_only: false,
             preserve_account_if_same_provider: false,
         });
@@ -14125,6 +14145,8 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             account_id: Some("acc-sc".to_string()),
             effort: None,
             clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
             subscription_only: false,
             preserve_account_if_same_provider: false,
         });

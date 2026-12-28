@@ -24,8 +24,8 @@ use crate::model_discovery::{
     subscription_child_env, terminate_child,
 };
 use crate::providers::drivers::{
-    extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
-    json_object_has_error_signal, non_empty_trimmed,
+    extract_codex_item_text, frame_prompt, is_safe_effort_token, is_safe_service_tier_token,
+    json_f64, json_i64, json_object_has_error_signal, non_empty_trimmed, normalize_service_tier_id,
 };
 use crate::providers::login_dirs::{LoginDirGuard, LoginDirRule};
 use crate::providers::{
@@ -1184,6 +1184,21 @@ impl TurnLauncher for CodexAdapter {
                 args.push(format!("model_reasoning_effort={norm_effort}"));
             }
         }
+        if let Some(tier) = request
+            .service_tier
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .filter(|t| is_safe_service_tier_token(t))
+        {
+            if clean_resume.is_some() {
+                args.push("-c".to_string());
+                args.push(format!("service_tier=\"{tier}\""));
+            } else {
+                args.push("--service-tier".to_string());
+                args.push(tier);
+            }
+        }
         args.extend(
             self.permission_plan_for_scope(request.permission, request.isolation)
                 .into_args(clean_resume.is_some()),
@@ -2004,6 +2019,51 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
             .get("isDefault")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut seen_tiers = std::collections::HashSet::new();
+        let service_tiers: Vec<Value> = raw
+            .get("serviceTiers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        let raw_id = non_empty_str(entry.get("id"))
+                            .or_else(|| non_empty_str(Some(entry)))?;
+                        let id = normalize_service_tier_id(raw_id)?;
+                        if !seen_tiers.insert(id.clone()) {
+                            return None;
+                        }
+                        let label = non_empty_str(entry.get("name"))
+                            .or_else(|| non_empty_str(entry.get("label")))
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| match id.as_str() {
+                                "fast" => "Fast".to_string(),
+                                "ultrafast" => "Ultrafast".to_string(),
+                                other => {
+                                    let mut chars = other.chars();
+                                    match chars.next() {
+                                        Some(first) => {
+                                            format!(
+                                                "{}{}",
+                                                first.to_ascii_uppercase(),
+                                                chars.as_str()
+                                            )
+                                        }
+                                        None => other.to_string(),
+                                    }
+                                }
+                            });
+                        let mut tier_obj = Map::new();
+                        tier_obj.insert("id".to_string(), Value::String(id));
+                        tier_obj.insert("label".to_string(), Value::String(label));
+                        if let Some(desc) = non_empty_str(entry.get("description")) {
+                            tier_obj
+                                .insert("description".to_string(), Value::String(desc.to_string()));
+                        }
+                        Some(Value::Object(tier_obj))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut obj = Map::new();
         obj.insert("id".to_string(), Value::String(model_id.to_string()));
@@ -2019,6 +2079,7 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
             "defaultEffort".to_string(),
             default_effort.map(Value::String).unwrap_or(Value::Null),
         );
+        obj.insert("serviceTiers".to_string(), Value::Array(service_tiers));
         obj.insert("isDefault".to_string(), Value::Bool(is_default));
         out.push(Value::Object(obj));
     }
@@ -2622,6 +2683,7 @@ mod tests {
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: perm,
@@ -2657,6 +2719,7 @@ mod tests {
             resume_token: Some("cx-thread-1"),
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: perm,
@@ -2763,6 +2826,7 @@ mod tests {
                     resume_token,
                     model: Some("gpt-5.4"),
                     effort: None,
+                    service_tier: None,
                     instructions: &instructions,
                     handoff_context: None,
                     permission: perm,
@@ -2914,6 +2978,7 @@ mod tests {
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: sup_perm,
@@ -2958,6 +3023,7 @@ mod tests {
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: None,
                 permission: perm,
@@ -2992,6 +3058,7 @@ mod tests {
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: sup_perm,
@@ -3086,5 +3153,129 @@ mod tests {
         assert!(super::is_codex_orchestration_alias("default"));
         assert!(super::is_codex_orchestration_alias("auto"));
         assert!(!super::is_codex_orchestration_alias("gpt-5.4"));
+    }
+
+    #[test]
+    fn codex_service_tiers_parsing_and_cli_args() {
+        let page = json!({
+            "data": [
+                {
+                    "model": "gpt-5.4",
+                    "displayName": "GPT-5.4",
+                    "serviceTiers": [
+                        { "id": "default", "name": "Standard" },
+                        { "id": "priority", "name": "Fast", "description": "Priority queue" },
+                        { "id": "ultrafast", "name": "Ultrafast" },
+                        { "id": "bad tier!", "name": "Invalid" }
+                    ]
+                },
+                {
+                    "model": "gpt-5-mini",
+                    "displayName": "GPT-5 mini"
+                }
+            ]
+        });
+        let (models, _) = super::parse_codex_model_list_page(&page).expect("parse codex");
+        assert_eq!(models[0]["serviceTiers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(models[0]["serviceTiers"][0]["id"], "fast");
+        assert_eq!(models[0]["serviceTiers"][0]["label"], "Fast");
+        assert_eq!(
+            models[0]["serviceTiers"][0]["description"],
+            "Priority queue"
+        );
+        assert_eq!(models[0]["serviceTiers"][1]["id"], "ultrafast");
+        assert_eq!(models[1]["serviceTiers"], json!([]));
+
+        let instructions = crate::providers::TurnInstructions::compose(
+            None,
+            crate::providers::EffectiveInstructions::empty_for_compat(),
+        );
+        let env = AccountRuntimeEnv::default();
+        let fresh = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: Some("gpt-5.4"),
+            effort: None,
+            service_tier: Some("fast"),
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let TurnTransport::OneShotCli {
+            spawn: fresh_spawn, ..
+        } = fresh
+        else {
+            panic!("expected fresh cli");
+        };
+        assert!(
+            fresh_spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["--service-tier", "fast"]),
+            "fresh args missing --service-tier fast: {:?}",
+            fresh_spawn.args
+        );
+
+        let resumed = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "again",
+            resume_token: Some("cx-1"),
+            model: Some("gpt-5.4"),
+            effort: None,
+            service_tier: Some("ultrafast"),
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let TurnTransport::OneShotCli {
+            spawn: resume_spawn,
+            ..
+        } = resumed
+        else {
+            panic!("expected resume cli");
+        };
+        assert!(
+            resume_spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "service_tier=\"ultrafast\""]),
+            "resume args missing -c service_tier=\"ultrafast\": {:?}",
+            resume_spawn.args
+        );
     }
 }

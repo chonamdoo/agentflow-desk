@@ -1872,6 +1872,7 @@ pub fn try_build_cli_turn_invocation(
         resume_token: input.resume_token,
         model: input.model,
         effort: input.effort,
+        service_tier: None,
         instructions: &instructions,
         handoff_context: input.handoff_context,
         permission: ResolvedPermission::from_parts(
@@ -2676,6 +2677,100 @@ pub fn validate_default_turn_effort_with_cache(
     validate_provider_effort_patch(model_discovery, provider, model_id, raw, false)
 }
 
+pub fn validate_service_tier_against_tiers(
+    raw: Option<&Value>,
+    known_tiers: Option<&[crate::model_discovery::DiscoveredServiceTier]>,
+) -> Result<Option<Option<String>>, DbError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(text) = value.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_service_tier",
+            message: "serviceTier must be a string or null".into(),
+        });
+    };
+    let normalized = text.trim().to_ascii_lowercase();
+    if normalized.is_empty() || matches!(normalized.as_str(), "standard" | "default") {
+        return Ok(Some(None));
+    }
+    if !crate::providers::drivers::is_safe_service_tier_token(&normalized) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_service_tier",
+            message: "serviceTier contains unsupported characters".into(),
+        });
+    }
+    let Some(tiers) = known_tiers else {
+        return Err(DbError::InvalidInput {
+            code: "unsupported_service_tier",
+            message: format!("Service tier '{normalized}' is not supported by this model"),
+        });
+    };
+    if !tiers
+        .iter()
+        .any(|tier| tier.id.eq_ignore_ascii_case(&normalized))
+    {
+        return Err(DbError::InvalidInput {
+            code: "unsupported_service_tier",
+            message: format!("Service tier '{normalized}' is not supported by this model"),
+        });
+    }
+    Ok(Some(Some(normalized)))
+}
+
+pub fn validate_provider_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider_id: &str,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<Option<Option<String>>, DbError> {
+    let known_tiers = crate::providers::SupportedProvider::from_id(provider_id)
+        .ok()
+        .and_then(|provider| model_discovery.cached_model_service_tiers(provider, model_id));
+    validate_service_tier_against_tiers(raw, known_tiers.as_deref())
+}
+
+pub fn parse_provider_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    provider_id: &str,
+    model_id: Option<&str>,
+    raw: Option<&Value>,
+) -> Result<af_desk_db::write_sessions::TurnServiceTierPatch, DbError> {
+    match validate_provider_service_tier_patch(model_discovery, provider_id, model_id, raw)? {
+        Some(Some(tier)) => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Set(tier)),
+        Some(None) => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Clear),
+        None => Ok(af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged),
+    }
+}
+
+fn resolve_queued_service_tier_patch(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    session: &SessionRecord,
+    input: &Value,
+) -> af_desk_db::write_sessions::TurnServiceTierPatch {
+    let raw = input
+        .get("serviceTier")
+        .or_else(|| input.get("service_tier"))
+        .or_else(|| {
+            input
+                .get("input")
+                .and_then(|v| v.get("serviceTier").or_else(|| v.get("service_tier")))
+        });
+    if raw.is_none() {
+        return af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged;
+    }
+    parse_provider_service_tier_patch(
+        model_discovery,
+        &session.provider,
+        session.model.as_deref(),
+        raw,
+    )
+    .unwrap_or(af_desk_db::write_sessions::TurnServiceTierPatch::Clear)
+}
+
 fn resolve_queued_effort_patch(
     model_discovery: &crate::model_discovery::ModelDiscoveryCache,
     session: &SessionRecord,
@@ -2949,6 +3044,11 @@ async fn drain_next_queued_turn_once(
                         ) else {
                             return Ok(DrainLegacyQueueStep::Blocked);
                         };
+                        let service_tier_patch = resolve_queued_service_tier_patch(
+                            &model_discovery,
+                            &session,
+                            &snapshot.record.input,
+                        );
                         let prov_key = format!("queued_turn_prov:{sid_q}:");
                         let prov_val = provenance.encode();
                         let outcome = d.promote_queued_message_to_turn_for_drain(
@@ -2960,6 +3060,7 @@ async fn drain_next_queued_turn_once(
                                 queued_prov_value: &prov_val,
                                 mark_owner_origin: provenance.attended,
                                 effort_patch: &effort_patch,
+                                service_tier_patch: &service_tier_patch,
                             },
                         )?;
                         match outcome {
@@ -7429,6 +7530,7 @@ async fn run_session_bot_handoff(
     let session_provider = turn.session.provider.clone();
     let session_model = turn.session.model.clone();
     let session_effort = turn.session.effort.clone();
+    let session_service_tier = turn.session.service_tier.clone();
     let session_account_id = turn.session.account_id.clone();
     let session_model_explicit = turn
         .session
@@ -7445,6 +7547,7 @@ async fn run_session_bot_handoff(
         let material = db.turn_material(&session_id, &turn_id)?;
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
+        let turn_service_tier = db.turn_service_tier_patch(&session_id, &turn_id)?;
         let session_initiator = db
             .session_usage_attribution(&session_id)?
             .map_or(UsageInitiatorKind::Unknown, |attr| attr.initiator_kind);
@@ -7504,12 +7607,21 @@ async fn run_session_bot_handoff(
                             session_effort.clone()
                         }
                     };
+                    let effective_service_tier = match turn_service_tier {
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Set(tier) => Some(tier),
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Clear => None,
+                        af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged => {
+                            session_service_tier.clone()
+                        }
+                    };
                     turn.model_selection = Some(af_desk_db::write_sessions::ChatTurnModel {
                         provider: session_provider.clone(),
                         model: effective_session_model,
                         account_id: session_account_id.clone(),
                         effort: effective_effort,
                         clear_effort: false,
+                        service_tier: effective_service_tier,
+                        clear_service_tier: false,
                         subscription_only: false,
                         preserve_account_if_same_provider: false,
                     });
@@ -11846,6 +11958,7 @@ pub fn spawn_session_turn_with_provenance(
                     resume_token: session.resume_token.as_deref(),
                     model: effective_session_model.as_deref(),
                     effort: session.effort.as_deref(),
+                    service_tier: session.service_tier.as_deref(),
                     instructions: &instructions,
                     handoff_context: handoff_context.as_deref(),
                     permission,
@@ -12136,6 +12249,7 @@ pub fn spawn_session_turn_with_provenance(
                                     resume_token: session.resume_token.as_deref(),
                                     model: effective_session_model.as_deref(),
                                     effort: session.effort.as_deref(),
+                                    service_tier: session.service_tier.as_deref(),
                                     instructions: &instructions,
                                     handoff_context: handoff_context.as_deref(),
                                     permission,
@@ -12429,6 +12543,7 @@ pub fn spawn_session_turn_with_provenance(
                             resume_token: None,
                             model: effective_session_model.as_deref(),
                             effort: session.effort.as_deref(),
+                            service_tier: session.service_tier.as_deref(),
                             instructions: &instructions,
                             handoff_context: handoff_context.as_deref(),
                             permission,
@@ -12594,6 +12709,7 @@ pub fn spawn_session_turn_with_provenance(
                             .flatten(),
                         model: effective_session_model.as_deref(),
                         effort: session.effort.as_deref(),
+                        service_tier: session.service_tier.as_deref(),
                         instructions: &instructions,
                         handoff_context: handoff_context.as_deref(),
                         permission,
@@ -13202,6 +13318,7 @@ pub fn spawn_session_turn_with_provenance(
                                     resume_token: None,
                                     model: effective_session_model.as_deref(),
                                     effort: active_session.effort.as_deref(),
+                                    service_tier: active_session.service_tier.as_deref(),
                                     instructions: &instructions,
                                     handoff_context: handoff_context.as_deref(),
                                     permission,
@@ -16076,6 +16193,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16173,6 +16291,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16321,6 +16440,7 @@ done
                 resume_token: Some("acp-old-1"),
                 model: Some("gemini-4-neon-high"),
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: Some("[Previous Conversation Handoff]\nUser: 처음 질문"),
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16465,6 +16585,7 @@ done
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -16535,6 +16656,7 @@ done
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -17892,6 +18014,7 @@ exit 0\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: crate::providers::ResolvedPermission::from_parts(
@@ -19044,6 +19167,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: unattended_perm,
@@ -19078,6 +19202,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &empty_instructions,
                 handoff_context: None,
                 permission: unattended_perm,
@@ -21576,6 +21701,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 resume_token: None,
                 model: None,
                 effort: None,
+                service_tier: None,
                 instructions: &instructions,
                 handoff_context: Some(&handoff_text),
                 permission: crate::providers::ResolvedPermission::for_bot(
@@ -26431,6 +26557,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26465,6 +26592,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26508,6 +26636,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26687,6 +26816,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26710,6 +26840,7 @@ sys.stdout.flush()
             resume_token: None,
             model: None,
             effort: None,
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission: writable,
@@ -26778,6 +26909,7 @@ sys.stdout.flush()
                         resume_token: None,
                         model: None,
                         effort: None,
+                        service_tier: None,
                         instructions: &instructions,
                         handoff_context: None,
                         permission: writable,
@@ -27433,5 +27565,185 @@ esac\n",
             super::escape_handoff_slash_commands("//comment and /reset-context"),
             "//comment and /\u{2060}reset-context"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_service_tier_revalidates_and_clears_after_model_switch() {
+        let data_dir =
+            std::env::temp_dir().join(format!("af-queued-tier-reval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+        let cache_file = data_dir.join("provider-models-cache.json");
+        let bin = data_dir.join("codex-mock");
+        std::fs::write(&bin, "#!/bin/sh\n").expect("mock bin");
+        let meta = std::fs::metadata(&bin).expect("meta");
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        std::fs::write(
+            &cache_file,
+            serde_json::to_string(&serde_json::json!({
+                "version": 2,
+                "providers": {
+                    "codex": {
+                        "provider": "codex",
+                        "fingerprint": {
+                            "binaryPath": bin.display().to_string(),
+                            "fileSizeBytes": meta.len(),
+                            "mtimeUnixSecs": mtime
+                        },
+                        "status": "live",
+                        "fetchedAt": "2026-12-29T00:00:00Z",
+                        "models": [
+                            {
+                                "id": "gpt-5.4",
+                                "label": "GPT-5.4",
+                                "serviceTiers": [{ "id": "fast", "label": "Fast" }],
+                                "isDefault": true
+                            },
+                            {
+                                "id": "gpt-5-mini",
+                                "label": "GPT-5 mini",
+                                "serviceTiers": [],
+                                "isDefault": false
+                            }
+                        ]
+                    }
+                }
+            }))
+            .expect("cache json"),
+        )
+        .expect("write cache");
+        let discovery = std::sync::Arc::new(
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
+                Some(&data_dir),
+                None,
+                None,
+                true,
+            ),
+        );
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let (mut session, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "serviceTier": "fast",
+                    "cwd": data_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        assert_eq!(
+            super::resolve_queued_service_tier_patch(
+                &discovery,
+                &session,
+                &serde_json::json!({ "text": "hello" }),
+            ),
+            af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged
+        );
+        assert_eq!(
+            super::resolve_queued_service_tier_patch(
+                &discovery,
+                &session,
+                &serde_json::json!({ "text": "hello", "serviceTier": "fast" }),
+            ),
+            af_desk_db::write_sessions::TurnServiceTierPatch::Set("fast".to_string())
+        );
+
+        let first = db
+            .append_session_turn_guarded_with_tier(
+                &session.id,
+                "messages",
+                &serde_json::json!({ "input": { "text": "first" } }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    &af_desk_db::write_sessions::TurnServiceTierPatch::Set("fast".to_string()),
+                ),
+                None,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("first turn");
+        let first_tid = first["turnId"].as_str().expect("first tid").to_string();
+        let queued = db
+            .append_session_turn_guarded_with_tier(
+                &session.id,
+                "messages",
+                &serde_json::json!({ "input": { "text": "second" }, "whenBusy": "queue" }),
+                (
+                    None,
+                    &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+                    &af_desk_db::write_sessions::TurnServiceTierPatch::Set("fast".to_string()),
+                ),
+                None,
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("queued turn");
+        let q_turn_id = queued["turnId"].as_str().expect("q turn id").to_string();
+        let q_thread_id = queued["threadId"]
+            .as_str()
+            .expect("q thread id")
+            .to_string();
+
+        db.update_session(
+            &session.id,
+            &serde_json::json!({ "model": "gpt-5-mini", "status": "idle" }),
+        )
+        .expect("switch session model");
+        let sid_done = session.id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![sid_done, first_tid],
+            )?;
+            Ok(())
+        })
+        .expect("complete first turn");
+        session = db.get_session(&session.id).expect("refreshed session");
+        assert_eq!(
+            super::resolve_queued_service_tier_patch(
+                &discovery,
+                &session,
+                &serde_json::json!({ "text": "hello", "serviceTier": "fast" }),
+            ),
+            af_desk_db::write_sessions::TurnServiceTierPatch::Clear
+        );
+
+        let env = std::sync::Arc::new(crate::runtime_state::ExecEnvState::default());
+        let bot = std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(env));
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(bot));
+        if let Ok(mut guard) = state.env.model_discovery.lock() {
+            *guard = Some(std::sync::Arc::clone(&discovery));
+        }
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        let res = crate::held_queue::start_queued_turn_or_hold(
+            &db,
+            &state,
+            &realtime,
+            (session.id.clone(), q_thread_id, q_turn_id.clone()),
+            "second".to_string(),
+            crate::policy_shadow::TurnProvenance::for_actor("owner"),
+        )
+        .await;
+        assert!(matches!(res, crate::held_queue::PreStartStartResult::Ready));
+        assert!(
+            db.get_session(&session.id)
+                .expect("after promote")
+                .service_tier
+                .is_none()
+        );
+        assert_eq!(
+            db.turn_service_tier_patch(&session.id, &q_turn_id)
+                .expect("patch after promote"),
+            af_desk_db::write_sessions::TurnServiceTierPatch::Clear
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

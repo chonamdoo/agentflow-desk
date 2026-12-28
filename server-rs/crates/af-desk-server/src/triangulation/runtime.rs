@@ -78,6 +78,7 @@ pub fn build_second_vote_transport(
             resume_token: None,
             model: checker.default_model.as_deref(),
             effort: checker.default_effort.as_deref(),
+            service_tier: None,
             instructions: &instructions,
             handoff_context: None,
             permission,

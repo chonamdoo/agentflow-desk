@@ -381,6 +381,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/providers/models",
+        "/api/providers/models",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
         "/api/providers/contracts",
         "/api/providers/contracts",
         MobileReadScopePolicy::GlobalSafeNoProjectData,
@@ -2624,6 +2629,45 @@ pub fn runner_in_scope(
     })
 }
 
+pub fn filter_runners_in_scope(
+    db: &DeskDb,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+    runners: Vec<RunnerRecord>,
+) -> Result<Vec<RunnerRecord>, DbError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut session_ids = Vec::new();
+    for runner in &runners {
+        if let Some(sid) = runner.session_id.as_deref()
+            && seen.insert(sid.to_string())
+        {
+            session_ids.push(sid.to_string());
+        }
+    }
+    let session_projects = db.session_project_ids_by_id(&session_ids)?;
+    let mut visible = Vec::with_capacity(runners.len());
+    for runner in runners {
+        let project = Binding::of_project(runner.project_id.as_deref(), aliases, scope);
+        let permitted = match runner.session_id.as_deref() {
+            None => project.permits(),
+            Some(sid) => {
+                let session = match session_projects.get(sid) {
+                    Some(pid) => Binding::of_project(pid.as_deref(), aliases, scope),
+                    None => Binding::Missing,
+                };
+                !matches!(
+                    (project, session),
+                    (_, Binding::Foreign) | (Binding::Projectless, Binding::Missing)
+                ) && project.permits()
+            }
+        };
+        if permitted {
+            visible.push(runner);
+        }
+    }
+    Ok(visible)
+}
+
 fn retain_automations_in_scope(
     db: &DeskDb,
     aliases: &Registry,
@@ -4058,5 +4102,78 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filter_runners_in_scope_matches_runner_in_scope_parity() {
+        let dir =
+            std::env::temp_dir().join(format!("af-runner-batch-parity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "A", "path": dir.join("a").display().to_string() }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "B", "path": dir.join("b").display().to_string() }))
+            .expect("proj b");
+        let (sess_a, _) = db
+            .create_session(
+                &json!({ "projectId": proj_a.id, "cwd": dir.join("a").display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("sess a");
+        let (sess_b, _) = db
+            .create_session(
+                &json!({ "projectId": proj_b.id, "cwd": dir.join("b").display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("sess b");
+        let aliases = Registry::snapshot(&db, None).expect("registry");
+        let scope = RecallProjectScope::from_allowed(Some(vec![proj_a.id.clone()]));
+        let make = |id: &str, pid: Option<&str>, sid: Option<&str>| RunnerRecord {
+            id: id.to_string(),
+            backend: "local".to_string(),
+            is_home: false,
+            runner_id: Some(id.to_string()),
+            sandbox_ref: None,
+            project_id: pid.map(ToString::to_string),
+            session_id: sid.map(ToString::to_string),
+            state: "connected".to_string(),
+            version: None,
+            image_version: None,
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            last_seen_at: None,
+            last_error: None,
+        };
+        let runners = vec![
+            make("r-a", Some(&proj_a.id), Some(&sess_a.id)),
+            make("r-b", Some(&proj_b.id), Some(&sess_b.id)),
+            make("r-cross", Some(&proj_a.id), Some(&sess_b.id)),
+            make("r-missing", None, Some("missing-sid")),
+            make("r-plain", None, None),
+        ];
+        let expected: Vec<String> = runners
+            .iter()
+            .filter(|r| runner_in_scope(&db, &aliases, &scope, r).expect("single"))
+            .map(|r| r.id.clone())
+            .collect();
+        let actual: Vec<String> = filter_runners_in_scope(&db, &aliases, &scope, runners)
+            .expect("batch")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn providers_models_route_policy_is_registered_global_safe() {
+        let entry = MOBILE_READ_ROUTE_POLICIES
+            .iter()
+            .find(|p| p.pattern == "/api/providers/models")
+            .expect("/api/providers/models policy registered");
+        assert_eq!(entry.sample_path, "/api/providers/models");
+        assert_eq!(entry.policy, MobileReadScopePolicy::GlobalSafeNoProjectData);
     }
 }

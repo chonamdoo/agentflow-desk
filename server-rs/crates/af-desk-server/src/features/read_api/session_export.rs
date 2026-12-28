@@ -323,6 +323,7 @@ mod tests {
             account_id: None,
             model: Some("claude-sonnet-4-5".to_string()),
             effort: None,
+            service_tier: None,
             autonomy: "supervised".to_string(),
             effective_autonomy: None,
             plan_mode: false,

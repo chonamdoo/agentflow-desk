@@ -268,6 +268,185 @@ pub(crate) fn hydrate_inbox_questions_on_conn(conn: &Connection, item: &mut Inbo
     }
 }
 
+pub(crate) fn hydrate_inbox_questions_batch_on_conn(
+    conn: &Connection,
+    items: &mut [InboxItemRecord],
+) {
+    let mut work_request_indices = Vec::new();
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
+    let mut seen_pairs = std::collections::HashSet::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.kind != "question" || item.status != "open" || item.id.starts_with("af:") {
+            continue;
+        }
+        if item.id.starts_with(crate::WORK_REQUEST_PREFIX) {
+            work_request_indices.push(idx);
+            continue;
+        }
+        if let (Some(sid), Some(item_id), Some(_req_id)) = (
+            item.session_id.as_deref(),
+            item.item_id.as_deref(),
+            item.request_id.as_deref(),
+        ) {
+            let key = (sid.to_string(), item_id.to_string());
+            if seen_pairs.insert(key.clone()) {
+                candidates.push((idx, key.0, key.1));
+            }
+        }
+    }
+
+    for idx in work_request_indices {
+        let item = &mut items[idx];
+        item.questions = crate::pm_swarm::work::work_request_questions_on_conn(conn, &item.id)
+            .ok()
+            .flatten()
+            .and_then(|questions| {
+                crate::bot_approvals::canonicalize_hydrated_questions(&questions, None)
+            });
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    const CHUNK_PAIRS: usize = 200;
+    let mut item_rows: std::collections::HashMap<
+        (String, String),
+        (Option<String>, String, String, String),
+    > = std::collections::HashMap::new();
+    let mut turn_keys: Vec<(String, String)> = Vec::new();
+    let mut seen_turns = std::collections::HashSet::new();
+
+    for chunk in candidates.chunks(CHUNK_PAIRS) {
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        let mut sql_args: Vec<SqlValue> = Vec::with_capacity(chunk.len() * 2);
+        for (_, sid, item_id) in chunk {
+            let i1 = sql_args.len() + 1;
+            sql_args.push(SqlValue::Text(sid.clone()));
+            let i2 = sql_args.len() + 1;
+            sql_args.push(SqlValue::Text(item_id.clone()));
+            placeholders.push(format!("(session_id = ?{i1} AND id = ?{i2})"));
+        }
+        let sql = format!(
+            "SELECT session_id, id, thread_id, turn_id, status, data FROM items \
+             WHERE kind = 'user_question' AND ({})",
+            placeholders.join(" OR ")
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map(params_from_iter(sql_args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (sid, id, tid, turn_id, status, data) = row;
+                if status == "in_progress" && seen_turns.insert((sid.clone(), turn_id.clone())) {
+                    turn_keys.push((sid.clone(), turn_id.clone()));
+                }
+                item_rows.insert((sid, id), (tid, turn_id, status, data));
+            }
+        }
+    }
+
+    let mut active_turns = std::collections::HashSet::new();
+    for chunk in turn_keys.chunks(CHUNK_PAIRS) {
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        let mut sql_args: Vec<SqlValue> = Vec::with_capacity(chunk.len() * 2);
+        for (sid, turn_id) in chunk {
+            let i1 = sql_args.len() + 1;
+            sql_args.push(SqlValue::Text(sid.clone()));
+            let i2 = sql_args.len() + 1;
+            sql_args.push(SqlValue::Text(turn_id.clone()));
+            placeholders.push(format!("(session_id = ?{i1} AND id = ?{i2})"));
+        }
+        let sql = format!(
+            "SELECT session_id, id, status FROM turns WHERE {}",
+            placeholders.join(" OR ")
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map(params_from_iter(sql_args), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (sid, turn_id, status) = row;
+                if matches!(status.as_str(), "running" | "starting") {
+                    active_turns.insert((sid, turn_id));
+                }
+            }
+        }
+    }
+
+    for item in items.iter_mut() {
+        if item.kind != "question"
+            || item.status != "open"
+            || item.id.starts_with("af:")
+            || item.id.starts_with(crate::WORK_REQUEST_PREFIX)
+        {
+            continue;
+        }
+        let (Some(sid), Some(item_id), Some(req_id)) = (
+            item.session_id.as_deref(),
+            item.item_id.as_deref(),
+            item.request_id.as_deref(),
+        ) else {
+            continue;
+        };
+        let Some((item_thread_id, item_turn_id, item_status, raw_data)) =
+            item_rows.get(&(sid.to_string(), item_id.to_string()))
+        else {
+            continue;
+        };
+        if item_status != "in_progress" {
+            continue;
+        }
+        if !active_turns.contains(&(sid.to_string(), item_turn_id.clone())) {
+            continue;
+        }
+        if let (Some(inbox_tid), Some(item_tid)) =
+            (item.thread_id.as_deref(), item_thread_id.as_deref())
+            && inbox_tid != item_tid
+        {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<Value>(raw_data) else {
+            continue;
+        };
+        if data.get("kind").and_then(Value::as_str) != Some("user_question") {
+            continue;
+        }
+        if data.get("requestId").and_then(Value::as_str) != Some(req_id) {
+            continue;
+        }
+        let fallback_prompt = item
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = item.title.trim();
+                (!t.is_empty()).then_some(t)
+            });
+        if let Some(questions) = data.get("questions").and_then(Value::as_array)
+            && let Some(canonical) =
+                crate::bot_approvals::canonicalize_hydrated_questions(questions, fallback_prompt)
+        {
+            item.questions = Some(canonical);
+        }
+    }
+}
+
 fn row_to_artifact(row: &Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     Ok(ArtifactRecord {
         id: row.get(0)?,
@@ -1335,10 +1514,9 @@ impl DeskDb {
             let rows = stmt.query_map(params_from_iter(args), row_to_inbox)?;
             let mut out = Vec::new();
             for row in rows {
-                let mut item = row?;
-                hydrate_inbox_questions_on_conn(conn, &mut item);
-                out.push(item);
+                out.push(row?);
             }
+            hydrate_inbox_questions_batch_on_conn(conn, &mut out);
             Ok(out)
         })
     }
@@ -1374,6 +1552,38 @@ impl DeskDb {
 
     pub fn get_inbox_item(&self, id: &str) -> Result<InboxItemRecord, DbError> {
         self.with_conn(|conn| get_inbox_item_on_conn(conn, id))
+    }
+
+    pub fn session_project_ids_by_id(
+        &self,
+        session_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Option<String>>, DbError> {
+        let mut out = std::collections::HashMap::new();
+        if session_ids.is_empty() {
+            return Ok(out);
+        }
+        const CHUNK: usize = 400;
+        self.with_conn(|conn| {
+            for chunk in session_ids.chunks(CHUNK) {
+                let placeholders: Vec<String> =
+                    (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+                let sql = format!(
+                    "SELECT id, project_id FROM sessions WHERE id IN ({}) AND deleted_at IS NULL",
+                    placeholders.join(", ")
+                );
+                let args: Vec<SqlValue> =
+                    chunk.iter().map(|id| SqlValue::Text(id.clone())).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, pid) = row?;
+                    out.insert(id, pid);
+                }
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_automations(&self) -> Result<Vec<AutomationRecord>, DbError> {
@@ -5492,5 +5702,86 @@ mod tests {
             db.list_visible_sessions_by_ids(&[], None, Some("bogus_role"), None),
             Err(DbError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn batched_open_question_hydration_and_session_project_lookup_match_semantics() {
+        let dir = std::env::temp_dir().join(format!("af-batch-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let (s1, _) = db
+            .create_session(
+                &serde_json::json!({ "cwd": dir.display().to_string() }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("s1");
+        let (s2, _) = db
+            .create_session(
+                &serde_json::json!({ "cwd": dir.display().to_string() }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("s2");
+        db.with_conn(|conn| {
+            let now = "2026-12-29T00:00:00Z";
+            for (sid, tid, trid, item_id, req_id, turn_status) in [
+                (&s1.id, "th-1", "tr-1", "it-1", "req-1", "running"),
+                (&s2.id, "th-2", "tr-2", "it-2", "req-2", "completed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
+                    params![sid, tid, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![sid, trid, tid, turn_status, now],
+                )?;
+                let data = serde_json::json!({
+                    "kind": "user_question",
+                    "requestId": req_id,
+                    "questions": [{
+                        "id": "choice",
+                        "question": "Pick one",
+                        "options": [{ "label": "Yes" }, { "label": "No" }]
+                    }]
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, 1, 'user_question', 'in_progress', ?5, ?6, ?6)",
+                    params![sid, item_id, tid, trid, data, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO inbox_items (id, kind, status, priority, notify, title, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) \
+                     VALUES (?1, 'question', 'open', 'normal', 'needs_you', 'Need input', ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                    params![format!("inb-{req_id}"), sid, tid, item_id, req_id, now],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        let inbox = db
+            .list_inbox_for_session(Some("open"), None, None, None, 50)
+            .expect("list inbox");
+        let active = inbox.iter().find(|i| i.id == "inb-req-1").expect("active");
+        let inactive = inbox
+            .iter()
+            .find(|i| i.id == "inb-req-2")
+            .expect("inactive");
+        assert!(active.questions.is_some());
+        assert!(inactive.questions.is_none());
+
+        let mut lookup = vec![s1.id.clone(), s2.id.clone(), "missing".to_string()];
+        lookup.extend((0..450).map(|i| format!("pad-{i}")));
+        let map = db.session_project_ids_by_id(&lookup).expect("batch map");
+        assert!(map.contains_key(&s1.id));
+        assert!(map.contains_key(&s2.id));
+        assert!(!map.contains_key("missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
