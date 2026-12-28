@@ -164,6 +164,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/android-appshell-error-handling/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "387d355dca908b1da5fa0f83cfc6ef4767504e63bd62c38cb5d6cd97c08cb0ec",
+              "bytes": 4516
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "629a6bd0db39231ae90106edb06c39607348e9c63b8e35868212426db722dc5c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "444968bdc655a9cb929dbbfc73da931ccbeccdfa939cfd122fcdfc94064b885c",
+            "bytes": 4212
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -236,6 +266,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/android-clean-presentation-architecture/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a0b82add6852f8847ea7702829474ed944f5682c7119cb39f3ccd17f4a58b4f5",
+              "bytes": 19876
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "7d146aeb0a02e0ad4cac1ba332fc50a71063e29652c12d3445de4fcff9ff6c88"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "3609a02c449b2477e225a293291751103d4a4ac4fd057494804ee9dc7a543b8c",
+            "bytes": 19565
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -264,6 +324,36 @@
             "algo": "desk-body-v1",
             "sha256": "55e15d10586d89cbd0b5782e1df2f641153d03c5876b724b1eaeeb1bfde1a036",
             "bytes": 4632
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/android-code-review/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d4c4a1c1e3c34cefdc377d754ecf286c8ac87e368708ecb3234aaf5f1c37f9da",
+              "bytes": 5392
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "bb5c532e154f931f4d1022af734291acb94cb524c144fe8b55bc08587d96ded6"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "13b6f6075b2a4c3274be3bac0e93fb2d08db27c3d709ea271d29b05175907763",
+            "bytes": 5090
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -652,6 +742,36 @@
             "algo": "desk-body-v1",
             "sha256": "1ac7560fa8c18ebda3fc3e6ca2308c97a0372844f077f31f6753de83387c3882",
             "bytes": 12589
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/clean-architecture-core/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a85b9d4735108584713b6c59e085f36d276b8807f4bdca43183f1960f1f7bdf8",
+              "bytes": 14299
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d164fe5be4c1014e3f2a4667dab547ad5772ea7a2c3240180d6c326cb9fabc23"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "84650ef87b48159cd91ce90bf89b6084128f7fee254a1b460954a2631dd8bff4",
+            "bytes": 13997
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -1840,6 +1960,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/ios-app-shell-error-handling/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d7c0c87af8714423bffec101d3181e819fb40a7edbc90149ec83c84cc1a99330",
+              "bytes": 4003
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "1b43ad88569b2b7ff1e776f7250fde4fb199d2ccc4f9076babdbf263d026fd57"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "de21b7cf0f8b2cc28a2903e83ee07123f03b7a9156660a2cf897adaeb061100a",
+            "bytes": 3692
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -2642,6 +2792,36 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/react-app-shell-error-handling/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "71e7139f70fe7fc2f1888ba33303982cb6c8a2beae7b4b0163f7768177642df9",
+              "bytes": 5219
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "674cac229dd9472917ac79b3e3f2d7f3d0c261a659fcab7b4acd792347b472a5"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "3f7baff90a408e865148fe4962e2ee6ccb558ec0991c581ad287f8d103792c5b",
+            "bytes": 4902
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },
@@ -2865,6 +3045,36 @@
             "algo": "desk-body-v1",
             "sha256": "d03c3e7a45fd050b2ced96d21aa92db680fd2ab566a257dcbff54bdc23ace9a3",
             "bytes": 3809
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/react-native-app-shell-error-handling/1.0.1",
+            "baseCommit": "1c75caa53526e91660372f9c4a416c716aab66c8"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "6ef35ee2461e2118620507ca895bec0a12e88d5981474ba30aa12b47b27dcc97",
+              "bytes": 4136
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "fd181b18692fc4a608feb0183fabdf33f87411891fb72fdd34cc159a86a26e1c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "bb64be67f0153c0c554a799344c5f5d74f2080439dc1ae4cffb4fbd2492dfa7d",
+            "bytes": 3811
           },
           "toolPolicy": [],
           "license": "MIT",
