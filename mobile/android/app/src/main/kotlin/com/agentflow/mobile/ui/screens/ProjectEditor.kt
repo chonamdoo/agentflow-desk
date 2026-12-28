@@ -6,11 +6,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -36,7 +41,10 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -53,10 +61,20 @@ import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
-import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.ui.components.ChatModelPickerChips
+import com.agentflow.mobile.ui.components.ChatModelPickerContent
+import com.agentflow.mobile.ui.components.EffortPickerList
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import com.agentflow.mobile.ui.components.chatModelPickerCacheKey
+import com.agentflow.mobile.ui.components.rememberChatModelPickerSession
+import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+private enum class ProjectEnvSubView {
+    MODEL,
+    EFFORT,
+}
 
 @Composable
 internal fun ProjectEditor(
@@ -108,6 +126,23 @@ internal fun ProjectEditor(
     var selectedIssue by remember(id, form) { mutableStateOf<StarterIssueItem?>(null) }
     var revalidating by remember(id, form) { mutableStateOf(false) }
     var issueError by remember(id, form) { mutableStateOf<String?>(null) }
+    val modelSource = project?.sessions?.firstOrNull()?.sessionId.orEmpty()
+    val modelCacheKey = chatModelPickerCacheKey(modelSource)
+    var envSubView by remember(id, form, modelCacheKey) { mutableStateOf<ProjectEnvSubView?>(null) }
+    var modelCatalogResult by remember(id, form, modelCacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    val modelPickerSnackbar = remember(id, form, modelCacheKey) { SnackbarHostState() }
+    val envCurrentModel = if (changed) {
+        null
+    } else {
+        listOfNotNull(project?.defaultModel, project?.defaultEffort).joinToString(" · ").ifBlank { null }
+    }
+    val envModelLoad: suspend (String) -> Result<List<ChatModelOption>> = { sid ->
+        onModels(sid).map { choices ->
+            choices.distinctBy { it.provider to it.model }.map {
+                it.copy(label = "${it.providerLabel ?: it.provider} · ${it.model}")
+            }
+        }
+    }
     LaunchedEffect(id, retry) {
         if (form == ProjectForm.VISION) {
             failure = null
@@ -250,11 +285,60 @@ internal fun ProjectEditor(
         title = form.label,
         sheetId = "project-editor:${form.name}",
         onDismiss = { if (!inFlight) onClose() },
-        primaryLabel = if (writable && form != ProjectForm.ADD) confirmLabel else null,
+        primaryLabel = if (writable && form != ProjectForm.ADD && envSubView == null) confirmLabel else null,
         primaryEnabled = valid && !inFlight,
-        onPrimary = if (writable && form != ProjectForm.ADD) confirmAction else null,
+        onPrimary = if (writable && form != ProjectForm.ADD && envSubView == null) confirmAction else null,
         modifier = Modifier.imePadding(),
     ) {
+        if (form == ProjectForm.ENV && envSubView == ProjectEnvSubView.MODEL) {
+            val session = rememberChatModelPickerSession(
+                threadId = modelSource,
+                selected = model,
+                enabled = writable && !busy,
+                cachedResult = modelCatalogResult,
+                onResultChange = { modelCatalogResult = it },
+                snackbar = modelPickerSnackbar,
+                onLoad = envModelLoad,
+                onSelect = { model = it; changed = true },
+                onRefreshModels = onRefreshModels,
+            )
+            ChatModelPickerContent(
+                result = session.result,
+                selected = model,
+                currentModel = envCurrentModel,
+                permission = null,
+                refresh = session.refresh,
+                retryEnabled = session.retryEnabled,
+                snackbar = modelPickerSnackbar,
+                onRetry = session.onRetry,
+                onSelectModel = { option ->
+                    model = option?.let { resolveModelSelectionWithEffort(it, model) }
+                    changed = true
+                    envSubView = null
+                },
+                onSelectEffort = { next ->
+                    model = next
+                    changed = true
+                },
+                onBack = { envSubView = null },
+                backContentDescription = "뒤로",
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+            )
+            return@NaraSheet
+        }
+        val activeEffortModel = model
+        if (form == ProjectForm.ENV && envSubView == ProjectEnvSubView.EFFORT && activeEffortModel != null && activeEffortModel.efforts.isNotEmpty()) {
+            ProjectEnvEffortSubView(
+                selected = activeEffortModel,
+                onSelect = { next ->
+                    model = next
+                    changed = true
+                    envSubView = null
+                },
+                onBack = { envSubView = null },
+            )
+            return@NaraSheet
+        }
         Column(
             modifier = Modifier
                 .weight(1f, fill = false)
@@ -279,22 +363,15 @@ internal fun ProjectEditor(
                 ProjectForm.ENV -> {
                     Text("새 세션부터 적용됩니다. 실행 권한은 데스크톱에서 변경하세요.")
                     OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !busy, label = { Text("기본 브랜치") })
-                    val source = project?.sessions?.firstOrNull()?.sessionId
-                    if (source != null) {
-                        ChatModelPicker(
-                            threadId = source,
-                            currentModel = if (changed) null else listOfNotNull(project.defaultModel, project.defaultEffort).joinToString(" · ").ifBlank { null },
+                    if (modelSource.isNotEmpty()) {
+                        ChatModelPickerChips(
                             selected = model,
-                            enabled = writable && !busy,
-                            onLoad = { sid ->
-                                onModels(sid).map { choices ->
-                                    choices.distinctBy { it.provider to it.model }.map {
-                                        it.copy(label = "${it.providerLabel ?: it.provider} · ${it.model}")
-                                    }
-                                }
-                            },
-                            onSelect = { model = it; changed = true },
-                            onRefreshModels = onRefreshModels,
+                            currentModel = envCurrentModel,
+                            enabled = writable && !busy && modelSource.isNotBlank(),
+                            showEffortChip = true,
+                            permission = null,
+                            onOpenModel = { envSubView = ProjectEnvSubView.MODEL },
+                            onOpenEffort = { envSubView = ProjectEnvSubView.EFFORT },
                         )
                         Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
                     } else {
@@ -564,6 +641,47 @@ internal fun ProjectAddFormContent(
         onClick = onAddLocalProject,
         modifier = Modifier.fillMaxWidth().testTag("local-project-submit"),
         enabled = writable && validLocalPath && !busy,
+    )
+}
+
+@Composable
+private fun ProjectEnvEffortSubView(
+    selected: ChatModelOption,
+    onSelect: (ChatModelOption) -> Unit,
+    onBack: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier.size(AgentFlowComponentSize.controlMd),
+        ) {
+            Icon(
+                imageVector = DsIcons.Back,
+                contentDescription = "뒤로",
+                tint = tokens.fg,
+                modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+            )
+        }
+        Text(
+            text = "생각하는 정도",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+    HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+    EffortPickerList(
+        selected = selected,
+        onSelect = onSelect,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = AgentFlowModelPickerMetrics.effortListMaxHeight),
     )
 }
 

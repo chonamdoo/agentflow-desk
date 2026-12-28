@@ -144,34 +144,164 @@ internal fun reconcileSelectedModelWithCatalog(
     return reconciled.takeIf { it != selected }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal class ChatModelPickerSession(
+    val result: Result<List<ChatModelOption>>?,
+    val refresh: ModelRefreshAction?,
+    val retryEnabled: Boolean,
+    val onRetry: () -> Unit,
+)
+
 @Composable
-internal fun ChatModelPicker(
+internal fun chatModelPickerCacheKey(threadId: String): List<Any?> {
+    val host = LocalComposerUsage.current
+    return listOf(host?.hostId, host?.baseUrl, host?.pairedAt, threadId)
+}
+
+@Composable
+internal fun rememberChatModelPickerSession(
     threadId: String,
     selected: ChatModelOption?,
-    currentModel: String? = null,
     enabled: Boolean,
+    cachedResult: Result<List<ChatModelOption>>?,
+    onResultChange: (Result<List<ChatModelOption>>?) -> Unit,
+    snackbar: SnackbarHostState,
     onLoad: suspend (String) -> Result<List<ChatModelOption>>,
     onSelect: (ChatModelOption?) -> Unit,
-    modifier: Modifier = Modifier,
-    showEffortChip: Boolean = true,
-    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
-    permission: ChatRunPermission? = null,
-) {
-    val tokens = AgentFlowTokens.colors
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)?,
+): ChatModelPickerSession {
     val providers = LocalProviderDirectory.current
-    val host = LocalComposerUsage.current
-    val cacheKey = listOf(host?.hostId, host?.baseUrl, host?.pairedAt, threadId)
-    var open by remember(cacheKey) { mutableStateOf(false) }
-    var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
-    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
-    var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    val cacheKey = chatModelPickerCacheKey(threadId)
     val latestSelected by rememberUpdatedState(selected)
     val latestOnSelect by rememberUpdatedState(onSelect)
     val latestOnLoad by rememberUpdatedState(onLoad)
     val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
-    val snackbar = remember(cacheKey) { SnackbarHostState() }
-    val chipEnabled = enabled && threadId.isNotBlank()
+    val latestOnResultChange by rememberUpdatedState(onResultChange)
+    val latestResult by rememberUpdatedState(cachedResult)
+    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
+    var refreshing by remember(cacheKey) { mutableStateOf(false) }
+    var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
+    var loadEpoch by remember(cacheKey) { mutableIntStateOf(0) }
+    var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
+
+    LaunchedEffect(cacheKey, reloadNonce) {
+        val epoch = ++loadEpoch
+        if (latestResult?.isFailure == true) {
+            latestOnResultChange(null)
+        }
+        val loaded = latestOnLoad(threadId)
+        ensureActive()
+        if (epoch != loadEpoch) return@LaunchedEffect
+        latestOnResultChange(loaded)
+        val choices = loaded.getOrNull()
+        if (choices != null) {
+            reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
+        }
+    }
+    LaunchedEffect(cacheKey, refreshNonce) {
+        val request = refreshRequest ?: return@LaunchedEffect
+        val refreshFn = latestOnRefreshModels ?: run {
+            refreshing = false
+            refreshRequest = null
+            return@LaunchedEffect
+        }
+        val (refreshIds, refreshNames) = request
+        val epoch = ++loadEpoch
+        refreshing = true
+        val outcome = try {
+            val failures = refreshFn(refreshIds, refreshNames)
+            ensureActive()
+            val reloadError = if (failures.size < refreshIds.size) {
+                val reloaded = latestOnLoad(threadId)
+                ensureActive()
+                if (reloaded.isSuccess) {
+                    if (epoch == loadEpoch) {
+                        latestOnResultChange(reloaded)
+                        reloaded.getOrNull()?.let { list ->
+                            reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
+                        }
+                    }
+                    null
+                } else {
+                    reloaded.exceptionOrNull()?.message?.trim()?.ifEmpty { null }
+                }
+            } else {
+                null
+            }
+            when {
+                failures.isNotEmpty() -> {
+                    val names = failures.joinToString(", ") { it.first }
+                    val reason = failures.firstNotNullOfOrNull { it.second }
+                    val base = "$names 모델 목록을 다시 불러오지 못했어요"
+                    (if (reason != null) "$base · $reason" else base) to SnackbarTone.ERROR
+                }
+                reloadError != null -> "모델 목록을 다시 불러오지 못했어요 · $reloadError" to SnackbarTone.ERROR
+                refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+                else -> "모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
+            }
+        } finally {
+            refreshing = false
+            refreshRequest = null
+        }
+        ensureActive()
+        snackbar.currentSnackbarData?.dismiss()
+        snackbar.showAgentFlowSnackbar(message = outcome.first, tone = outcome.second)
+    }
+
+    val choices = cachedResult?.getOrNull().orEmpty()
+    val refreshNames = remember(choices, providers) {
+        buildMap {
+            choices.forEach {
+                val id = it.provider.trim().lowercase()
+                if (id.isNotEmpty()) put(id, formatProviderDisplayName(it.provider, it.providerLabel, providers))
+            }
+            providers.entries.forEach { entry ->
+                val id = entry.id.wire.trim().lowercase()
+                if (id.isNotEmpty() && id !in this) put(id, entry.displayName)
+            }
+        }
+    }
+    val refreshIds = refreshNames.keys.toList()
+    val idle = enabled && !refreshing && refreshRequest == null
+    return ChatModelPickerSession(
+        result = cachedResult,
+        refresh = if (onRefreshModels != null && refreshIds.isNotEmpty()) {
+            ModelRefreshAction(
+                label = when {
+                    refreshing -> "불러오는 중…"
+                    refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 다시 불러오기"
+                    else -> "모든 모델 다시 불러오기"
+                },
+                busy = refreshing,
+                enabled = idle && cachedResult != null,
+                onRefresh = {
+                    if (!refreshing && refreshRequest == null) {
+                        refreshing = true
+                        refreshRequest = refreshIds to refreshNames
+                        refreshNonce += 1
+                    }
+                },
+            )
+        } else {
+            null
+        },
+        retryEnabled = idle,
+        onRetry = { reloadNonce += 1 },
+    )
+}
+
+@Composable
+internal fun ChatModelPickerChips(
+    selected: ChatModelOption?,
+    currentModel: String? = null,
+    enabled: Boolean,
+    showEffortChip: Boolean = true,
+    permission: ChatRunPermission? = null,
+    onOpenModel: () -> Unit,
+    onOpenEffort: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val providers = LocalProviderDirectory.current
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
     BoxWithConstraints(modifier) {
@@ -207,137 +337,118 @@ internal fun ChatModelPicker(
                 label = displayLabel,
                 accessibleLabel = labelText,
                 actionLabel = actionLabel,
-                enabled = chipEnabled,
+                enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
                 modifier = Modifier.weight(1f, fill = false),
-                onClick = { open = true },
+                onClick = onOpenModel,
             )
             if (showEffort && selected != null && selected.efforts.isNotEmpty()) {
                 ComposerPickerChip(
                     label = formatEffortLabelKo(selected.effort),
                     actionLabel = "생각하는 정도 선택",
-                    enabled = chipEnabled,
+                    enabled = enabled,
                     background = tokens.liftControl,
                     highlighted = selected.effort != null,
-                    onClick = { effortSheetOpen = true },
+                    onClick = onOpenEffort,
                 )
             }
         }
     }
+}
+
+@Composable
+internal fun EffortPickerList(
+    selected: ChatModelOption,
+    onSelect: (ChatModelOption) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier.sheetScrollBarrier(),
+        contentPadding = PaddingValues(
+            start = AgentFlowSpacing.s4u,
+            end = AgentFlowSpacing.s4u,
+            top = AgentFlowSpacing.s3u,
+            bottom = AgentFlowSpacing.s6u,
+        ),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        item(key = "effort-default") {
+            ModelOptionCard(
+                title = "기본",
+                caption = formatEffortCaptionKo(null),
+                isSelected = selected.effort == null,
+                selectionRole = Role.RadioButton,
+                onClick = { onSelect(selected.withEffort(null)) },
+            )
+        }
+        items(items = selected.efforts, key = { it }) { effort ->
+            val isSelected = selected.effort.equals(effort, ignoreCase = true)
+            ModelOptionCard(
+                title = formatEffortLabelKo(effort),
+                caption = formatEffortCaptionKo(effort),
+                isSelected = isSelected,
+                selectionRole = Role.RadioButton,
+                onClick = { onSelect(selected.withEffort(effort)) },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChatModelPicker(
+    threadId: String,
+    selected: ChatModelOption?,
+    currentModel: String? = null,
+    enabled: Boolean,
+    onLoad: suspend (String) -> Result<List<ChatModelOption>>,
+    onSelect: (ChatModelOption?) -> Unit,
+    modifier: Modifier = Modifier,
+    showEffortChip: Boolean = true,
+    onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
+    permission: ChatRunPermission? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    val cacheKey = chatModelPickerCacheKey(threadId)
+    var open by remember(cacheKey) { mutableStateOf(false) }
+    var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
+    var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    val snackbar = remember(cacheKey) { SnackbarHostState() }
+    val chipEnabled = enabled && threadId.isNotBlank()
+
+    ChatModelPickerChips(
+        selected = selected,
+        currentModel = currentModel,
+        enabled = chipEnabled,
+        showEffortChip = showEffortChip,
+        permission = permission,
+        onOpenModel = { open = true },
+        onOpenEffort = { effortSheetOpen = true },
+        modifier = modifier,
+    )
 
     if (open) {
-        var refreshing by remember(cacheKey) { mutableStateOf(false) }
-        var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
-        var loadEpoch by remember(cacheKey) { mutableIntStateOf(0) }
-        var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
-        LaunchedEffect(cacheKey, reloadNonce) {
-            val epoch = ++loadEpoch
-            if (result?.isFailure == true) {
-                result = null
-            }
-            val loaded = latestOnLoad(threadId)
-            ensureActive()
-            if (epoch != loadEpoch) return@LaunchedEffect
-            result = loaded
-            val choices = loaded.getOrNull()
-            if (choices != null) {
-                reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
-            }
-        }
-        LaunchedEffect(cacheKey, refreshNonce) {
-            val request = refreshRequest ?: return@LaunchedEffect
-            val refreshFn = latestOnRefreshModels ?: run {
-                refreshing = false
-                refreshRequest = null
-                return@LaunchedEffect
-            }
-            val (refreshIds, refreshNames) = request
-            val epoch = ++loadEpoch
-            refreshing = true
-            val outcome = try {
-                val failures = refreshFn(refreshIds, refreshNames)
-                ensureActive()
-                val reloadError = if (failures.size < refreshIds.size) {
-                    val reloaded = latestOnLoad(threadId)
-                    ensureActive()
-                    if (reloaded.isSuccess) {
-                        if (epoch == loadEpoch) {
-                            result = reloaded
-                            reloaded.getOrNull()?.let { list ->
-                                reconcileSelectedModelWithCatalog(latestSelected, list)?.let(latestOnSelect)
-                            }
-                        }
-                        null
-                    } else {
-                        reloaded.exceptionOrNull()?.message?.trim()?.ifEmpty { null }
-                    }
-                } else {
-                    null
-                }
-                when {
-                    failures.isNotEmpty() -> {
-                        val names = failures.joinToString(", ") { it.first }
-                        val reason = failures.firstNotNullOfOrNull { it.second }
-                        val base = "$names 모델 목록을 다시 불러오지 못했어요"
-                        (if (reason != null) "$base · $reason" else base) to SnackbarTone.ERROR
-                    }
-                    reloadError != null -> "모델 목록을 다시 불러오지 못했어요 · $reloadError" to SnackbarTone.ERROR
-                    refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
-                    else -> "모델 목록을 다시 불러왔어요." to SnackbarTone.SUCCESS
-                }
-            } finally {
-                refreshing = false
-                refreshRequest = null
-            }
-            ensureActive()
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showAgentFlowSnackbar(message = outcome.first, tone = outcome.second)
-        }
-        val currentResult = result
-        val choices = currentResult?.getOrNull().orEmpty()
-        val refreshNames = remember(choices, providers) {
-            buildMap {
-                choices.forEach {
-                    val id = it.provider.trim().lowercase()
-                    if (id.isNotEmpty()) put(id, formatProviderDisplayName(it.provider, it.providerLabel, providers))
-                }
-                providers.entries.forEach { entry ->
-                    val id = entry.id.wire.trim().lowercase()
-                    if (id.isNotEmpty() && id !in this) put(id, entry.displayName)
-                }
-            }
-        }
-        val refreshIds = refreshNames.keys.toList()
-        val idle = enabled && !refreshing && refreshRequest == null
+        val session = rememberChatModelPickerSession(
+            threadId = threadId,
+            selected = selected,
+            enabled = enabled,
+            cachedResult = result,
+            onResultChange = { result = it },
+            snackbar = snackbar,
+            onLoad = onLoad,
+            onSelect = onSelect,
+            onRefreshModels = onRefreshModels,
+        )
         ChatModelPickerSheet(
-            result = currentResult,
+            result = session.result,
             selected = selected,
             currentModel = currentModel,
             permission = permission,
-            refresh = if (onRefreshModels != null && refreshIds.isNotEmpty()) {
-                ModelRefreshAction(
-                    label = when {
-                        refreshing -> "불러오는 중…"
-                        refreshIds.size == 1 -> "${refreshNames.getValue(refreshIds.first())} 모델 다시 불러오기"
-                        else -> "모든 모델 다시 불러오기"
-                    },
-                    busy = refreshing,
-                    enabled = idle && currentResult != null,
-                    onRefresh = {
-                        if (!refreshing && refreshRequest == null) {
-                            refreshing = true
-                            refreshRequest = refreshIds to refreshNames
-                            refreshNonce += 1
-                        }
-                    },
-                )
-            } else {
-                null
-            },
-            retryEnabled = idle,
+            refresh = session.refresh,
+            retryEnabled = session.retryEnabled,
             snackbar = snackbar,
-            onRetry = { reloadNonce += 1 },
+            onRetry = session.onRetry,
             onSelectModel = { option ->
                 onSelect(option?.let { resolveModelSelectionWithEffort(it, selected) })
                 open = false
@@ -356,45 +467,16 @@ internal fun ChatModelPicker(
             ) {
                 SheetHeaderBar(title = "생각하는 정도", onClose = { effortSheetOpen = false })
                 HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
-                LazyColumn(
+                EffortPickerList(
+                    selected = selected,
+                    onSelect = { next ->
+                        onSelect(next)
+                        effortSheetOpen = false
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = AgentFlowModelPickerMetrics.effortListMaxHeight)
-                        .sheetScrollBarrier(),
-                    contentPadding = PaddingValues(
-                        start = AgentFlowSpacing.s4u,
-                        end = AgentFlowSpacing.s4u,
-                        top = AgentFlowSpacing.s3u,
-                        bottom = AgentFlowSpacing.s6u,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                ) {
-                    item(key = "effort-default") {
-                        ModelOptionCard(
-                            title = "기본",
-                            caption = formatEffortCaptionKo(null),
-                            isSelected = selected.effort == null,
-                            selectionRole = Role.RadioButton,
-                            onClick = {
-                                onSelect(selected.withEffort(null))
-                                effortSheetOpen = false
-                            },
-                        )
-                    }
-                    items(items = selected.efforts, key = { it }) { effort ->
-                        val isSelected = selected.effort.equals(effort, ignoreCase = true)
-                        ModelOptionCard(
-                            title = formatEffortLabelKo(effort),
-                            caption = formatEffortCaptionKo(effort),
-                            isSelected = isSelected,
-                            selectionRole = Role.RadioButton,
-                            onClick = {
-                                onSelect(selected.withEffort(effort))
-                                effortSheetOpen = false
-                            },
-                        )
-                    }
-                }
+                        .heightIn(max = AgentFlowModelPickerMetrics.effortListMaxHeight),
+                )
             }
         }
     }

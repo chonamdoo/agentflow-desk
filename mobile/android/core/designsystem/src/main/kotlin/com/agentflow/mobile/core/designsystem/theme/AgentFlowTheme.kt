@@ -162,6 +162,7 @@ object AgentFlowModelPickerMetrics {
     val optionMinHeight = 54.dp
     const val SHEET_HEIGHT_FRACTION = 0.94f
     val railWidth = 60.dp
+    val landscapeMinWidth = 560.dp
     val landscapeOptionsWidth = 240.dp
     val optionsMaxHeight = 248.dp
     val effortListMaxHeight = 380.dp
