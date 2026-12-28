@@ -712,6 +712,26 @@ public struct ProjectSessionView: View {
             ))
             #endif
         }
+        .overlay(alignment: .trailing) {
+            let turnItems = TurnJumpRailItem.fromSessionMessages(
+                state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+            )
+            TurnJumpRail(
+                scope: .session(sessionId),
+                items: turnItems,
+                isAuthRevoked: requiresRepair,
+                isScopeRevoked: state.accessState.isUnavailable,
+                onJump: { item in
+                    if reduceMotion {
+                        proxy.scrollTo(item.id, anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: AgentFlowDuration.d2)) {
+                            proxy.scrollTo(item.id, anchor: .top)
+                        }
+                    }
+                }
+            )
+        }
         .overlay(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Color.clear
@@ -1389,6 +1409,7 @@ public struct ProjectSessionView: View {
                 } : nil
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            .id(message.id)
             CompletionCheckList(entries: completionChecks.after(message.id))
             questionCards(after: message.id, state: state, isConnected: !disconnected)
             secretRequestCards(settledSecrets.after(message.id))
@@ -1435,6 +1456,7 @@ public struct ProjectSessionView: View {
                 canActOnQueued: canActOnQueued
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
+            .id(message.id)
         }
     }
 

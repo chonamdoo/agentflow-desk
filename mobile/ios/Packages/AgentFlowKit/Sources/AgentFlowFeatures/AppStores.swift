@@ -1,4 +1,5 @@
 import AgentFlowData
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import Factory
 import Foundation
@@ -1874,6 +1875,7 @@ public final class AppStores {
         roomDetail.send(.resetForConnectionChange)
         healthStudio.send(.resetForConnectionChange)
         accountFailover.send(.resetForConnectionChange)
+        TurnJumpBookmarkStore.shared.clearAll()
     }
 
     public func syncSessionScope() {

@@ -196,7 +196,6 @@ struct SearchHitAnchor: ViewModifier {
             content
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("session-search-anchor")
-                .id(messageId)
         } else {
             content
         }
